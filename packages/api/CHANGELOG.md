@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0-beta.12 — 2026-12-30 — one parse per request
+
+Peer range unchanged. No migration.
+
+- **Input is parsed once per request on routes with an idempotency key**, so a transform runs once and generated defaults do not change between the check and the handler.
+- **Faster:** fixtures for safe replies are cached until the file changes, `generateOpenApi` converts each input schema once, and `diffOpenApi` and `validateTestFixtures` no longer slow down with large documents.
+
 ## 0.4.0-beta.11 — 2026-12-28 — transactional idempotency
 
 Peer range: `@plumbus/core` `>=0.9.0-beta.35`. No migration.

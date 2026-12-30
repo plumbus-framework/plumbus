@@ -1,6 +1,13 @@
 # Changelog
 
 
+## 0.4.0-beta.3 — 2026-12-30 — steadier streaming
+
+Peer ranges unchanged. No migration.
+
+- **`useChat` adds `committedMessages` and `streamingMessage`** next to `messages`, so finished messages do not render again for every streamed token. `<ChatMessages />` takes `streamingMessage`. `applyChatEvents` applies many events at once, `message.replaced` and `clientActions` included.
+- **Fixed:** partial text is kept after `cancel()`, a new `send()` or a broken stream; a stream that ends without a final event sets `status: 'error'`; a late reply never changes another session; background tabs keep streaming.
+
 ## 0.4.0-beta.2 — 2026-12-14 — main 0.3.1 merge
 
 Peer ranges unchanged. No migration.

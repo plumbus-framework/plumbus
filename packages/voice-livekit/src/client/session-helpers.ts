@@ -1,5 +1,6 @@
 import type { VoiceEvent } from '@plumbus/voice/provider-kit';
-import { resamplePcm16 } from './pcm-resample.js';
+
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 
 export const CLIENT_AGENT_AUDIO_FORMAT = {
   sampleRate: 16_000,
@@ -68,10 +69,28 @@ export function coerceVoiceEvent(value: unknown): VoiceEvent | Record<string, un
 }
 
 export function float32SamplesToPcm16(samples: Float32Array): Uint8Array {
-  const bytes = new Uint8Array(samples.length * 2);
+  const len = samples.length;
+  if (IS_LITTLE_ENDIAN) {
+    const out = new Int16Array(len);
+    for (let index = 0; index < len; index += 1) {
+      const sample = samples[index] ?? 0;
+      out[index] =
+        sample >= 1
+          ? 0x7fff
+          : sample <= -1
+            ? -0x8000
+            : sample < 0
+              ? (sample * 0x8000) | 0
+              : (sample * 0x7fff) | 0;
+    }
+    return new Uint8Array(out.buffer);
+  }
+
+  const bytes = new Uint8Array(len * 2);
   const view = new DataView(bytes.buffer);
-  for (let index = 0; index < samples.length; index += 1) {
-    const clamped = Math.max(-1, Math.min(1, samples[index] ?? 0));
+  for (let index = 0; index < len; index += 1) {
+    const sample = samples[index] ?? 0;
+    const clamped = sample > 1 ? 1 : sample < -1 ? -1 : sample;
     view.setInt16(index * 2, clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff, true);
   }
   return bytes;
@@ -81,11 +100,54 @@ export function normalizeBrowserCapturedPcm16(
   samples: Float32Array,
   sampleRate: number,
 ): Uint8Array {
-  const pcmAtSourceRate = float32SamplesToPcm16(samples);
-  if (sampleRate === CLIENT_AGENT_AUDIO_FORMAT.sampleRate) {
-    return pcmAtSourceRate;
+  const targetRate = CLIENT_AGENT_AUDIO_FORMAT.sampleRate;
+  if (sampleRate === targetRate) {
+    return float32SamplesToPcm16(samples);
   }
-  return resamplePcm16(pcmAtSourceRate, { sampleRate, channels: 1 }, CLIENT_AGENT_AUDIO_FORMAT);
+
+  const len = samples.length;
+  const frameCount = len > 1 ? len : 1;
+  const outputFrames = Math.max(1, Math.round((frameCount * targetRate) / sampleRate));
+  if (len === 0) {
+    return new Uint8Array(outputFrames * 2);
+  }
+
+  const ratio = (frameCount - 1) / Math.max(1, outputFrames - 1);
+  const lastIndex = len - 1;
+
+  if (IS_LITTLE_ENDIAN) {
+    const out = new Int16Array(outputFrames);
+    for (let outFrame = 0; outFrame < outputFrames; outFrame += 1) {
+      const pos = outFrame * ratio;
+      const leftIndex = pos | 0;
+      const rightIndex = leftIndex < lastIndex ? leftIndex + 1 : lastIndex;
+      const rawLeft = samples[leftIndex] ?? 0;
+      const left = Number.isNaN(rawLeft) ? 0 : rawLeft > 1 ? 1 : rawLeft < -1 ? -1 : rawLeft;
+      const rawRight = samples[rightIndex] ?? 0;
+      const right = Number.isNaN(rawRight) ? 0 : rawRight > 1 ? 1 : rawRight < -1 ? -1 : rawRight;
+      const v = left + (right - left) * (pos - leftIndex);
+      out[outFrame] =
+        v >= 1 ? 32_767 : v <= -1 ? -32_767 : (v * 32_767 + (v >= 0 ? 0.5 : -0.5)) | 0;
+    }
+    return new Uint8Array(out.buffer);
+  }
+
+  const bytes = new Uint8Array(outputFrames * 2);
+  const view = new DataView(bytes.buffer);
+  for (let outFrame = 0; outFrame < outputFrames; outFrame += 1) {
+    const pos = outFrame * ratio;
+    const leftIndex = pos | 0;
+    const rightIndex = leftIndex < lastIndex ? leftIndex + 1 : lastIndex;
+    const rawLeft = samples[leftIndex] ?? 0;
+    const left = Number.isNaN(rawLeft) ? 0 : rawLeft > 1 ? 1 : rawLeft < -1 ? -1 : rawLeft;
+    const rawRight = samples[rightIndex] ?? 0;
+    const right = Number.isNaN(rawRight) ? 0 : rawRight > 1 ? 1 : rawRight < -1 ? -1 : rawRight;
+    const v = left + (right - left) * (pos - leftIndex);
+    const quantized =
+      v >= 1 ? 32_767 : v <= -1 ? -32_767 : (v * 32_767 + (v >= 0 ? 0.5 : -0.5)) | 0;
+    view.setInt16(outFrame * 2, quantized, true);
+  }
+  return bytes;
 }
 
 export function isAgentAudioPublication(

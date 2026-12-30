@@ -268,18 +268,18 @@ export function createTransactionRunner(config: TransactionRunnerConfig): WithTr
 
     const audit: AuditService = bindable
       ? {
-          async record(eventType, metadata) {
+          async record(eventType, metadata, recordOptions) {
             if (started()) {
               await acquire();
               const live = opened.binding?.audit ?? outerAudit;
-              return live.record(eventType, metadata);
+              return live.record(eventType, metadata, recordOptions);
             }
             if (isSuccess({ eventType, metadata })) {
-              heldSuccess.push({ eventType, metadata });
+              heldSuccess.push({ id: recordOptions?.id, eventType, metadata });
               return;
             }
             // A refusal or failure stands whatever happens to the work.
-            return outerAudit.record(eventType, metadata);
+            return outerAudit.record(eventType, metadata, recordOptions);
           },
           async recordMany(entries) {
             if (started()) {

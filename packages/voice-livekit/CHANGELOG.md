@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0-beta.6 — 2026-12-30 — audio without copies
+
+Peer ranges unchanged. No migration.
+
+- **Fixed:** an interruption or a failed answer stops queued audio at once.
+- **Fixed:** changing a `Buffer` right after publishing it no longer changes queued audio.
+- **Faster:** audio frames are passed on without copying them.
+
 ## 0.4.0-beta.5 — 2026-12-14 — participant binding
 
 Peer ranges unchanged.

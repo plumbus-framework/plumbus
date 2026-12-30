@@ -64,6 +64,7 @@ class SonioxSTTProvider implements STTProvider {
   readonly #model: string;
   readonly #enableEndpointDetection: boolean;
   #audioInputSeconds = 0;
+  readonly usageIsCumulative = true;
   #connectArgs: STTProviderConnectArgs | undefined;
   #sessionId: string | undefined;
   #session: SonioxSttSession | undefined;

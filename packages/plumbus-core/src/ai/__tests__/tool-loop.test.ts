@@ -364,6 +364,203 @@ describe('runToolLoop', () => {
     expect(JSON.parse(text)).toEqual([null]);
   });
 
+  it('safeJsonStringify handles circular + BigInt + DAG siblings + top-level undefined/symbol/function', () => {
+    const shared = { tag: 'shared' };
+    const cyclic: Record<string, unknown> = {
+      big: 9007199254740993123456n,
+      a: shared,
+      b: shared,
+      fn: () => 1,
+      sym: Symbol('s'),
+      undef: undefined,
+      arr: [1n, undefined, () => 2, Symbol('x')],
+    };
+    cyclic.self = cyclic;
+
+    const text = safeJsonStringify(cyclic);
+    const parsed = JSON.parse(text) as Record<string, unknown>;
+    expect(parsed.big).toBe('9007199254740993123456');
+    expect(parsed.self).toBe('[Circular]');
+    expect(parsed.a).toEqual({ tag: 'shared' });
+    expect(parsed.b).toEqual({ tag: 'shared' });
+    expect(parsed.fn).toBeUndefined();
+    expect(parsed.sym).toBeUndefined();
+    expect(parsed.undef).toBeUndefined();
+    expect(parsed.arr).toEqual(['1', null, null, null]);
+
+    expect(safeJsonStringify(undefined)).toBe('null');
+    expect(safeJsonStringify(() => 1)).toBe('null');
+    expect(safeJsonStringify(Symbol('top'))).toBe('null');
+  });
+
+  it('safeJsonStringify runs in a single pass so stateful getters before a BigInt or cycle execute only once', () => {
+    let bigIntGetterCalls = 0;
+    const withBigInt = {
+      get count() {
+        bigIntGetterCalls += 1;
+        return bigIntGetterCalls;
+      },
+      big: 99n,
+    };
+    expect(JSON.parse(safeJsonStringify(withBigInt))).toEqual({ count: 1, big: '99' });
+    expect(bigIntGetterCalls).toBe(1);
+
+    let cycleGetterCalls = 0;
+    const withCycle: Record<string, unknown> = {
+      get count() {
+        cycleGetterCalls += 1;
+        return cycleGetterCalls;
+      },
+    };
+    withCycle.self = withCycle;
+    expect(JSON.parse(safeJsonStringify(withCycle))).toEqual({ count: 1, self: '[Circular]' });
+    expect(cycleGetterCalls).toBe(1);
+  });
+
+  it('safeJsonStringify captures array length once so a shrinking getter cannot emit invalid JSON', () => {
+    const arr: unknown[] = [undefined, 2];
+    Object.defineProperty(arr, 0, {
+      enumerable: true,
+      get() {
+        arr.length = 1;
+        return 1;
+      },
+    });
+    const text = safeJsonStringify(arr);
+    expect(() => JSON.parse(text)).not.toThrow();
+    expect(JSON.parse(text)).toEqual([1, null]);
+  });
+
+  it('safeJsonStringify invokes an enumerable non-callable toJSON getter only once', () => {
+    let calls = 0;
+    const obj = {
+      get toJSON() {
+        calls += 1;
+        return `read-${calls}`;
+      },
+      other: 'ok',
+    };
+    const text = safeJsonStringify(obj);
+    expect(calls).toBe(1);
+    expect(JSON.parse(text)).toEqual({ toJSON: 'read-1', other: 'ok' });
+  });
+
+  it('bounds observation JSON strictly to maxObservationBytes even when callId alone exceeds the cap', async () => {
+    const hugeCallId = 'c'.repeat(512);
+    const cap = 512;
+
+    // 1. Successful observation with normal result
+    const okRun = await runToolLoop(
+      createScriptedAI([
+        toolCallsResult([parsedCall(hugeCallId, 'do_thing', { x: 1 })]),
+        stopResult({ done: true }),
+      ]).ai,
+      {
+        ...baseParams,
+        maxObservationBytes: cap,
+        execute: async () => ({ answer: 'hello' }),
+      },
+    );
+    const okMsg = okRun.messages.find((m) => m.role === 'tool')?.content ?? '';
+    expect(Buffer.byteLength(okMsg, 'utf8')).toBeLessThanOrEqual(cap);
+    const okParsed = JSON.parse(okMsg) as { ok?: boolean; truncated?: boolean; name?: string };
+    expect(okParsed.ok).toBe(true);
+    expect(okParsed.truncated).toBe(true);
+    expect(okParsed.name).toBe('do_thing');
+
+    // 2. Successful observation with undefined result
+    const undefRun = await runToolLoop(
+      createScriptedAI([
+        toolCallsResult([parsedCall(hugeCallId, 'do_thing', { x: 1 })]),
+        stopResult({ done: true }),
+      ]).ai,
+      {
+        ...baseParams,
+        maxObservationBytes: cap,
+        execute: async () => undefined,
+      },
+    );
+    const undefMsg = undefRun.messages.find((m) => m.role === 'tool')?.content ?? '';
+    expect(Buffer.byteLength(undefMsg, 'utf8')).toBeLessThanOrEqual(cap);
+    const undefParsed = JSON.parse(undefMsg) as { ok?: boolean; truncated?: boolean };
+    expect(undefParsed.ok).toBe(true);
+    expect(undefParsed.truncated).toBe(true);
+
+    // 3. Failed observation (executor throws)
+    const failRun = await runToolLoop(
+      createScriptedAI([
+        toolCallsResult([parsedCall(hugeCallId, 'do_thing', { x: 1 })]),
+        stopResult({ done: true }),
+      ]).ai,
+      {
+        ...baseParams,
+        maxObservationBytes: cap,
+        execute: async () => {
+          throw new Error('sensitive internal detail');
+        },
+      },
+    );
+    const failMsg = failRun.messages.find((m) => m.role === 'tool')?.content ?? '';
+    expect(Buffer.byteLength(failMsg, 'utf8')).toBeLessThanOrEqual(cap);
+    expect(failMsg).not.toContain('sensitive internal detail');
+    const failParsed = JSON.parse(failMsg) as {
+      ok?: boolean;
+      code?: string;
+      truncated?: boolean;
+      name?: string;
+    };
+    expect(failParsed.ok).toBe(false);
+    expect(failParsed.code).toBe('tool_execution_failed');
+    expect(failParsed.truncated).toBe(true);
+    expect(failParsed.name).toBe('do_thing');
+  });
+
+  it('truncates multi-byte UTF-8 emojis at the observation cap without splitting surrogate pairs', async () => {
+    const emojis = '😀🚀🎉🔥'.repeat(500);
+    const execute = vi.fn(async () => ({ text: emojis }));
+    const { ai } = createScriptedAI([
+      toolCallsResult([parsedCall('call_emoji', 'do_thing', { x: 1 })]),
+      stopResult({ done: true }),
+    ]);
+
+    // Test several cap values to hit odd/even UTF-16 boundaries inside surrogate pairs
+    for (const cap of [512, 513, 514, 515, 516, 600]) {
+      const { ai: scriptedAi } = createScriptedAI([
+        toolCallsResult([parsedCall('call_emoji', 'do_thing', { x: 1 })]),
+        stopResult({ done: true }),
+      ]);
+      const result = await runToolLoop(scriptedAi, {
+        ...baseParams,
+        execute,
+        maxObservationBytes: cap,
+      });
+      const toolMessage = result.messages.find((m) => m.role === 'tool');
+      expect(toolMessage).toBeDefined();
+      const content = toolMessage?.content ?? '';
+      expect(Buffer.byteLength(content, 'utf8')).toBeLessThanOrEqual(cap);
+      const parsed = JSON.parse(content) as { truncated?: boolean; resultPreview?: string };
+      expect(parsed.truncated).toBe(true);
+      expect(typeof parsed.resultPreview).toBe('string');
+      expect(parsed.resultPreview?.isWellFormed()).toBe(true);
+    }
+    void ai;
+  });
+
+  it('omits result field when tool executor returns undefined', async () => {
+    const { ai } = createScriptedAI([
+      toolCallsResult([parsedCall('call_undef', 'do_thing', { x: 1 })]),
+      stopResult({ done: true }),
+    ]);
+    const result = await runToolLoop(ai, {
+      ...baseParams,
+      execute: async () => undefined,
+    });
+    const toolMessage = result.messages.find((m) => m.role === 'tool');
+    const parsed = JSON.parse(toolMessage?.content ?? '{}') as Record<string, unknown>;
+    expect(parsed.ok).toBe(true);
+    expect('result' in parsed).toBe(false);
+  });
+
   it('does not mutate the caller-provided messages array', async () => {
     const initialMessages = [{ role: 'user' as const, content: 'hello' }];
     const snapshot = structuredClone(initialMessages);

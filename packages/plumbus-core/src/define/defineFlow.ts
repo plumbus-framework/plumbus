@@ -1,6 +1,7 @@
-import type { AnyZodSchema } from '../types/schema.js';
 import { z } from 'zod';
 import { resolveRetryPolicy } from '../config/index.js';
+import { validateSchedule } from '../flows/index.js';
+import { deepFreeze } from '../types/deep-freeze.js';
 import type {
   FlowBudget,
   FlowDefinition,
@@ -8,9 +9,8 @@ import type {
   FlowSchedule,
   FlowStep,
   FlowTrigger,
-} from '../types/flow.js';
-import { validateSchedule } from '../flows/index.js';
-import { deepFreeze } from '../types/deep-freeze.js';
+} from '../types/index.js';
+import type { AnyZodSchema } from '../types/schema.js';
 import { throwDefineValidationError } from './validation-error.js';
 
 function isZodSchema(value: unknown): value is z.ZodTypeAny {

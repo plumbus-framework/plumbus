@@ -242,69 +242,21 @@ export default function ${pascal}Page() {
   };
 }
 
-/** Generate AuthProvider component */
-export function generateAuthProvider(config?: NextjsTemplateConfig): GeneratedFile {
-  const session = config?.authTransport !== 'bearer';
-  const sessionInit = session
-    ? `    loadSession()
-      .then((user: AuthUser | null) => {
-        setState({ user, isAuthenticated: !!user, isLoading: false, error: null });
-      })`
-    : `    const token = getStoredToken();
-    if (!token || isTokenExpired(token)) {
-      setState({ user: null, isAuthenticated: false, isLoading: false, error: null });
-      return;
-    }
-    refreshSession()
-      .then((user: AuthUser | null) => {
-        setState({ user, isAuthenticated: !!user, isLoading: false, error: null });
-      })`;
-
-  const imports = session
-    ? `import { loadSession } from "@/lib/auth";
-import type { AuthUser, AuthState } from "@/lib/auth";`
-    : `import { getStoredToken, isTokenExpired, refreshSession } from "@/lib/auth";
-import type { AuthUser, AuthState } from "@/lib/auth";`;
-
+/** Generate AuthProvider component delegating to the unified @/lib/auth context */
+export function generateAuthProvider(_config?: NextjsTemplateConfig): GeneratedFile {
   return {
     path: 'components/AuthProvider.tsx',
     content: `"use client";
 
-import React, { createContext, useContext, useState, useEffect } from "react";
-${imports}
-
-const AuthContext = createContext<AuthState>({
-  user: null,
-  isAuthenticated: false,
-  isLoading: true,
-  error: null,
-});
+import React from "react";
+import { AuthProvider as LibAuthProvider, useAuth } from "@/lib/auth";
 
 export function useAuthContext() {
-  return useContext(AuthContext);
+  return useAuth();
 }
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
-  const [state, setState] = useState<AuthState>({
-    user: null,
-    isAuthenticated: false,
-    isLoading: true,
-    error: null,
-  });
-
-  useEffect(() => {
-${sessionInit}
-      .catch((err: unknown) => {
-        setState({
-          user: null,
-          isAuthenticated: false,
-          isLoading: false,
-          error: err instanceof Error ? err : new Error(String(err)),
-        });
-      });
-  }, []);
-
-  return <AuthContext.Provider value={state}>{children}</AuthContext.Provider>;
+  return <LibAuthProvider>{children}</LibAuthProvider>;
 }
 `,
   };

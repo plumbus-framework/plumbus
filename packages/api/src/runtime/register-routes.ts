@@ -297,6 +297,15 @@ async function resolvePartnerAuth(
   return { ok: false, ...mapUnauthenticated(requestId, apiVersion) };
 }
 
+/**
+ * `cap` with an input schema that answers with the route's own parse of this request, so
+ * execution does not run transforms and generated defaults a second time.
+ */
+function withParsedInput(cap: CapabilityContract, parsed: unknown): CapabilityContract {
+  const input = Object.create(cap.input, { safeParse: { value: () => parsed } });
+  return Object.freeze({ ...cap, input });
+}
+
 export function registerApiRoutes(
   app: FastifyInstance,
   routeConfig: RouteGeneratorConfig,
@@ -380,6 +389,11 @@ export function registerApiRoutes(
 
   for (const { cap, resolved, idempotency, fullPath } of routes) {
     const upload = uploadRouteOf(cap);
+    const isPublic = cap.access?.public === true;
+    const bypassTenantScope = cap.access?.tenantScoped === false;
+    const apiScopes = requiredApiScopes(resolved.auth?.scopes, cap.access?.scopes);
+    const idemHeaderName = idempotency?.header.toLowerCase();
+
     const handler = async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
       // `requestIds.expose` on the route config (core `createServer({ requestIds })`): the envelope,
       // the `x-request-id` header and the audit row share one id. Off: a fresh envelope id, as before.
@@ -389,7 +403,6 @@ export function registerApiRoutes(
       try {
         const headers = request.headers as Record<string, string | string[] | undefined>;
         const query = (request.query ?? {}) as Record<string, unknown>;
-        const isPublic = cap.access?.public === true;
 
         const authResolved = await resolvePartnerAuth(
           request,
@@ -404,7 +417,6 @@ export function registerApiRoutes(
         }
         const authContext = authResolved.auth;
 
-        const bypassTenantScope = cap.access?.tenantScoped === false;
         const deps = routeConfig.createDependencies(authContext, { bypassTenantScope });
         // The envelope's requestId is the audit row's correlationId, so support finds the request.
         if (exposeRequestIds) deps.correlationId = requestId;
@@ -449,7 +461,6 @@ export function registerApiRoutes(
           return reply.status(mapped.status).send(mapped.body);
         }
 
-        const apiScopes = requiredApiScopes(resolved.auth?.scopes, cap.access?.scopes);
         if (apiScopes.length > 0) {
           const missing = apiScopes.filter((s) => !ctx.auth.scopes.includes(s));
           if (missing.length > 0) {
@@ -572,7 +583,7 @@ export function registerApiRoutes(
         }
 
         const idemHeaderValue =
-          idempotency !== undefined ? request.headers[idempotency.header.toLowerCase()] : undefined;
+          idemHeaderName !== undefined ? request.headers[idemHeaderName] : undefined;
         const idemKey =
           typeof idemHeaderValue === 'string' && idemHeaderValue.length > 0
             ? idemHeaderValue
@@ -605,11 +616,14 @@ export function registerApiRoutes(
         }
 
         if (idempotency !== undefined && idemKey !== undefined && !anonymousCaller) {
+          // Parsed once per request: transforms and generated defaults do not run again for the
+          // payload hash, the execution or the authorization of a replay.
+          const parsed = safeParseBounded(cap.input, rawInput);
+          const parsedCap = withParsedInput(cap, parsed);
           if (cap.idempotency !== undefined) {
             // Capability-level idempotency policy: share keys and replay semantics across
-            // HTTP, MCP and in-process callers via `executeIdempotent`. Passing `rawInput`
-            // directly hashes one parse of the received input without pre-parsing twice.
-            const idemResult = await executeIdempotent(cap, ctx, rawInput, {
+            // HTTP, MCP and in-process callers via `executeIdempotent`.
+            const idemResult = await executeIdempotent(parsedCap, ctx, rawInput, {
               key: idemKey,
               store: idempotencyStore,
               ...(idempotency.ttlMs !== undefined ? { ttlMs: idempotency.ttlMs } : {}),
@@ -623,20 +637,11 @@ export function registerApiRoutes(
             }
             if (idemResult.replayed) {
               // Run current input-aware authorization before disclosing a stored result.
-              let authorizeInput: unknown = rawInput;
-              if (cap.authorize) {
-                const parsedForAuth = safeParseBounded(cap.input, rawInput);
-                if (!parsedForAuth.success) {
-                  const validationErr = ctx.errors.validation('Invalid input', {
-                    capability: cap.name,
-                    issues: parsedForAuth.error.issues,
-                  });
-                  const mapped = mapCoreError(validationErr, requestId, apiVersion);
-                  return reply.status(mapped.status).send(mapped.body);
-                }
-                authorizeInput = parsedForAuth.data;
-              }
-              const authorized = await authorizeCapability(cap, ctx, authorizeInput);
+              const authorized = await authorizeCapability(
+                cap,
+                ctx,
+                parsed.success ? parsed.data : rawInput,
+              );
               if (!authorized.success) {
                 const mapped = mapCoreError(authorized.error, requestId, apiVersion);
                 return reply.status(mapped.status).send(mapped.body);
@@ -649,7 +654,6 @@ export function registerApiRoutes(
               .send(buildSuccessEnvelope(idemResult.data, requestId, apiVersion));
           }
 
-          const parsed = safeParseBounded(cap.input, rawInput);
           if (!parsed.success) {
             const validationErr = ctx.errors.validation('Invalid input', {
               capability: cap.name,
@@ -696,7 +700,8 @@ export function registerApiRoutes(
             principal,
             options: storeOpts,
             retryOnInFlightAbort: false,
-            execute: (executeOptions) => executeCapability(cap, ctx, rawInput, executeOptions),
+            execute: (executeOptions) =>
+              executeCapability(parsedCap, ctx, rawInput, executeOptions),
           });
 
           if (outcome.kind === 'replay') {

@@ -2,12 +2,12 @@
 // Records per-request token usage and enforces limits.
 // Costs are supplied by adapters or estimated from the model pricing catalog.
 
-import { normalizeCost, validateTokenUsage } from './usage-validation.js';
 import { z } from 'zod';
 import { createErrorService } from '../errors/index.js';
 import type { TokenUsage } from './provider.js';
 import type { UsageAPIClient, UsageData } from './usage-client.js';
 import { UsageAPIError } from './usage-client.js';
+import { normalizeCost, validateTokenUsage } from './usage-validation.js';
 
 // ── Cost Record ──
 export interface AICostRecord {
@@ -185,8 +185,15 @@ function emptyDailyAccumulator(): DailyAccumulator {
   };
 }
 
-function getStartOfLocalDayMs(now = new Date()): number {
-  return new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+function getLocalDayBoundsMs(nowMs: number): { startMs: number; endMs: number } {
+  const now = new Date(nowMs);
+  const year = now.getFullYear();
+  const month = now.getMonth();
+  const day = now.getDate();
+  return {
+    startMs: new Date(year, month, day).getTime(),
+    endMs: new Date(year, month, day + 1).getTime(),
+  };
 }
 
 export function createCostTracker(
@@ -200,7 +207,9 @@ export function createCostTracker(
   const records: AICostRecord[] = [];
   let head = 0;
 
-  let trackedDayStartMs = getStartOfLocalDayMs();
+  const initialBounds = getLocalDayBoundsMs(Date.now());
+  let trackedDayStartMs = initialBounds.startMs;
+  let trackedDayEndMs = initialBounds.endMs;
   let globalDaily = emptyDailyAccumulator();
   const tenantDaily = new Map<string, DailyAccumulator>();
 
@@ -237,10 +246,15 @@ export function createCostTracker(
     }
   }
 
-  function syncDay(): void {
-    const todayStartMs = getStartOfLocalDayMs();
-    if (todayStartMs === trackedDayStartMs) return;
-    trackedDayStartMs = todayStartMs;
+  function syncDay(nowMs = Date.now()): void {
+    if (nowMs >= trackedDayStartMs && nowMs < trackedDayEndMs) return;
+    const bounds = getLocalDayBoundsMs(nowMs);
+    if (bounds.startMs === trackedDayStartMs) {
+      trackedDayEndMs = bounds.endMs;
+      return;
+    }
+    trackedDayStartMs = bounds.startMs;
+    trackedDayEndMs = bounds.endMs;
     globalDaily = emptyDailyAccumulator();
     tenantDaily.clear();
     // Re-seed daily budget accumulators for the new day without dropping
@@ -269,22 +283,38 @@ export function createCostTracker(
   return {
     hasTokenLimit: budget?.maxTokensPerRequest != null,
     record(entry) {
-      const identity = recordIdentitySchema.safeParse(entry);
-      if (!identity.success)
+      if (entry == null || typeof entry !== 'object' || Array.isArray(entry)) {
         throw createErrorService().validation('Invalid AI cost record identity');
-      syncDay();
-      const { estimatedCost: rawEstimate, ...rest } = entry;
-      const cost = normalizeCost(entry.cost);
+      }
+      // Each field is read once: what was checked is what is stored.
+      const {
+        id: rawId,
+        timestamp: rawTimestamp,
+        cost: rawCost,
+        estimatedCost: rawEstimate,
+        usage: rawUsage,
+        ...rest
+      } = entry;
+      const parsedIdentity = recordIdentitySchema.safeParse({
+        id: rawId,
+        timestamp: rawTimestamp,
+      });
+      if (!parsedIdentity.success)
+        throw createErrorService().validation('Invalid AI cost record identity');
+      const nowMs = Date.now();
+      syncDay(nowMs);
+      const { id: validatedId, timestamp: validatedTimestamp } = parsedIdentity.data;
+      const cost = normalizeCost(rawCost);
       // A known cost supersedes any estimate; an invalid estimate is dropped like an invalid cost.
       const estimatedCost = cost == null ? normalizeCost(rawEstimate) : null;
       const rec: AICostRecord = {
         ...rest,
         cost,
         ...(estimatedCost != null ? { estimatedCost } : {}),
-        usage: validateTokenUsage(entry.usage),
-        status: entry.status ?? 'success',
-        id: identity.data.id ?? crypto.randomUUID(),
-        timestamp: identity.data.timestamp ? new Date(identity.data.timestamp) : new Date(),
+        usage: validateTokenUsage(rawUsage),
+        status: rest.status ?? 'success',
+        id: validatedId ?? crypto.randomUUID(),
+        timestamp: validatedTimestamp ? new Date(validatedTimestamp.getTime()) : new Date(nowMs),
       };
       if (records.length < maxRecords) {
         records.push(rec);
@@ -298,7 +328,7 @@ export function createCostTracker(
     checkBudget(config) {
       const estimate = budgetEstimateSchema.safeParse(config);
       if (!estimate.success) return { allowed: false, reason: 'Invalid budget estimate' };
-      const { provider, model } = estimate.data;
+      const { provider, model, estimatedTokens, estimatedCostUsd } = estimate.data;
       // Unpriced spend refuses only the calls that would add to it: a scoped check is blocked
       // by its own provider and model, an unscoped one (media, decisions) by any.
       const unpricedReason = (
@@ -318,11 +348,11 @@ export function createCostTracker(
         const subject = model == null ? provider : `${provider} ${model}`;
         return `Cost data unavailable for prior ${subject} requests — ${budgetName} budget cannot be enforced for them.`;
       };
-      if (budget?.maxTokensPerRequest != null && config.estimatedTokens != null) {
-        if (config.estimatedTokens > budget.maxTokensPerRequest) {
+      if (budget?.maxTokensPerRequest != null && estimatedTokens != null) {
+        if (estimatedTokens > budget.maxTokensPerRequest) {
           return {
             allowed: false,
-            reason: `Estimated tokens (${config.estimatedTokens}) exceeds per-request limit (${budget.maxTokensPerRequest})`,
+            reason: `Estimated tokens (${estimatedTokens}) exceeds per-request limit (${budget.maxTokensPerRequest})`,
           };
         }
       }
@@ -335,7 +365,7 @@ export function createCostTracker(
       }
 
       if (budget?.dailyCostLimit != null) {
-        const projectedTotal = globalDaily.totalCharge + (config.estimatedCostUsd ?? 0);
+        const projectedTotal = globalDaily.totalCharge + (estimatedCostUsd ?? 0);
         const unavailable = unpricedReason(globalDaily, 'daily');
         if (unavailable) return { allowed: false, reason: unavailable };
         if (projectedTotal >= budget.dailyCostLimit) {
@@ -348,7 +378,7 @@ export function createCostTracker(
 
       if (budget?.perTenantDailyLimit != null && config.tenantId) {
         const tenantAcc = tenantDaily.get(config.tenantId);
-        const projectedTotal = (tenantAcc?.totalCharge ?? 0) + (config.estimatedCostUsd ?? 0);
+        const projectedTotal = (tenantAcc?.totalCharge ?? 0) + (estimatedCostUsd ?? 0);
         const unavailable = unpricedReason(tenantAcc, 'tenant');
         if (unavailable) return { allowed: false, reason: unavailable };
         if (projectedTotal >= budget.perTenantDailyLimit) {

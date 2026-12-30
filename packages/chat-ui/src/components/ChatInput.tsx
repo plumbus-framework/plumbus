@@ -1,5 +1,7 @@
 'use client';
 
+import { memo } from 'react';
+
 export function ChatInput({
   pending,
   onSend,
@@ -28,3 +30,6 @@ export function ChatInput({
     </form>
   );
 }
+
+/** For `ChatPanel`, whose props only change with its state. */
+export const MemoChatInput = memo(ChatInput);

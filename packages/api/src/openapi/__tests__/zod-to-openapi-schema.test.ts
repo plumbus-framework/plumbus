@@ -1,5 +1,7 @@
+import { zodToJsonSchemaObject } from '@plumbus/core';
+import { z } from '@plumbus/core/zod';
 import { describe, expect, it } from 'vitest';
-import { z } from 'zod';
+import { buildPathParameters, buildRequestBodySchema } from '../schema-params.js';
 import { zodToOpenApiSchema } from '../zod-to-openapi-schema.js';
 
 describe('zodToOpenApiSchema', () => {
@@ -39,5 +41,43 @@ describe('zodToOpenApiSchema', () => {
     expect(limit.type).toBe('integer');
     expect(limit.minimum).toBe(1);
     expect(limit.maximum).toBe(100);
+  });
+
+  it('reads computed defaults and changed shapes live', () => {
+    let counter = 0;
+    const fnDefaultSchema = z.object({
+      seq: z.number().default(() => ++counter),
+    });
+    const d1 = zodToOpenApiSchema(fnDefaultSchema);
+    const d2 = zodToOpenApiSchema(fnDefaultSchema);
+    const d1Seq = (d1.properties as Record<string, { default?: number }>).seq?.default;
+    const d2Seq = (d2.properties as Record<string, { default?: number }>).seq?.default;
+    expect(typeof d1Seq).toBe('number');
+    expect(typeof d2Seq).toBe('number');
+    expect(d2Seq).not.toBe(d1Seq);
+
+    const changing = z.object({ a: z.string() });
+    expect(Object.keys(zodToOpenApiSchema(changing).properties as object)).toEqual(['a']);
+    (changing._zod.def.shape as Record<string, z.ZodType>).b = z.number();
+    expect(Object.keys(zodToOpenApiSchema(changing).properties as object)).toEqual(['a', 'b']);
+  });
+
+  it('gives path parameters and request body disjoint views of one conversion', () => {
+    const routeInput = z.object({
+      id: z.string().uuid(),
+      amount: z.number().int().min(1),
+    });
+    const converted = zodToOpenApiSchema(routeInput);
+    const pathParams = buildPathParameters(routeInput, '/orders/{id}', ['id'], converted);
+    const bodySchema = buildRequestBodySchema(routeInput, '/orders/{id}', ['id'], converted);
+    expect(pathParams).toEqual([
+      { in: 'path', name: 'id', required: true, schema: { type: 'string', format: 'uuid' } },
+    ]);
+    expect(bodySchema).toEqual({
+      type: 'object',
+      properties: { amount: { type: 'integer', minimum: 1 } },
+      required: ['amount'],
+    });
+    expect(converted).toEqual(zodToJsonSchemaObject(routeInput, 'openapi-3.0'));
   });
 });

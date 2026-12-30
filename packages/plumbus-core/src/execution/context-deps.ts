@@ -3,7 +3,7 @@ import { type AuditWriteFailure, createAuditService } from '../audit/service.js'
 import type { EntityRegistry } from '../data/registry.js';
 import { createEventEmitter } from '../events/emitter.js';
 import type { EventRegistry } from '../events/registry.js';
-import type { AuditService } from '../types/audit.js';
+import type { AuditService, AuditWriter } from '../types/audit.js';
 import type { ContextDependencies } from '../types/context.js';
 import type { AuthContext } from '../types/security.js';
 import {
@@ -17,6 +17,8 @@ export interface WireContextDependenciesOptions {
   entities: EntityRegistry;
   events: EventRegistry;
   audit?: AuditService;
+  /** Optional shared AuditWriter passed to `createAuditService` when `audit` is omitted. */
+  auditWriter?: AuditWriter;
   bypassTenantScope?: boolean;
   correlationId?: string;
   traceparent?: string;
@@ -44,6 +46,7 @@ export function wireContextDependencies(
     createAuditService({
       db: options.db,
       auth: options.auth,
+      ...(options.auditWriter ? { writer: options.auditWriter } : {}),
       ...(options.onAuditWriteFailure ? { onWriteFailure: options.onAuditWriteFailure } : {}),
     });
   const data = options.entities.createDataService({

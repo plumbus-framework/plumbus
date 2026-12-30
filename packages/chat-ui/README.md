@@ -94,9 +94,10 @@ The panel posts to `POST /chat/help/turn` with `credentials: 'include'`, streams
 | Surface | What it does |
 |---|---|
 | `<ChatPanel />` | High-level component: messages + input + notices + confirmation slot. The 80% case. |
-| `useChat({...})` | State machine alone. Returns `{ messages, status, notices, pendingConfirmation, send, confirm, cancel }`. Drop into a custom layout. |
-| `<ChatMessages />`, `<ChatInput />`, `<ConfirmationDialog />`, `<SourceCitation />` | Presentational sub-components for custom layouts. |
+| `useChat({...})` | State machine alone. Returns `{ messages, committedMessages, streamingMessage, status, notices, pendingConfirmation, lastConfirmResult, send, confirm, decline, cancel }`. Drop into a custom layout. |
+| `<ChatMessages />`, `<ChatInput />`, `<ConfirmationDialog />`, `<SourceCitation />` | Presentational sub-components for custom layouts (`<ChatMessages />` accepts optional `streamingMessage` so committed messages render inside a memoized list separate from the live streaming bubble for true O(1) reconciliation per streaming frame, with the final bubble committing into the list on `turn.completed`). |
 | `applyChatEvent(state, event)` | **Pure reducer** — `(state, ChatEvent) → state`. Testable without React or DOM. |
+| `applyChatEvents(state, events)` | **Pure batch reducer** — `(state, readonly ChatEvent[]) → state`. Single-pass coalescing of `message.delta` bursts. |
 | `buildTurnRequestBody({...})` | Pure helper — builds the POST body, including capped `clientHistory` in client-persistence mode. |
 | `pushUserMessage(state, text)`, `initialChatUiState` | More pure helpers for custom hooks. |
 | `readChatStream(Response)` | Async-iterable SSE parser. Use for non-React clients or custom transports. |

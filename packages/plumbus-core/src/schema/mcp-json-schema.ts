@@ -1,11 +1,40 @@
 import type { z } from 'zod';
-import { zodToProviderJsonSchema } from '../ai/zod-to-provider-schema.js';
+import { sharedProviderJsonSchema } from '../ai/zod-to-provider-schema.js';
 import { zodToJsonOutputSchema } from './json-output-schema.js';
+import {
+  areStaticZodSchemaGuardsValid,
+  cloneJsonValue,
+  guardsForReuse,
+  type StaticZodSchemaGuards,
+} from './static-schema-cache.js';
 
 type JsonSchema = Record<string, unknown>;
 
-const inputCache = new WeakMap<z.ZodType, JsonSchema>();
-const outputCache = new WeakMap<z.ZodType, { schema: JsonSchema | undefined }>();
+interface Converted<T> {
+  readonly schema: T;
+  readonly guards: StaticZodSchemaGuards;
+}
+
+const inputCache = new WeakMap<z.ZodType, Converted<JsonSchema>>();
+const outputCache = new WeakMap<z.ZodType, Converted<JsonSchema | undefined>>();
+
+/**
+ * `convert(schema)`, reused while what it depends on (shape, defaults, …) stays the same.
+ * Returns a copy the caller may change.
+ */
+function reuse<T extends JsonSchema | undefined>(
+  cache: WeakMap<z.ZodType, Converted<T>>,
+  schema: z.ZodType,
+  convert: (schema: z.ZodType) => T,
+): T {
+  const cached = cache.get(schema);
+  if (cached && areStaticZodSchemaGuardsValid(cached.guards)) return cloneJsonValue(cached.schema);
+  const guards = guardsForReuse([schema]);
+  const converted = convert(schema);
+  if (guards === null) cache.delete(schema);
+  else cache.set(schema, { schema: converted, guards });
+  return cloneJsonValue(converted);
+}
 
 /**
  * JSON Schema of an MCP tool's input. The same conversion as `zodInputToJsonSchema`, except
@@ -14,11 +43,11 @@ const outputCache = new WeakMap<z.ZodType, { schema: JsonSchema | undefined }>()
  * refuse them there, and MCP clients do not.
  */
 export function zodToMcpInputSchema(schema: z.ZodType): JsonSchema {
-  const cached = inputCache.get(schema);
-  if (cached) return cached;
-  const converted = zodToProviderJsonSchema(schema, { keepConstraints: true }).schema;
-  inputCache.set(schema, converted);
-  return converted;
+  return reuse(
+    inputCache,
+    schema,
+    (input) => sharedProviderJsonSchema(input, { keepConstraints: true }).schema,
+  );
 }
 
 function isRecord(value: unknown): value is JsonSchema {
@@ -45,9 +74,5 @@ function asObjectSchema(raw: unknown): JsonSchema | undefined {
  * It describes the value after `JSON.stringify` and leaves open what has no static JSON shape.
  */
 export function zodToMcpOutputSchema(schema: z.ZodType): JsonSchema | undefined {
-  const cached = outputCache.get(schema);
-  if (cached) return cached.schema;
-  const converted = asObjectSchema(zodToJsonOutputSchema(schema));
-  outputCache.set(schema, { schema: converted });
-  return converted;
+  return reuse(outputCache, schema, (output) => asObjectSchema(zodToJsonOutputSchema(output)));
 }

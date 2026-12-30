@@ -32,6 +32,8 @@ const chatTurnFields = {
 const chatTurnIndexes = () => [
   { columns: ['sessionId', 'ordinal'], unique: true },
   ['userId', 'recordedAt'],
+  ['tenantId', 'recordedAt'],
+  ['tenantId', 'userId', 'recordedAt'],
 ];
 
 export const chatTurnEntity = defineEntity({

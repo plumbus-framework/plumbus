@@ -16,6 +16,41 @@ describe('recordProviderUsage', () => {
     },
   });
 
+  it('charges each turn what it added to a running total, and per-turn usage as reported', async () => {
+    const run = async (usageIsCumulative: boolean | undefined, totals: number[]) => {
+      const recordProviderCost = vi.fn(async (_entry: { mediaUsage?: unknown }) => {});
+      let total = 0;
+      const provider = {
+        ...(usageIsCumulative !== undefined ? { usageIsCumulative } : {}),
+        capabilities: { id: 'tts' } as never,
+        usage: () => [
+          {
+            provider: 'tts',
+            kind: 'synthesize' as const,
+            quantity: total,
+            unit: 'characters' as const,
+            model: 'tts-1',
+          },
+        ],
+      };
+      for (const [turn, next] of totals.entries()) {
+        total = next;
+        // The third turn is not billable: what it used is never charged.
+        await recordProviderUsage({ ai: { recordProviderCost } } as never, provider, turn !== 2, {
+          sessionId: 's',
+          turnId: `t${turn}`,
+          tts: voice.tts,
+        });
+      }
+      return recordProviderCost.mock.calls.map(
+        ([entry]) => (entry.mediaUsage as { characters: number }).characters,
+      );
+    };
+    // 10, +15, (+5 not billable), +0.3, then the provider reconnects and starts again at 7.
+    expect(await run(true, [10, 25, 30, 30.3, 7])).toEqual([10, 15, 0.3, 7]);
+    expect(await run(undefined, [10, 10, 10, 12])).toEqual([10, 10, 12]);
+  });
+
   it('maps usage models via provider knownModels and threads projectId', async () => {
     const recordProviderCost = vi.fn(async () => {});
     const ctx = { ai: { recordProviderCost } };

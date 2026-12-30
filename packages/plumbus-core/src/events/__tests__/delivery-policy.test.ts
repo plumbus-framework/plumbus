@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createEventWorker } from '../worker.js';
+import { DataInternalError, DataValidationError } from '../../errors/index.js';
 import { ConsumerRegistry } from '../consumer-registry.js';
 import { createInMemoryQueue } from '../queue.js';
-import { DataValidationError, DataInternalError } from '../../errors/index.js';
+import { createEventWorker } from '../worker.js';
 
 function fixture(options: any = {}) {
   const rows: any[] = [];
@@ -50,7 +50,15 @@ describe('event delivery policies', () => {
     await f.worker.deliver(f.envelope);
     expect(transient).toHaveBeenCalledTimes(2);
     expect(permanent).toHaveBeenCalledTimes(1);
-    expect(f.rows.map((row) => row.metadata.reason)).toEqual(['exhausted', 'permanent']);
+    expect(f.rows).toHaveLength(2);
+    expect(
+      f.rows.map((row) => ({ consumerId: row.consumerId, reason: row.metadata.reason })),
+    ).toEqual(
+      expect.arrayContaining([
+        { consumerId: 'transient', reason: 'exhausted' },
+        { consumerId: 'permanent', reason: 'permanent' },
+      ]),
+    );
     expect(JSON.stringify(f.hook.mock.calls)).not.toContain('private');
     expect(JSON.stringify(f.logger.error.mock.calls)).not.toContain('private');
   });

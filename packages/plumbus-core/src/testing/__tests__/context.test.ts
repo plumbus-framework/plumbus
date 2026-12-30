@@ -1,4 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import { z } from 'zod';
+import { defineCapability } from '../../define/defineCapability.js';
+import { defineEntity } from '../../define/defineEntity.js';
+import { field } from '../../fields/index.js';
+import type { CapabilityContract } from '../../types/capability.js';
+import type { EntityDefinition } from '../../types/entity.js';
 import {
   createInMemoryRepository,
   createTestAuth,
@@ -11,6 +17,7 @@ import {
   mockFlows,
   mockLogger,
 } from '../context.js';
+import { runCapability } from '../run-capability.js';
 
 // ── createTestAuth ──
 
@@ -597,5 +604,274 @@ describe('mockAI and test doubles with images', () => {
     const big = { mediaType: 'image/png' as const, data: blankPng(800, 800) };
     const result = await ai.generateWithUsage({ prompt: 'p', input: {}, images: [big] });
     expect(result.usage.inputTokens).toBeLessThan(100);
+  });
+});
+
+describe('test harness WeakMap cache safety & cross-test isolation', () => {
+  it('detects mutated entities arrays (push, pop, replace) without returning stale metadata', async () => {
+    const entityA = defineEntity({
+      name: 'OrderA',
+      tenantScoped: true,
+      fields: { id: field.id(), total: field.decimal({ precision: 10, scale: 2 }) },
+    });
+    const entityB = defineEntity({
+      name: 'OrderB',
+      tenantScoped: false,
+      fields: { id: field.id(), label: field.string() },
+    });
+    const entityC = defineEntity({
+      name: 'OrderC',
+      tenantScoped: true,
+      fields: { id: field.id(), label: field.string() },
+    });
+
+    const entities: EntityDefinition[] = [entityA];
+    const ctx1 = createTestContext({
+      auth: { tenantId: 't-1' },
+      entities,
+      enforceTenantScope: true,
+      data: { OrderA: [{ id: '1', tenantId: 't-1', total: '12.50' }] },
+    });
+    expect(await ctx1.data.OrderA?.findMany()).toHaveLength(1);
+    await expect(ctx1.data.OrderB?.findMany()).rejects.toThrow(/"OrderB" is not in entities/);
+
+    // Mutate array in-place: push entityB
+    entities.push(entityB);
+    const ctx2 = createTestContext({
+      auth: { tenantId: 't-1' },
+      entities,
+      enforceTenantScope: true,
+      data: { OrderB: [{ id: '2', label: 'shared' }] },
+    });
+    expect(await ctx2.data.OrderB?.findMany()).toHaveLength(1);
+
+    // Mutate array in-place: replace index 0 with entityC
+    entities[0] = entityC;
+    const ctx3 = createTestContext({
+      auth: { tenantId: 't-1' },
+      entities,
+      enforceTenantScope: true,
+      data: { OrderC: [{ id: '3', tenantId: 't-1', label: 'c' }] },
+    });
+    expect(await ctx3.data.OrderC?.findMany()).toHaveLength(1);
+    await expect(ctx3.data.OrderA?.findMany()).rejects.toThrow(/"OrderA" is not in entities/);
+  });
+
+  it('detects in-place mutations on non-frozen entity definitions and field maps', async () => {
+    const mutableEntity: EntityDefinition = {
+      name: 'Ledger',
+      tenantScoped: false,
+      fields: { id: field.id(), amount: field.string() },
+    };
+    const entities = [mutableEntity];
+
+    const ctx1 = createTestContext({
+      auth: { tenantId: 't-1' },
+      entities,
+      enforceTenantScope: true,
+      data: { Ledger: [{ id: '1', amount: 'not-a-decimal' }] },
+    });
+    expect(await ctx1.data.Ledger?.findMany()).toHaveLength(1);
+
+    // Mutate tenantScoped and fields in-place on the non-frozen entity
+    mutableEntity.tenantScoped = true;
+    mutableEntity.fields.amount = field.decimal({ precision: 6, scale: 2 });
+
+    expect(() =>
+      createTestContext({
+        auth: { tenantId: 't-1' },
+        entities,
+        enforceTenantScope: true,
+        data: { Ledger: [{ id: '1', amount: '10.00' }] },
+      }),
+    ).toThrow(/without tenantId/);
+
+    const ctx2 = createTestContext({
+      auth: { tenantId: 't-1' },
+      entities,
+      enforceTenantScope: true,
+      data: { Ledger: [{ id: '1', tenantId: 't-1', amount: '10.5' }] },
+    });
+    const row = await ctx2.data.Ledger?.findById('1');
+    expect(row?.amount).toBe('10.50');
+  });
+
+  it('detects mutated capabilities arrays and non-frozen capability renames', async () => {
+    const makeCap = (name: string, result: string): CapabilityContract => ({
+      name,
+      kind: 'query',
+      domain: 'shop',
+      input: z.object({}),
+      output: z.object({ value: z.string() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      access: { roles: ['user'] },
+      handler: async () => ({ value: result }),
+    });
+
+    const caller = defineCapability({
+      name: 'caller',
+      kind: 'query',
+      domain: 'shop',
+      input: z.object({ target: z.string() }),
+      output: z.object({ value: z.string() }),
+      effects: {
+        data: [],
+        events: [],
+        external: [],
+        capabilities: ['shop.first', 'shop.second', 'shop.renamed'],
+        ai: false,
+      },
+      access: { roles: ['user'] },
+      handler: async (ctx, input) =>
+        (await ctx.capabilities.invoke(input.target as any, {})) as { value: string },
+    });
+
+    const first = makeCap('first', 'v1');
+    const caps: CapabilityContract[] = [first];
+
+    const res1 = await runCapability(caller, { target: 'shop.first' }, { capabilities: caps });
+    expect(res1).toEqual({ success: true, data: { value: 'v1' } });
+
+    // Push a second capability onto the same array reference
+    caps.push(makeCap('second', 'v2'));
+    const res2 = await runCapability(caller, { target: 'shop.second' }, { capabilities: caps });
+    expect(res2).toEqual({ success: true, data: { value: 'v2' } });
+
+    // Rename a non-frozen capability in-place
+    (first as { name: string }).name = 'renamed';
+    const res3 = await runCapability(caller, { target: 'shop.renamed' }, { capabilities: caps });
+    expect(res3).toEqual({ success: true, data: { value: 'v1' } });
+
+    // Duplicate registration must still throw every time (never cached on failure)
+    const dupCaps = [makeCap('dup', 'a'), makeCap('dup', 'b')];
+    expect(() => createTestContext({ capabilities: dupCaps })).toThrow(/already registered/);
+    expect(() => createTestContext({ capabilities: dupCaps })).toThrow(/already registered/);
+  });
+
+  it('maintains strict cross-test isolation when sharing frozen entities and capabilities', async () => {
+    const orderEntity = defineEntity({
+      name: 'Order',
+      tenantScoped: true,
+      fields: { id: field.id(), status: field.string() },
+    });
+    const entities = Object.freeze([orderEntity]) as unknown as EntityDefinition[];
+    const cap = defineCapability({
+      name: 'noop',
+      kind: 'query',
+      domain: 'orders',
+      input: z.object({}),
+      output: z.object({ ok: z.boolean() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      access: { roles: ['user'] },
+      handler: async () => ({ ok: true }),
+    });
+    const capabilities = Object.freeze([cap]) as unknown as CapabilityContract[];
+    const seed = { Order: [{ id: 'o-1', tenantId: 't-1', status: 'open' }] };
+
+    const ctx1 = createTestContext({
+      auth: { tenantId: 't-1' },
+      data: seed,
+      entities,
+      capabilities,
+      enforceTenantScope: true,
+    });
+    const ctx2 = createTestContext({
+      auth: { tenantId: 't-1' },
+      data: seed,
+      entities,
+      capabilities,
+      enforceTenantScope: true,
+    });
+
+    await ctx1.data.Order?.create({ id: 'o-2', status: 'paid' });
+    await ctx1.data.Order?.update('o-1', { status: 'cancelled' });
+    await ctx1.events.emit('order.updated', { id: 'o-1' });
+
+    const rows1 = await ctx1.data.Order?.findMany();
+    const rows2 = await ctx2.data.Order?.findMany();
+    expect(rows1).toHaveLength(2);
+    expect(rows2).toEqual([{ id: 'o-1', tenantId: 't-1', status: 'open' }]);
+  });
+
+  it('evaluates compound filterRows predicates, exactDecimals, dates, NULL exclusions, and count/findMany parity', async () => {
+    const repo = createInMemoryRepository(
+      [
+        {
+          id: '1',
+          tenantId: 't-1',
+          status: 'open',
+          category: 'alpha',
+          amount: '10.50',
+          title: 'Urgent Billing Issue',
+          createdAt: new Date('2026-06-15T00:00:00Z'),
+        },
+        {
+          id: '2',
+          tenantId: 't-1',
+          status: 'open',
+          category: 'beta',
+          amount: '2.25',
+          title: 'Regular billing question',
+          createdAt: '2026-06-20T00:00:00Z',
+        },
+        {
+          id: '3',
+          tenantId: 't-1',
+          status: 'open',
+          category: null,
+          amount: '100.00',
+          title: 'Billing missing category',
+          createdAt: new Date('2026-06-18T00:00:00Z'),
+        },
+        {
+          id: '4',
+          tenantId: 't-2',
+          status: 'open',
+          category: 'alpha',
+          amount: '15.00',
+          title: 'Other tenant billing',
+          createdAt: new Date('2026-06-15T00:00:00Z'),
+        },
+        {
+          id: '5',
+          tenantId: 't-1',
+          status: 'open',
+          category: 'alpha',
+          amount: '5.00',
+          title: 'Too early billing',
+          createdAt: new Date('2026-01-01T00:00:00Z'),
+        },
+      ],
+      {
+        entityName: 'Ticket',
+        tenantScope: { tenantId: 't-1' },
+        exactDecimals: new Map([['amount', { precision: 10, scale: 2 }]]),
+      },
+    );
+
+    const opts = {
+      dateFilters: {
+        createdAt: { gte: new Date('2026-06-01T00:00:00Z'), lte: '2026-06-30T00:00:00Z' },
+        amount: { gte: '2.00', lte: '20.00' },
+      },
+      in: { category: ['alpha', 'beta'] },
+      notEq: { category: 'gamma' },
+      search: { term: 'BILLING', columns: ['title'] },
+      orderBy: 'amount',
+      orderDir: 'asc' as const,
+    };
+
+    const rows = await repo.findMany({ status: 'open' }, opts);
+    const total = await repo.count({ status: 'open' }, opts);
+    expect(total).toBe(2);
+    expect(rows.map((r) => r.id)).toEqual(['2', '1']);
+
+    // `notIn` and `contains` join the same single pass, with SQL's NULL rules.
+    const narrowed = { ...opts, notIn: { category: ['beta'] } };
+    expect((await repo.findMany({ status: 'open' }, narrowed)).map((r) => r.id)).toEqual(['1']);
+    expect(await repo.count({ status: 'open' }, narrowed)).toBe(1);
+    expect(await repo.count({}, { notIn: { category: ['beta'] } })).toBe(2);
+    expect(await repo.count({}, { contains: { title: 'Too early billing' } })).toBe(1);
+    expect(await repo.exists?.({ status: 'open' }, { in: { category: [] } })).toBe(false);
   });
 });

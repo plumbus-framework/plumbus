@@ -17,6 +17,7 @@ export const flowAuthSchema = z.object({
   providerId: z.string().optional(),
   internal: z.boolean().optional(),
 });
+export type FlowAuthSnapshot = z.infer<typeof flowAuthSchema>;
 export interface FlowStartOptions {
   executionId?: string;
   correlationId?: string;
@@ -36,21 +37,22 @@ export interface FlowExecutionRecordOverrides {
   /** Pinned compiled definition digest. */
   definitionDigest?: string | null;
 }
-/** Persist only. Callers own transaction boundaries and post-commit notifications. */
-export async function createFlowExecutionRecord(
-  db: PostgresJsDatabase,
+export type FlowExecutionInsertRow = typeof flowExecutionsTable.$inferInsert;
+
+/** Validate inputs and build a `flow_executions` insert row without touching the database. */
+export function buildFlowExecutionRecord(
   flow: FlowDefinition,
   input: unknown,
   auth: AuthContext,
   options: FlowStartOptions = {},
   overrides: FlowExecutionRecordOverrides = {},
-): Promise<{ id: string; flowName: string; status: 'created' }> {
+): FlowExecutionInsertRow & { id: string } {
   const parsed = safeParseBounded(flow.input, input);
   if (!parsed.success)
     throw new DataValidationError(`Flow "${flow.name}": invalid input`, { flowName: flow.name });
   const state = flow.state?.safeParse({});
   const id = options.executionId ?? randomUUID();
-  await db.insert(flowExecutionsTable).values({
+  return {
     id,
     flowName: flow.name,
     domain: flow.domain,
@@ -72,6 +74,18 @@ export async function createFlowExecutionRecord(
     scheduleTickId: options.scheduleTickId,
     definitionVersion: overrides.definitionVersion ?? null,
     definitionDigest: overrides.definitionDigest ?? null,
-  });
-  return { id, flowName: flow.name, status: 'created' };
+  };
+}
+/** Persist only. Callers own transaction boundaries and post-commit notifications. */
+export async function createFlowExecutionRecord(
+  db: PostgresJsDatabase,
+  flow: FlowDefinition,
+  input: unknown,
+  auth: AuthContext,
+  options: FlowStartOptions = {},
+  overrides: FlowExecutionRecordOverrides = {},
+): Promise<{ id: string; flowName: string; status: 'created' }> {
+  const row = buildFlowExecutionRecord(flow, input, auth, options, overrides);
+  await db.insert(flowExecutionsTable).values(row);
+  return { id: row.id, flowName: flow.name, status: 'created' };
 }

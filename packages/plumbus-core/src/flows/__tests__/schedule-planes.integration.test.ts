@@ -2,18 +2,18 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import postgres from 'postgres';
-import { drizzle } from 'drizzle-orm/postgres-js';
 import { generateDrizzleJson, generateMigration } from 'drizzle-kit/api';
+import { eq, sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/postgres-js';
+import postgres from 'postgres';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { eq, sql } from 'drizzle-orm';
-import * as flows from '../schema.js';
 import { defineFlow } from '../../define/defineFlow.js';
 import { spineDispatchDdl, tenantDurableDdl } from '../../durable/apply-ddl.js';
 import { createFlowEngine } from '../engine.js';
 import { FlowRegistry } from '../registry.js';
 import { createFlowScheduler } from '../scheduler.js';
+import * as flows from '../schema.js';
 
 const bin = process.env.PLUMBUS_TEST_POSTGRES_BIN ?? '/usr/lib/postgresql/16/bin';
 const CORE_SCHEMA = 'core_plumbus';
@@ -321,6 +321,87 @@ describe('schedule planes on real databases', () => {
       [tenantExec?.id, poolExec?.id].sort(),
     );
   });
+
+  it.each([
+    'schedule-plane',
+    'pool',
+  ] as const)('drains a tenant plane in batches without losing isolation (%s)', async (tenantExecutions) => {
+    const names = Array.from({ length: 54 }, (_, index) => `job-${index}`);
+    const { registry, engine } = setup(
+      {
+        ...Object.fromEntries(names.map((name) => [name, { cron: 'every:1h' }])),
+        skipping: { cron: 'every:1h', overlap: 'skip', catchUpPolicy: 'catch-up' },
+      },
+      tenantExecutions === 'schedule-plane' ? { 'tenant-a': tenantA } : undefined,
+    );
+    registry.register(
+      defineFlow({
+        name: 'broken',
+        domain: 'test',
+        input: z.object({ required: z.string() }),
+        schedule: { cron: 'every:1h' },
+        steps: [{ name: 'one', type: 'capability' }],
+      }),
+    );
+    const scheduler = createFlowScheduler({
+      db: pool.db,
+      registry,
+      engine,
+      logger,
+      resolver: resolver({ 'tenant-a': tenantA }),
+      listTenantRefs: () => ['tenant-a'],
+      tenantExecutions,
+    });
+    expect(await scheduler.syncSchedules()).toBe(56);
+    const runs = tenantExecutions === 'pool' ? pool : tenantA;
+    const other = tenantExecutions === 'pool' ? tenantA : pool;
+    // Three missed slots each; the first one of `skipping` was recorded before.
+    const first = new Date(Date.now() - 2.5 * 3_600_000);
+    await tenantA.db.update(flows.flowSchedulesTable).set({ nextRunAt: first });
+    const [skipping] = await tenantA.db
+      .select()
+      .from(flows.flowSchedulesTable)
+      .where(eq(flows.flowSchedulesTable.flowName, 'skipping'));
+    if (!skipping) throw new Error('skipping was not synced');
+    await runs.db.insert(flows.flowScheduleTicksTable).values({
+      scheduleId: skipping.id,
+      scheduledFor: first,
+      revision: 1,
+      outcome: 'started',
+    });
+
+    expect(await scheduler.poll()).toBe(55);
+    const executions = await runs.db.select().from(flows.flowExecutionsTable);
+    expect(executions.map((row) => row.flowName).sort()).toEqual([...names, 'skipping'].sort());
+    expect(new Set(executions.map((row) => row.tenantId))).toEqual(new Set(['tenant-a']));
+    expect(await other.db.select().from(flows.flowExecutionsTable)).toHaveLength(0);
+    expect(await other.db.select().from(flows.flowScheduleTicksTable)).toHaveLength(0);
+    const outcomes = await runs.db
+      .select({ outcome: flows.flowScheduleTicksTable.outcome })
+      .from(flows.flowScheduleTicksTable)
+      .where(eq(flows.flowScheduleTicksTable.scheduleId, skipping.id))
+      .orderBy(flows.flowScheduleTicksTable.scheduledFor);
+    expect(outcomes.map((row) => row.outcome)).toEqual(['started', 'started', 'skipped_overlap']);
+    // The broken one alone stays due, and left no tick.
+    const due = await tenantA.db
+      .select()
+      .from(flows.flowSchedulesTable)
+      .where(sql`${flows.flowSchedulesTable.nextRunAt} <= now()`);
+    expect(due.map((row) => row.flowName)).toEqual(['broken']);
+    expect(logger.error).toHaveBeenCalledWith(
+      'Scheduler failed to start flow "broken"',
+      expect.objectContaining({ tenantRef: 'tenant-a' }),
+    );
+    if (tenantExecutions === 'schedule-plane') {
+      // Every execution has its acceptance on the plane and its hint on the spine.
+      const [state] = await tenantA.sql.unsafe(
+        `SELECT count(*)::int AS n FROM ${CORE_SCHEMA}.execution_state`,
+      );
+      const [hints] = await pool.sql.unsafe('SELECT count(*)::int AS n FROM opaque_dispatch');
+      expect([state?.n, hints?.n]).toEqual([55, 55]);
+    }
+    expect(await scheduler.poll()).toBe(0);
+  }, 60_000);
 
   it('commits tenant ticks and executions on the pool under tenantExecutions pool', async () => {
     const { registry, engine } = setup({ tenantJob: { cron: 'every:1h' } });

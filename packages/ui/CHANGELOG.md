@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.10.0-beta.13 — 2026-12-30 — lazy locales, opt-in query cache
+
+Peer range unchanged. No migration; regenerate to pick it up.
+
+- **Added (opt-in):** `lazyLocales` loads other languages when they are shown; `queryCacheTtlMs` keeps answers of `kind: 'query'` capabilities in the browser for a time. Every change, flow start and switch of account clears it, and an answer requested before or during a change is never kept.
+- **Fixed:** `dedupeQueries` no longer shares requests during server rendering, where one user's answer could reach another.
+- **Fixed:** simultaneous `refreshSession()` calls send one request, and a late answer never brings back a session that was signed out.
+- **Changed:** GET requests no longer send `Content-Type`, which avoids some CORS preflights. The generated `components/AuthProvider.tsx` uses the one in `lib/auth`; an existing file is left alone.
+
 ## 0.10.0-beta.12 — 2026-12-27 — a re-read after a change is never answered from before it
 
 Peer ranges unchanged. No migration; regenerate the client to pick it up.

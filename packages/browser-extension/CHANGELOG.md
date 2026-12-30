@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0-beta.2 — 2026-12-30 — no revived sessions
+
+Peer range unchanged. No migration; scaffold again to pick it up.
+
+- **Fixed:** a late refresh answer no longer brings back a session that was signed out, or continues a request as another account. Simultaneous refreshes send one request, also across the extension's windows.
+- **Faster:** a request reads only the token from storage, not the stored profile.
+
 ## 0.4.0-beta.1 — 2026-10-26
 
 - **zod 4.** The scaffold's zero-input sample capability is found through core's `zodTypeName` / `zodObjectShape` (zod 4 has no `_def.typeName`). Core peer `>=0.9.0-beta.6 <0.10.0`.

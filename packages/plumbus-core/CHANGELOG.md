@@ -1,5 +1,58 @@
 # @plumbus/core changelog
 
+## 0.9.0-beta.36 — 2026-12-30 — performance and fixes of stable 0.8.13
+
+Peer ranges unchanged. Contains the performance work and fixes of stable core 0.8.13, fitted to the beta. No migration is required; `plumbus migrate generate` adds new indexes (below). New options are off by default.
+
+### Fixed
+
+- **ES256 tokens in the core OIDC adapter.** Signatures in the standard JWT form (raw `r||s`, RFC 7518) are accepted; until now only DER ones were, so tokens from standard issuers were refused.
+- **In-place changes to `ctx.state` in a flow step are saved.** They were lost when the step returned nothing, or the same values.
+- **A flow step that stops after 1,000 steps gives its claim back at once** when the queue drives the flow, instead of keeping it until the lease expires.
+- **Resuming flows by event:** a waiting flow whose definition is missing no longer blocks the others. The error is still thrown, at the end.
+- **Jobs** with a broken payload, no auth snapshot or denied access dead-letter on the first attempt instead of being retried.
+- **`resolveAiOverrides` answers that name a provider the app has not configured** are ignored instead of failing the call. `extract()` and `classify()` no longer pick up overrides an earlier call left behind in another scope.
+- **Large binary inputs:** the array limit check visited every byte of a `Buffer` (about half a second for 4 MiB). It skips binary values now.
+- **Computed schema defaults** (`.default(() => …)`) in MCP tools and AI schemas are evaluated for every request, never reused from an earlier caller.
+- **Config files in apps without `"type": "module"`** that use TypeScript features Node cannot strip load again.
+
+### Added (all opt-in)
+
+- `plumbus ui generate --lazy-locales` and `--query-cache-ttl <ms>` (with `@plumbus/ui` 0.10.0-beta.13).
+- `createServer({ auditWriter, audit: { batched } })`: audit rows in batches, never for a request that runs on another data plane.
+- `aiOverridesCacheTtlMs`: reuses the answer of `resolveAiOverrides`, per tenant. `0` asks every time, as before.
+- `queue.concurrency`: parallel deliveries per Redis poller (default `1`).
+- `createWorkerPool({ deadLetterSweepIntervalMs })`: sets how often the worker looks for failed flows (unset: every ten flow polls, at most a minute, as before).
+- `consumerConcurrency` on the event worker and `embedConcurrency` on the RAG pipeline (default `1`).
+- `tokenCacheTtlSeconds` on `createOidcAdapter()`: verified tokens are cached for 60 seconds by default, never past their `exp`; `0` turns it off.
+- `EventQueue.publishMany`, `AuditWriter.writeMany`, `AuthRole`.
+- ICU plurals on the server accept exact numbers (`=0`, `=1`).
+
+### Faster
+
+- **Outbox, jobs and schedules work in batches** on every data plane: one claim, one publish and one update for many rows. A plane with a full batch is visited again at once; quiet tenants keep their turn.
+- **Flows:** steps reuse the row the worker already holds and write only what changed. Before every step the worker still checks its claim, lease and cancellation in the execution's own database.
+- **`createMany`** with 25 or more rows sends one JSON parameter instead of one per value.
+- **CLI:** commands load only their own code; generators do not rewrite unchanged files.
+- Schema conversion for AI and MCP, cron evaluation, idempotency hashing, spending limits, JWT/OIDC/SAML checks, log masking and metrics.
+
+### Behaviour to know about
+
+- **Events after a hard crash:** up to one batch (100 by default) can be sent again, where it was one event before. Delivery stays at-least-once.
+- `scheduler.poll()` returns `0` after `stop()`, and one poll can start more than 50 schedules.
+- `plumbus_outbox_pending` counts the rows that really wait, over all tenant planes.
+- GET handlers get a copy of the query object.
+
+### Indexes (optional migration)
+
+`plumbus migrate generate` adds `flow_exec_waiting_event_tenant_idx`, `flow_exec_status_created_idx`, `flow_exec_waiting_wake_idx`, `flow_schedules_due_idx`, `flow_dead_letter_failed_at_idx`, `event_dead_letter_failed_at_idx` and, with spending limits, two on `plumbus_ai_spend_reservation`. `CREATE INDEX` blocks writes while it runs; on large tables create them `CONCURRENTLY` first.
+
+### Not taken from 0.8.13
+
+- The compiled input validator: it reads zod 3 internals, and the beta uses zod 4.
+- The full-text search cache: entity text search (`searchVectors`, `textSearch`) of the stable line is not part of the beta.
+- Lowering `flowConcurrency` to half the connection pool: the beta writes a step's audit row on the step's own connection.
+
 ## 0.9.0-beta.35 — 2026-12-28 — safer retries, hard AI spending limits, lossless schedules, exact decimals
 
 Peer ranges unchanged. No migration unless you use the spending limits. Contains everything of stable core 0.8.12, plus fixes for the beta line. Three behaviours change:

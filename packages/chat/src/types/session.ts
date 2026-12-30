@@ -22,6 +22,7 @@ export interface ChatSessionRow {
 export interface ChatTurnRow {
   id: string;
   sessionId: string;
+  tenantId?: string;
   ordinal: number;
   role: 'user' | 'assistant' | 'system';
   content: string;

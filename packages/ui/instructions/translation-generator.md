@@ -24,6 +24,7 @@ If `definitions` is empty, the generator returns an empty array.
 ```ts
 interface TranslationGeneratorOptions {
   splitLocaleBundles?: boolean;
+  lazyLocales?: boolean;
   serverLocaleCookie?: boolean;
 }
 ```
@@ -31,6 +32,7 @@ interface TranslationGeneratorOptions {
 | Option | Behavior |
 |---|---|
 | `splitLocaleBundles` | When true, emits one bundle per locale under `i18n/locales/` and an aggregator at `i18n/messages.ts`. When false, emits one `i18n/messages.ts` file. |
+| `lazyLocales` | Opt-in, implies `splitLocaleBundles`: `TranslationProvider` bundles only `defaultLocale` and imports another locale when it is shown. Pass `initialMessages` with a non-default `initialLocale`, or the first paint is in `defaultLocale`. |
 | `serverLocaleCookie` | When true, generated request config reads the `plumbus-ui-locale` cookie server-side after `requestLocale`. |
 
 `serverLocaleCookie` uses a Next.js Dynamic API. It opts routes into dynamic rendering and should not be used with static export.

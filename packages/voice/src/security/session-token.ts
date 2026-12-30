@@ -110,6 +110,8 @@ export async function verifyVoiceSessionToken(args: {
 export class ConsumedVoiceTokenStore {
   readonly #entries = new Map<string, number>();
   readonly #maxEntries: number;
+  // Sound lower bound: always <= min(exp) across all entries in #entries (Infinity when empty).
+  #earliestExpiry = Infinity;
 
   constructor(maxEntries = 10_000) {
     this.#maxEntries = Math.max(1, maxEntries);
@@ -121,8 +123,16 @@ export class ConsumedVoiceTokenStore {
     if (existing !== undefined && existing > nowMs) return false;
     if (existing !== undefined) this.#entries.delete(tokenId);
     if (this.#entries.size >= this.#maxEntries) {
-      for (const [id, exp] of this.#entries) {
-        if (exp <= nowMs) this.#entries.delete(id);
+      if (this.#earliestExpiry <= nowMs) {
+        let nextEarliest = Infinity;
+        for (const [id, exp] of this.#entries) {
+          if (exp <= nowMs) {
+            this.#entries.delete(id);
+          } else if (exp < nextEarliest) {
+            nextEarliest = exp;
+          }
+        }
+        this.#earliestExpiry = nextEarliest;
       }
       while (this.#entries.size >= this.#maxEntries) {
         const oldest = this.#entries.keys().next().value;
@@ -130,8 +140,19 @@ export class ConsumedVoiceTokenStore {
         this.#entries.delete(oldest);
       }
     }
+    if (this.#entries.size === 0) {
+      this.#earliestExpiry = Infinity;
+    }
     this.#entries.set(tokenId, expiresAtMs);
+    if (expiresAtMs < this.#earliestExpiry) {
+      this.#earliestExpiry = expiresAtMs;
+    }
     return true;
+  }
+
+  clear(): void {
+    this.#entries.clear();
+    this.#earliestExpiry = Infinity;
   }
 
   get size(): number {

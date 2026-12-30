@@ -414,4 +414,40 @@ describe('createChatConversationStore', () => {
     });
     expect(claim.outcome).toBe('claimed');
   });
+
+  it('prefers session.tenantId over ctx.auth.tenantId when writing turns', async () => {
+    const ctx = createTestContext({
+      auth: {
+        userId: 'u1',
+        tenantId: 'auth-tenant',
+        roles: ['user'],
+        scopes: [],
+        provider: 'test',
+      },
+    });
+    const session = await createSession(ctx, {
+      chatName: 'help',
+      userId: 'u1',
+      audience: 'user',
+      locale: 'en',
+      tenantId: 'session-tenant',
+    });
+    const store = createChatConversationStore(ctx);
+    const leaseRes = await store.acquireSessionMutation({
+      sessionId: session.id,
+      ownerToken: 'lease-tenant',
+      leaseMs: 30_000,
+    });
+    if (!leaseRes.acquired) throw new Error('expected lease');
+
+    await store.commitTurn({
+      lease: leaseRes.lease,
+      expectedRevision: 0,
+      turns: [userTurn('lt-tenant')],
+    });
+
+    const turns = await ctx.data.ChatTurn?.findMany({ sessionId: session.id });
+    expect(turns).toHaveLength(1);
+    expect(turns?.[0]?.tenantId).toBe('session-tenant');
+  });
 });

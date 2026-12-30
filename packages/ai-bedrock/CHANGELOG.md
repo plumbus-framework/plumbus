@@ -1,5 +1,11 @@
 # @plumbus/ai-bedrock
 
+## 0.4.0-beta.4 — 2026-12-30 — stricter pricing files
+
+Peer range unchanged. No migration.
+
+- A pricing file with a broken entry (`null`, a list, a negative or infinite rate) is refused as a whole, with one schema check for all models.
+
 ## 0.4.0-beta.3 — 2026-12-28 — retries reported
 
 Peer ranges unchanged. No migration.

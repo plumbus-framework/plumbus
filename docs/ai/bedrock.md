@@ -610,4 +610,4 @@ Contributions that stay within the `AIProviderAdapter` contract are welcome; do 
 - Peer range policy: [`packages/plumbus-core/instructions/peer-dependencies.md`](../../packages/plumbus-core/instructions/peer-dependencies.md)
 - Monorepo packages table: [root README — Packages](../../README.md#packages)
 
-Normalized pricing files require finite nonnegative rates for base, cache, and global prices. Zero is valid for a free rate; negative values, NaN, and infinity are rejected before the pricing store accepts the file.
+Normalized pricing files are validated with a module-hoisted Zod schema (avoiding per-model schema allocation across large pricing files) and require finite nonnegative rates for base, cache, and global prices. Zero is valid for a free rate; negative values, `NaN`, infinity, and malformed entries (such as `null` or arrays) are rejected before the pricing store accepts the file.

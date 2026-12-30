@@ -81,7 +81,7 @@ The locale is resolved from the request context.
 
 When translations exist, `plumbus ui generate` produces `{frontend}/i18n/` with next-intl integration (messages, config, typed keys, AppConfig, provider, request). Generate fails closed on incomplete locale coverage unless you pass `--skip-locale-parity`.
 
-Optional: emit per-locale bundles (same runtime API, smaller generated files):
+Optional: emit per-locale bundles under `i18n/locales/` with lazy client loading for non-default locales (for localized SSR first paint on non-default locales, pass `initialMessages={messages[locale]}` alongside `initialLocale={locale}` to `TranslationProvider`):
 
 ```bash
 plumbus ui generate --out-dir frontend --split-locale-bundles

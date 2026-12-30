@@ -1,6 +1,15 @@
 # Changelog
 
 
+## 0.7.0-beta.5 — 2026-12-30 — usage is charged once
+
+Peer range unchanged. No migration. Update the provider packages together with this one.
+
+- **Fixed: voice usage is no longer charged again on every turn.** Providers that report a running total declare `usageIsCumulative`, and each turn records only what it added. Before, turn 3 was recorded with the usage of turns 1 to 3. **Recorded voice costs go down.**
+- **Fixed:** an interruption or a failed answer clears the audio that still waits to be played.
+- **Added (opt-in):** a TTS provider may set `maxConcurrentSynthesis: 2` to prepare the next sentence while one is playing.
+- **Faster:** audio format parsing, base64 decoding, session budgets and provider validation.
+
 ## 0.7.0-beta.4 — 2026-12-14 — main 0.6.3–0.6.4 merge and runtime/guard optimizations
 
 Peer ranges unchanged. No migration.

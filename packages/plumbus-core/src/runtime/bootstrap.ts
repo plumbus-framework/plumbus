@@ -11,15 +11,15 @@ import type { PromptRegistry } from '../ai/prompt-registry.js';
 import { createProviderAdapter } from '../ai/provider.js';
 import { buildAISecurityConfig } from '../ai/security.js';
 import type { DiscoveredResources, DiscoverResourcesOptions } from '../cli/discover.js';
+
 export type {
   DiscoveredResources,
-  DiscoveryDirectory,
   DiscoverResourcesOptions,
+  DiscoveryDirectory,
   StrictDiscoveryDirectory,
 } from '../cli/discover.js';
+
 import type { AISpendLimiter } from '../ai/spend/types.js';
-import type { IdempotencyStoreExtension } from './idempotency-store-extension.js';
-import type { AISpendLimiterExtension } from './spend-limiter-extension.js';
 import type { EntityRegistry } from '../data/registry.js';
 import { getCanonicalCapabilityName } from '../execution/canonical-name.js';
 import { executeCapability } from '../execution/capability-executor.js';
@@ -39,6 +39,8 @@ import { CapabilityKind } from '../types/enums.js';
 import type { WorkerPoolConfig } from '../worker/bootstrap.js';
 import type { OnBootHook } from './app-boot.js';
 import type { OnShutdownHook } from './graceful-shutdown.js';
+import type { IdempotencyStoreExtension } from './idempotency-store-extension.js';
+import type { AISpendLimiterExtension } from './spend-limiter-extension.js';
 
 /** Runtime process role — controls which subsystems start in this process. */
 export const RuntimeRole = {
@@ -52,6 +54,7 @@ export type RuntimeRole = (typeof RuntimeRole)[keyof typeof RuntimeRole];
 export type RuntimeCommand = 'dev' | 'start' | 'worker';
 
 export { STRICT_DISCOVERY_ENV } from './strict-discovery.js';
+
 import { STRICT_DISCOVERY_DIRECTORIES, strictDiscoveryEnabled } from './strict-discovery.js';
 
 /**
@@ -161,6 +164,7 @@ export interface BuildWorkerAiServiceOptions {
   securityEntities?: EntityDefinition[];
   onAICostRecorded?: ServerConfig['onAICostRecorded'];
   resolveAiOverrides?: ServerConfig['resolveAiOverrides'];
+  aiOverridesCacheTtlMs?: ServerConfig['aiOverridesCacheTtlMs'];
   enableStrictStructuredOutputs?: ServerConfig['enableStrictStructuredOutputs'];
   aiProviderConcurrency?: ServerConfig['aiProviderConcurrency'];
   resolveAIProviderHeaders?: ServerConfig['resolveAIProviderHeaders'];
@@ -180,6 +184,7 @@ export function buildWorkerAiService(options: BuildWorkerAiServiceOptions): AISe
     securityEntities,
     onAICostRecorded,
     resolveAiOverrides,
+    aiOverridesCacheTtlMs,
     enableStrictStructuredOutputs,
     aiProviderConcurrency,
     resolveAIProviderHeaders,
@@ -234,6 +239,7 @@ export function buildWorkerAiService(options: BuildWorkerAiServiceOptions): AISe
         workerAiServiceConfig,
         resolveAiOverrides,
         db,
+        aiOverridesCacheTtlMs !== undefined ? { cacheTtlMs: aiOverridesCacheTtlMs } : undefined,
       );
     }
     return aiService;
@@ -282,6 +288,7 @@ export type ServerExtensions = Pick<
   ServerConfig,
   | 'onRoutesRegistered'
   | 'resolveAiOverrides'
+  | 'aiOverridesCacheTtlMs'
   | 'onCapabilityError'
   | 'onProcessError'
   | 'classifyProcessError'

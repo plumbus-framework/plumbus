@@ -11,6 +11,18 @@ import type {
   ReasoningLevel,
 } from '../types/prompt.js';
 import {
+  type AIImageDescriptor,
+  type AIImageInput,
+  type AIImageInputLimits,
+  ANTHROPIC_IMAGE_INPUT_LIMITS,
+  type ContentPart,
+  estimateAnthropicImageTokens,
+  estimateOpenAIImageTokens,
+  imageToBase64,
+  imageToDataUrl,
+  OPENAI_IMAGE_INPUT_LIMITS,
+} from './image-input.js';
+import {
   allKnownModels,
   estimateModelCost as calculateModelCost,
   type Kind,
@@ -22,25 +34,13 @@ import {
 } from './openai-strict-schema.js';
 import {
   extendProviderCooldown,
-  parseRetryAfterMs,
   type ProviderCooldownWait,
   ProviderRequestNotSentError,
+  parseRetryAfterMs,
   providerCooldownRemainingMs,
   sleepUnlessAborted,
   waitForProviderCooldown,
 } from './provider-cooldown.js';
-import {
-  ANTHROPIC_IMAGE_INPUT_LIMITS,
-  type AIImageDescriptor,
-  type AIImageInput,
-  type AIImageInputLimits,
-  type ContentPart,
-  estimateAnthropicImageTokens,
-  estimateOpenAIImageTokens,
-  imageToBase64,
-  imageToDataUrl,
-  OPENAI_IMAGE_INPUT_LIMITS,
-} from './image-input.js';
 import { markPossiblyBilledFailure } from './provider-failure.js';
 import { AIIncompleteOutputError, AIInvalidRequestError, AIRefusalError } from './refusal.js';
 
@@ -3172,13 +3172,13 @@ async function* parseSSEStream(
         break;
       }
 
-      const searchStart = buffer.length;
       pendingBytes += value.byteLength;
       const decoded = decoder.decode(value, { stream: true });
       if (decoded.length === 0) continue;
+      // Searched before it is appended: reading `buffer` would join a long line anew at each chunk.
+      const newline = decoded.indexOf('\n');
+      let nlIdx = newline === -1 ? -1 : buffer.length + newline;
       buffer += decoded;
-
-      let nlIdx = buffer.indexOf('\n', searchStart);
       if (nlIdx === -1) {
         if (pendingBytes > MAX_SSE_PENDING_LINE_BYTES) throw failOversizedLine();
         continue;

@@ -11,6 +11,7 @@ interface PlumbusConfig {
   queue: QueueConfig;
   workers?: {
     enableScheduler?: boolean;
+    scheduleMaxCatchUp?: number;
     flowConcurrency?: number;
     flowLanes?: FlowLanesConfig; // core 0.9.0-beta.15
     flowStepHistoryLimit?: number; // core 0.9.0-beta.15
@@ -191,6 +192,7 @@ interface QueueConfig {
   startupTimeoutMs?: number;
   operationTimeoutMs?: number;
   shutdownTimeoutMs?: number;
+  concurrency?: number;           // Max concurrent deliveries per Redis poller (default 1)
 }
 ```
 
@@ -207,7 +209,7 @@ QUEUE_BACKEND=redis                 # force memory or redis
 
 The runtime creates three logical queues (`events`, `flows`, `jobs`) sharing the same backend. `plumbus dev` always uses in-memory queues regardless of Redis configuration. Once Redis is selected outside that deliberate development mode, connection/driver failures fail startup; runtime disconnects never switch to memory. Redis readiness covers API and worker processes wired by the CLI.
 
-Timing environment variables are `QUEUE_VISIBILITY_TIMEOUT_SEC`, `QUEUE_POLL_INTERVAL_MS`, `QUEUE_RECLAIM_INTERVAL_MS`, `QUEUE_STARTUP_TIMEOUT_MS`, and `QUEUE_OPERATION_TIMEOUT_MS`. Configure `shutdownTimeoutMs` through the file or programmatic options. Timings must be positive. While a delivery is in flight, the worker renews its lease every `visibilityTimeoutSec / 3`, clamped to Node's maximum timer delay (~24.8 days) — so very large values (for example, a decade-long "never reclaim" timeout used to keep extra pollers from stealing stale messages) do not renew more often than once per ~24.8 days.
+Timing environment variables are `QUEUE_VISIBILITY_TIMEOUT_SEC`, `QUEUE_POLL_INTERVAL_MS`, `QUEUE_RECLAIM_INTERVAL_MS`, `QUEUE_STARTUP_TIMEOUT_MS`, and `QUEUE_OPERATION_TIMEOUT_MS`. Configure `shutdownTimeoutMs` and `concurrency` (default `1`; when raising above `1` for transactional handlers, set `database.poolEnforce: true` and `database.poolSize` to at least 2× `concurrency`) through the file or programmatic options. Timings must be positive. While a delivery is in flight, the worker renews its lease every `visibilityTimeoutSec / 3`, clamped to Node's maximum timer delay (~24.8 days) — so very large values (for example, a decade-long "never reclaim" timeout used to keep extra pollers from stealing stale messages) do not renew more often than once per ~24.8 days.
 
 ### Event delivery and scheduler activation
 
@@ -231,6 +233,7 @@ workers: {
   flowPollIntervalMs: 1000, // PLUMBUS_FLOW_POLL_INTERVAL_MS (≥ 30000 with durable queues)
   schedulerPollIntervalMs: 60000, // PLUMBUS_SCHEDULER_POLL_INTERVAL_MS
   scheduleMaxCatchUp: 3, // PLUMBUS_SCHEDULE_MAX_CATCH_UP; runs a catch-up schedule starts per poll
+  flowConcurrency: 8, // Opt-in: flow executions processed at once per worker (default: one per poll cycle)
   eventDelivery: {
     retry: { maxAttempts: 3, backoff: "exponential", baseDelayMs: 1000, maxDelayMs: 30000 },
     unrouted: "deadLetter", // default; "acknowledge" is explicit legacy behavior
@@ -577,6 +580,7 @@ interface ServerConfig {
   onProcessError?: (info: ProcessErrorInfo) => void | Promise<void>; // start/dev/worker keep running after it
   classifyProcessError?: (error: unknown) => string | undefined; // names a known-harmless error
   resolveAiOverrides?: (db) => Promise<{ defaultModel?; defaultProvider?; promptOverrides? }>;
+  aiOverridesCacheTtlMs?: number; // Default: 0 (every generation runs the resolver itself)
   onAICostRecorded?: (record, costContext, db) => void | Promise<void>;
   // Told when an audit record of work already done could not be written (final: false while
   // it is retried, true when lost); default an error-level log line. Also `export const
@@ -784,6 +788,7 @@ interface WorkerPoolConfig {
   flowCancelCheckIntervalMs?: number; // Default: 5000 (core 0.9.0-beta.33); 0 = off
   flowClaimBatchSize?: number;        // Default: 50 (claims per runner slot before the next poll)
   flowConcurrency?: number;           // Default: config.workers.flowConcurrency, else 1
+  deadLetterSweepIntervalMs?: number; // Default: ten flow polls, at most a minute; 0 = every flow poll. A full batch (100) is followed by another on the next poll
   flowStopTimeoutMs?: number;         // 0.8.9+: max ms to wait for in-flight flow steps during stop() (default: queue.shutdownTimeoutMs or 10000); steps still running are then abandoned and fenced (see workers-and-queues.md#worker-shutdown-and-abandoned-flow-steps)
 }
 ```
@@ -851,7 +856,7 @@ The hook runs after the worker counts `plumbus_flow_definition_unavailable_total
 
 `loadConfig({ queue: { prefix: 'app' } })` applies validated nested overrides. `loadAppConfig()` also imports `config/app.config.ts`/`.js`/`.mjs` (named `config` or default), as used by CLI API/worker/operational startup. Precedence: defaults < file < environment < explicit options; CLI-forced environment wins. Unknown keys are errors.
 
-Queue tuning: `pollIntervalMs`, `visibilityTimeoutSec`, `reclaimIntervalMs`, `startupTimeoutMs`, `operationTimeoutMs`, `shutdownTimeoutMs`, `url`, `backend`, `prefix`. `QUEUE_PREFIX` works across all three queues. `workers.enableScheduler` (or `PLUMBUS_ENABLE_SCHEDULER=false`) controls scheduler startup. `workers.flowConcurrency` (or `PLUMBUS_FLOW_CONCURRENCY`, default 1) sets how many flow executions one pool runs at once. `workers.eventDelivery` contains `retry`, `unrouted: 'deadLetter' | 'acknowledge'`, and `ignoredEventTypes`. `retry.maxAttempts` counts total calls. `onEventDeadLetter` is an `app/server.ts` worker extension hook.
+Queue tuning: `pollIntervalMs`, `visibilityTimeoutSec`, `reclaimIntervalMs`, `startupTimeoutMs`, `operationTimeoutMs`, `shutdownTimeoutMs`, `concurrency`, `url`, `backend`, `prefix`. `QUEUE_PREFIX` works across all three queues. `workers.enableScheduler` (or `PLUMBUS_ENABLE_SCHEDULER=false`) controls scheduler startup. `workers.flowConcurrency` (or `PLUMBUS_FLOW_CONCURRENCY`, default 1) sets how many flow executions one pool runs at once. `workers.eventDelivery` contains `retry`, `unrouted: 'deadLetter' | 'acknowledge'`, and `ignoredEventTypes`. `retry.maxAttempts` counts total calls. `onEventDeadLetter` is an `app/server.ts` worker extension hook.
 
 See [stabilization](../upgrading-stabilization.md) for defaults, legacy retry aliases, migrations, and durable dispatch/replay guarantees.
 

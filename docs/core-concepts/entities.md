@@ -54,7 +54,7 @@ await ctx.data.Item.create({ unitPrice: "0.000125" });
 ```
 
 - A value that does not fit is refused with a validation error, never rounded: `NUMERIC(5,2)` takes `"999.99"` and refuses `"1000.00"`, `"1.001"` and the number `1.5`. Values come back with the full scale (`"1.5"` → `"1.50"`).
-- Sorting, paging, `min`, `max` and `sum` are exact, and `sum_*` / `avg_*` are strings. An average that does not end (1/3) is rounded by PostgreSQL to at least 16 significant digits.
+- Sorting, paging, `min`, `max` and `sum` are exact, and `sum_*` / `avg_*` are strings. An average that does not end (1/3) is rounded by PostgreSQL to at least 16 significant digits. In-memory decimal comparisons (`compareDecimals`) use a zero-allocation single-pass ASCII path, and exact sums (`sumDecimals` / `averageDecimals`) accumulate small scaled values in safe integers with exact `BigInt` flushes before exceeding safe-integer bounds.
 - In capability inputs and outputs use `decimalString({ precision: 18, scale: 2 })`, a Zod string for the plain form of what the column holds (`"7.5"`, not `"007.50"` or `"7.500"` with scale 2, which the repository accepts and normalizes). MCP tools and generated types show a string.
 - The field cannot be `encrypted`. The framework has no decimal arithmetic; use a library of your choice.
 

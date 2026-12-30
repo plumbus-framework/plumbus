@@ -14,7 +14,6 @@ import {
   McpError,
 } from '@modelcontextprotocol/sdk/types.js';
 import {
-  assertTransactionalIdempotency,
   buildIdempotencyStoreKey,
   capabilityIdempotencyTtlMs,
   createInMemoryIdempotencyStore,
@@ -25,7 +24,6 @@ import {
   getCanonicalCapabilityName,
   hashIdempotencyPayload,
   IdempotencyAbortedError,
-  IdempotencyConfigError,
   IdempotencyConflictError,
   IdempotencyInProgressError,
   IdempotencyPayloadError,
@@ -45,16 +43,12 @@ import { createExecutionContext } from '@plumbus/core/runtime';
 import { errorToHttpResponse, isPlumbusError } from '@plumbus/core/errors';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import {
-  assertUniqueMcpToolNames,
-  declaresMcpIdempotencyKeyField,
-  hasMcpIdempotencyArgument,
-  isMcpEligible,
   MCP_IDEMPOTENCY_KEY_ARGUMENT,
   MCP_IDEMPOTENCY_META_KEY,
   type McpValidationIssue,
-  resolveMcpToolCapability,
   toMcpValidationIssues,
 } from '@plumbus/core/mcp';
+import { resolveMcpToolCapabilityCached, validateMcpRegistryForServer } from './registry-cache.js';
 import {
   buildServerInfo,
   resolveMcpServerInstructions,
@@ -298,21 +292,13 @@ function isProductionEnvironment(): boolean {
  * whose input already has an `idempotencyKey` field (it would collide with the injected
  * argument), refuse a store that cannot commit with a capability that demands it
  * (`idempotency.commit: 'transactional'`), and warn once in production when their store is in
- * memory.
+ * memory. Static per-capability checks are cached on the registry snapshot for standard
+ * immutable registries while store compatibility is always checked live.
  */
-function checkIdempotentTools(config: McpServerConfig): void {
-  const idempotentTools = config.registry
-    .getAll()
-    .filter((cap) => isMcpEligible(cap) && hasMcpIdempotencyArgument(cap));
-  for (const cap of idempotentTools) {
-    if (declaresMcpIdempotencyKeyField(cap)) {
-      throw new IdempotencyConfigError(
-        `MCP tool "${getCanonicalCapabilityName(cap)}" declares an input field "${MCP_IDEMPOTENCY_KEY_ARGUMENT}", which is reserved for the idempotency key argument injected into tools with an idempotency policy. Rename the field.`,
-        { capability: getCanonicalCapabilityName(cap), field: MCP_IDEMPOTENCY_KEY_ARGUMENT },
-      );
-    }
-  }
-  assertTransactionalIdempotency(idempotentTools, config.idempotencyStore);
+function checkIdempotentTools(
+  config: McpServerConfig,
+  idempotentTools: readonly CapabilityContract[],
+): void {
   if (
     idempotentTools.length > 0 &&
     !inMemoryIdempotencyProductionWarned &&
@@ -837,8 +823,10 @@ export function createMcpServer(
   const maxLiveTasksPerSession = resolveMaxLiveTasksPerSession(config.maxLiveTasksPerSession);
   const identity = options.validatedIdentity ?? validateMcpServerIdentity(config.server);
   if (options.skipStartupChecks !== true) {
-    assertUniqueMcpToolNames(config.registry.getAll());
-    checkIdempotentTools(config);
+    checkIdempotentTools(
+      config,
+      validateMcpRegistryForServer(config.registry, config.idempotencyStore),
+    );
   }
   const idempotencyStore = resolveIdempotencyStore(config);
   const instructions = options.instructions ?? staticInstructions(identity);
@@ -878,7 +866,7 @@ export function createMcpServer(
       }
     }
     try {
-      const manifest = await buildManifestFor(config, authContext);
+      const manifest = await buildManifestFor(config, authContext, { shared: true });
       return {
         tools: manifest.tools.map((tool) => ({
           name: tool.name,
@@ -898,7 +886,7 @@ export function createMcpServer(
     const toolName = request.params.name;
     // Public `mcp.name` or canonical name; everything below runs under the canonical name.
     // Same eligibility rule as tools/list and the manifest: an unlisted tool is uncallable.
-    const cap = resolveMcpToolCapability(config.registry, toolName);
+    const cap = resolveMcpToolCapabilityCached(config.registry, toolName);
     if (!cap) return toolNotFound();
 
     const bypassTenantScope = cap.access?.tenantScoped === false;
@@ -1396,17 +1384,21 @@ export function createMcpServer(
     try {
       const task = await getVisibleTask(config, ctx, request.params.taskId, extra as McpExtra);
       assertTaskOwnership(task, authContext);
+      let updated: McpTaskRow = task;
       if (task.status === 'working') {
-        await markStatus(ctx, task.id, 'cancelled');
+        const result = await markStatus(ctx, task.id, 'cancelled');
         const controller = taskAbortRegistry.get(task.id);
         if (controller) {
           taskAbortRegistry.delete(task.id);
           controller.abort();
         }
         markTaskTerminal(task.id);
+        updated =
+          result && result.createdAt instanceof Date && result.updatedAt instanceof Date
+            ? result
+            : ((await getByIdScoped(ctx, request.params.taskId)) ?? task);
       }
-      const updated = await getByIdScoped(ctx, request.params.taskId);
-      return taskRowToWire(updated ?? task);
+      return taskRowToWire(updated);
     } finally {
       release();
     }

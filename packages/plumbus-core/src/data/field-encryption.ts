@@ -51,8 +51,9 @@ export function isEncryptedValue(value: unknown): value is string {
 export function encryptBytes(plain: Buffer, key: Buffer): Buffer {
   const iv = randomBytes(IV_LENGTH);
   const cipher = createCipheriv('aes-256-gcm', key, iv);
-  const ciphertext = Buffer.concat([cipher.update(plain), cipher.final()]);
-  return Buffer.concat([iv, cipher.getAuthTag(), ciphertext]);
+  const ciphertext = cipher.update(plain);
+  const final = cipher.final();
+  return Buffer.concat([iv, cipher.getAuthTag(), ciphertext, final]);
 }
 
 /** Inverse of {@link encryptBytes}. Throws {@link EncryptionPayloadError} on truncation or tamper. */
@@ -68,7 +69,9 @@ export function decryptBytes(packed: Buffer, key: Buffer): Buffer {
   const decipher = createDecipheriv('aes-256-gcm', key, iv);
   decipher.setAuthTag(authTag);
   try {
-    return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    const plain = decipher.update(ciphertext);
+    const final = decipher.final();
+    return final.length === 0 ? plain : Buffer.concat([plain, final]);
   } catch {
     throw new EncryptionPayloadError('Failed to decrypt payload');
   }

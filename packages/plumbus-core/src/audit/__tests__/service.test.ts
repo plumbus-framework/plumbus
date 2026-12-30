@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import { bindAuditServiceToTransaction, createAuditService } from '../service.js';
-import { createBatchedAuditWriter } from '../writer.js';
 import { PlumbusError } from '../../errors/index.js';
 import { ErrorCode } from '../../types/enums.js';
+import { bindAuditServiceToTransaction, createAuditService, holdAuditSuccess } from '../service.js';
+import { createBatchedAuditWriter } from '../writer.js';
 
 function makeMockDb() {
   const inserted: unknown[] = [];
@@ -232,10 +232,80 @@ it('rejects unsupported audit outcomes before writing', async () => {
     auth: { roles: [], scopes: [], provider: 'test' },
     writer: { write },
   });
-  await expect(service.record('event', { outcome: 'forged' })).rejects.toThrow(
-    'Invalid audit outcome',
-  );
+  for (const invalid of ['forged', '', 123, {}]) {
+    await expect(service.record('event', { outcome: invalid })).rejects.toThrow(
+      'Invalid audit outcome',
+    );
+  }
   expect(write).not.toHaveBeenCalled();
+
+  for (const valid of ['success', 'failure', 'denied'] as const) {
+    await service.record('event', { outcome: valid });
+  }
+  expect(write).toHaveBeenCalledTimes(3);
+});
+
+describe('recordMany failures', () => {
+  const auth = { userId: 'u1', roles: [], scopes: [], provider: 'test' };
+  const entries = ['a', 'b', 'c', 'd'].map((eventType) => ({ eventType }));
+
+  it('retries a batch from the first record the writer did not confirm', async () => {
+    const calls: string[][] = [];
+    const service = createAuditService({
+      db: {} as never,
+      auth,
+      writer: {
+        write: vi.fn(),
+        writeMany: async (events) => {
+          calls.push(events.map((event) => event.action));
+          if (calls.length === 1) {
+            throw Object.assign(new Error('chunk 2 failed'), { persistedCount: 2 });
+          }
+        },
+      },
+    });
+    await service.recordMany?.(entries);
+    expect(calls).toEqual([
+      ['a', 'b', 'c', 'd'],
+      ['c', 'd'],
+    ]);
+  });
+
+  it('writes every record through a writer without writeMany and names those that failed', async () => {
+    const written: string[] = [];
+    const service = createAuditService({
+      db: {} as never,
+      auth,
+      writer: {
+        write: async (event) => {
+          if (event.action === 'b') throw new Error('store hiccup');
+          written.push(event.action);
+        },
+      },
+    });
+    await expect(service.recordMany?.(entries)).rejects.toMatchObject({
+      message: 'Audit persistence failed',
+      metadata: { failedIndices: [1], alreadyRetriedIndividually: true },
+    });
+    expect(written).toEqual(['a', 'c', 'd']);
+  });
+
+  it("names failed records by the caller's positions while successes are held", async () => {
+    const service = createAuditService({
+      db: {} as never,
+      auth,
+      writer: { write: vi.fn(), writeMany: vi.fn().mockRejectedValue(new Error('down')) },
+    });
+    const hold = holdAuditSuccess(service);
+    expect(hold).toBeDefined();
+    await expect(
+      service.recordMany?.([
+        { eventType: 'ok' },
+        { eventType: 'bad', metadata: { outcome: 'failure' } },
+        { eventType: 'refused', metadata: { outcome: 'denied' } },
+      ]),
+    ).rejects.toMatchObject({ metadata: { failedIndices: [1, 2] } });
+  });
 });
 
 describe('bindAuditServiceToTransaction', () => {
@@ -474,7 +544,7 @@ describe('createBatchedAuditWriter', () => {
               persistedBatches.push(rows);
               return;
             }
-            if (callCount === 2) {
+            if ((rows as Array<{ action: string }>).some((row) => /^r[34]$/.test(row.action))) {
               throw new Error('second batch failed');
             }
             persistedBatches.push(rows);
@@ -504,11 +574,108 @@ describe('createBatchedAuditWriter', () => {
     releaseFirst();
     await closePromise.catch(() => {});
 
-    expect(callCount).toBe(3);
+    // The rejected batch is tried once whole and once per record.
+    expect(callCount).toBe(5);
     expect(persistedBatches).toHaveLength(2);
     expect(persistedBatches[0]).toHaveLength(2);
     expect(persistedBatches[1]).toHaveLength(2);
     expect(writer.pendingCount).toBe(0);
     expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError).toHaveBeenCalledWith(expect.any(Error), 2);
+  });
+
+  it('recordMany persists multiple entries in one multi-row INSERT via database writer', async () => {
+    const insertedBatches: unknown[] = [];
+    const mockDb = {
+      insert: vi.fn().mockReturnValue({
+        values: vi.fn().mockImplementation((rows: unknown) => {
+          insertedBatches.push(rows);
+          return { onConflictDoNothing: vi.fn().mockResolvedValue(undefined) };
+        }),
+      }),
+    } as any;
+
+    const audit = createAuditService({
+      db: mockDb,
+      auth: { userId: 'system-worker', roles: ['system'], scopes: [], provider: 'worker' },
+      component: 'event-worker',
+    });
+
+    await audit.recordMany?.([
+      { eventType: 'event.dispatch.attempt', metadata: { eventId: 'e1' } },
+      { eventType: 'event.dispatch.dispatched', metadata: { eventId: 'e1', outcome: 'success' } },
+    ]);
+
+    expect(mockDb.insert).toHaveBeenCalledTimes(1);
+    expect(insertedBatches).toHaveLength(1);
+    expect(Array.isArray(insertedBatches[0])).toBe(true);
+    expect(insertedBatches[0]).toHaveLength(2);
+  });
+
+  it('recordMany awaits all custom-writer promises via Promise.allSettled before rethrowing', async () => {
+    let secondSettled = false;
+    let releaseSecond!: () => void;
+    const secondGate = new Promise<void>((resolve) => {
+      releaseSecond = resolve;
+    });
+
+    const write = vi.fn().mockImplementation(async (event: { action: string }) => {
+      if (event.action === 'first.fail') {
+        throw new Error('first failed immediately');
+      }
+      await secondGate;
+      secondSettled = true;
+      throw new Error('second failed later');
+    });
+
+    const audit = createAuditService({
+      db: {} as never,
+      auth: { userId: 'u1', roles: [], scopes: [], provider: 'test' },
+      writer: { write },
+    });
+
+    const recordPromise = audit.recordMany?.([
+      { eventType: 'first.fail' },
+      { eventType: 'second.slow' },
+    ]);
+    expect(recordPromise).toBeDefined();
+
+    let rejected = false;
+    const observed = recordPromise?.catch((err) => {
+      rejected = true;
+      return err;
+    });
+
+    // Give first.fail time to exhaust all 3 retries while second.slow is still pending.
+    await new Promise((r) => setTimeout(r, 20));
+    expect(rejected).toBe(false);
+    expect(secondSettled).toBe(false);
+
+    // Release second.slow; both settle cleanly before recordMany rejects.
+    releaseSecond();
+    const err = await observed;
+    expect(secondSettled).toBe(true);
+    expect(rejected).toBe(true);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toBe('Audit persistence failed');
+  });
+
+  it('reuses stable caller-supplied IDs across recordMany and record for ON CONFLICT deduplication', async () => {
+    const db = makeMockDb();
+    const audit = createAuditService({
+      db: db as any,
+      auth: { userId: 'u1', roles: [], scopes: [], provider: 'test' },
+    });
+
+    await audit.recordMany?.([
+      { id: 'stable-id-1', eventType: 'event.a', metadata: { n: 1 } },
+      { id: 'stable-id-2', eventType: 'event.b', metadata: { n: 2 } },
+    ]);
+    await audit.record('event.b', { n: 2 }, { id: 'stable-id-2' });
+
+    const batchRows = db.inserted[0] as Array<{ id: string }>;
+    const singleRow = db.inserted[1] as { id: string };
+    expect(batchRows.map((r) => r.id)).toEqual(['stable-id-1', 'stable-id-2']);
+    expect(singleRow.id).toBe('stable-id-2');
   });
 });

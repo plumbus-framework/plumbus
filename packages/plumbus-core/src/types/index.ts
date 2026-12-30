@@ -114,6 +114,7 @@ export type {
 } from './entity.js';
 // ── Enums & Constants ──
 export {
+  AuthRole,
   BackoffStrategy,
   CapabilityKind,
   ErrorCode,

@@ -7,7 +7,7 @@ import type { AICostRecord, AICostRecordInput, CostTracker } from '../cost-track
 import { createCostTracker } from '../cost-tracker.js';
 import { createExplainabilityTracker } from '../explainability.js';
 import { PromptRegistry } from '../prompt-registry.js';
-import { type AIProviderAdapter, createOpenAIAdapter } from '../provider.js';
+import { type AIProviderAdapter, createOpenAIAdapter, type ProviderRequest } from '../provider.js';
 import { createInMemoryVectorStore, createRAGPipeline } from '../rag/pipeline.js';
 import { AIIncompleteOutputError, AIRefusalError } from '../refusal.js';
 import { createMockProvider } from './provider.test.js';
@@ -1504,7 +1504,7 @@ describe('AI Service (ctx.ai)', () => {
         prompt: 'bare_text',
         input: { text: 'שלום' },
       })) {
-        events.push(event as Record<string, unknown>);
+        events.push(event as unknown as Record<string, unknown>);
       }
 
       // Request went out in text mode with no schema attached.
@@ -1860,6 +1860,135 @@ describe('AI Service (ctx.ai)', () => {
       expect(req.prompt ?? '').toContain('Respond with a valid JSON object');
       // And the text-mode hint is definitely NOT in a JSON-mode call.
       expect(req.prompt ?? '').not.toContain('Respond with ONLY the plain text content');
+    });
+
+    it('preserves explicit event.cost = 0 and valid positive event.cost, while neutralizing negative/NaN cost', async () => {
+      const runWithCost = async (cost: unknown) => {
+        const provider: AIProviderAdapter = {
+          name: 'mock',
+          complete: vi.fn(),
+          async *stream() {
+            yield { type: 'content_delta' as const, delta: '{"ok":true}' };
+            yield {
+              type: 'done' as const,
+              finishReason: 'stop',
+              usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150 },
+              cost: cost as number,
+            };
+          },
+          embed: vi.fn(),
+        };
+        const costTracker = createCostTracker();
+        const service = createAIService(
+          singleProviderConfig(provider, {
+            costTracker,
+            defaultModel: 'unknown-custom-model',
+          }),
+        );
+        const events = [];
+        for await (const event of service.streamGenerate({ prompt: 'test', input: {} })) {
+          events.push(event);
+        }
+        const done = events.find((e) => e.type === 'done');
+        return { done, record: costTracker.getRecords()[0] };
+      };
+
+      const zero = await runWithCost(0);
+      expect(zero.done).toMatchObject({ type: 'done', cost: 0, costAvailable: true });
+      expect(zero.record?.cost).toBe(0);
+
+      const positive = await runWithCost(0.0125);
+      expect(positive.done).toMatchObject({ type: 'done', cost: 0.0125, costAvailable: true });
+      expect(positive.record?.cost).toBe(0.0125);
+
+      const negative = await runWithCost(-1);
+      expect(negative.done).toMatchObject({
+        type: 'done',
+        cost: undefined,
+        costAvailable: false,
+      });
+      expect(negative.record?.cost).toBeNull();
+
+      const nan = await runWithCost(Number.NaN);
+      expect(nan.done).toMatchObject({
+        type: 'done',
+        cost: undefined,
+        costAvailable: false,
+      });
+      expect(nan.record?.cost).toBeNull();
+    });
+
+    it('records failed cost entry and propagates error when stream aborts mid-flight', async () => {
+      const controller = new AbortController();
+      const provider: AIProviderAdapter = {
+        name: 'mock',
+        complete: vi.fn(),
+        async *stream(req) {
+          yield { type: 'content_delta' as const, delta: 'part1 ' };
+          controller.abort(new Error('stream aborted by caller'));
+          if (req.signal?.aborted) {
+            throw req.signal.reason;
+          }
+        },
+        embed: vi.fn(),
+      };
+      const costTracker = createCostTracker();
+      const service = createAIService(
+        singleProviderConfig(provider, { costTracker, defaultModel: 'gpt-4o' }),
+      );
+
+      const collected: string[] = [];
+      await expect(
+        (async () => {
+          for await (const event of service.streamGenerate({
+            prompt: 'test',
+            input: {},
+            signal: controller.signal,
+          })) {
+            if (event.type === 'delta' && event.text !== undefined) collected.push(event.text);
+          }
+        })(),
+      ).rejects.toThrow('stream aborted by caller');
+
+      expect(collected).toEqual(['part1 ']);
+      expect(costTracker.getRecords()).toHaveLength(1);
+      expect(costTracker.getRecords()[0]).toMatchObject({
+        status: 'failed',
+        errorMessage: 'stream aborted by caller',
+      });
+    });
+
+    it('classify() with strictStructuredOutputs passes a separate array schema to each call', async () => {
+      const complete = vi.fn(async (_request: ProviderRequest) => ({
+        content: '["billing","unknown"]',
+        model: 'mock-model',
+        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+        cost: 0.001,
+        finishReason: 'stop' as const,
+      }));
+      const provider = createMockProvider({ complete });
+      const service = createAIService(
+        singleProviderConfig(provider, {
+          defaultModel: 'mock-model',
+          enableStrictStructuredOutputs: true,
+        }),
+      );
+
+      const r1 = await service.classify({ text: 'invoice', labels: ['billing', 'support'] });
+      const r2 = await service.classify({ text: 'charge', labels: ['billing', 'support'] });
+      expect(r1).toEqual(['billing']);
+      expect(r2).toEqual(['billing']);
+      expect(complete).toHaveBeenCalledTimes(2);
+      const schema1 = complete.mock.calls[0]?.[0]?.responseSchema;
+      const schema2 = complete.mock.calls[1]?.[0]?.responseSchema;
+      expect(schema1).toBeDefined();
+      expect(schema1).toEqual(schema2);
+      // Each request has its own copy: changing it does not reach the next one.
+      if (schema1) schema1.type = 'object';
+      await service.classify({ text: 'again', labels: ['billing', 'support'] });
+      const schema3 = complete.mock.calls[2]?.[0]?.responseSchema;
+      expect(schema3?.type).toBe('array');
+      expect((schema3?.items as Record<string, unknown> | undefined)?.type).toBe('string');
     });
   });
 

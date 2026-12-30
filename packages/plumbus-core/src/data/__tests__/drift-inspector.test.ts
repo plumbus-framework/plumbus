@@ -1,10 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import { PgDialect } from 'drizzle-orm/pg-core';
+import { describe, expect, it, vi } from 'vitest';
 import {
   type DriftReport,
   extractCreateTableNames,
   extractUnconditionalCreateTableNames,
   FRAMEWORK_TABLE_NAMES,
   formatDriftReport,
+  inspectFrameworkDrift,
 } from '../drift-inspector.js';
 
 describe('FRAMEWORK_TABLE_NAMES', () => {
@@ -213,5 +215,124 @@ describe('formatDriftReport', () => {
     const output = formatDriftReport(report).join('\n');
     expect(output).toContain('status');
     expect(output).toContain('nullability');
+  });
+});
+
+describe('inspectFrameworkDrift', () => {
+  it('fetches all existing framework table columns in a single batched pg_attribute query', async () => {
+    const dialect = new PgDialect();
+    const executedSql: Array<{ sql: string; params: unknown[] }> = [];
+
+    const db = {
+      execute: vi.fn(async (query: any) => {
+        const compiled = dialect.sqlToQuery(query);
+        executedSql.push(compiled);
+        if (compiled.sql.includes('information_schema.tables')) {
+          return FRAMEWORK_TABLE_NAMES.map((name) => ({ table_name: name }));
+        }
+        return FRAMEWORK_TABLE_NAMES.map((name) => ({
+          table_name: name,
+          column_name: 'id',
+          data_type: 'uuid',
+          is_nullable: false,
+        }));
+      }),
+    };
+
+    const report = await inspectFrameworkDrift(db as any, []);
+
+    // Per schema (public, core_plumbus): 1 query for the tables + 1 batched pg_attribute query.
+    expect(db.execute).toHaveBeenCalledTimes(4);
+    expect(report.existingFrameworkTables).toEqual([...FRAMEWORK_TABLE_NAMES]);
+    expect(report.missingFrameworkTables).toEqual([]);
+    expect(report.tables.map((t) => t.tableName)).toEqual([...FRAMEWORK_TABLE_NAMES]);
+
+    const attrQueries = executedSql.filter((q) => q.sql.includes('pg_attribute'));
+    expect(attrQueries).toHaveLength(2);
+    for (const query of attrQueries) {
+      expect(query.sql).toContain('c.relname AS table_name');
+      expect(query.sql).toContain('c.relname IN (');
+    }
+    // Each table is looked up once, in the schema it is declared in.
+    const lookups = attrQueries.map((q) => ({
+      schema: q.params.at(-1),
+      names: q.params.slice(0, -1),
+    }));
+    expect(lookups.map((l) => l.schema).sort()).toEqual(['core_plumbus', 'public']);
+    expect(lookups.flatMap((l) => l.names).sort()).toEqual([...FRAMEWORK_TABLE_NAMES].sort());
+    expect(lookups.find((l) => l.schema === 'core_plumbus')?.names).toContain('execution_state');
+    expect(lookups.find((l) => l.schema === 'public')?.names).toContain('event_outbox');
+  });
+
+  it('skips pg_attribute query completely when no framework tables exist', async () => {
+    const db = {
+      execute: vi.fn(async () => []),
+    };
+
+    const report = await inspectFrameworkDrift(db as any, []);
+
+    // The table list of each schema, and nothing else.
+    expect(db.execute).toHaveBeenCalledTimes(2);
+    expect(report.hasDrift).toBe(false);
+    expect(report.existingFrameworkTables).toEqual([]);
+    expect(report.missingFrameworkTables).toEqual([...FRAMEWORK_TABLE_NAMES]);
+    expect(report.tables.every((t) => !t.exists && t.columnDrifts.length === 0)).toBe(true);
+  });
+
+  it('detects missing, extra, type, and nullability drifts per table from batched results', async () => {
+    const dialect = new PgDialect();
+    const db = {
+      execute: vi.fn(async (query: any) => {
+        const compiled = dialect.sqlToQuery(query);
+        if (compiled.sql.includes('information_schema.tables')) {
+          return [{ table_name: 'event_outbox' }, { table_name: 'documents' }];
+        }
+        return [
+          {
+            table_name: 'event_outbox',
+            column_name: 'id',
+            data_type: 'text', // type_mismatch (expected uuid)
+            is_nullable: true, // nullability_mismatch (expected not null)
+          },
+          {
+            table_name: 'event_outbox',
+            column_name: 'legacy_extra',
+            data_type: 'text', // extra_in_db
+            is_nullable: true,
+          },
+          {
+            table_name: 'documents',
+            column_name: 'id',
+            data_type: 'uuid',
+            is_nullable: false,
+          },
+        ];
+      }),
+    };
+
+    const report = await inspectFrameworkDrift(db as any, []);
+
+    // Two table lists, and one column query: only `public` has framework tables here.
+    expect(db.execute).toHaveBeenCalledTimes(3);
+    expect(report.hasDrift).toBe(true);
+    expect(report.existingFrameworkTables).toEqual(['event_outbox', 'documents']);
+    expect(report.missingFrameworkTables).not.toContain('event_outbox');
+    expect(report.missingFrameworkTables).not.toContain('documents');
+
+    const outbox = report.tables.find((t) => t.tableName === 'event_outbox');
+    expect(outbox?.exists).toBe(true);
+    expect(outbox?.columnDrifts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ column: 'id', kind: 'type_mismatch', actual: 'text' }),
+        expect.objectContaining({
+          column: 'id',
+          kind: 'nullability_mismatch',
+          expected: 'not null',
+          actual: 'nullable',
+        }),
+        expect.objectContaining({ column: 'legacy_extra', kind: 'extra_in_db' }),
+        expect.objectContaining({ kind: 'missing_in_db' }),
+      ]),
+    );
   });
 });

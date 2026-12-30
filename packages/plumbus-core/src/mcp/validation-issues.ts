@@ -13,6 +13,8 @@ const zodIssueShape = z.object({
   code: z.string(),
 });
 
+const zodIssuesSchema = z.array(zodIssueShape);
+
 /**
  * Reduce Zod issues (or an executor validation error's `metadata.issues`) to path +
  * code only. Messages, received values and every other issue field are dropped, so a
@@ -20,7 +22,7 @@ const zodIssueShape = z.object({
  * an array of Zod-shaped issues.
  */
 export function toMcpValidationIssues(issues: unknown): McpValidationIssue[] | undefined {
-  const parsed = z.array(zodIssueShape).safeParse(issues);
+  const parsed = zodIssuesSchema.safeParse(issues);
   if (!parsed.success) return undefined;
   return parsed.data.map((issue) => ({ path: [...issue.path], code: issue.code }));
 }

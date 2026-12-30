@@ -1,5 +1,7 @@
 'use client';
 
+import { memo } from 'react';
+
 export function ConfirmationDialog({
   pendingConfirmation,
   onConfirm,
@@ -28,3 +30,6 @@ export function ConfirmationDialog({
     </div>
   );
 }
+
+/** For `ChatPanel`, whose props only change with its state. */
+export const MemoConfirmationDialog = memo(ConfirmationDialog);

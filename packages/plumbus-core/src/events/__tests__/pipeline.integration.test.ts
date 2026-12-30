@@ -1,12 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
+import { createAuditService } from '../../audit/service.js';
+import { createPlumbusMetrics } from '../../observability/metrics.js';
 import type { AuditEvent } from '../../types/audit.js';
 import { ConsumerRegistry } from '../consumer-registry.js';
-import { createAuditService } from '../../audit/service.js';
 import { createOutboxDispatcher } from '../dispatcher.js';
 import { createInMemoryQueue } from '../queue.js';
 import { createEventWorker } from '../worker.js';
-import { createPlumbusMetrics } from '../../observability/metrics.js';
 
 describe('event pipeline integration', () => {
   it('dispatches outbox row to queue and delivers to consumer', async () => {
@@ -141,7 +141,7 @@ describe('event pipeline integration', () => {
     });
     // The claim reads `.returning()`; the status update is awaited as is — one thenable serves both.
     const updateResult = {
-      returning: async () => [{ id: 'claimed' }],
+      returning: async () => rows.map(({ id }) => ({ id })),
       then: (resolve: (value: unknown) => void) => resolve({ rowCount: 1 }),
     };
     const db = {
@@ -261,14 +261,15 @@ describe('event pipeline with the real audit service', () => {
     };
   }
 
-  function pipelineDb(pending: unknown[]) {
+  function pipelineDb(pending: Array<{ id: string }>) {
     const selectChain = (rows: unknown[]) => ({
       from: () => ({ where: () => ({ limit: () => ({ orderBy: () => Promise.resolve(rows) }) }) }),
     });
+    const claimedIds = pending.map((row) => ({ id: row.id }));
     // Release and status updates are awaited directly; the claim reads `.returning()`.
     const updateResult = () =>
-      Object.assign(Promise.resolve({ rowCount: 1 }), {
-        returning: () => Promise.resolve([{ id: 'claimed' }]),
+      Object.assign(Promise.resolve({ rowCount: claimedIds.length }), {
+        returning: () => Promise.resolve(claimedIds),
       });
     const deadLetters: Record<string, unknown>[] = [];
     const db = {

@@ -1,26 +1,36 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { and, asc, eq, inArray, isNull, lt, lte, notInArray, or, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, lt, lte, min, notInArray, or, sql } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import { z } from 'zod';
 import { DataValidationError } from '../errors/index.js';
 import { acquireDataPlane } from '../tenancy/data-plane-resolver.js';
 import type { DataPlaneResolver } from '../tenancy/types.js';
 import type { LoggerService } from '../types/context.js';
-import { type FlowDefinition, ScheduleCatchUpPolicy } from '../types/flow.js';
+import { type FlowDefinition, type FlowSchedule, ScheduleCatchUpPolicy } from '../types/flow.js';
 import type { AuthContext } from '../types/security.js';
 import { computeNextRun, scheduleEnd, validateSchedule } from './cron.js';
 import { databaseTime } from './database-clock.js';
-import type { PendingFlowExecution, createFlowEngine } from './engine.js';
+import type { createFlowEngine, PendingFlowExecution } from './engine.js';
 import type { FlowRegistry } from './registry.js';
 import { flowExecutionsTable, flowSchedulesTable, flowScheduleTicksTable } from './schema.js';
+
 export { computeNextRun } from './cron.js';
 
 /** Runs a `catch-up` schedule starts per poll when `maxCatchUp` is not set. */
 export const DEFAULT_SCHEDULE_CATCH_UP_MAX = 3;
-/** Schedules a poll advances at most (about; the last batch is finished). */
+/** Schedules a poll batch advances at most (about; the last batch is finished). */
 const SCHEDULES_PER_POLL = 50;
+/** Most consecutive batches one poll drains on a plane before it yields. */
+const MAX_POLL_BATCHES = 200;
+/** Most `engine.wake()` calls running at once after a batch committed. */
+const WAKE_CONCURRENCY = 16;
+/** Most schedule rows one INSERT statement writes. */
+const SCHEDULE_INSERT_BATCH_SIZE = 1_000;
 /** Most missed ticks recorded as superseded when a deployment changes a backlogged schedule. */
 const MAX_SUPERSEDED_TICKS = 1_000;
+/** Most ticks one statement carries, well below PostgreSQL's 65,535 bind parameters. */
+const TICK_INSERT_CHUNK_SIZE = 1_000;
+const ACTIVE_EXECUTION_STATUSES = ['created', 'running', 'waiting'] as const;
 
 export interface MissedSchedulePlan {
   /** How many executions the due schedule starts now (one per entry of `slots`). */
@@ -141,12 +151,38 @@ export interface ScheduleReconciliation {
   applied: boolean;
 }
 
+interface ResolvedScheduleDefinition {
+  readonly cron: string;
+  readonly timezone: string;
+  readonly overlap: 'allow' | 'skip';
+  readonly firstRun: 'immediate' | 'next';
+}
+
+interface CachedScheduleEntry<T> {
+  readonly tzEnv: string | undefined;
+  readonly value: T;
+}
+
+const scheduleDefinitionCache = new WeakMap<
+  FlowDefinition,
+  CachedScheduleEntry<ResolvedScheduleDefinition>
+>();
+const definitionHashCache = new WeakMap<FlowDefinition, CachedScheduleEntry<string>>();
+
 interface SchedulePlane {
   db: PostgresJsDatabase;
   tenantRef?: string;
 }
 
 type ScheduleTick = typeof flowScheduleTicksTable.$inferInsert;
+type ScheduleRow = typeof flowSchedulesTable.$inferSelect;
+
+/** A due schedule of this build and what the poll starts for it. */
+interface PlannedSchedule {
+  row: ScheduleRow;
+  flow: FlowDefinition;
+  plan: MissedSchedulePlan;
+}
 
 /** Removed flow names `allowRemove` does not cover. */
 function unapprovedNames(
@@ -154,7 +190,8 @@ function unapprovedNames(
   allowRemove: ReconcileSchedulesOptions['allowRemove'],
 ): string[] {
   if (allowRemove === true) return [];
-  return removed.filter((name) => !(allowRemove ?? []).includes(name));
+  const allowed = new Set(allowRemove ?? []);
+  return removed.filter((name) => !allowed.has(name));
 }
 
 function removalRefusal(flowNames: string[], revision: string, tenantRef?: string) {
@@ -164,16 +201,35 @@ function removalRefusal(flowNames: string[], revision: string, tenantRef?: strin
   );
 }
 
-function scheduleDefinition(flow: FlowDefinition) {
+function isFlowCacheable(flow: FlowDefinition): boolean {
+  return (
+    Object.isFrozen(flow) &&
+    flow.schedule !== undefined &&
+    Object.isFrozen(flow.schedule) &&
+    Object.isFrozen(flow.steps)
+  );
+}
+
+function scheduleDefinition(flow: FlowDefinition): ResolvedScheduleDefinition {
   const schedule = flow.schedule;
   if (!schedule) throw new DataValidationError('Flow has no schedule', { flowName: flow.name });
+  const cacheable = isFlowCacheable(flow);
+  const tzEnv = schedule.timezone === undefined ? process.env.TZ : undefined;
+  if (cacheable) {
+    const cached = scheduleDefinitionCache.get(flow);
+    if (cached && cached.tzEnv === tzEnv) return cached.value;
+  }
   validateSchedule(schedule, flow.name);
-  return {
+  const resolved: ResolvedScheduleDefinition = Object.freeze({
     cron: schedule.cron,
     timezone: schedule.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
     overlap: schedule.overlap ?? 'allow',
     firstRun: schedule.firstRun ?? 'immediate',
-  };
+  });
+  if (cacheable) {
+    scheduleDefinitionCache.set(flow, { tzEnv, value: resolved });
+  }
+  return resolved;
 }
 function hash(value: unknown) {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -196,11 +252,108 @@ function scheduleOptions(flow: FlowDefinition) {
  * releases stored for it.
  */
 export function scheduleFingerprint(flow: FlowDefinition): string {
-  return hash({
+  const schedule = flow.schedule;
+  const cacheable = isFlowCacheable(flow);
+  const tzEnv = schedule?.timezone === undefined ? process.env.TZ : undefined;
+  if (cacheable) {
+    const cached = definitionHashCache.get(flow);
+    if (cached && cached.tzEnv === tzEnv) return cached.value;
+  }
+  const digest = hash({
     name: flow.name,
     schedule: { ...scheduleDefinition(flow), ...scheduleOptions(flow) },
     steps: flow.steps,
   });
+  if (cacheable) {
+    definitionHashCache.set(flow, { tzEnv, value: digest });
+  }
+  return digest;
+}
+
+export interface ScheduleUpdateEntry {
+  readonly id: string;
+  readonly updateLastRun: boolean;
+  readonly nextRunAt: Date | null;
+}
+
+/** @internal Build exact `(schedule_id, scheduled_for)` VALUES join SQL to check existing ticks without range scans. */
+export function buildExistingTicksQuerySql(
+  pairs: readonly { readonly scheduleId: string; readonly scheduledFor: Date }[],
+) {
+  const valueRows = pairs.map(
+    (p) => sql`(${p.scheduleId}::uuid, ${p.scheduledFor.toISOString()}::timestamptz)`,
+  );
+  return sql`SELECT t."schedule_id" AS "scheduleId", t."scheduled_for" AS "scheduledFor" FROM ${flowScheduleTicksTable} AS t JOIN (VALUES ${sql.join(valueRows, sql`, `)}) AS v(schedule_id, scheduled_for) ON t."schedule_id" = v.schedule_id AND t."scheduled_for" = v.scheduled_for`;
+}
+
+/** @internal Build the batched `UPDATE flow_schedules ... FROM (VALUES ...)` SQL statement. */
+export function buildBulkScheduleUpdateSql(updates: readonly ScheduleUpdateEntry[], now: Date) {
+  const nowIso = now.toISOString();
+  const valueRows = updates.map(
+    (u) =>
+      sql`(${u.id}::uuid, ${u.updateLastRun}::boolean, ${u.nextRunAt ? u.nextRunAt.toISOString() : null}::timestamptz)`,
+  );
+  return sql`UPDATE ${flowSchedulesTable} AS s SET "last_run_at" = CASE WHEN v.update_last_run THEN ${nowIso}::timestamptz ELSE s."last_run_at" END, "next_run_at" = v.next_run_at FROM (VALUES ${sql.join(valueRows, sql`, `)}) AS v(id, update_last_run, next_run_at) WHERE s."id" = v.id`;
+}
+
+function toTimestampMs(value: Date | string | null | undefined): number | undefined {
+  if (value === null || value === undefined) return undefined;
+  const ms = value instanceof Date ? value.getTime() : new Date(value).getTime();
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
+async function insertTicksChunk(
+  tx: Pick<PostgresJsDatabase, 'insert'>,
+  chunk: readonly (typeof flowScheduleTicksTable.$inferInsert)[],
+): Promise<{ id: string }[]> {
+  const first = chunk[0];
+  if (!first) return [];
+  if (chunk.length === 1) {
+    return tx
+      .insert(flowScheduleTicksTable)
+      .values(first)
+      .onConflictDoNothing()
+      .returning({ id: flowScheduleTicksTable.id });
+  }
+  const conflictBuilder = tx
+    .insert(flowScheduleTicksTable)
+    .values([...chunk])
+    .onConflictDoNothing();
+  if (typeof (conflictBuilder as { returning?: unknown }).returning === 'function') {
+    return conflictBuilder.returning({ id: flowScheduleTicksTable.id });
+  }
+  const inserted: { id: string }[] = [];
+  for (const row of chunk) {
+    const result = await tx
+      .insert(flowScheduleTicksTable)
+      .values(row)
+      .onConflictDoNothing()
+      .returning({ id: flowScheduleTicksTable.id });
+    for (const item of result) inserted.push(item);
+  }
+  return inserted;
+}
+
+/** @internal Update scheduled rows in one bulk SQL statement when `tx.execute` is available, or fall back to Drizzle updates. */
+export async function updateSchedulesBatch(
+  tx: Pick<PostgresJsDatabase, 'update'> & Partial<Pick<PostgresJsDatabase, 'execute'>>,
+  updates: readonly ScheduleUpdateEntry[],
+  now: Date,
+): Promise<void> {
+  if (updates.length === 0) return;
+  if (updates.length > 1 && typeof tx.execute === 'function') {
+    await tx.execute(buildBulkScheduleUpdateSql(updates, now));
+    return;
+  }
+  for (const u of updates) {
+    await tx
+      .update(flowSchedulesTable)
+      .set({
+        ...(u.updateLastRun ? { lastRunAt: now } : {}),
+        nextRunAt: u.nextRunAt,
+      })
+      .where(eq(flowSchedulesTable.id, u.id));
+  }
 }
 
 /** The first tick of a new or changed schedule; `null` when it would be after `until`. */
@@ -253,6 +406,8 @@ export function createFlowScheduler(config: SchedulerConfig) {
     process.env.PLUMBUS_SCHEDULE_REQUIRE_REMOVAL_APPROVAL === 'true';
   let timer: ReturnType<typeof setInterval> | undefined;
   let active: Promise<number> | undefined;
+  /** Set by `stop()`: a poll ends after its current batch, and later ones do nothing. */
+  let stopping = false;
   let lastWarning = -Infinity;
 
   const systemAuth: AuthContext = {
@@ -349,29 +504,31 @@ export function createFlowScheduler(config: SchedulerConfig) {
       );
       const existing = await tx.select().from(flowSchedulesTable);
       const now = await databaseTime(tx);
-      let count = 0;
-      for (const flow of scheduled) {
-        const definition = scheduleDefinition(flow);
-        const fingerprint = scheduleFingerprint(flow);
-        if (existing.length > 0) {
-          if (
-            !existing.some(
-              (row) =>
-                row.flowName === flow.name && row.definitionHash === fingerprint && !row.removed,
-            )
-          )
+      if (existing.length > 0) {
+        const existingByName = new Map(existing.map((row) => [row.flowName, row]));
+        for (const flow of scheduled) {
+          const row = existingByName.get(flow.name);
+          if (!row || row.definitionHash !== scheduleFingerprint(flow) || row.removed) {
             warn(flow.name, 'deployment_sync_required', plane.tenantRef);
-          continue;
+          }
         }
+        return 0;
+      }
+      const rowsToInsert = scheduled.map((flow) => {
+        const definition = scheduleDefinition(flow);
+        return {
+          flowName: flow.name,
+          ...definition,
+          definitionHash: scheduleFingerprint(flow),
+          revision: 1,
+          nextRunAt: firstTick(flow, now, definition.firstRun === 'immediate'),
+        };
+      });
+      let count = 0;
+      for (let i = 0; i < rowsToInsert.length; i += SCHEDULE_INSERT_BATCH_SIZE) {
         const inserted = await tx
           .insert(flowSchedulesTable)
-          .values({
-            flowName: flow.name,
-            ...definition,
-            definitionHash: fingerprint,
-            revision: 1,
-            nextRunAt: firstTick(flow, now, definition.firstRun === 'immediate'),
-          })
+          .values(rowsToInsert.slice(i, i + SCHEDULE_INSERT_BATCH_SIZE))
           .onConflictDoNothing({ target: flowSchedulesTable.flowName })
           .returning({ id: flowSchedulesTable.id });
         count += inserted.length;
@@ -435,9 +592,9 @@ export function createFlowScheduler(config: SchedulerConfig) {
         throw new DataValidationError('Schedule revision changed; preview reconciliation again', {
           revision,
         });
-      const removals = stored.filter(
-        (row) => !row.removed && !desired.some((flow) => flow.name === row.flowName),
-      );
+      const desiredNames = new Set(desired.map((flow) => flow.name));
+      const storedByName = new Map(stored.map((row) => [row.flowName, row]));
+      const removals = stored.filter((row) => !row.removed && !desiredNames.has(row.flowName));
       const unapproved = unapprovedNames(
         removals.map((row) => row.flowName),
         options.allowRemove,
@@ -448,10 +605,11 @@ export function createFlowScheduler(config: SchedulerConfig) {
       }
       const changes: ScheduleChange[] = [];
       const now = await databaseTime(tx);
+      const additions: (typeof flowSchedulesTable.$inferInsert)[] = [];
       for (const flow of desired) {
         const definition = scheduleDefinition(flow);
         const fingerprint = scheduleFingerprint(flow);
-        const row = stored.find((item) => item.flowName === flow.name);
+        const row = storedByName.get(flow.name);
         if (row && row.definitionHash === fingerprint && !row.removed) continue;
         changes.push({
           flowName: flow.name,
@@ -471,7 +629,7 @@ export function createFlowScheduler(config: SchedulerConfig) {
         });
         if (!options.apply) continue;
         if (!row) {
-          await tx.insert(flowSchedulesTable).values({
+          additions.push({
             flowName: flow.name,
             ...definition,
             definitionHash: fingerprint,
@@ -522,6 +680,11 @@ export function createFlowScheduler(config: SchedulerConfig) {
             })
             .where(eq(flowSchedulesTable.id, row.id));
         }
+      }
+      for (let i = 0; i < additions.length; i += SCHEDULE_INSERT_BATCH_SIZE) {
+        await tx
+          .insert(flowSchedulesTable)
+          .values(additions.slice(i, i + SCHEDULE_INSERT_BATCH_SIZE));
       }
       for (const row of removals) {
         changes.push({
@@ -628,7 +791,7 @@ export function createFlowScheduler(config: SchedulerConfig) {
   /** Whether a run of this schedule has not ended yet. */
   async function hasRunning(
     store: Pick<PostgresJsDatabase, 'select'>,
-    row: typeof flowSchedulesTable.$inferSelect,
+    row: ScheduleRow,
     plane: SchedulePlane,
   ): Promise<boolean> {
     const running = await store
@@ -645,7 +808,7 @@ export function createFlowScheduler(config: SchedulerConfig) {
               plane.tenantRef ? eq(flowExecutionsTable.tenantId, plane.tenantRef) : undefined,
             ),
           ),
-          inArray(flowExecutionsTable.status, ['created', 'running', 'waiting']),
+          inArray(flowExecutionsTable.status, [...ACTIVE_EXECUTION_STATUSES]),
         ),
       )
       .limit(1);
@@ -653,151 +816,428 @@ export function createFlowScheduler(config: SchedulerConfig) {
   }
 
   /**
-   * Poll one plane: lock its due schedules, then per schedule (in a savepoint) record a tick per
-   * slot, create the executions through the engine and advance the schedule. Executions are
-   * announced and woken only once the transaction that holds them committed.
+   * Load already-recorded `(schedule_id, scheduled_for)` ticks in batched exact-pair
+   * queries for multi-slot `overlap: 'skip'` schedules so a pre-existing conflicting
+   * tick does not falsely mark subsequent catch-up slots as `skipped_overlap` and a
+   * single long-overdue schedule never scans unrelated historical ticks of other schedules.
    */
-  async function pollPlane(plane: SchedulePlane): Promise<{ created: number; error?: unknown }> {
-    const executionStore = ticksOnPool(plane) ? db : plane.db;
+  async function findExistingTicksBatch(
+    tx: Pick<PostgresJsDatabase, 'select'> & Partial<Pick<PostgresJsDatabase, 'execute'>>,
+    slotsBySchedule: ReadonlyMap<string, readonly Date[]>,
+  ): Promise<Set<string>> {
+    const existing = new Set<string>();
+    if (slotsBySchedule.size === 0) return existing;
+    const pairs: { scheduleId: string; scheduledFor: Date }[] = [];
+    for (const [scheduleId, slots] of slotsBySchedule) {
+      for (const scheduledFor of slots) {
+        pairs.push({ scheduleId, scheduledFor });
+      }
+    }
+    if (pairs.length === 0) return existing;
+
+    if (typeof tx.execute === 'function') {
+      for (let i = 0; i < pairs.length; i += TICK_INSERT_CHUNK_SIZE) {
+        const chunk = pairs.slice(i, i + TICK_INSERT_CHUNK_SIZE);
+        const rows = (await tx.execute(buildExistingTicksQuerySql(chunk))) as unknown as {
+          scheduleId?: unknown;
+          schedule_id?: unknown;
+          scheduledFor?: Date | string | null;
+          scheduled_for?: Date | string | null;
+        }[];
+        if (!Array.isArray(rows)) continue;
+        for (const r of rows) {
+          const id =
+            typeof r.scheduleId === 'string'
+              ? r.scheduleId
+              : typeof r.schedule_id === 'string'
+                ? r.schedule_id
+                : undefined;
+          const ms = toTimestampMs(r.scheduledFor ?? r.scheduled_for);
+          if (id !== undefined && ms !== undefined) {
+            existing.add(`${id}:${ms}`);
+          }
+        }
+      }
+      return existing;
+    }
+
+    const scheduleIds = Array.from(slotsBySchedule.keys());
+    const distinctSlotsMap = new Map<number, Date>();
+    for (const p of pairs) {
+      distinctSlotsMap.set(p.scheduledFor.getTime(), p.scheduledFor);
+    }
+    const query = tx
+      .select({
+        scheduleId: flowScheduleTicksTable.scheduleId,
+        scheduledFor: flowScheduleTicksTable.scheduledFor,
+      })
+      .from(flowScheduleTicksTable)
+      .where(
+        and(
+          inArray(flowScheduleTicksTable.scheduleId, scheduleIds),
+          inArray(flowScheduleTicksTable.scheduledFor, Array.from(distinctSlotsMap.values())),
+        ),
+      );
+    if (typeof (query as { then?: unknown }).then !== 'function') {
+      return existing;
+    }
+    const rows = await query;
+    for (const r of rows) {
+      const ms = toTimestampMs(r.scheduledFor);
+      if (typeof r.scheduleId === 'string' && ms !== undefined) {
+        existing.add(`${r.scheduleId}:${ms}`);
+      }
+    }
+    return existing;
+  }
+
+  /** Batched active-run check preserving both `scheduleId` and legacy `flowName + adoptedAt`. */
+  async function hasRunningBatch(
+    tx: Pick<PostgresJsDatabase, 'select'>,
+    rows: readonly ScheduleRow[],
+    plane: SchedulePlane,
+  ): Promise<Set<string>> {
+    const runningIds = new Set<string>();
+    const first = rows[0];
+    if (!first) return runningIds;
+    if (rows.length === 1) {
+      if (await hasRunning(tx, first, plane)) runningIds.add(first.id);
+      return runningIds;
+    }
+
+    const scheduleIds: string[] = [];
+    const flowNames: string[] = [];
+    const byFlowName = new Map<string, ScheduleRow>();
+    let maxAdoptedAt = first.adoptedAt;
+
+    for (const row of rows) {
+      scheduleIds.push(row.id);
+      flowNames.push(row.flowName);
+      byFlowName.set(row.flowName, row);
+      if (row.adoptedAt.getTime() > maxAdoptedAt.getTime()) {
+        maxAdoptedAt = row.adoptedAt;
+      }
+    }
+
+    const whereQuery = tx
+      .select({
+        scheduleId: flowExecutionsTable.scheduleId,
+        flowName: flowExecutionsTable.flowName,
+        earliestCreatedAt: min(flowExecutionsTable.createdAt),
+      })
+      .from(flowExecutionsTable)
+      .where(
+        and(
+          or(
+            inArray(flowExecutionsTable.scheduleId, scheduleIds),
+            and(
+              isNull(flowExecutionsTable.scheduleId),
+              inArray(flowExecutionsTable.flowName, flowNames),
+              lt(flowExecutionsTable.createdAt, maxAdoptedAt),
+              plane.tenantRef ? eq(flowExecutionsTable.tenantId, plane.tenantRef) : undefined,
+            ),
+          ),
+          inArray(flowExecutionsTable.status, [...ACTIVE_EXECUTION_STATUSES]),
+        ),
+      );
+
+    if (typeof (whereQuery as { groupBy?: unknown }).groupBy !== 'function') {
+      for (const row of rows) {
+        if (await hasRunning(tx, row, plane)) runningIds.add(row.id);
+      }
+      return runningIds;
+    }
+
+    const activeRows = await whereQuery.groupBy(
+      flowExecutionsTable.scheduleId,
+      flowExecutionsTable.flowName,
+    );
+    const scheduleIdSet = new Set(scheduleIds);
+    for (const active of activeRows) {
+      if (active.scheduleId !== null && active.scheduleId !== undefined) {
+        if (scheduleIdSet.has(active.scheduleId)) runningIds.add(active.scheduleId);
+        continue;
+      }
+      const schedule = byFlowName.get(active.flowName);
+      if (!schedule) continue;
+      const earliestMs = toTimestampMs(active.earliestCreatedAt);
+      if (earliestMs !== undefined && earliestMs < schedule.adoptedAt.getTime()) {
+        runningIds.add(schedule.id);
+      }
+    }
+    return runningIds;
+  }
+
+  /**
+   * On the database that holds the plane's executions: record one tick per slot and create an
+   * execution for each tick that is new and may run, through the engine (which pins the compiled
+   * definition, opens the budget and, on a tenant plane, writes the acceptance).
+   */
+  async function materialize(
+    store: PostgresJsDatabase,
+    planned: readonly PlannedSchedule[],
+    running: ReadonlySet<string>,
+    auth: AuthContext,
+  ): Promise<PendingFlowExecution[]> {
+    const mayRepeat = new Map<string, readonly Date[]>();
+    for (const { row, plan } of planned) {
+      if (row.overlap === 'skip' && !running.has(row.id) && plan.slots.length > 1) {
+        mayRepeat.set(row.id, plan.slots);
+      }
+    }
+    const recorded = await findExistingTicksBatch(store, mayRepeat);
+    const ticks: (ScheduleTick & { id: string })[] = [];
+    const starts = new Map<
+      string,
+      { flow: FlowDefinition; executionId: string; row: ScheduleRow }
+    >();
+    for (const { row, flow, plan } of planned) {
+      // The first run this poll starts is active for the slots after it.
+      let active = running.has(row.id);
+      for (const scheduledFor of plan.slots) {
+        if (recorded.has(`${row.id}:${scheduledFor.getTime()}`)) continue;
+        const skipped = row.overlap === 'skip' && active;
+        const id = randomUUID();
+        const executionId = randomUUID();
+        ticks.push({
+          id,
+          scheduleId: row.id,
+          scheduledFor,
+          revision: row.revision,
+          executionId: skipped ? null : executionId,
+          outcome: skipped ? 'skipped_overlap' : 'started',
+        });
+        if (skipped) continue;
+        starts.set(id, { flow, executionId, row });
+        active = true;
+      }
+    }
+    const created: PendingFlowExecution[] = [];
+    for (let i = 0; i < ticks.length; i += TICK_INSERT_CHUNK_SIZE) {
+      for (const tick of await insertTicksChunk(
+        store,
+        ticks.slice(i, i + TICK_INSERT_CHUNK_SIZE),
+      )) {
+        const start = starts.get(tick.id);
+        if (!start) continue;
+        created.push(
+          await engine.createExecution(store, start.flow.name, {}, auth, {
+            executionId: start.executionId,
+            scheduleId: start.row.id,
+            scheduleTickId: tick.id,
+          }),
+        );
+      }
+    }
+    return created;
+  }
+
+  /** What a poll of one plane created, by the transaction that holds it. */
+  interface PollOutcome {
+    /** In the plane's own transaction: lost when that rolls back. */
+    inTransaction: PendingFlowExecution[];
+    /** Committed on the pool already (`tenantExecutions: 'pool'`). */
+    committedElsewhere: PendingFlowExecution[];
+  }
+
+  /** Start and advance the planned schedules together, in one savepoint of the plane. */
+  async function advanceSchedules(
+    tx: PostgresJsDatabase,
+    plane: SchedulePlane,
+    planned: readonly PlannedSchedule[],
+    context: { running: ReadonlySet<string>; now: Date; auth: AuthContext; outcome: PollOutcome },
+  ): Promise<void> {
+    const { running, now, auth, outcome } = context;
+    let created: PendingFlowExecution[] = [];
+    await tx.transaction(async (transaction) => {
+      const savepoint = transaction as unknown as PostgresJsDatabase;
+      if (ticksOnPool(plane)) {
+        // The tick and the execution commit together on the pool. Should the plane fail
+        // afterwards, the schedule stays due and the next poll's tick insert conflicts on
+        // (schedule_id, scheduled_for): it only advances `nextRunAt`.
+        outcome.committedElsewhere.push(
+          ...(await db.transaction(async (poolTx) =>
+            materialize(poolTx as unknown as PostgresJsDatabase, planned, running, auth),
+          )),
+        );
+      } else {
+        created = await materialize(savepoint, planned, running, auth);
+      }
+      await updateSchedulesBatch(
+        savepoint,
+        planned.map(({ row, plan }) => ({
+          id: row.id,
+          updateLastRun: plan.slots.length > 0,
+          nextRunAt: plan.nextRunAt,
+        })),
+        now,
+      );
+    });
+    outcome.inTransaction.push(...created);
+  }
+
+  /** What a due schedule starts now; undefined when it stays as it is. */
+  function planSchedule(
+    row: ScheduleRow,
+    dueAt: Date,
+    flow: FlowDefinition,
+    schedule: FlowSchedule,
+    running: ReadonlySet<string>,
+    now: Date,
+  ): PlannedSchedule | undefined {
+    // Runs that may not overlap and may not be dropped start one at a time.
+    const oneAtATime = schedule.preserveBacklog === true && row.overlap === 'skip';
+    if (oneAtATime && running.has(row.id)) return undefined;
+    const plan = planMissedSchedule({
+      cron: row.cron,
+      nextRunAt: dueAt,
+      now,
+      policy: schedule.catchUpPolicy,
+      maxCatchUp: oneAtATime ? 1 : maxCatchUp,
+      preserveBacklog: schedule.preserveBacklog,
+      until: scheduleEnd(schedule),
+      timezone: row.timezone ?? undefined,
+    });
+    return { row, flow, plan };
+  }
+
+  function reportFailedSchedule(row: ScheduleRow, plane: SchedulePlane, err: unknown): void {
+    logger.error(`Scheduler failed to start flow "${row.flowName}"`, {
+      flowName: row.flowName,
+      scheduleId: row.id,
+      tenantRef: plane.tenantRef,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+
+  /**
+   * One transaction of a plane's poll: lock the schedules due at `now` that this poll has not
+   * dealt with, record their ticks, create their executions and advance them. Schedules are
+   * written together; when that fails each is written in its own savepoint, so a failing one
+   * rolls back its own ticks and executions only. `stillDue` gains every schedule that stays due
+   * afterwards, so a poll starts at most `maxCatchUp` runs of each.
+   */
+  async function pollBatch(
+    tx: PostgresJsDatabase,
+    plane: SchedulePlane,
+    now: Date,
+    stillDue: Set<string>,
+    outcome: PollOutcome,
+  ): Promise<number> {
     const auth: AuthContext = plane.tenantRef
       ? { ...systemAuth, tenantId: plane.tenantRef }
       : systemAuth;
-    const inTransaction: PendingFlowExecution[] = [];
-    const committedElsewhere: PendingFlowExecution[] = [];
-    let failure: { error: unknown } | undefined;
-    try {
-      await plane.db.transaction(async (tx) => {
-        const now = await databaseTime(tx);
-        const seen: string[] = [];
-        let advanced = 0;
-        /** Up to 50 due schedules not looked at yet. */
-        const nextDue = () =>
-          tx
-            .select()
-            .from(flowSchedulesTable)
-            .where(
-              and(
-                eq(flowSchedulesTable.enabled, true),
-                eq(flowSchedulesTable.removed, false),
-                lte(flowSchedulesTable.nextRunAt, now),
-                seen.length > 0 ? notInArray(flowSchedulesTable.id, seen) : undefined,
-              ),
-            )
-            .orderBy(asc(flowSchedulesTable.nextRunAt))
-            .limit(SCHEDULES_PER_POLL)
-            .for('update', { skipLocked: true });
-        // Schedules that stay due without starting anything (waiting for their last run to end,
-        // not in this build, failing) must not use up the poll, or the ones behind them never run.
-        let due = await nextDue();
-        const refill = async () => {
-          if (advanced >= SCHEDULES_PER_POLL) return undefined;
-          due = await nextDue();
-          return due.shift();
-        };
-        for (let row = due.shift(); row !== undefined; row = due.shift() ?? (await refill())) {
-          // A row seen twice was not filtered by the database (a test double): stop.
-          if (seen.includes(row.id)) break;
-          seen.push(row.id);
-          const schedule = row;
-          const dueAt = row.nextRunAt;
-          if (!row.enabled || row.removed || !dueAt || dueAt > now) continue;
-          const flow = registry.get(row.flowName);
-          if (!flow?.schedule) {
-            warn(row.flowName, 'missing_local_definition', plane.tenantRef);
+    let advanced = 0;
+    const seen = new Set(stillDue);
+    const markAdvanced = (schedules: readonly PlannedSchedule[]) => {
+      advanced += schedules.length;
+      for (const { row, plan } of schedules) {
+        if (plan.nextRunAt === null || plan.nextRunAt > now) stillDue.delete(row.id);
+      }
+    };
+    // Schedules that stay due without starting anything (waiting for their last run to end,
+    // not in this build, failing) must not use up the poll, or the ones behind them never run.
+    let more = true;
+    while (more && advanced < SCHEDULES_PER_POLL) {
+      const excluded = [...seen];
+      const locked = await tx
+        .select()
+        .from(flowSchedulesTable)
+        .where(
+          and(
+            eq(flowSchedulesTable.enabled, true),
+            eq(flowSchedulesTable.removed, false),
+            lte(flowSchedulesTable.nextRunAt, now),
+            excluded.length > 0 ? notInArray(flowSchedulesTable.id, excluded) : undefined,
+          ),
+        )
+        .orderBy(asc(flowSchedulesTable.nextRunAt))
+        .limit(SCHEDULES_PER_POLL)
+        .for('update', { skipLocked: true });
+      more = locked.length === SCHEDULES_PER_POLL;
+      // A row seen twice was not filtered by the database (a test double): stop.
+      const due = locked.filter((row) => !seen.has(row.id));
+      if (due.length === 0) break;
+
+      const candidates: {
+        row: ScheduleRow;
+        dueAt: Date;
+        flow: FlowDefinition;
+        schedule: FlowSchedule;
+      }[] = [];
+      for (const row of due) {
+        seen.add(row.id);
+        stillDue.add(row.id);
+        const dueAt = row.nextRunAt;
+        if (!row.enabled || row.removed || !dueAt || dueAt > now) continue;
+        const flow = registry.get(row.flowName);
+        if (!flow?.schedule) {
+          warn(row.flowName, 'missing_local_definition', plane.tenantRef);
+          continue;
+        }
+        // A row left on the wrong plane (a flow moved between spine and tenants) is not started.
+        if (planeOf(flow) !== planeKind(plane)) continue;
+        try {
+          if (scheduleFingerprint(flow) !== row.definitionHash) {
+            warn(row.flowName, 'definition_drift', plane.tenantRef);
             continue;
           }
-          // A row left on the wrong plane (a flow moved between spine and tenants) is not started.
-          if (planeOf(flow) !== planeKind(plane)) continue;
-          const created: PendingFlowExecution[] = [];
-          try {
-            if (scheduleFingerprint(flow) !== row.definitionHash) {
-              warn(row.flowName, 'definition_drift', plane.tenantRef);
-              continue;
-            }
-            const options = flow.schedule;
-            // Runs that may not overlap and may not be dropped start one at a time.
-            const oneAtATime = options.preserveBacklog === true && row.overlap === 'skip';
-            if (oneAtATime && (await hasRunning(ticksOnPool(plane) ? db : tx, row, plane)))
-              continue;
-            const plan = planMissedSchedule({
-              cron: row.cron,
-              nextRunAt: dueAt,
-              now,
-              policy: options.catchUpPolicy,
-              maxCatchUp: oneAtATime ? 1 : maxCatchUp,
-              preserveBacklog: options.preserveBacklog,
-              until: scheduleEnd(options),
-              timezone: row.timezone ?? undefined,
-            });
-            const materialize = async (store: PostgresJsDatabase) => {
-              for (const slot of plan.slots) {
-                const running =
-                  schedule.overlap === 'skip' && (await hasRunning(store, schedule, plane));
-                const tickId = randomUUID();
-                const executionId = randomUUID();
-                const tick = await store
-                  .insert(flowScheduleTicksTable)
-                  .values({
-                    id: tickId,
-                    scheduleId: schedule.id,
-                    scheduledFor: slot,
-                    revision: schedule.revision,
-                    executionId: running ? null : executionId,
-                    outcome: running ? 'skipped_overlap' : 'started',
-                  })
-                  .onConflictDoNothing()
-                  .returning({ id: flowScheduleTicksTable.id });
-                if (tick.length && !running) {
-                  created.push(
-                    await engine.createExecution(store, flow.name, {}, auth, {
-                      executionId,
-                      scheduleId: schedule.id,
-                      scheduleTickId: tickId,
-                    }),
-                  );
-                }
-              }
-            };
-            // Savepoint: a failing schedule rolls back its own ticks and executions only.
-            await tx.transaction(async (savepoint) => {
-              if (ticksOnPool(plane)) {
-                // The tick and the execution commit together on the pool. Should the plane fail
-                // afterwards, the schedule stays due and the next poll's tick insert conflicts on
-                // (schedule_id, scheduled_for): it only advances `nextRunAt`.
-                await db.transaction(async (poolTx) =>
-                  materialize(poolTx as unknown as PostgresJsDatabase),
-                );
-                committedElsewhere.push(...created.splice(0));
-              } else {
-                await materialize(savepoint as unknown as PostgresJsDatabase);
-              }
-              await savepoint
-                .update(flowSchedulesTable)
-                .set({
-                  ...(plan.slots.length > 0 ? { lastRunAt: now } : {}),
-                  nextRunAt: plan.nextRunAt,
-                })
-                .where(eq(flowSchedulesTable.id, schedule.id));
-            });
-            inTransaction.push(...created);
-            advanced += 1;
-          } catch (err: unknown) {
-            logger.error(`Scheduler failed to start flow "${row.flowName}"`, {
-              flowName: row.flowName,
-              scheduleId: row.id,
-              tenantRef: plane.tenantRef,
-              error: err instanceof Error ? err.message : String(err),
-            });
-          }
+        } catch (err: unknown) {
+          reportFailedSchedule(row, plane, err);
+          continue;
         }
-      });
-    } catch (error: unknown) {
-      failure = { error };
+        candidates.push({ row, dueAt, flow, schedule: flow.schedule });
+      }
+
+      const running = await hasRunningBatch(
+        ticksOnPool(plane) ? db : tx,
+        candidates.map(({ row }) => row).filter((row) => row.overlap === 'skip'),
+        plane,
+      );
+      const planned: PlannedSchedule[] = [];
+      for (const { row, dueAt, flow, schedule } of candidates) {
+        try {
+          const plan = planSchedule(row, dueAt, flow, schedule, running, now);
+          if (plan) planned.push(plan);
+        } catch (err: unknown) {
+          reportFailedSchedule(row, plane, err);
+        }
+      }
+
+      const context = { running, now, auth, outcome };
+      if (planned.length > 1) {
+        try {
+          await advanceSchedules(tx, plane, planned, context);
+          markAdvanced(planned);
+          continue;
+        } catch {
+          // One of them fails: write each on its own below, which names it.
+        }
+      }
+      for (const schedule of planned) {
+        try {
+          await advanceSchedules(tx, plane, [schedule], context);
+          markAdvanced([schedule]);
+        } catch (err: unknown) {
+          reportFailedSchedule(schedule.row, plane, err);
+        }
+      }
     }
-    const committed = failure ? committedElsewhere : [...committedElsewhere, ...inTransaction];
+    return advanced;
+  }
+
+  /** After their transaction committed: announce the executions, then wake them, 16 at a time. */
+  async function publishExecutions(
+    committed: readonly PendingFlowExecution[],
+    plane: SchedulePlane,
+  ): Promise<void> {
+    const store = ticksOnPool(plane) ? db : plane.db;
+    const auth: AuthContext = plane.tenantRef
+      ? { ...systemAuth, tenantId: plane.tenantRef }
+      : systemAuth;
     for (const pending of committed) {
       try {
-        await engine.announceExecution(pending, { store: executionStore, auth });
+        await engine.announceExecution(pending, { store, auth });
       } catch (err: unknown) {
         logger.error('Scheduled execution persisted; start announcement failed', {
           executionId: pending.id,
@@ -806,20 +1246,60 @@ export function createFlowScheduler(config: SchedulerConfig) {
           error: describeError(err),
         });
       }
-      try {
-        await engine.wake(pending.id);
-      } catch {
-        logger.error('Scheduled execution persisted; wake awaits database reconciliation', {
-          executionId: pending.id,
-        });
-      }
     }
-    return failure
-      ? { created: committed.length, error: failure.error }
-      : { created: committed.length };
+    const waiting = committed.values();
+    const wakeNext = async (): Promise<void> => {
+      // One iterator for all of them: each takes the next execution nobody has taken.
+      for (const pending of waiting) {
+        try {
+          await engine.wake(pending.id);
+        } catch {
+          logger.error('Scheduled execution persisted; wake awaits database reconciliation', {
+            executionId: pending.id,
+          });
+        }
+      }
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(WAKE_CONCURRENCY, committed.length) }, wakeNext),
+    );
+  }
+
+  /**
+   * Poll one plane in batches of about 50 schedules, each in its own transaction, until nothing
+   * due at the start of the poll is left. Executions are announced and woken only once the
+   * transaction that holds them committed.
+   */
+  async function pollPlane(plane: SchedulePlane): Promise<{ created: number; error?: unknown }> {
+    let created = 0;
+    let now: Date | undefined;
+    const stillDue = new Set<string>();
+    for (let batch = 0; batch < MAX_POLL_BATCHES && !stopping; batch += 1) {
+      const outcome: PollOutcome = { inTransaction: [], committedElsewhere: [] };
+      let advanced = 0;
+      let failure: { error: unknown } | undefined;
+      try {
+        await plane.db.transaction(async (transaction) => {
+          const tx = transaction as unknown as PostgresJsDatabase;
+          now ??= await databaseTime(tx);
+          advanced = await pollBatch(tx, plane, now, stillDue, outcome);
+        });
+      } catch (error: unknown) {
+        failure = { error };
+      }
+      const committed = failure
+        ? outcome.committedElsewhere
+        : [...outcome.committedElsewhere, ...outcome.inTransaction];
+      await publishExecutions(committed, plane);
+      created += committed.length;
+      if (failure) return { created, error: failure.error };
+      if (advanced < SCHEDULES_PER_POLL) break;
+    }
+    return { created };
   }
 
   async function runPoll(): Promise<number> {
+    if (stopping) return 0;
     // An explicit 'schedule-plane' with an engine without spine dispatch would create tenant
     // executions no engine claims. Reconciliation (the CLI) never polls, so only polling refuses.
     if (
@@ -834,6 +1314,7 @@ export function createFlowScheduler(config: SchedulerConfig) {
     let created = 0;
     let poolFailure: { error: unknown } | undefined;
     await forEachPlane(async (plane) => {
+      if (stopping) return;
       const result = await pollPlane(plane);
       created += result.created;
       if (!('error' in result)) return;
@@ -861,6 +1342,7 @@ export function createFlowScheduler(config: SchedulerConfig) {
     reconcileSchedules,
     poll,
     start() {
+      stopping = false;
       timer ??= setInterval(() => {
         void poll().catch((err: unknown) =>
           logger.error('Scheduler poll failed; durable ticks remain recoverable', {
@@ -870,6 +1352,7 @@ export function createFlowScheduler(config: SchedulerConfig) {
       }, pollIntervalMs);
     },
     async stop() {
+      stopping = true;
       clearInterval(timer);
       timer = undefined;
       await active?.catch(() => {});

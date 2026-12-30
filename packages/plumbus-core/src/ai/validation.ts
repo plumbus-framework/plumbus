@@ -4,8 +4,8 @@
 import { type ParseError, parse as parseJsonc } from 'jsonc-parser';
 import { z } from 'zod';
 import type { AIValidationOptions } from '../types/context.js';
-import { restoreOmittedOptionalProperties } from './openai-strict-schema.js';
 import { estimateModelCost } from './model-pricing.js';
+import { restoreOmittedOptionalProperties } from './openai-strict-schema.js';
 import type {
   AIProviderAdapter,
   ProviderRequest,
@@ -106,7 +106,6 @@ function escapeControlCharactersInsideStrings(content: string): string {
   let lastFlush = 0;
   let inString = false;
   let escaped = false;
-
   for (let i = 0; i < content.length; i += 1) {
     const code = content.charCodeAt(i);
     if (escaped) {

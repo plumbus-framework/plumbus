@@ -113,7 +113,8 @@ schema. Continue using your existing hook to persist rows; the built-in cost
 tracker is in memory and does not create a durable database ledger by itself.
 
 Failed responses and cancellations also record rows. Known model, token usage, and
-billed cost survive answer-validation errors. If a transport failure supplies no
+billed cost survive answer-validation errors, also when the OpenAI response envelope
+itself is malformed. If a transport failure supplies no
 billing metadata, usage is zero **as an unavailable measurement**, cost is `null`,
 and status is `failed`; such a row does not block later calls under a dollar budget
 (one failed call must not stop the rest of the day). Raw provider error bodies are excluded from ledger error
@@ -238,14 +239,18 @@ The OpenAI adapter translates the shared contract to the
 | `choice` | `choice`, `choices[{ value: key, description? }]` | `choice`, `probabilities[]` → record, `confidence` |
 | `score` | `score`, `levels[{ label }]` in criteria order | `score`, per-level `probabilities[]` → `{ "0": p, … }`, `confidence`; `legend` is the requested rubric |
 
-Returned score levels must have the requested indices and labels. A `refusal`
-answer for any question fails the call with `invalid_response`, keeping the model,
-usage and known cost because the request was billed. The error's `refusedQuestions`
-lists the refused question keys and is set only for refusals, so apps can tell a
-refusal from a malformed response. Because `classify()` sends every label in one
-request, a refusal on any label fails the whole `classify()` call; its keys are
-`label_<index>` by position in `labels`. Missing, duplicate, unknown or mistyped
-answers fail with `invalid_response` and no `refusedQuestions`.
+Returned score levels must have the requested indices and labels. Wire envelopes and
+answers are validated with module-scoped Zod schemas; on valid envelopes billing
+metadata is read directly from the parsed envelope, and on malformed envelopes the
+adapter runs a lightweight metadata schema so known model, usage, and cost survive
+validation failures. A `refusal` answer for any question fails the call with
+`invalid_response`, keeping the model, usage and known cost because the request was
+billed. The error's `refusedQuestions` lists the refused question keys and is set
+only for refusals, so apps can tell a refusal from a malformed response. Because
+`classify()` sends every label in one request, a refusal on any label fails the
+whole `classify()` call; its keys are `label_<index>` by position in `labels`.
+Missing, duplicate, unknown or mistyped answers fail with `invalid_response` and no
+`refusedQuestions`.
 
 OpenAI does not document the precision of its numbers; its examples use two decimal
 places. The adapter therefore declares a `rounding` step of 0.01 (see the validator
@@ -319,9 +324,14 @@ distributions within provider rounding tolerance. JSON objects must be plain or
 null-prototype records; class instances and `__proto__` fields are rejected rather
 than silently transformed.
 The public `DecisionJsonSchema` also validates configuration JSON: finite numbers,
-valid Unicode in keys and values, and at most 64 nested containers. Response JSON
-rejects duplicate keys, including escaped spellings of the same key. Score legends
-must reproduce the requested rubric; object key order does not matter.
+valid Unicode in keys and values, and at most 64 nested containers, returning an
+isolated plain JSON copy (normalizing null-prototype records and stripping
+non-enumerable or array `toJSON` hooks). Response JSON rejects duplicate keys,
+including escaped spellings of the same key. Score legends are cloned into plain
+JSON and must reproduce the requested rubric; object key order does not matter.
+Request validation and `runDecision()` hand mutable validated snapshots to
+security hooks and adapters, while caching unchanged frozen `defineDecision()`
+entries from `decisions.definitions` across calls.
 
 ## Configuration and failures
 

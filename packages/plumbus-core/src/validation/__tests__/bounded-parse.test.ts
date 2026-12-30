@@ -114,6 +114,18 @@ describe('safeParseBounded', () => {
     );
   });
 
+  it('does not walk the bytes of a buffer, and still checks the values next to it', () => {
+    expect(
+      findCollectionBoundViolation(z.any(), { file: Buffer.alloc(8), rows: junk(3) }, 2),
+    ).toEqual({ path: ['rows'], maximum: 2, exact: false });
+    const started = performance.now();
+    expect(
+      findCollectionBoundViolation(z.any(), { file: Buffer.alloc(32 * 1024 * 1024) }, 2),
+    ).toBeUndefined();
+    // Walking them takes seconds.
+    expect(performance.now() - started).toBeLessThan(200);
+  });
+
   it('fast-paths scalar arrays and keeps caller-provided path array unmodified', () => {
     const schema = z.object({
       tags: z.array(z.string()).max(10_000),

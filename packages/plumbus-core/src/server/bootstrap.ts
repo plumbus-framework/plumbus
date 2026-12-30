@@ -1,5 +1,5 @@
-import type { AISpendLimiter } from '../ai/spend/types.js';
 import type { DecisionRuntimeConfig } from '@plumbus/ai-decision/types';
+import type { AISpendLimiter } from '../ai/spend/types.js';
 import type { IdempotencyStore as ApiIdempotencyStore } from '../api/idempotency.js';
 import type { ProcessErrorClassifier, ProcessErrorHook } from '../runtime/process-errors.js';
 import type { AIReasoningConfig, ReasoningEffort } from '../types/prompt.js';
@@ -12,7 +12,8 @@ import type { IncomingMessage } from 'node:http';
 import { sql } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type { FastifyInstance } from 'fastify';
-import { createAIService, singleProviderConfig } from '../ai/ai-service.js';
+import { z } from 'zod';
+import { type AIServiceConfig, createAIService, singleProviderConfig } from '../ai/ai-service.js';
 import type { AICostRecord } from '../ai/cost-tracker.js';
 import { createCostTracker } from '../ai/cost-tracker.js';
 import type { GovernedArtifactStore } from '../ai/governed-artifacts.js';
@@ -25,6 +26,12 @@ import type { DependencyOptions, RouteGeneratorConfig } from '../api/route-gener
 import { registerAllRoutes } from '../api/route-generator.js';
 import { hostApprovalRuntimeExtras } from '../approvals/host-runtime.js';
 import type { ApprovalService, AuthorizationProvider } from '../approvals/types.js';
+import {
+  type BatchedAuditWriter,
+  type BatchedAuditWriterOptions,
+  createBatchedAuditWriter,
+  databaseErrorCode,
+} from '../audit/index.js';
 import type { AuthAdapter } from '../auth/adapter.js';
 import { createJwtAdapter } from '../auth/adapter.js';
 import type { CredentialCatalog } from '../credentials/catalog.js';
@@ -34,7 +41,7 @@ import type { EntityRegistry } from '../data/registry.js';
 import { FRAMEWORK_SCHEMA, resolveFrameworkSchema } from '../data/schema-generator.js';
 import { logHookError } from '../errors/hook-log.js';
 import { GENERIC_INTERNAL_MESSAGE } from '../errors/http.js';
-import { isPlumbusError, PlumbusError } from '../errors/index.js';
+import { DataValidationError, isPlumbusError, PlumbusError } from '../errors/index.js';
 import type { ConsumerRegistry } from '../events/consumer-registry.js';
 import type { EventQueue } from '../events/queue.js';
 import type { EventRegistry } from '../events/registry.js';
@@ -71,6 +78,7 @@ import {
 import { acquireDataPlane } from '../tenancy/data-plane-resolver.js';
 import type { DataPlaneResolver } from '../tenancy/types.js';
 import { createTranslationService, TranslationRegistry } from '../translations/index.js';
+import type { AuditWriter } from '../types/audit.js';
 import type { PlumbusConfig } from '../types/config.js';
 import type { AICostContext, AIService, LoggerService } from '../types/context.js';
 import { ErrorCode } from '../types/enums.js';
@@ -152,6 +160,23 @@ export interface ServerConfig {
    * `createPostgresSpendLimiter(db, { limits })`. Give the workers the same one.
    */
   aiSpendLimiter?: AISpendLimiter;
+  /**
+   * Shared AuditWriter for HTTP request audit records (e.g. `createBatchedAuditWriter(db)`), used
+   * whichever data plane a request resolves to. When omitted (and `audit.batched` is not enabled)
+   * every request writes to its own database, inside its transaction, as always. A writer given
+   * here writes outside that transaction. If it exposes `flush()` (or `close()`), `server.stop()`
+   * drains it during shutdown.
+   */
+  auditWriter?: AuditWriter;
+  /**
+   * Audit configuration used when `auditWriter` is not provided. Set `batched: true` or pass
+   * `BatchedAuditWriterOptions` to use a server-owned `createBatchedAuditWriter(db, ...)` that is
+   * closed on `server.stop()`: records are written shortly after the request, outside its
+   * transaction. A request on another data plane than `db` keeps writing there directly.
+   */
+  audit?: {
+    batched?: boolean | BatchedAuditWriterOptions;
+  };
   /** Optional custom logger */
   logger?: LoggerService;
   /** Fastify listen host (default: "0.0.0.0") */
@@ -256,6 +281,12 @@ export interface ServerConfig {
       }
     >;
   }>;
+  /**
+   * How long an answer of `resolveAiOverrides` is reused, in milliseconds (default `0`: every AI
+   * call asks). Answers are kept per tenant and errors are never cached; see
+   * `DynamicOverridesOptions.cacheTtlMs`.
+   */
+  aiOverridesCacheTtlMs?: number;
   /**
    * Called after every AI invocation completes (success or failure) and the
    * in-memory cost tracker has been updated. Use this to persist a ledger
@@ -402,6 +433,9 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
   const supportedLocales = translationRegistry.getSupportedLocales();
   const resolvedSupportedLocales = supportedLocales.length > 0 ? supportedLocales : [defaultLocale];
   const maskKeys = entities.getMaskedFieldNames();
+  const maskKeySet: ReadonlySet<string> | undefined =
+    maskKeys.length > 0 ? new Set(maskKeys) : undefined;
+  const capRuntime = buildCapabilityRuntimeDeps(capabilities);
   const encryptionKey = resolveEncryptionKey();
   warnEncryptedFieldsWithoutKey(entities, encryptionKey, logger);
   warnAiSecurityBlockMode(config, logger);
@@ -563,7 +597,7 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
       dailyCostLimit: Object.values(config.aiProviders.providers)[0]?.dailyCostLimit,
       ...serverConfig.decisions?.budget,
     });
-    const aiServiceConfig: import('../ai/ai-service.js').AIServiceConfig = {
+    const aiServiceConfig: AIServiceConfig = {
       providers: providerAdapters,
       decisions: serverConfig.decisions,
       defaultProvider: config.aiProviders.defaultProvider,
@@ -594,6 +628,9 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
         aiServiceConfig,
         serverConfig.resolveAiOverrides,
         db,
+        serverConfig.aiOverridesCacheTtlMs !== undefined
+          ? { cacheTtlMs: serverConfig.aiOverridesCacheTtlMs }
+          : undefined,
       );
     }
 
@@ -642,6 +679,23 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
       ),
     });
   }
+
+  const ownedBatchedAuditWriter: BatchedAuditWriter | undefined =
+    !serverConfig.auditWriter && serverConfig.audit?.batched
+      ? createBatchedAuditWriter(db, {
+          // Error text can contain audited values, so only the code is logged.
+          onError: (error, droppedCount) =>
+            logger.error('Audit records were lost', {
+              droppedCount,
+              error:
+                databaseErrorCode(error) ?? (error instanceof Error ? error.name : typeof error),
+            }),
+          ...(typeof serverConfig.audit.batched === 'object' ? serverConfig.audit.batched : {}),
+        })
+      : undefined;
+  /** The opt-in writer for a request on `requestDb`; undefined keeps the request's own database. */
+  const auditWriterFor = (requestDb: PostgresJsDatabase): AuditWriter | undefined =>
+    serverConfig.auditWriter ?? (requestDb === db ? ownedBatchedAuditWriter : undefined);
 
   // Route generator config
   // Flow steps are executed by the worker process, never by the HTTP server;
@@ -719,10 +773,6 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
     return engine;
   }
 
-  const maskedServerLogger = serverConfig.logger
-    ? withLogMasking(serverConfig.logger, maskKeys)
-    : undefined;
-  const capRuntime = buildCapabilityRuntimeDeps(capabilities);
   const approvalExtras = hostApprovalRuntimeExtras(serverConfig);
 
   function buildRequestDependencies(
@@ -732,15 +782,15 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
   ): ContextDependencies {
     const invocationEmitScope = createInvocationEmitScope();
     const locale = options?.locale ?? defaultLocale;
-    // `createStructuredLogger` already masks `maskKeys` on emit; only wrap custom server loggers once above.
-    const requestLogger =
-      maskedServerLogger ??
-      createStructuredLogger({
-        component: 'capability',
-        tenantId: auth.tenantId,
-        actorId: auth.userId,
-        maskKeys,
-      });
+    // One wrapper per request: a handler that changes its `ctx.logger` must not reach others.
+    const requestLogger = serverConfig.logger
+      ? withLogMasking(serverConfig.logger, maskKeySet)
+      : createStructuredLogger({
+          component: 'capability',
+          tenantId: auth.tenantId,
+          actorId: auth.userId,
+          maskKeys: maskKeySet,
+        });
     return wireContextDependencies(
       {
         db: requestDb,
@@ -750,6 +800,7 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
         bypassTenantScope: options?.bypassTenantScope,
         getCausationId: () => resolveInvocationCausationId(invocationEmitScope),
         encryptionKey,
+        auditWriter: auditWriterFor(requestDb),
         onAuditWriteFailure: serverConfig.onAuditWriteFailure,
       },
       {
@@ -1007,7 +1058,35 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
     async stop() {
       shuttingDown = true;
       logger.info('Shutting down Plumbus server...');
-      await app.close();
+      let closeError: unknown;
+      let hasCloseError = false;
+      try {
+        await app.close();
+      } catch (err) {
+        closeError = err;
+        hasCloseError = true;
+      }
+      try {
+        if (ownedBatchedAuditWriter) {
+          await ownedBatchedAuditWriter.close();
+        } else if (serverConfig.auditWriter) {
+          const lifecycleWriter = serverConfig.auditWriter as AuditWriter & {
+            flush?: () => Promise<void>;
+            close?: () => Promise<void>;
+          };
+          if (typeof lifecycleWriter.flush === 'function') {
+            await lifecycleWriter.flush();
+          } else if (typeof lifecycleWriter.close === 'function') {
+            await lifecycleWriter.close();
+          }
+        }
+      } catch (err) {
+        if (!hasCloseError) throw err;
+        logger.error('Failed to flush audit writer during server shutdown', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      if (hasCloseError) throw closeError;
       logger.info('Server stopped');
     },
   };
@@ -1015,53 +1094,89 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
 
 // ── Dynamic Prompt Overrides Wrapper ──
 
-/** The configured (env) defaults a dynamic override falls back to when it sets none. */
-interface ConfiguredAIDefaults {
-  defaultModel: string | undefined;
-  defaultProvider: string;
+const dynamicOverridesOptionsSchema = z
+  .object({ cacheTtlMs: z.number().finite().min(0).optional() })
+  .optional();
+
+export interface DynamicOverridesOptions {
+  /**
+   * How long an answer of the resolver is reused, in milliseconds (default `0`: every call asks,
+   * and simultaneous calls of one tenant share one lookup). Answers are kept per tenant, and one
+   * for all calls that name no tenant, so with a TTL the resolver must not tell those calls apart
+   * some other way (the request's host, say). Errors are never cached.
+   */
+  cacheTtlMs?: number;
+}
+
+type DynamicAiOverrides = Awaited<ReturnType<NonNullable<ServerConfig['resolveAiOverrides']>>>;
+
+/**
+ * The lookups of a wrapped service and every `withContext()` service derived from it, by the
+ * tenant the calls are for: a resolver may answer for the caller's tenant, so tenants never
+ * share an answer.
+ */
+interface OverrideLookups {
+  cacheTtlMs: number;
+  inflight: Map<string, { answer: Promise<DynamicAiOverrides>; since: number }>;
+  cached: Map<string, { answer: DynamicAiOverrides; expiresAt: number }>;
+}
+
+/** Later calls stop waiting for a shared override lookup this old and start their own. */
+const MAX_SHARED_OVERRIDE_LOOKUP_MS = 1_000;
+/** Tenants whose overrides are kept under a cache TTL; the oldest answer goes first. */
+const MAX_CACHED_OVERRIDE_TENANTS = 1_000;
+
+/** A copy the resolver cannot change afterwards by mutating the object it returned. */
+function cloneDynamicOverrides(dynamic: DynamicAiOverrides | null | undefined): DynamicAiOverrides {
+  if (!dynamic || typeof dynamic !== 'object') return {};
+  const { defaultModel, defaultProvider, promptOverrides } = dynamic;
+  if (!promptOverrides) return { defaultModel, defaultProvider };
+  const prompts: NonNullable<DynamicAiOverrides['promptOverrides']> = {};
+  for (const [name, entry] of Object.entries(promptOverrides)) {
+    if (!entry || typeof entry !== 'object') continue;
+    prompts[name] = entry.reasoning
+      ? { ...entry, reasoning: { ...entry.reasoning } }
+      : { ...entry };
+  }
+  return { defaultModel, defaultProvider, promptOverrides: prompts };
 }
 
 /**
  * Wraps an AI service to call a resolver before each AI invocation.
  * The resolver's answer replaces the previous one each time and sits above the
  * configured (env) values without changing them: `defaultModel` / `defaultProvider`
- * fall back to the configured ones when it sets none, and its `promptOverrides` are
- * merged over the `PROMPT_{NAME}_*` env overrides field by field, per prompt
- * (see `resolvePromptOverride`). Per-call values still win over both.
+ * fall back to the configured ones when it sets none (or names a provider the app has not
+ * configured), and its `promptOverrides` are merged over the `PROMPT_{NAME}_*` env overrides
+ * field by field, per prompt (see `resolvePromptOverride`). Per-call values still win over both.
+ * `aiServiceConfig` itself is left as it is.
  */
-type DynamicAiOverrides = Awaited<ReturnType<NonNullable<ServerConfig['resolveAiOverrides']>>>;
-
-interface SharedOverrideRefreshState {
-  /** By the tenant the calls are for: a resolver may answer for the caller's tenant, so tenants never share an answer. */
-  inflight: Map<string, Promise<DynamicAiOverrides>>;
-}
-
 export function wrapAIServiceWithDynamicOverrides(
   base: AIService,
-  aiServiceConfig: import('../ai/ai-service.js').AIServiceConfig,
+  aiServiceConfig: AIServiceConfig,
   resolver: NonNullable<ServerConfig['resolveAiOverrides']>,
   db: PostgresJsDatabase,
+  options?: DynamicOverridesOptions,
 ): AIService {
-  return wrapWithDynamicOverrides(
-    base,
-    aiServiceConfig,
-    resolver,
-    db,
-    {
-      defaultModel: aiServiceConfig.defaultModel,
-      defaultProvider: aiServiceConfig.defaultProvider,
-    },
-    { inflight: new Map() },
-  );
+  const parsed = dynamicOverridesOptionsSchema.safeParse(options);
+  if (!parsed.success) {
+    throw new DataValidationError('aiOverridesCacheTtlMs must be a non-negative finite number', {
+      field: 'aiOverridesCacheTtlMs',
+      issues: parsed.error.issues,
+    });
+  }
+  return wrapWithDynamicOverrides(base, aiServiceConfig, resolver, db, {
+    cacheTtlMs: parsed.data?.cacheTtlMs ?? 0,
+    inflight: new Map(),
+    cached: new Map(),
+  });
 }
 
 function wrapWithDynamicOverrides(
   baseOrFactory: AIService | (() => AIService),
-  aiServiceConfig: import('../ai/ai-service.js').AIServiceConfig,
+  aiServiceConfig: AIServiceConfig,
   resolver: NonNullable<ServerConfig['resolveAiOverrides']>,
   db: PostgresJsDatabase,
-  configured: ConfiguredAIDefaults,
-  refreshState: SharedOverrideRefreshState,
+  lookups: OverrideLookups,
   features?: AIService['features'],
 ): AIService {
   let materialized: AIService | undefined =
@@ -1074,51 +1189,79 @@ function wrapWithDynamicOverrides(
   };
   const resolvedFeatures =
     features ?? (typeof baseOrFactory === 'function' ? undefined : baseOrFactory.features);
+  /** The service of the last call that asked, for the methods that do not (`extract`, `classify`). */
+  let lastAnswered: AIService | undefined;
 
-  /** Asks for the overrides and answers a service that holds them for one call. */
-  async function serviceForCall(): Promise<AIService> {
-    // Coalesce concurrent override lookups across the root service and request-scoped
-    // `withContext()` wrappers so N simultaneous AI calls of one tenant share one resolver query.
+  async function lookUpOverrides(): Promise<DynamicAiOverrides> {
     // A call that names no tenant asks for itself: the hook may know its tenant another way (the
     // request's host, say), and two public requests can be for two tenants. A blank id names none.
     const tenantId = aiServiceConfig.budget?.tenantId;
-    const shared = tenantId !== undefined && tenantId.trim() !== '';
-    let pending = shared ? refreshState.inflight.get(tenantId) : undefined;
-    if (!pending) {
-      pending = resolver(db);
-      if (shared) {
-        refreshState.inflight.set(tenantId, pending);
-        const settled = () => {
-          refreshState.inflight.delete(tenantId);
-        };
-        void pending.then(settled, settled);
-      }
+    const named = tenantId !== undefined && tenantId.trim() !== '';
+    const { cacheTtlMs, cached, inflight } = lookups;
+    if (!named && cacheTtlMs === 0) return cloneDynamicOverrides(await resolver(db));
+    const key = named ? tenantId : '';
+
+    if (cacheTtlMs > 0) {
+      const hit = cached.get(key);
+      if (hit && Date.now() < hit.expiresAt) return hit.answer;
     }
-    const dynamic = await pending;
-    // Each answer replaces the last: an override the resolver stops returning no longer applies.
-    const answered = {
-      defaultModel: dynamic.defaultModel || configured.defaultModel,
-      defaultProvider: dynamic.defaultProvider || configured.defaultProvider,
+    // Coalesce concurrent override lookups across the root service and request-scoped
+    // `withContext()` wrappers so N simultaneous AI calls of one tenant share one resolver query.
+    const running = inflight.get(key);
+    if (running && Date.now() - running.since < MAX_SHARED_OVERRIDE_LOOKUP_MS) {
+      return running.answer;
+    }
+    // An async function, so a resolver that answers or throws synchronously settles the same way.
+    const answer = (async () => cloneDynamicOverrides(await resolver(db)))();
+    inflight.set(key, { answer, since: Date.now() });
+    try {
+      const overrides = await answer;
+      // A lookup that was given up on must not overwrite a newer answer.
+      if (cacheTtlMs > 0 && inflight.get(key)?.answer === answer) {
+        cached.delete(key);
+        cached.set(key, { answer: overrides, expiresAt: Date.now() + cacheTtlMs });
+        if (cached.size > MAX_CACHED_OVERRIDE_TENANTS) {
+          for (const oldest of cached.keys()) {
+            cached.delete(oldest);
+            break;
+          }
+        }
+      }
+      return overrides;
+    } finally {
+      if (inflight.get(key)?.answer === answer) inflight.delete(key);
+    }
+  }
+
+  /**
+   * Asks for the overrides and answers a service that holds them for one call. The call runs on
+   * its own answer: another call on this service may get the next one before this call reads it.
+   */
+  async function serviceForCall(): Promise<AIService> {
+    const dynamic = await lookUpOverrides();
+    const provider = dynamic.defaultProvider;
+    const answered = createAIService({
+      ...aiServiceConfig,
+      defaultModel: dynamic.defaultModel || aiServiceConfig.defaultModel,
+      defaultProvider:
+        provider && Object.hasOwn(aiServiceConfig.providers, provider)
+          ? provider
+          : aiServiceConfig.defaultProvider,
       _dynamicPromptOverrides: dynamic.promptOverrides,
-    };
-    // The methods that do not ask (`extract`, `classify`) run on the last answer.
-    Object.assign(aiServiceConfig, answered);
-    // The call itself runs on its own answer: another call on this service may write the next one
-    // before this call reads it.
-    return createAIService({ ...aiServiceConfig });
+    });
+    lastAnswered = answered;
+    return answered;
   }
 
   return {
     withContext(identity) {
       const scopedConfig = { ...aiServiceConfig, budget: { ...identity } };
-      // Pass the configured defaults on: scopedConfig may hold the last dynamic ones.
       return wrapWithDynamicOverrides(
         () => createAIService(scopedConfig),
         scopedConfig,
         resolver,
         db,
-        configured,
-        refreshState,
+        lookups,
         resolvedFeatures,
       );
     },
@@ -1140,10 +1283,10 @@ function wrapWithDynamicOverrides(
       yield* (await serviceForCall()).streamGenerate(params);
     },
     extract(params) {
-      return getBase().extract(params);
+      return (lastAnswered ?? getBase()).extract(params);
     },
     classify(params) {
-      return getBase().classify(params);
+      return (lastAnswered ?? getBase()).classify(params);
     },
     retrieve(params) {
       return getBase().retrieve(params);

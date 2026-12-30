@@ -1,5 +1,5 @@
-import { createErrorService, isPlumbusError } from '../errors/index.js';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
+import { createErrorService, isPlumbusError } from '../errors/index.js';
 import type { AuditBatchEntry, AuditEvent, AuditService, AuditWriter } from '../types/audit.js';
 import type { AuthContext } from '../types/security.js';
 import { createDatabaseAuditWriter } from './writer.js';
@@ -166,6 +166,7 @@ function buildAuditEvent(
   component: string,
   eventType: string,
   metadata?: Record<string, unknown>,
+  id?: string,
 ): AuditEvent {
   const rawOutcome = metadata?.outcome ?? 'success';
   if (rawOutcome !== 'success' && rawOutcome !== 'failure' && rawOutcome !== 'denied') {
@@ -185,7 +186,7 @@ function buildAuditEvent(
     }
   }
   return {
-    id: crypto.randomUUID(),
+    id: id ?? crypto.randomUUID(),
     actor: auth.userId ?? 'anonymous',
     tenantId: auth.tenantId,
     component,
@@ -225,29 +226,63 @@ async function writeAuditEvent(
   }
 }
 
+/** Records a failed `writeMany` reports as stored before it failed (`persistedCount`). */
+function persistedBeforeFailure(error: unknown, remaining: number): number {
+  const count = (error as { persistedCount?: unknown } | null | undefined)?.persistedCount;
+  return typeof count === 'number' && Number.isFinite(count) && count > 0
+    ? Math.min(remaining, Math.floor(count))
+    : 0;
+}
+
 /**
- * Write `events` together: the writer's `writeMany` when it has one (retried as a whole, with
- * the same ids, so a retry after a write that did land inserts nothing twice), else one
- * `writeAuditEvent` per event.
+ * Write `events` together: the writer's `writeMany` when it has one (retried from the first
+ * record it did not confirm, with the same ids, so a retry after a write that did land inserts
+ * nothing twice), else one `writeAuditEvent` per event, in order, trying every one before the
+ * failure is thrown. The error's `failedIndices` names the records that were not stored, by
+ * their position in the caller's list (`positions`, when `events` is a part of it), and
+ * `alreadyRetriedIndividually` whether each of those had its own attempts.
  */
 async function writeAuditEvents(
   writer: AuditWriter,
   events: AuditEvent[],
   attempts = 3,
+  positions?: readonly number[],
 ): Promise<void> {
   if (events.length === 0) return;
+  const position = (index: number) => positions?.[index] ?? index;
   if (!writer.writeMany) {
-    for (const event of events) await writeAuditEvent(writer, event, attempts);
-    return;
+    const failedIndices: number[] = [];
+    let cause: unknown;
+    for (const [index, event] of events.entries()) {
+      try {
+        await writeAuditEvent(writer, event, attempts);
+      } catch (error) {
+        if (!isPersistenceFailure(error)) throw error;
+        if (failedIndices.length === 0) cause = error;
+        failedIndices.push(position(index));
+      }
+    }
+    if (failedIndices.length === 0) return;
+    throw createErrorService().internal('Audit persistence failed', {
+      cause,
+      failedIndices,
+      alreadyRetriedIndividually: true,
+    });
   }
+  let persisted = 0;
   for (let attempt = 0; attempt < attempts; attempt++) {
     try {
-      await writer.writeMany(events);
+      await writer.writeMany(persisted === 0 ? events : events.slice(persisted));
       return;
     } catch (error) {
       if (isPlumbusError(error)) throw error;
+      persisted += persistedBeforeFailure(error, events.length - persisted);
       if (attempt === attempts - 1)
-        throw createErrorService().internal('Audit persistence failed', { cause: error });
+        throw createErrorService().internal('Audit persistence failed', {
+          cause: error,
+          failedIndices: events.slice(persisted).map((_, index) => position(persisted + index)),
+          alreadyRetriedIndividually: false,
+        });
     }
   }
 }
@@ -265,7 +300,10 @@ export async function recordAuditBatch(
     await service.recordMany(entries);
     return;
   }
-  for (const entry of entries) await service.record(entry.eventType, entry.metadata);
+  for (const entry of entries) {
+    if (entry.id === undefined) await service.record(entry.eventType, entry.metadata);
+    else await service.record(entry.eventType, entry.metadata, { id: entry.id });
+  }
 }
 
 /**
@@ -285,19 +323,34 @@ export function createAuditService(config: AuditServiceConfig): AuditService {
   /** Held success records stay in the process until the hold ends; the rest are written. */
   async function write(events: AuditEvent[]): Promise<void> {
     const hold = state.hold;
-    const now = hold ? events.filter((event) => event.outcome !== 'success') : events;
-    if (hold) hold.events.push(...events.filter((event) => event.outcome === 'success'));
-    if (now.length === 1 && now[0]) await writeAuditEvent(writer, now[0]);
-    else await writeAuditEvents(writer, now);
+    if (!hold) {
+      if (events.length === 1 && events[0]) await writeAuditEvent(writer, events[0]);
+      else await writeAuditEvents(writer, events);
+      return;
+    }
+    const now: AuditEvent[] = [];
+    const positions: number[] = [];
+    for (const [index, event] of events.entries()) {
+      if (event.outcome === 'success') {
+        hold.events.push(event);
+      } else {
+        now.push(event);
+        positions.push(index);
+      }
+    }
+    if (events.length === 1 && now[0]) await writeAuditEvent(writer, now[0]);
+    else await writeAuditEvents(writer, now, 3, positions);
   }
 
   const service: AuditService = {
-    async record(eventType: string, metadata?: Record<string, unknown>): Promise<void> {
-      await write([buildAuditEvent(auth, component, eventType, metadata)]);
+    async record(eventType, metadata, options): Promise<void> {
+      await write([buildAuditEvent(auth, component, eventType, metadata, options?.id)]);
     },
     async recordMany(entries: AuditBatchEntry[]): Promise<void> {
       await write(
-        entries.map((entry) => buildAuditEvent(auth, component, entry.eventType, entry.metadata)),
+        entries.map((entry) =>
+          buildAuditEvent(auth, component, entry.eventType, entry.metadata, entry.id),
+        ),
       );
     },
   };
@@ -367,6 +420,7 @@ export async function recordAfterEffects(
       retryInBackground(
         { retryDelaysMs: AUDIT_RETRY_DELAYS_MS, onWriteFailure: defaultWriteFailureReport },
         entries.map((entry) => ({
+          id: entry.id,
           component: 'unknown',
           action: entry.eventType,
           outcome: 'success' as const,
@@ -379,7 +433,7 @@ export async function recordAfterEffects(
     return;
   }
   const events = entries.map((entry) =>
-    buildAuditEvent(state.auth, state.component, entry.eventType, entry.metadata),
+    buildAuditEvent(state.auth, state.component, entry.eventType, entry.metadata, entry.id),
   );
   if (state.hold) {
     const held = events.filter((event) => event.outcome === 'success');
@@ -545,11 +599,13 @@ export function bindAuditServiceToTransaction(
   const boundService: AuditService = {
     async recordMany(entries: AuditBatchEntry[]): Promise<void> {
       await recordEvents(
-        entries.map((entry) => buildAuditEvent(auth, component, entry.eventType, entry.metadata)),
+        entries.map((entry) =>
+          buildAuditEvent(auth, component, entry.eventType, entry.metadata, entry.id),
+        ),
       );
     },
-    async record(eventType: string, metadata?: Record<string, unknown>): Promise<void> {
-      const event = buildAuditEvent(auth, component, eventType, metadata);
+    async record(eventType, metadata, options): Promise<void> {
+      const event = buildAuditEvent(auth, component, eventType, metadata, options?.id);
       if (!open) {
         await writeAuditEvent(outerWriter, event);
         return;

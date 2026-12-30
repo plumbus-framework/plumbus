@@ -42,6 +42,7 @@ const PUBLIC_EXPORTS: readonly string[] = [
   'ActionRiskTier',
   'ApprovalDecisionConflictError',
   'ApprovalRequestState',
+  'AuthRole',
   'BackoffStrategy',
   'BudgetExhaustedError',
   'COMPILED_FLOW_CONTRACT_VERSION',

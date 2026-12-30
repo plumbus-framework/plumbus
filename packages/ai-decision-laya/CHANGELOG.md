@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0-beta.2 — 2026-12-30 — faster checks
+
+Peer ranges unchanged. No migration.
+
+- Configuration is validated once per adapter, and the routing answer is no longer parsed twice.
+
 ## 0.4.0-beta.1 — 2026-12-28 — retries reported
 
 Peer ranges unchanged. No migration.

@@ -1,11 +1,11 @@
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { DataValidationError } from '../errors/index.js';
-import { loadConfig, type ConfigLoadOptions } from './loader.js';
-import { mergeConfig, parseConfigOverrides } from './overrides.js';
+import { importAppConfigModule } from '../runtime/ts-loader.js';
 import type { PlumbusConfig } from '../types/config.js';
+import { type ConfigLoadOptions, loadConfig } from './loader.js';
+import { mergeConfig, parseConfigOverrides } from './overrides.js';
 
 /** File < environment < explicit options. CLI environment remains authoritative. */
 export async function loadAppConfig(
@@ -22,23 +22,11 @@ export async function loadAppConfig(
   for (const extension of moduleOptions.javascriptOnly ? ['js', 'mjs'] : ['ts', 'js', 'mjs']) {
     const path = resolve(root, `config/app.config.${extension}`);
     if (!existsSync(path)) continue;
-    // Compiled voice workers load JavaScript natively (no tsx). Everywhere else we
-    // temporarily register tsx on the shared ESM loader (instead of tsImport(), which
-    // creates an isolated module graph that permanently duplicates @plumbus/core, zod,
-    // and drizzle-orm in memory) so .ts and .js configs importing .ts siblings work
-    // without extra heap/RSS overhead.
-    let module: unknown;
-    if (moduleOptions.javascriptOnly) {
-      module = await import(pathToFileURL(path).href);
-    } else {
-      const tsx = await import('tsx/esm/api');
-      const unregister = tsx.register();
-      try {
-        module = await import(pathToFileURL(path).href);
-      } finally {
-        unregister();
-      }
-    }
+    // Compiled voice workers load JavaScript natively (never loading tsx). Everywhere else
+    // every extension goes through tsx, so a .js config may import .ts siblings.
+    const module = await importAppConfigModule(path, root, {
+      javascriptOnly: moduleOptions.javascriptOnly,
+    });
     const exports = z
       .object({ config: z.unknown().optional(), default: z.unknown().optional() })
       .passthrough()

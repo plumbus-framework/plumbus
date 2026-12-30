@@ -109,6 +109,8 @@ function walkUnguided(
   depth: number,
 ): CollectionBoundViolation | undefined {
   if (depth > MAX_DEPTH || value === null || typeof value !== 'object') return undefined;
+  // A Buffer or typed array holds only numbers; walking it would visit every byte.
+  if (ArrayBuffer.isView(value)) return undefined;
   if (Array.isArray(value)) {
     if (value.length > limit) return { path: path.slice(), maximum: limit, exact: false };
     for (let i = 0; i < value.length; i++) {
