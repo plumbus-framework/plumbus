@@ -3809,7 +3809,7 @@ describe('usage and purchases', () => {
         const aPromise = hookRej(makeRecord('15d-a', 'tenant-a'), undefined, dbRej);
         await aGate;
         // Fire 6 meter-error-report webhooks for unrelated `cus_unrelated` while tenant-a
-        // lookup is in flight: none should raise `globalEpoch` or invalidate tenant-a.
+        // lookup is in flight: none should raise `globalWriteEpoch` or `globalOverflowEpoch` or invalidate tenant-a.
         for (let i = 0; i < 6; i++) {
           await hookRej(makeRecord(`15d-b-${i}`, 'tenant-b'), undefined, dbRej);
           const report = envRej.fake.meterErrorReport();
@@ -4621,6 +4621,196 @@ describe('usage and purchases', () => {
           await expect(callP).rejects.toThrow(/changed repeatedly/);
           expect(envOvDelay.fake.usage.some((u) => u.customerId === 'cus_ovd_A')).toBe(false);
           expect(envOvDelay.fake.usage.some((u) => u.customerId === 'cus_ovd_B')).toBe(true);
+        } finally {
+          clock.mockRestore();
+        }
+      }
+
+      // 18f. Rejected `resubmit()` reading B fences an older delayed cold lookup of A
+      //      so A can never be cached or metered after the DB moves on to C (Astra R17 #1).
+      {
+        const envRejFence = billingEnv();
+        envRejFence.fake.customers.set('cus_rf_A', {
+          id: 'cus_rf_A',
+          accountId: null,
+          email: null,
+          name: null,
+          metadata: {},
+        });
+        envRejFence.fake.customers.set('cus_rf_B', {
+          id: 'cus_rf_B',
+          accountId: null,
+          email: null,
+          name: null,
+          metadata: {},
+        });
+        envRejFence.fake.customers.set('cus_rf_C', {
+          id: 'cus_rf_C',
+          accountId: null,
+          email: null,
+          name: null,
+          metadata: {},
+        });
+        const hookRejFence = envRejFence.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+        });
+        let releaseColdA!: (rows: unknown[]) => void;
+        let coldAStarted!: () => void;
+        let dbState: 'A' | 'B' | 'C' = 'A';
+        let firstCold = true;
+        const dbRejFence = {
+          async execute(query: unknown) {
+            const rawSql = JSON.stringify(query);
+            if (rawSql.includes('updated_at')) return [];
+            if (firstCold) {
+              firstCold = false;
+              coldAStarted();
+              return new Promise<unknown[]>((r) => {
+                releaseColdA = r;
+              });
+            }
+            return [{ provider_customer_id: `cus_rf_${dbState}` }];
+          },
+        };
+        const coldAGate = new Promise<void>((r) => {
+          coldAStarted = r;
+        });
+        const coldP = hookRejFence(makeRecord('18f-cold', 'tenant-rf'), undefined, dbRejFence);
+        await coldAGate;
+        // Concurrent resubmit reads B, matches rejectedCustomerId, and throws
+        dbState = 'B';
+        await expect(
+          hookRejFence.resubmit(makeRecord('18f-resub', 'tenant-rf'), dbRejFence, {
+            rejectedCustomerId: 'cus_rf_B',
+          }),
+        ).rejects.toThrow(/rejected provider customer cus_rf_B/);
+        // DB advances to C, then delayed cold lookup returns obsolete A
+        dbState = 'C';
+        releaseColdA([{ provider_customer_id: 'cus_rf_A' }]);
+        await coldP;
+        // Follow-up call must NOT receive cached A
+        await hookRejFence(makeRecord('18f-next', 'tenant-rf'), undefined, dbRejFence);
+        expect(envRejFence.fake.usage.some((u) => u.customerId === 'cus_rf_A')).toBe(false);
+        expect(envRejFence.fake.usage.some((u) => u.customerId === 'cus_rf_C')).toBe(true);
+      }
+
+      // 18g. Repeated 501-row overflows (containing only unrelated rows) + newer resubmit
+      //      observing B (forced to retry by overflow) must still prevent an older 4th
+      //      lookup from dispatching stale A (Astra R17 #2).
+      {
+        let now = 50_000;
+        const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+        try {
+          const envOvNewer = billingEnv();
+          envOvNewer.fake.customers.set('cus_ovn_A', {
+            id: 'cus_ovn_A',
+            accountId: null,
+            email: null,
+            name: null,
+            metadata: {},
+          });
+          envOvNewer.fake.customers.set('cus_ovn_B', {
+            id: 'cus_ovn_B',
+            accountId: null,
+            email: null,
+            name: null,
+            metadata: {},
+          });
+          const hookOvNewer = envOvNewer.payments.billing.aiUsageBridge({
+            meter: 'aiTokens',
+            value: 'tokens',
+            customerRevalidateMs: 5,
+          });
+          const unrelatedOverflow = Array.from({ length: 501 }, (_, idx) => ({
+            tenant_id: `other-ovn-${idx}`,
+            owner_id: `other-ovn-${idx}`,
+            livemode: false,
+            provider_customer_id: `cus_other_ovn_${idx}`,
+          }));
+          let releaseTarget4!: (rows: unknown[]) => void;
+          let targetStarted!: () => void;
+          let releaseResub1!: (rows: unknown[]) => void;
+          let resub1Started!: () => void;
+          let releaseResub2!: (rows: unknown[]) => void;
+          let resub2Started!: () => void;
+          let targetCalls = 0;
+          let resubPhase = false;
+          let resubAttempt = 0;
+          const dbOvNewer = {
+            async execute(query: unknown) {
+              const rawSql = JSON.stringify(query);
+              if (rawSql.includes('updated_at')) return unrelatedOverflow;
+              if (rawSql.includes('tenant-ovn-trig')) return [];
+              if (rawSql.includes('tenant-ovn-target')) {
+                if (resubPhase) {
+                  resubAttempt++;
+                  if (resubAttempt === 1) {
+                    resub1Started();
+                    return new Promise<unknown[]>((r) => {
+                      releaseResub1 = r;
+                    });
+                  }
+                  resub2Started();
+                  return new Promise<unknown[]>((r) => {
+                    releaseResub2 = r;
+                  });
+                }
+                targetCalls++;
+                targetStarted();
+                return new Promise<unknown[]>((r) => {
+                  releaseTarget4 = r;
+                });
+              }
+              return [];
+            },
+          };
+          let gate = new Promise<void>((r) => {
+            targetStarted = r;
+          });
+          const victimP = hookOvNewer(
+            makeRecord('18g-victim', 'tenant-ovn-target'),
+            undefined,
+            dbOvNewer,
+          );
+          for (let a = 0; a < 3; a++) {
+            await gate;
+            now += 10;
+            await hookOvNewer(makeRecord(`18g-trig-${a}`, 'tenant-ovn-trig'), undefined, dbOvNewer);
+            gate = new Promise<void>((r) => {
+              targetStarted = r;
+            });
+            releaseTarget4([{ provider_customer_id: 'cus_ovn_A' }]);
+          }
+          // 4th attempt starts against A
+          await gate;
+          // Newer resubmit starts against B before 4th overflow completes
+          resubPhase = true;
+          const resub1Gate = new Promise<void>((r) => {
+            resub1Started = r;
+          });
+          const resub2Gate = new Promise<void>((r) => {
+            resub2Started = r;
+          });
+          const resubP = hookOvNewer.resubmit(
+            makeRecord('18g-resub', 'tenant-ovn-target'),
+            dbOvNewer,
+          );
+          await resub1Gate;
+          // 4th overflow completes with ONLY unrelated rows
+          now += 10;
+          await hookOvNewer(makeRecord('18g-trig-3', 'tenant-ovn-trig'), undefined, dbOvNewer);
+          // Resubmit attempt 1 returns B (forced to retry by overflow — pauses on attempt 2)
+          releaseResub1([{ provider_customer_id: 'cus_ovn_B' }]);
+          await resub2Gate;
+          // Now release 4th victim lookup returning A — must NOT meter A!
+          releaseTarget4([{ provider_customer_id: 'cus_ovn_A' }]);
+          await expect(victimP).rejects.toThrow(/changed repeatedly/);
+          releaseResub2([{ provider_customer_id: 'cus_ovn_B' }]);
+          await resubP;
+          expect(targetCalls).toBe(4);
+          expect(envOvNewer.fake.usage.some((u) => u.customerId === 'cus_ovn_A')).toBe(false);
+          expect(envOvNewer.fake.usage.some((u) => u.customerId === 'cus_ovn_B')).toBe(true);
         } finally {
           clock.mockRestore();
         }

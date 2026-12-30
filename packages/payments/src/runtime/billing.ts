@@ -1540,7 +1540,10 @@ function createAiUsageBridge(
             continue;
           }
           const prior = state.confirmedByKey.get(key);
-          if (changeVersionOf(state, key) <= seqBefore && (!prior || prior.readSeq <= seqBefore)) {
+          if (
+            changeVersionOf(state, key) <= seqBefore &&
+            (!prior || prior.readSeq <= seqBefore || prior.customerId === r.provider_customer_id)
+          ) {
             recordConfirmedCustomer(state, key, r.provider_customer_id, overflowSeq);
           }
         }
@@ -1787,6 +1790,11 @@ function createAiUsageBridge(
         customerId = lookedUp.customerId;
         break;
       }
+      if (overflowOnly) {
+        // Preserve newer customer evidence before retrying due to overflow so an older
+        // paused lookup cannot accept a stale customer id on its final overflow attempt.
+        recordConfirmedCustomer(state, cacheKey, lookedUp.customerId, lookedUp.readSeq);
+      }
       lastOverflowCustomerId = overflowOnly ? lookedUp.customerId : undefined;
       // On an invalidated attempt, read the DB directly on the next iteration rather than
       // trusting a potentially older conflicting cache entry (Opus R12 #2). Only remove
@@ -1866,6 +1874,9 @@ function createAiUsageBridge(
           fresh = freshRes.customerId;
           freshReadSeq = readSeq;
           break;
+        }
+        if (overflowOnly) {
+          recordConfirmedCustomer(state, cacheKey, freshRes.customerId, readSeq);
         }
         lastRetryOverflowId = overflowOnly ? freshRes.customerId : undefined;
         if (attempt === MAX_INVALIDATION_RESOLVE_ATTEMPTS - 1) {
@@ -1969,6 +1980,9 @@ function createAiUsageBridge(
           currentReadSeq = readSeq;
           break;
         }
+        if (overflowOnly) {
+          recordConfirmedCustomer(state, cacheKey, currentRes.customerId, readSeq);
+        }
         lastResubOverflowId = overflowOnly ? currentRes.customerId : undefined;
         if (attempt === MAX_INVALIDATION_RESOLVE_ATTEMPTS - 1) {
           resubmitExhausted = true;
@@ -1979,6 +1993,14 @@ function createAiUsageBridge(
       }
       const rejected = resubmitOptions.rejectedCustomerId ?? null;
       if (rejected !== null && current === rejected) {
+        // Fence older delayed reads and clear stale cache entries even when rejecting so
+        // an older cold lookup that captured an obsolete customer A cannot cache or meter A
+        // after the database moves on to C.
+        recordConfirmedCustomer(state, cacheKey, current, currentReadSeq);
+        bumpChange(state, cacheKey);
+        state.positiveCache.delete(cacheKey);
+        state.negativeCache.delete(cacheKey);
+        state.inFlightLookups.delete(cacheKey);
         throw notMetered(
           null,
           record,
