@@ -45,13 +45,20 @@ function signRsaJwt(payload: Record<string, unknown>, kid = 'test-rsa-key'): str
   return `${header}.${body}.${signature.toString('base64url')}`;
 }
 
-/** Sign a JWT with the EC private key. */
-function signEcJwt(payload: Record<string, unknown>, kid = 'test-ec-key'): string {
+/** Sign a JWT with the EC private key, as RFC 7518 requires unless `dsaEncoding` is 'der'. */
+function signEcJwt(
+  payload: Record<string, unknown>,
+  kid = 'test-ec-key',
+  dsaEncoding: 'ieee-p1363' | 'der' = 'ieee-p1363',
+): string {
   const header = Buffer.from(JSON.stringify({ alg: 'ES256', typ: 'JWT', kid })).toString(
     'base64url',
   );
   const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
-  const signature = sign('SHA256', Buffer.from(`${header}.${body}`), ecPrivateKey);
+  const signature = sign('SHA256', Buffer.from(`${header}.${body}`), {
+    key: ecPrivateKey,
+    dsaEncoding,
+  });
   return `${header}.${body}.${signature.toString('base64url')}`;
 }
 
@@ -121,6 +128,18 @@ describe('createOidcAdapter', () => {
     expect(result?.scopes).toEqual(['read', 'write']);
     expect(result?.tenantId).toBe('tenant-1');
     expect(result?.provider).toBe('oidc');
+  });
+
+  it('still accepts ES256 signatures in DER, and rejects a tampered raw one', async () => {
+    const adapter = createOidcAdapter({ issuer: ISSUER, audience: AUDIENCE, fetchFn: mockFetch() });
+    const der = signEcJwt(validPayload(), 'test-ec-key', 'der');
+    expect((await adapter.authenticate(`Bearer ${der}`))?.userId).toBe('user-42');
+
+    const [header, , signature] = signEcJwt(validPayload()).split('.');
+    expect(Buffer.from(signature ?? '', 'base64url')).toHaveLength(64);
+    const forged = Buffer.from(JSON.stringify({ ...validPayload(), sub: 'admin' }));
+    const tampered = `${header}.${forged.toString('base64url')}.${signature}`;
+    expect(await adapter.authenticate(`Bearer ${tampered}`)).toBeNull();
   });
 
   it('validates ES256-signed tokens', async () => {

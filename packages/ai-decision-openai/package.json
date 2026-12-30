@@ -1,6 +1,6 @@
 {
   "name": "@plumbus/ai-decision-openai",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "OpenAI Decisions API typed decision provider adapter for Plumbus.",
   "type": "module",
   "main": "./dist/index.js",

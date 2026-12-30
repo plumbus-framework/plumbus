@@ -261,9 +261,6 @@ const IMPORT_REWRITES: Record<string, string> = {
   '../generated/form-hints': '../lib/form-hints',
 };
 
-/** Modern generated file markers produced by the current UI layout. */
-const MODERN_UI_MARKERS: readonly string[] = Object.values(LEGACY_FILE_MOVES);
-
 /** Precomputed quoted search/replace pairs for legacy import rewriting. */
 const IMPORT_REWRITE_PAIRS: ReadonlyArray<readonly [string, string]> = Object.entries(
   IMPORT_REWRITES,
@@ -288,7 +285,6 @@ export function migrateUiLegacyStructure(frontendDir: string): MigrationResult {
 
   if (!fs.existsSync(frontendDir)) return result;
 
-  // O(1) marker checks: avoid walking the entire frontend tree on clean modern UI directories.
   const generatedDir = path.join(frontendDir, 'generated');
   const middlewarePath = path.join(frontendDir, 'middleware.ts');
   const proxyRoute = path.join(frontendDir, 'app', 'api', 'plumbus', '[...path]', 'route.ts');
@@ -296,15 +292,6 @@ export function migrateUiLegacyStructure(frontendDir: string): MigrationResult {
   const hasGeneratedDir = fs.existsSync(generatedDir);
   const hasMiddleware = fs.existsSync(middlewarePath);
   const hasProxyRoute = fs.existsSync(proxyRoute);
-
-  if (!hasGeneratedDir && !hasMiddleware && !hasProxyRoute) {
-    const hasModernLayout = MODERN_UI_MARKERS.some((rel) =>
-      fs.existsSync(path.join(frontendDir, rel)),
-    );
-    if (hasModernLayout) {
-      return result;
-    }
-  }
 
   // 1. Move generated/ files
   if (hasGeneratedDir) {

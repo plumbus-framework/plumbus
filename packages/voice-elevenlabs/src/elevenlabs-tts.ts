@@ -54,6 +54,7 @@ type ElevenLabsClientFactory = (options: {
 class ElevenLabsTTSProvider implements TTSProvider {
   readonly capabilities: TTSProviderCatalogEntry;
   #characters = 0;
+  readonly usageIsCumulative = true;
   #client: ElevenLabsClientLike | undefined;
 
   constructor(

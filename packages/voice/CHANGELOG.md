@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.5 — 2026-12-30
 
 ### Performance
 
@@ -12,7 +12,8 @@
 
 ### Fixed
 
-- **Streaming turn teardown & barge-in audio reset.** `runStreamingTurnPipeline` resets outbound transport audio on turn failure or external abort, tracks rejection errors with a private sentinel so `undefined` rejection reasons (`Promise.reject()`) still reject the turn, and bounds synthesis-pump and audio-reset teardown under a single shared 500 ms deadline. `VoiceSessionController.bargeIn()` initiates `resetAudioOutput()` synchronously per turn before awaiting `ttsProvider.abortAll()` (deduplicated against the streaming pipeline's abort handler) and guards post-abort state updates by turn generation so a delayed barge-in cannot truncate a subsequent turn's audio.
+- **Voice usage is no longer charged again on every turn.** Providers that report a running total set `usageIsCumulative`, and each turn records only what it added. Before, turn 3 of a session was recorded with the usage of turns 1 to 3. Update the provider packages together with `@plumbus/voice`: `voice-deepdub`, `voice-elevenlabs`, `voice-minimax`, `voice-openai` and `voice-soniox` 0.3.3+.
+- **Streaming turn teardown & barge-in audio reset.** `runStreamingTurnPipeline` resets outbound transport audio on external abort or brain failure, tracks rejection errors with a private sentinel so `undefined` rejection reasons (`Promise.reject()`) still reject the turn, and bounds synthesis-pump and audio-reset teardown under a single shared 500 ms deadline. When a sentence fails to synthesize, the sentences before it are still played in full before the turn fails, with and without lookahead. `VoiceSessionController.bargeIn()` initiates `resetAudioOutput()` synchronously per turn before awaiting `ttsProvider.abortAll()` (deduplicated against the streaming pipeline's abort handler) and guards post-abort state updates by turn generation so a delayed barge-in cannot truncate a subsequent turn's audio.
 
 ## 0.6.4 — 2026-12-13
 

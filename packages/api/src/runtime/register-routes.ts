@@ -280,6 +280,15 @@ async function resolvePartnerAuth(
   return { ok: false, ...mapUnauthenticated(requestId, apiVersion) };
 }
 
+/**
+ * `cap` with an input schema that answers with the route's own parse of this request, so
+ * execution does not run transforms and generated defaults a second time.
+ */
+function withParsedInput(cap: CapabilityContract, parsed: unknown): CapabilityContract {
+  const input = Object.create(cap.input, { safeParse: { value: () => parsed } });
+  return Object.freeze({ ...cap, input });
+}
+
 export function registerApiRoutes(
   app: FastifyInstance,
   routeConfig: RouteGeneratorConfig,
@@ -400,18 +409,21 @@ export function registerApiRoutes(
           throw err;
         }
 
+        // Refuse invalid input before anything else: it is not a run of the capability, so it is
+        // not audited, and it is reported ahead of a missing idempotency key.
+        const parsed = cap.input.safeParse(rawInput);
+        if (!parsed.success) {
+          const validationErr = ctx.errors.validation('Invalid input', {
+            capability: cap.name,
+            issues: parsed.error.issues,
+          });
+          const mapped = mapCoreError(validationErr, requestId, apiVersion);
+          return reply.status(mapped.status).send(mapped.body);
+        }
+
         const testRequested = isTestIntent(headers, query, allowQueryIntent);
 
         if (testRequested) {
-          const parsed = cap.input.safeParse(rawInput);
-          if (!parsed.success) {
-            const validationErr = ctx.errors.validation('Invalid input', {
-              capability: cap.name,
-              issues: parsed.error.issues,
-            });
-            const mapped = mapCoreError(validationErr, requestId, apiVersion);
-            return reply.status(mapped.status).send(mapped.body);
-          }
           if (isPublic && resolved.test?.enabled === true) {
             return reply.status(400).send({
               ok: false,
@@ -520,9 +532,7 @@ export function registerApiRoutes(
         }
 
         if (idempotency !== undefined && idemKey !== undefined && !anonymousCaller) {
-          // Pass the merged raw input directly so `executeIdempotent` parses it once
-          // (including transforming schemas) for both payload hashing and handler execution.
-          const idemResult = await executeIdempotent(cap, ctx, rawInput, {
+          const idemResult = await executeIdempotent(withParsedInput(cap, parsed), ctx, rawInput, {
             key: idemKey,
             store: idempotencyStore,
             ...(idempotency.ttlMs !== undefined ? { ttlMs: idempotency.ttlMs } : {}),
@@ -539,7 +549,7 @@ export function registerApiRoutes(
             .send(buildSuccessEnvelope(idemResult.data, requestId, apiVersion));
         }
 
-        const result = await executeCapability(cap, ctx, rawInput);
+        const result = await executeCapability(withParsedInput(cap, parsed), ctx, rawInput);
         if (result.success) {
           await ctx.audit.record(`api.${resolved.operationId}`, { requestId, live: true });
           return reply.status(200).send(buildSuccessEnvelope(result.data, requestId, apiVersion));

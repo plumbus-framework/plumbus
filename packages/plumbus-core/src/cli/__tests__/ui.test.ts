@@ -259,11 +259,14 @@ describe('plumbus ui helpers', () => {
     expect(() => generateUiModuleFiles([], [], ui091, { queryCacheTtl: 2500 })).toThrow(
       /queryCacheTtlMs/,
     );
+    expect(() => generateUiModuleFiles([], [], ui091, { lazyLocales: true })).toThrow(
+      /--lazy-locales/,
+    );
   });
 
-  it('passes dedupeQueries, queryCacheTtl, and serverMessages to the generators', () => {
+  it('passes dedupeQueries, queryCacheTtl, serverMessages, and lazyLocales to the generators', () => {
     let clientConfig: { dedupeQueries?: boolean; queryCacheTtlMs?: number } | undefined;
-    let translationOptions: { serverMessages?: boolean } | undefined;
+    let translationOptions: { serverMessages?: boolean; lazyLocales?: boolean } | undefined;
     const generators: UiGeneratorModule = {
       ...mockUiGenerators(),
       supportsQueryCacheTtl: true,
@@ -290,13 +293,14 @@ describe('plumbus ui helpers', () => {
       [],
       [],
       generators,
-      { dedupeQueries: true, queryCacheTtl: 2500, serverMessages: true },
+      { dedupeQueries: true, queryCacheTtl: 2500, serverMessages: true, lazyLocales: true },
       '',
       translations,
     );
     expect(clientConfig?.dedupeQueries).toBe(true);
     expect(clientConfig?.queryCacheTtlMs).toBe(2500);
     expect(translationOptions?.serverMessages).toBe(true);
+    expect(translationOptions?.lazyLocales).toBe(true);
   });
 });
 

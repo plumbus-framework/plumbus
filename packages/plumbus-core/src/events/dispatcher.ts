@@ -179,6 +179,7 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
   let lastStaleReclaimAt = -Infinity;
   let lastPendingCountAt = -Infinity;
   let lastPollHadMore = false;
+  const backgroundPolls = new Set<Promise<unknown>>();
 
   function isAborted(): boolean {
     return Boolean(signal?.aborted || stopRequested);
@@ -224,31 +225,46 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
           ORDER BY dispatched_at ASC NULLS FIRST
           LIMIT ${batchSize}
           FOR UPDATE SKIP LOCKED
+        ),
+        claimed_ids AS (
+          SELECT id, 0 AS claim_group, row_number() OVER () AS claim_order FROM pending_ids
+          UNION ALL
+          SELECT id, 1 AS claim_group, row_number() OVER () AS claim_order FROM retry_ids
         )
-        UPDATE event_outbox
+        UPDATE event_outbox AS o
         SET status = 'processing', dispatched_at = ${nowIso}::timestamptz
-        WHERE id IN (SELECT id FROM pending_ids UNION ALL SELECT id FROM retry_ids)
-          AND status IN ('pending', 'retry')
+        FROM claimed_ids AS c
+        WHERE o.id = c.id
+          AND o.status IN ('pending', 'retry')
         RETURNING
-          id,
-          event_type AS "eventType",
-          version,
-          payload,
-          actor,
-          tenant_id AS "tenantId",
-          correlation_id AS "correlationId",
-          causation_id AS "causationId",
-          occurred_at AS "occurredAt",
-          status,
-          dispatched_at AS "dispatchedAt",
-          retry_count AS "retryCount",
-          last_error AS "lastError"
+          o.id,
+          o.event_type AS "eventType",
+          o.version,
+          o.payload,
+          o.actor,
+          o.tenant_id AS "tenantId",
+          o.correlation_id AS "correlationId",
+          o.causation_id AS "causationId",
+          o.occurred_at AS "occurredAt",
+          o.status,
+          o.dispatched_at AS "dispatchedAt",
+          o.retry_count AS "retryCount",
+          o.last_error AS "lastError",
+          c.claim_group AS "claimGroup",
+          c.claim_order AS "claimOrder"
       `);
       const extracted = extractExecuteRows(rawResult);
       if (extracted !== null) {
+        // `UPDATE ... RETURNING` has no order, and events emitted together share a timestamp:
+        // publish in the order the rows were selected (pending first, then due retries).
         const claimedRows = extracted
-          .map((raw) => normalizeRawOutboxRow(raw, now))
-          .sort((a, b) => a.occurredAt.getTime() - b.occurredAt.getTime());
+          .map((raw) => ({
+            row: normalizeRawOutboxRow(raw, now),
+            group: Number(raw.claimGroup ?? 0),
+            order: Number(raw.claimOrder ?? 0),
+          }))
+          .sort((a, b) => a.group - b.group || a.order - b.order)
+          .map(({ row }) => row);
         return { claimedRows, pendingCount: claimedRows.length, usedExecute: true };
       }
     }
@@ -800,7 +816,7 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
   /** Timer-driven poll; drains immediately while full, yielding to keep timers responsive */
   function tick(consecutiveDrains = 0): void {
     if (!running) return;
-    poll()
+    const background = poll()
       .then(() => {
         if (!running || !lastPollHadMore) return;
         if (drainImmediate !== null || drainTimer !== null) return;
@@ -821,7 +837,11 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
         const details = { error: err instanceof Error ? err.message : String(err) };
         if (logger) logger.error('Outbox poll failed', details);
         else console.error('[plumbus] outbox poll failed', details);
+      })
+      .finally(() => {
+        backgroundPolls.delete(background);
       });
+    backgroundPolls.add(background);
   }
 
   return {
@@ -837,7 +857,10 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
       tick(0);
     },
 
-    /** Stop the background polling loop */
+    /**
+     * Stop the background polling loop. A poll that is already running still has to mark or
+     * release the rows it claimed: await `inFlight()` before closing the queue or database.
+     */
     stop(): void {
       running = false;
       stopRequested = true;
@@ -846,6 +869,11 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
         clearInterval(timer);
         timer = null;
       }
+    },
+
+    /** Background polls that have not settled yet. They never reject. */
+    inFlight(): Promise<unknown>[] {
+      return [...backgroundPolls];
     },
 
     get isRunning(): boolean {

@@ -550,4 +550,40 @@ describe('translationCatalog', () => {
       'a: x\n\nb: y',
     );
   });
+
+  it('accepts very large key lists', async () => {
+    const ctx = { translations: { locale: 'en', t: (k: string) => k } } as never;
+    const provider = translationCatalog({
+      namespaces: ['all'],
+      keysByNamespace: { all: Array.from({ length: 150_000 }, (_, i) => `k${i}`) },
+    });
+    expect(await provider.getBlock(ctx, { locale: 'en' }, { maxTokens: 4 })).toBe('k0: all.k0');
+  });
+
+  it('follows key lists, namespaces and definitions that change after construction', async () => {
+    const ctx = { translations: { locale: 'en', t: (k: string) => k } } as never;
+    const keys = ['welcome', 'oldPolicy'];
+    const namespaces = ['help'];
+    const keysByNamespace: Record<string, string[]> = { help: keys, faq: ['q'] };
+    const provider = translationCatalog({ namespaces, keysByNamespace });
+    const block = () => provider.getBlock(ctx, { locale: 'en' });
+    expect(await block()).toBe('welcome: help.welcome\n\noldPolicy: help.oldPolicy');
+    expect(await block()).toBe('welcome: help.welcome\n\noldPolicy: help.oldPolicy');
+    keys[1] = 'newPolicy';
+    expect(await block()).toBe('welcome: help.welcome\n\nnewPolicy: help.newPolicy');
+    keysByNamespace.help = ['only'];
+    namespaces.push('faq');
+    expect(await block()).toBe('only: help.only\n\nq: faq.q');
+
+    const messages: Record<string, string> = { a: 'x' };
+    const live = translationCatalog({
+      namespaces: ['ns'],
+      definitions: [
+        { name: 'ns', defaultLocale: 'en', locales: ['en'], messages: { en: messages } } as never,
+      ],
+    });
+    expect(await live.getBlock(ctx, { locale: 'en' })).toBe('a: ns.a');
+    messages.b = 'y';
+    expect(await live.getBlock(ctx, { locale: 'en' })).toBe('a: ns.a\n\nb: ns.b');
+  });
 });

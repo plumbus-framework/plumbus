@@ -1,7 +1,11 @@
 import type { DecisionDefinition, DecisionRuntimeModule } from '@plumbus/ai-decision/types';
 import { z } from 'zod';
 import { PlumbusError } from '../errors/index.js';
-import { importModuleWithTsxFallback, prepareTsLoader } from '../runtime/ts-loader.js';
+import {
+  importModuleWithTsxFallback,
+  prepareTsLoader,
+  releaseTsLoader,
+} from '../runtime/ts-loader.js';
 import {
   type DiscoveryFailure,
   describeDiscoveryFailure,
@@ -337,21 +341,8 @@ export async function discoverResources(
   const translationFiles = listResourceFiles(translationDir);
   const schemaFiles = listSchemaFiles(schemaDir);
 
-  const allFileLists = [
-    capFiles,
-    entityFiles,
-    flowFiles,
-    eventFiles,
-    promptFiles,
-    decisionFiles,
-    translationFiles,
-    schemaFiles,
-  ];
-  const hasTypeScriptFiles = allFileLists.some((list) => list.some((file) => file.endsWith('.ts')));
-
-  // Skip tsx for plain .js-only apps; register tsx upfront once for ESM TypeScript apps
-  // (and keep tsx unregistered for typeless packages so Node's native loader handles ESM .ts).
-  await prepareTsLoader(appRoot, hasTypeScriptFiles);
+  // Prepare the loader once, before the first import, so no module is resolved without it.
+  await prepareTsLoader(appRoot);
 
   const [
     capExports,
@@ -378,7 +369,7 @@ export async function discoverResources(
       onLoadError,
     ),
     scanSchemaDirFiles(schemaDir, schemaFiles, appRoot, strict.has('schemas'), onLoadError),
-  ]);
+  ]).finally(() => releaseTsLoader(appRoot));
 
   const decisions: DecisionDefinition[] = [];
   if (decisionExports.length > 0) {

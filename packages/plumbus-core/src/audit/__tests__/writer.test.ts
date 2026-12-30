@@ -156,13 +156,12 @@ describe('createBatchedAuditWriter (batching, compaction, and bad-condition resi
       onError,
     });
 
-    // First batch fails in background
+    // First batch is rejected once: its records are saved one by one instead of being lost
     await writer.write({ id: 'b1-1', component: 'c', action: 'a', outcome: 'success' });
     await writer.write({ id: 'b1-2', component: 'c', action: 'a', outcome: 'success' });
     await writer.flush();
 
-    expect(onError).toHaveBeenCalledTimes(1);
-    expect(onError).toHaveBeenCalledWith(expect.any(Error), 2);
+    expect(onError).not.toHaveBeenCalled();
     expect(writer.pendingCount).toBe(0);
 
     // Subsequent writes and threshold flushes must still work (no stuck flushing flag)
@@ -171,8 +170,72 @@ describe('createBatchedAuditWriter (batching, compaction, and bad-condition resi
     await writer.write({ id: 'b3-1', component: 'c', action: 'a', outcome: 'success' });
     await writer.close();
 
-    expect(persistedIds).toEqual(['b2-1', 'b2-2', 'b3-1']);
+    expect(persistedIds).toEqual(['b1-1', 'b1-2', 'b2-1', 'b2-2', 'b3-1']);
     expect(writer.pendingCount).toBe(0);
+  });
+
+  /** Rejects any insert containing the id `bad`, like PostgreSQL does for a NUL byte. */
+  function rejectingDb(error: () => Error, isRejected: (ids: string[]) => boolean) {
+    const persistedIds: string[] = [];
+    const insert = vi.fn(() => ({
+      values: (vals: Array<{ id: string }>) => ({
+        onConflictDoNothing: async () => {
+          const ids = vals.map((row) => row.id);
+          if (isRejected(ids)) throw error();
+          persistedIds.push(...ids);
+        },
+      }),
+    }));
+    return { db: { insert } as never, insert, persistedIds };
+  }
+
+  it('loses only the record the database rejects, and reports it', async () => {
+    const onError = vi.fn();
+    const { db, persistedIds } = rejectingDb(
+      () =>
+        new Error('Failed query', { cause: Object.assign(new Error('nul'), { code: '22P05' }) }),
+      (ids) => ids.includes('bad'),
+    );
+    const writer = createBatchedAuditWriter(db, { flushIntervalMs: 60_000, onError });
+    for (const id of ['a', 'bad', 'b', 'c']) {
+      await writer.write({ id, component: 'c', action: 'a', outcome: 'success' });
+    }
+    await expect(writer.close()).rejects.toThrow('Failed query');
+    expect(persistedIds).toEqual(['a', 'b', 'c']);
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError).toHaveBeenCalledWith(expect.any(Error), 1);
+  });
+
+  it('retries a batch through a short outage, and reports the whole batch after a long one', async () => {
+    vi.useFakeTimers();
+    try {
+      const outage = () => Object.assign(new Error('refused'), { code: 'ECONNREFUSED' });
+      let down = 2;
+      const short = rejectingDb(outage, () => down-- > 0);
+      const onError = vi.fn();
+      const event = { component: 'c', action: 'a', outcome: 'success' } as const;
+      const writer = createBatchedAuditWriter(short.db, { flushIntervalMs: 60_000, onError });
+      await writer.write({ ...event, id: 'a' });
+      await writer.write({ ...event, id: 'b' });
+      const closing = writer.close();
+      await vi.advanceTimersByTimeAsync(5_000);
+      await closing;
+      expect(short.persistedIds).toEqual(['a', 'b']);
+      expect(onError).not.toHaveBeenCalled();
+
+      const long = rejectingDb(outage, () => true);
+      const failing = createBatchedAuditWriter(long.db, { flushIntervalMs: 60_000, onError });
+      await failing.write({ ...event, id: 'a' });
+      await failing.write({ ...event, id: 'b' });
+      const rejected = expect(failing.close()).rejects.toThrow('refused');
+      await vi.advanceTimersByTimeAsync(5_000);
+      await rejected;
+      // The batch is not split up while the database is unreachable.
+      expect(long.insert).toHaveBeenCalledTimes(4);
+      expect(onError).toHaveBeenCalledWith(expect.any(Error), 2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('evicts oldest rows accurately on maxQueueSize overflow even after head advances', async () => {

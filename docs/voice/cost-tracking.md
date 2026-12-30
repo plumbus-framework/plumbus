@@ -31,6 +31,8 @@ App-owned LLM adjuncts (for example `interview.classify_tone`) should pass the s
 
 ## Model pricing keys
 
+`usage()` returns either the usage of the last turn or, when the provider sets `usageIsCumulative: true`, a running total for the provider instance. For a running total each turn is charged only what was added since the previous one, and usage of a non-billable turn is left out. All built-in and add-on providers report running totals.
+
 Provider `usage()` may report vendor model IDs (`stt-rt-v5`, `dd-etts-3.2`). `recordProviderUsage()` maps them to ledger pricing keys via `resolveSttCostModelKey` / `resolveTtsCostModelKey` (for example `soniox-stt`, `deepdub-phantom-x`) so `calculateVoiceCost` returns non-null USD. Cloud/vendor add-on packages own their descriptor, static models, and pricing constants (`LIVEKIT_VOICE_PRICING`, `SONIOX_VOICE_PRICING`, …) and attach them on `*_REGISTRATION.pricing`. `createProviderRegistry()` registers those rows into `lookupVoicePricing` automatically — install + register is enough; no separate pricing bootstrap. Built-in providers keep pricing in `@plumbus/voice`. `recordVoiceCost` also accepts an optional `cost` override (LiveKit transport uses this).
 
 ## Persisting usage in app ledgers

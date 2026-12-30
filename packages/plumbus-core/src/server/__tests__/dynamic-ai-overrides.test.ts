@@ -5,7 +5,7 @@ import { definePrompt } from '../../define/index.js';
 import { wrapAIServiceWithDynamicOverrides } from '../bootstrap.js';
 
 describe('wrapAIServiceWithDynamicOverrides (real AIService integration)', () => {
-  it('reverts removed overrides cleanly, re-applies mutated same-object results, and keeps classify() isolated from generate() overrides', async () => {
+  it('reverts removed overrides cleanly, re-applies mutated same-object results, and applies them to extract()/classify() only after a generation in the scope', async () => {
     const seenCalls: Array<{ provider: string; model: string }> = [];
     const makeProvider = (name: string) => ({
       name,
@@ -72,8 +72,8 @@ describe('wrapAIServiceWithDynamicOverrides (real AIService integration)', () =>
     await wrapped.withContext({ tenantId: 't1' }).generate({ prompt: 'echo', input: {} });
     expect(seenCalls.at(-1)).toEqual({ provider: 'openai', model: 'base-model' });
 
-    // 4. Re-enabling override on root and withContext() clone keeps extract() and classify()
-    // strictly isolated on the base config (never leaking provider/model or mutating root config).
+    // 4. extract() and classify() never look overrides up themselves: a fresh scope uses the
+    // base config, and a scope that generated uses the overrides that generation applied.
     mode = 'shared';
     const scoped = wrapped.withContext({ tenantId: 't1' });
     await scoped.extract({
@@ -85,14 +85,13 @@ describe('wrapAIServiceWithDynamicOverrides (real AIService integration)', () =>
     await scoped.generate({ prompt: 'echo', input: {} });
     expect(seenCalls.at(-1)).toEqual({ provider: 'anthropic', model: 'echo-v2' });
 
-    // Subsequent extract() and classify() on the SAME scoped clone still use base provider/model
     await scoped.extract({
       text: 'hello again',
       schema: z.object({ text: z.string() }),
     });
-    expect(seenCalls.at(-1)).toEqual({ provider: 'openai', model: 'base-model' });
+    expect(seenCalls.at(-1)).toEqual({ provider: 'anthropic', model: 'claude-override' });
 
-    // Root generate() also never mutates baseConfig or leaks to root extract()/classify()
+    // Root generate() never mutates the caller's config or reaches other scopes
     await wrapped.generate({ prompt: 'echo', input: {} });
     expect(seenCalls.at(-1)).toEqual({ provider: 'anthropic', model: 'echo-v2' });
     expect(baseConfig.defaultProvider).toBe('openai');
@@ -102,12 +101,17 @@ describe('wrapAIServiceWithDynamicOverrides (real AIService integration)', () =>
       text: 'root extract',
       schema: z.object({ text: z.string() }),
     });
+    expect(seenCalls.at(-1)).toEqual({ provider: 'anthropic', model: 'claude-override' });
+    await wrapped.withContext({ tenantId: 't1' }).extract({
+      text: 'other scope',
+      schema: z.object({ text: z.string() }),
+    });
     expect(seenCalls.at(-1)).toEqual({ provider: 'openai', model: 'base-model' });
 
-    // classify() on both root and scoped clone stays on base provider/model too
-    const classifyProvider = makeProvider('openai');
+    // classify() follows the same rule
+    const classifyProvider = makeProvider('anthropic');
     classifyProvider.complete = vi.fn(async (req: { model?: string }) => {
-      seenCalls.push({ provider: 'openai', model: req.model ?? '' });
+      seenCalls.push({ provider: 'anthropic', model: req.model ?? '' });
       return {
         content: JSON.stringify(['pos']),
         model: req.model ?? 'default',
@@ -117,8 +121,8 @@ describe('wrapAIServiceWithDynamicOverrides (real AIService integration)', () =>
     });
     const classifyBaseConfig = {
       providers: {
-        openai: classifyProvider as any,
-        anthropic: makeProvider('anthropic') as any,
+        openai: makeProvider('openai') as any,
+        anthropic: classifyProvider as any,
       },
       defaultProvider: 'openai',
       defaultModel: 'base-model',
@@ -132,15 +136,33 @@ describe('wrapAIServiceWithDynamicOverrides (real AIService integration)', () =>
       { cacheTtlMs: 0 },
     );
     const classifyScoped = classifyWrapped.withContext({ tenantId: 't2' });
-    await classifyScoped.generate({ prompt: 'echo', input: {} });
-    expect(seenCalls.at(-1)).toEqual({ provider: 'anthropic', model: 'echo-v2' });
+    // The mocked provider answers with classification JSON, which `echo` rejects.
+    await classifyScoped.generate({ prompt: 'echo', input: {} }).catch(() => {});
     await classifyScoped.classify({ text: 'great', labels: ['pos', 'neg'] });
-    expect(seenCalls.at(-1)).toEqual({ provider: 'openai', model: 'base-model' });
-    await classifyWrapped.generate({ prompt: 'echo', input: {} });
-    await classifyWrapped.classify({ text: 'great', labels: ['pos', 'neg'] });
-    expect(seenCalls.at(-1)).toEqual({ provider: 'openai', model: 'base-model' });
+    expect(seenCalls.at(-1)).toEqual({ provider: 'anthropic', model: 'claude-override' });
     expect(classifyBaseConfig.defaultProvider).toBe('openai');
     expect(classifyBaseConfig.defaultModel).toBe('base-model');
+  });
+
+  it('ignores an override of the default provider that the app has not configured', async () => {
+    const complete = vi.fn(async (req: { model?: string }) => ({
+      content: JSON.stringify({ text: 'ok' }),
+      model: req.model ?? '',
+      usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+    }));
+    const baseConfig = {
+      providers: { openai: { name: 'openai', complete } as any },
+      defaultProvider: 'openai',
+      defaultModel: 'base-model',
+    };
+    const wrapped = wrapAIServiceWithDynamicOverrides(
+      createAIService(baseConfig),
+      baseConfig,
+      async () => ({ defaultProvider: 'not-configured' }),
+      {} as any,
+    );
+    await wrapped.withContext({ tenantId: 't1' }).generate({ prompt: 'hi', input: {} });
+    expect(complete).toHaveBeenCalledTimes(1);
   });
 
   it('deep-clones cached promptOverrides entries and nested reasoning settings during TTL', async () => {

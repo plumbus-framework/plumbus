@@ -45,8 +45,8 @@ describe('AI Service caching optimizations', () => {
 
       expect(seenSchemas).toHaveLength(3);
       expect(seenSchemas[0]).toBeDefined();
-      expect(seenSchemas[1]).toBe(seenSchemas[0]);
-      expect(seenSchemas[2]).toBe(seenSchemas[0]);
+      expect(seenSchemas[1]).toEqual(seenSchemas[0]);
+      expect(seenSchemas[2]).toEqual(seenSchemas[0]);
     });
 
     it('keeps distinct Zod schemas isolated in extract() cache', async () => {
@@ -106,11 +106,11 @@ describe('AI Service caching optimizations', () => {
 
       expect(seenSchemas).toHaveLength(2);
       expect(seenSchemas[0]).toBeDefined();
-      expect(seenSchemas[1]).toBe(seenSchemas[0]);
-      expect(Object.isFrozen(seenSchemas[0])).toBe(true);
+      expect(seenSchemas[1]).toEqual(seenSchemas[0]);
+      expect(seenSchemas[1]).not.toBe(seenSchemas[0]);
     });
 
-    it('bypasses cache for dynamic z.default() and z.lazy() schemas, invalidates mutated z.late.object(), and deeply freezes cached schemas', async () => {
+    it('bypasses cache for dynamic z.default() and z.lazy() schemas, invalidates mutated z.late.object(), and protects cached schemas', async () => {
       const seenSchemas: Array<Record<string, unknown> | undefined> = [];
       let tenant = 'tenant-1';
       let categories: [string, ...string[]] = ['a'];
@@ -166,7 +166,7 @@ describe('AI Service caching optimizations', () => {
       expect(Object.keys((seenSchemas[0] as any).properties)).toEqual(['first']);
       expect(Object.keys((seenSchemas[1] as any).properties)).toEqual(['second']);
 
-      // 4. Static cached schema is deeply frozen so custom adapters cannot mutate nested properties
+      // 4. An adapter may change the schema it gets, without changing the cached one
       seenSchemas.length = 0;
       const staticSchema = z.object({ nested: z.object({ flag: z.boolean() }) });
       const staticProvider = createMockProvider({
@@ -184,11 +184,10 @@ describe('AI Service caching optimizations', () => {
         singleProviderConfig(staticProvider, { enableStrictStructuredOutputs: true }),
       );
       await staticService.extract({ schema: staticSchema, text: 'ok' });
-      expect(Object.isFrozen(seenSchemas[0])).toBe(true);
-      expect(Object.isFrozen((seenSchemas[0] as any).properties.nested)).toBe(true);
-      expect(() => {
-        ((seenSchemas[0] as any).properties.nested as Record<string, unknown>).tampered = true;
-      }).toThrow(TypeError);
+      (seenSchemas[0] as any).properties.nested.tampered = true;
+      await staticService.extract({ schema: staticSchema, text: 'ok' });
+      expect((seenSchemas[1] as any).properties.nested.properties.flag).toBeDefined();
+      expect((seenSchemas[1] as any).properties.nested.tampered).toBeUndefined();
 
       // 5. Mutating a z.union() options array in place invalidates the cache
       seenSchemas.length = 0;
@@ -218,7 +217,7 @@ describe('AI Service caching optimizations', () => {
       expect(JSON.stringify(seenSchemas[1])).toContain('tenant-b');
       expect(JSON.stringify(seenSchemas[1])).not.toContain('tenant-a');
 
-      // 6. Schema with properties literally named `_def` and `safeParse` is still deeply frozen
+      // 6. Schema with properties literally named `_def` and `safeParse` keeps its cached copy apart too
       seenSchemas.length = 0;
       const trickySchema = z.object({ _def: z.string(), safeParse: z.string() });
       const trickyProvider = createMockProvider({
@@ -236,10 +235,9 @@ describe('AI Service caching optimizations', () => {
         singleProviderConfig(trickyProvider, { enableStrictStructuredOutputs: true }),
       );
       await trickyService.extract({ schema: trickySchema, text: 'ok' });
-      expect(Object.isFrozen((seenSchemas[0] as any).properties)).toBe(true);
-      expect(() => {
-        ((seenSchemas[0] as any).properties as Record<string, unknown>).tampered = true;
-      }).toThrow(TypeError);
+      (seenSchemas[0] as any).properties.tampered = true;
+      await trickyService.extract({ schema: trickySchema, text: 'ok' });
+      expect(Object.keys((seenSchemas[1] as any).properties)).toEqual(['_def', 'safeParse']);
     });
   });
 

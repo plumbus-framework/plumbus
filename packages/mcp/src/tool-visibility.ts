@@ -17,6 +17,7 @@ import {
   ensureUniqueMcpToolNames,
   getCachedToolDefinition,
   getMcpRegistrySnapshot,
+  getSharedToolDefinition,
 } from './registry-cache.js';
 import type { McpServerConfig } from './types.js';
 
@@ -68,12 +69,15 @@ export function getCachedFullManifest(
  *
  * Tool definitions (and their JSON Schemas) are built lazily only after access and
  * availability checks pass, so inaccessible tools never trigger schema conversion errors
- * and every caller receives deep-cloned definitions isolated from other requests.
+ * and every caller receives deep-cloned definitions isolated from other requests, unless it
+ * asks for the shared frozen ones (`shared`) because it only serializes them.
  */
 export async function buildManifestFor(
   config: Pick<McpServerConfig, 'registry' | 'isToolAvailable' | 'structuredOutput'>,
   auth: AuthContext,
+  options: { shared?: boolean } = {},
 ): Promise<McpManifest> {
+  const definitionOf = options.shared ? getSharedToolDefinition : getCachedToolDefinition;
   const outputSchemas = config.structuredOutput === true;
   const snapshot = getMcpRegistrySnapshot(config.registry);
 
@@ -97,7 +101,7 @@ export async function buildManifestFor(
       : allowed;
 
     return {
-      tools: visible.map((cap) => getCachedToolDefinition(snapshot, cap, outputSchemas)),
+      tools: visible.map((cap) => definitionOf(snapshot, cap, outputSchemas)),
     };
   }
 

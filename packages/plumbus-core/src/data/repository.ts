@@ -1435,9 +1435,10 @@ function buildBulkInsertPlan(
     const info = meta.allColumns[i] as BulkColumnInfo;
     const count = presentCounts[i] ?? 0;
     if (count === 0) continue;
-    // If some rows omit a column that has a DB DEFAULT while other rows supply it,
-    // fall back to Drizzle's multi-row VALUES(..., DEFAULT, ...) so DB defaults are preserved.
-    if (count < prepared.length && info.hasDefault) return null;
+    // If some rows omit a column that other rows supply, fall back to Drizzle's multi-row
+    // VALUES(..., DEFAULT, ...). The database may have a default the entity does not declare
+    // (a hand-edited migration), and jsonb_to_recordset would write NULL instead.
+    if (count < prepared.length) return null;
     includedColumns.push(info);
   }
 
@@ -1471,7 +1472,8 @@ function buildBulkInsertPlan(
         rowJson = JSON.stringify(dst);
       }
 
-      if (hasLoneSurrogateJsonEscape(rowJson)) {
+      // NUL cannot be stored either way; let the regular insert report it as it always has.
+      if (hasLoneSurrogateJsonEscape(rowJson) || rowJson.includes('\\u0000')) {
         return null;
       }
 

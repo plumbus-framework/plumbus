@@ -85,6 +85,7 @@ const defaultClaimMapping: JwtClaimMapping = {
 };
 
 const SUPPORTED_ALGORITHMS = new Set(['RS256', 'ES256']);
+const P256_RAW_SIGNATURE_BYTES = 64;
 const DEFAULT_CLOCK_SKEW_SECONDS = 60;
 const DEFAULT_TOKEN_CACHE_TTL_SECONDS = 60;
 const MAX_VERIFIED_TOKEN_CACHE_ENTRIES = 4_096;
@@ -384,7 +385,19 @@ function verifyAndMap(
     const algorithm = alg === 'RS256' ? 'RSA-SHA256' : 'SHA256';
     const signatureBuffer = Buffer.from(signatureStr, 'base64url');
     const data = `${headerStr}.${payloadStr}`;
-    const valid = verify(algorithm, Buffer.from(data), publicKey, signatureBuffer);
+    // JWTs carry ECDSA signatures as raw r||s, 64 bytes for P-256 (RFC 7518, 3.4). Node reads
+    // DER by default; issuers that send DER have always been accepted and still are.
+    const signed = Buffer.from(data);
+    const valid =
+      (alg === 'ES256' &&
+        signatureBuffer.length === P256_RAW_SIGNATURE_BYTES &&
+        verify(
+          algorithm,
+          signed,
+          { key: publicKey, dsaEncoding: 'ieee-p1363' },
+          signatureBuffer,
+        )) ||
+      verify(algorithm, signed, publicKey, signatureBuffer);
     if (!valid) return null;
   } catch {
     return null;

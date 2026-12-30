@@ -1,13 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.3.3 — 2026-12-30
 
 ### Performance
 
-- **Persistent MiniMax WebSocket session pool.** In `streamingMode: 'websocket'`, reuses up to two persistent WebSocket sessions per provider instance across matching voice/tone parameters, opts in to `maxConcurrentSynthesis: 2` for lookahead prefetching, defaults idle eviction to `90_000` ms (`options.idleTimeoutMs`, `0` disables pooling), and tears down pooled sockets cleanly on `flush()` / `close()` / `dispose()`.
+- **Persistent MiniMax WebSocket session pool.** In `streamingMode: 'websocket'`, reuses up to two persistent WebSocket sessions per provider instance across matching voice/tone parameters, prepares the next sentence while one is playing when `tts.options.lookahead` is `true` (it uses a second connection and may bill a sentence the user interrupts), defaults idle eviction to `90_000` ms (`options.idleTimeoutMs`, `0` disables pooling), and tears down pooled sockets cleanly on `flush()` / `close()` / `dispose()`. A reused socket that stays silent for 3 seconds is replaced and the text sent again, and an idle pooled socket does not keep a finished process alive.
 
 ### Fixed
 
+- Declares `usageIsCumulative`, so `@plumbus/voice` charges each turn only its own usage.
 - **WebSocket protocol resilience and credential immutability.** Snapshots immutable credentials/config at construction (never re-reading mutable `credentials.apiKey` or placing secrets in pool keys), handles MiniMax's documented eventless `data.audio` / `is_final` WebSocket frames, and enforces bounded connection (`connectTimeoutMs`, default `15_000` ms) and per-frame response (`responseTimeoutMs`, default `30_000` ms) timeouts so stalled sockets reject cleanly.
 
 ## 0.3.2 — 2026-12-11

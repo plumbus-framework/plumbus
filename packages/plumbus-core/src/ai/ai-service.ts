@@ -27,11 +27,7 @@ import type {
 import { deepFreeze } from '../types/deep-freeze.js';
 import type { AIReasoningConfig, PromptDefinition, ReasoningEffort } from '../types/prompt.js';
 import type { AICostRecord, AICostRecordInput, CostTracker } from './cost-tracker.js';
-import {
-  type AIExplainabilityTracker,
-  createReadOnceView,
-  snapshotValue,
-} from './explainability.js';
+import { type AIExplainabilityTracker, snapshotInput } from './explainability.js';
 import { estimateModelCost as calculateModelCost, findModelRate } from './model-pricing.js';
 import type { PromptRegistry } from './prompt-registry.js';
 import {
@@ -188,6 +184,13 @@ function freezeJsonSchema<T>(value: T, seen = new Set<object>()): T {
     }
   }
   return Object.freeze(value);
+}
+
+/** A provider adapter gets its own copy, which it may change without touching the cache. */
+function schemaForRequest(
+  schema: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  return schema && structuredClone(schema);
 }
 
 interface ProviderSchemaGuards {
@@ -814,8 +817,7 @@ export function createAIService(config: AIServiceConfig): AIService {
   }): Promise<AIFinalGenerateResult | AIToolCallsGenerateResult> {
     const start = performance.now();
 
-    const inputView = explainability ? createReadOnceView(params.input) : params.input;
-    const { inputForAI, securityResult } = applyPromptSecurity(inputView);
+    const { inputForAI, securityResult } = applyPromptSecurity(params.input);
 
     // Budget pre-check
     checkBudget();
@@ -839,9 +841,7 @@ export function createAIService(config: AIServiceConfig): AIService {
     const responseSchema = getStrictResponseSchema(params.prompt, promptDef);
 
     const basePrompt = buildBasePrompt(promptInfo, inputForAI);
-    const explainabilityInput = explainability
-      ? snapshotValue(inputForAI, undefined, 0, inputView)
-      : undefined;
+    const explainabilityInput = explainability ? snapshotInput(inputForAI) : undefined;
     const useMultiTurn = Boolean(params.messages && params.messages.length > 0);
     const mergedSystem = useMultiTurn
       ? [promptInfo.system, basePrompt].filter((s) => s && String(s).trim().length > 0).join('\n\n')
@@ -872,7 +872,7 @@ export function createAIService(config: AIServiceConfig): AIService {
       reasoning: resolvedReasoning,
       reasoningEffort: resolvedLegacyReasoningEffort,
       responseFormat: skipStructuredOutput ? undefined : structuredResponseFormat,
-      responseSchema: skipStructuredOutput ? undefined : responseSchema,
+      responseSchema: skipStructuredOutput ? undefined : schemaForRequest(responseSchema),
       structuredOutputTransport: skipStructuredOutput
         ? undefined
         : promptDef?.structuredOutputTransport,
@@ -1148,11 +1148,8 @@ export function createAIService(config: AIServiceConfig): AIService {
     let decisionName: string | undefined;
     const result = await runtime.runDecision<Q>(params, guardedDecisions(operation, costContext), {
       secure(input) {
-        const inputView = explainability ? createReadOnceView(input) : input;
-        const checked = applyPromptSecurity(inputView);
-        securedInput = explainability
-          ? snapshotValue(checked.inputForAI, undefined, 0, inputView)
-          : checked.inputForAI;
+        const checked = applyPromptSecurity(input);
+        securedInput = explainability ? snapshotInput(checked.inputForAI) : checked.inputForAI;
         warnings = checked.securityResult?.warnings.map((warning) => warning.message);
         return checked.inputForAI;
       },
@@ -1262,8 +1259,7 @@ export function createAIService(config: AIServiceConfig): AIService {
       cache?: AIPromptCacheOption;
     }): AsyncIterable<AIStreamEvent> {
       const streamStart = performance.now();
-      const inputView = explainability ? createReadOnceView(params.input) : params.input;
-      const { inputForAI, securityResult } = applyPromptSecurity(inputView);
+      const { inputForAI, securityResult } = applyPromptSecurity(params.input);
       const streamSecurityWarnings = securityResult?.warnings.map((w) => w.message);
 
       // Budget pre-check
@@ -1296,7 +1292,7 @@ export function createAIService(config: AIServiceConfig): AIService {
       const basePrompt = buildBasePrompt(promptInfo, inputForAI);
       const streamExplainabilityInput =
         explainability && streamTextMode && streamSecurityWarnings?.length
-          ? snapshotValue(inputForAI, undefined, 0, inputView)
+          ? snapshotInput(inputForAI)
           : undefined;
 
       // The text-mode brevity hint is the right default for Q&A-style prompts
@@ -1347,7 +1343,7 @@ export function createAIService(config: AIServiceConfig): AIService {
         reasoning: resolvedReasoning,
         reasoningEffort: resolvedLegacyReasoningEffort,
         responseFormat: streamTextMode ? 'text' : 'json',
-        responseSchema: streamTextMode ? undefined : responseSchema,
+        responseSchema: streamTextMode ? undefined : schemaForRequest(responseSchema),
         structuredOutputTransport: promptDef?.structuredOutputTransport,
         signal: params.signal,
         seed: params.seed,
@@ -1753,7 +1749,7 @@ export function createAIService(config: AIServiceConfig): AIService {
         model: config.defaultModel,
         responseFormat: 'json',
         responseSchema: config.enableStrictStructuredOutputs
-          ? getCachedProviderJsonSchema(params.schema, 'extract')
+          ? schemaForRequest(getCachedProviderJsonSchema(params.schema, 'extract'))
           : undefined,
         signal: params.signal,
       };
@@ -1889,7 +1885,7 @@ export function createAIService(config: AIServiceConfig): AIService {
       const { inputForAI, securityResult } = applyPromptSecurity({ text: params.text });
       const textForAI = String(inputForAI.text);
       const classifyExplainabilityInput = explainability
-        ? snapshotValue({ labels: params.labels, ...inputForAI })
+        ? snapshotInput({ labels: params.labels, ...inputForAI })
         : undefined;
 
       checkBudget();
@@ -1906,7 +1902,9 @@ export function createAIService(config: AIServiceConfig): AIService {
         prompt: `Labels: ${JSON.stringify(params.labels)}\n\nText: ${textForAI}`,
         model: requestedModel,
         responseFormat: 'json',
-        responseSchema: config.enableStrictStructuredOutputs ? classifyOutputJsonSchema : undefined,
+        responseSchema: config.enableStrictStructuredOutputs
+          ? schemaForRequest(classifyOutputJsonSchema)
+          : undefined,
         signal: params.signal,
       };
       let validated: Awaited<ReturnType<typeof generateWithValidation<string[]>>>;

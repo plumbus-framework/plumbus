@@ -102,7 +102,12 @@ function hasSharedQueries(config?: ClientGeneratorConfig): boolean {
   return Boolean(config?.dedupeQueries) || resolveQueryCacheTtlMs(config) > 0;
 }
 
-const sharedQueryHelper = (exp: string, cacheTtlMs = 0) => {
+// Only with the opt-in TTL cache: the name could be that of an application's own capability.
+function exportsClearQueryCache(config?: ClientGeneratorConfig): boolean {
+  return resolveQueryCacheTtlMs(config) > 0;
+}
+
+const sharedQueryHelper = (exp: string, identity: string, cacheTtlMs = 0) => {
   if (cacheTtlMs <= 0) {
     return `const inFlightQueries = new Map<string, Promise<unknown>>();
 
@@ -110,7 +115,7 @@ const sharedQueryHelper = (exp: string, cacheTtlMs = 0) => {
 ${exp}function sharedQuery<T>(url: string, headers: Record<string, string> | undefined, run: () => Promise<T>): Promise<T> {
   // A server module can outlive the request and serve multiple users.
   if (typeof window === "undefined") return run();
-  const key = JSON.stringify([url, headers, getStoredToken()]);
+  const key = JSON.stringify([url, headers, ${identity}]);
   const running = inFlightQueries.get(key) as Promise<T> | undefined;
   if (running) return running.then((value) => structuredClone(value));
   const request = run().finally(() => {
@@ -137,7 +142,7 @@ let queryCacheEpoch = 0;
 ${exp}function sharedQuery<T>(url: string, headers: Record<string, string> | undefined, run: () => Promise<T>): Promise<T> {
   // A server module can outlive the request and serve multiple users.
   if (typeof window === "undefined") return run();
-  const key = JSON.stringify([url, headers, getStoredToken()]);
+  const key = JSON.stringify([url, headers, ${identity}]);
   const cached = queryCache.get(key);
   if (cached !== undefined) {
     if (cached.expiresAt > Date.now()) {
@@ -196,16 +201,31 @@ function generateClientFetchHelpers(
   const transport = config?.authTransport ?? 'bearer';
   const exp = exportHelpers ? 'export ' : '';
   const share = hasSharedQueries(config);
-  const authExtras = share ? ', getStoredToken, registerQueryCacheInvalidator' : '';
-  const shared = share
-    ? `\n\n${sharedQueryHelper(exp, resolveQueryCacheTtlMs(config))}
+  // An application's own auth module may not have these exports, which came later. The leading
+  // underscore keeps the names apart from those of capabilities in the same file.
+  const authExtras = share
+    ? `import * as _authModule from "${authImport}";
 
-registerQueryCacheInvalidator(forgetSharedQueries);
-export { forgetSharedQueries as clearQueryCache };`
+const _auth = _authModule as unknown as {
+  getStoredToken?: () => string | null;
+  registerQueryCacheInvalidator?: (clear: () => void) => unknown;
+};
+`
+    : '';
+  const identity =
+    transport === 'session'
+      ? '_auth.getStoredToken?.()'
+      : '_auth.getStoredToken ? _auth.getStoredToken() : getAuthHeaders()';
+  const shared = share
+    ? `\n\n${sharedQueryHelper(exp, identity, resolveQueryCacheTtlMs(config))}
+
+_auth.registerQueryCacheInvalidator?.(forgetSharedQueries);${
+        exportsClearQueryCache(config) ? '\nexport { forgetSharedQueries as clearQueryCache };' : ''
+      }`
     : '';
   if (transport === 'session') {
-    return `import { csrfHeaders${authExtras} } from "${authImport}";
-
+    return `import { csrfHeaders } from "${authImport}";
+${authExtras}
 ${exp}function clientFetchInit(
   method: string,
   headers?: Record<string, string>,
@@ -223,8 +243,8 @@ ${exp}function clientFetchInit(
 }${shared}`;
   }
 
-  return `import { getAuthHeaders${authExtras} } from "${authImport}";
-
+  return `import { getAuthHeaders } from "${authImport}";
+${authExtras}
 ${exp}function clientFetchInit(
   method: string,
   headers?: Record<string, string>,
@@ -767,7 +787,7 @@ export function generateSplitClientFiles(
   }
 
   const sharedQueries = hasSharedQueries(config);
-  if (sharedQueries) {
+  if (exportsClearQueryCache(config)) {
     barrel.push(`export { clearQueryCache } from "./client/_runtime${ext}";`);
   }
   for (const cap of capabilities) {

@@ -1620,8 +1620,7 @@ describe('createRepository', () => {
       const rows = Array.from({ length: 25 }, (_, i) => ({
         cents: 9_223_372_036_854_775_700n + BigInt(i),
         status: i % 2 === 0 ? 'draft' : 'paid',
-        // Heterogeneous on nullable column WITHOUT DB default (note): allowed!
-        ...(i % 2 === 0 ? { note: `Note ${i}` } : {}),
+        note: i % 2 === 0 ? `Note ${i}` : null,
       }));
 
       const created = (await repo.createMany(rows as any)) as Record<string, unknown>[];

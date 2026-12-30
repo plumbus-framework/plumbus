@@ -110,8 +110,14 @@ describe.skipIf(!HAS_POSTGRES)('createMany jsonb_to_recordset PostgreSQL integra
         occurred_at timestamptz NOT NULL,
         created_at timestamptz NOT NULL DEFAULT now()
       );
+      CREATE TABLE bulk_db_defaults (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        title text NOT NULL,
+        state text DEFAULT 'new',
+        seq integer NOT NULL DEFAULT 7
+      );
     `);
-  });
+  }, 30_000);
 
   afterAll(async () => {
     if (client) {
@@ -302,5 +308,57 @@ describe.skipIf(!HAS_POSTGRES)('createMany jsonb_to_recordset PostgreSQL integra
     } finally {
       await transformedClient.end({ timeout: 1 });
     }
+  });
+
+  it('keeps defaults that only the database declares when some rows omit the column', async () => {
+    const table = pgTable('bulk_db_defaults', {
+      id: pgUuid('id').defaultRandom().primaryKey(),
+      title: pgText('title').notNull(),
+      state: pgText('state'),
+      seq: pgInteger('seq'),
+    });
+    const repo = createRepository({
+      entity: {
+        name: 'BulkDbDefault',
+        tenantScoped: false,
+        fields: {
+          id: field.id(),
+          title: field.string({ required: true }),
+          state: field.string({ required: false, nullable: true }),
+          seq: field.number({ required: false, nullable: true }),
+        },
+      },
+      table: table as any,
+      db: db as any,
+      auth: makeAuth(),
+    });
+    for (const size of [10, 60]) {
+      const rows = await repo.createMany(
+        Array.from({ length: size }, (_, i) =>
+          i === 0 ? { title: 'first', state: 'paid', seq: 1 } : { title: `row-${i}` },
+        ),
+      );
+      expect(rows[0]).toMatchObject({ state: 'paid', seq: 1 });
+      expect(rows).toHaveLength(size);
+      for (const row of rows.slice(1)) expect(row).toMatchObject({ state: 'new', seq: 7 });
+    }
+  });
+
+  it('reports a NUL character in a bulk insert with the same error code as a single insert', async () => {
+    const repo = createRepository({
+      entity: {
+        name: 'BulkDbDefault',
+        tenantScoped: false,
+        fields: { id: field.id(), title: field.string({ required: true }) },
+      },
+      table: pgTable('bulk_db_defaults', {
+        id: pgUuid('id').defaultRandom().primaryKey(),
+        title: pgText('title').notNull(),
+      }) as any,
+      db: db as any,
+      auth: makeAuth(),
+    });
+    const bad = Array.from({ length: 30 }, (_, i) => ({ title: i === 3 ? 'a\u0000b' : 'ok' }));
+    await expect(repo.createMany(bad)).rejects.toMatchObject({ cause: { code: '22021' } });
   });
 });

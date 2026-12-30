@@ -223,7 +223,7 @@ export interface WorkerPoolConfig {
    * in the flow runner loop (`sweepFailedFlows`). `failFlow()` already writes
    * dead-letter rows inline; sweeping is a periodic crash-recovery safety net.
    * Runs on the first poll cycle and at most once per interval thereafter.
-   * Default: 60,000.
+   * Default: 0 (every poll cycle).
    */
   deadLetterSweepIntervalMs?: number;
   /** Whether to start the outbox dispatcher (default: true) */
@@ -256,7 +256,12 @@ export interface WorkerPoolConfig {
   flowHeartbeatIntervalMs?: number;
   /** Max executions to claim per poll cycle. Default: 50. */
   flowClaimBatchSize?: number;
-  /** Max claimed flow executions processed concurrently across poll cycles and queue wakes. Default: 16. */
+  /**
+   * Opt-in cap on flow executions this worker processes at once, across poll cycles and queue
+   * wakes. Unset (default): each poll cycle drains its claimed executions one at a time, and
+   * cycles may overlap. A transactional step holds one connection while its audit row is
+   * written on another, so the value is lowered to half the PostgreSQL pool when it is larger.
+   */
   flowConcurrency?: number;
   /** Max time in ms to wait for an in-flight flow poll cycle during `stop()`. Default: queue.shutdownTimeoutMs or 10_000. */
   flowStopTimeoutMs?: number;
@@ -287,7 +292,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
     outboxPollIntervalMs = 1000,
     schedulerPollIntervalMs = 60_000,
     flowPollIntervalMs: flowPollIntervalMsConfig = 1000,
-    deadLetterSweepIntervalMs: deadLetterSweepIntervalMsConfig = 60_000,
+    deadLetterSweepIntervalMs: deadLetterSweepIntervalMsConfig = 0,
     enableDispatcher = true,
     enableEventWorker = true,
     enableScheduler = poolConfig.config.workers?.enableScheduler ?? true,
@@ -302,18 +307,17 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
     : flowPollIntervalMsConfig;
   const deadLetterSweepIntervalMs = Number.isFinite(deadLetterSweepIntervalMsConfig)
     ? Math.max(0, deadLetterSweepIntervalMsConfig)
-    : 60_000;
-  const rawFlowConcurrency =
-    poolConfig.flowConcurrency ??
-    poolConfig.config.workers?.flowConcurrency ??
-    DEFAULT_FLOW_CONCURRENCY;
-  const flowConcurrency = Number.isFinite(rawFlowConcurrency)
-    ? Math.max(1, Math.floor(rawFlowConcurrency))
-    : DEFAULT_FLOW_CONCURRENCY;
-
+    : 0;
   const logger = poolConfig.logger ?? createWorkerLogger();
   const metrics = poolConfig.metrics;
   const eventRegistry = poolConfig.eventRegistry;
+  const configuredFlowConcurrency = resolveFlowConcurrency(
+    poolConfig.flowConcurrency ?? poolConfig.config.workers?.flowConcurrency,
+    db,
+    logger,
+  );
+  // Unset: no cap across cycles and queue wakes, and one execution at a time within a cycle.
+  const flowConcurrency = configuredFlowConcurrency ?? Number.POSITIVE_INFINITY;
 
   // Idempotency service for event worker
   const idempotency = createIdempotencyService(db);
@@ -516,6 +520,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
       try {
         let claimed: Awaited<ReturnType<typeof flowEngine.claimNext>>;
         let slotsAfterSweep = 0;
+        let claimLimit = 0;
         try {
           if (Date.now() - lastDeadLetterSweepAt >= deadLetterSweepIntervalMs) {
             const swept = await sweepFailedFlows(db);
@@ -528,7 +533,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
           }
           if (stopping) return;
           slotsAfterSweep = Math.max(0, flowConcurrency - activeFlowExecutions);
-          const claimLimit = Math.min(flowClaimBatchSize, slotsAfterSweep);
+          claimLimit = Math.min(flowClaimBatchSize, slotsAfterSweep);
           if (claimLimit <= 0) return;
           // Reserve slots before awaiting claimNext so queue wakes arriving
           // while the claim query is in flight cannot oversubscribe flowConcurrency.
@@ -636,10 +641,15 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
           }
         }
 
-        // Execute claimed flows with bounded concurrency so DB/AI/HTTP I/O overlaps
-        // across independent executions while honoring the per-worker flowConcurrency cap
-        // across overlapping poll cycles and queue wakes.
-        const workerCount = Math.min(slotsAfterSweep, claimed.length);
+        // With `flowConcurrency` set, claimed flows run concurrently so DB/AI/HTTP I/O overlaps
+        // across independent executions, within the per-worker cap shared by overlapping poll
+        // cycles and queue wakes. Without it, this cycle drains them one at a time.
+        const workerCount =
+          configuredFlowConcurrency === undefined ? 1 : Math.min(slotsAfterSweep, claimed.length);
+        // A full claim means more executions may be waiting: refill freed slots right away
+        // instead of leaving them idle until the next poll.
+        const refillFreedSlots =
+          configuredFlowConcurrency !== undefined && claimed.length >= claimLimit;
         let nextIndex = 0;
         const workers = Array.from({ length: workerCount }, async () => {
           while (nextIndex < claimed.length) {
@@ -650,6 +660,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
             } finally {
               pendingInCycle -= 1;
               releaseFlowSlot();
+              if (refillFreedSlots) void runFlowCycle();
             }
           }
         });
@@ -994,10 +1005,14 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
         (worker, index, all): worker is NonNullable<typeof worker> =>
           worker !== null && all.indexOf(worker) === index,
       );
+      // The poll running at shutdown still marks or releases the rows it claimed. Closing the
+      // queue or database under it would leave the whole batch claimed until `claimTimeoutMs`.
+      let outboxPollSettled: Promise<boolean> = Promise.resolve(true);
       const stopDeliveryIntake = (): void => {
         // Events written from now on stay in the outbox for the next dispatcher.
         if (dispatcher) {
           dispatcher.stop();
+          outboxPollSettled = settlesWithin(dispatcher.inFlight(), stopTimeoutMs);
           logger.info('Outbox dispatcher stopped');
         }
         for (const worker of deliveryWorkers) worker.stop();
@@ -1087,6 +1102,12 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
           }
         }
       }
+      if (!(await outboxPollSettled)) {
+        logger.warn(
+          'Outbox poll did not finish before the shutdown timeout; its claimed events are retried after the claim timeout',
+          { stopTimeoutMs },
+        );
+      }
 
       if (flowDelayedPromoter) {
         flowDelayedPromoter.stop();
@@ -1121,8 +1142,39 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
   };
 }
 
-/** Default concurrent flow executions per poll cycle. */
-const DEFAULT_FLOW_CONCURRENCY = 16;
+/** Connection limit of the driver behind `db` (postgres.js and node-postgres), when known. */
+function databasePoolMax(db: unknown): number | undefined {
+  const max = (db as { $client?: { options?: { max?: unknown } } } | undefined)?.$client?.options
+    ?.max;
+  return typeof max === 'number' && Number.isFinite(max) && max > 0 ? max : undefined;
+}
+
+/**
+ * The opt-in flow concurrency, or `undefined` when it is not configured.
+ *
+ * A transactional step keeps one connection open while its audit row is written on another
+ * one. When every connection is held by such a step, none of them can ever finish, so the
+ * value is limited to half the pool.
+ */
+function resolveFlowConcurrency(
+  configured: number | undefined,
+  db: unknown,
+  logger: LoggerService,
+): number | undefined {
+  if (configured === undefined || !Number.isFinite(configured)) return undefined;
+  const requested = Math.max(1, Math.floor(configured));
+  const poolMax = databasePoolMax(db);
+  if (poolMax === undefined) return requested;
+  const safe = Math.max(1, Math.floor(poolMax / 2));
+  if (requested <= safe) return requested;
+  logger.warn(
+    'flowConcurrency is more than half the PostgreSQL pool; using the lower value so ' +
+      'transactional flow steps cannot exhaust the pool. Set database.poolEnforce and raise ' +
+      'database.poolSize to at least twice flowConcurrency.',
+    { requested, using: safe, poolMax },
+  );
+  return safe;
+}
 
 /** Longest wait, after abandoning flow steps at shutdown, for them to unwind. */
 const ABANDON_GRACE_MS = 1_000;

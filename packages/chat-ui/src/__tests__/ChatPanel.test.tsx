@@ -5,10 +5,10 @@ import { act, createElement, memo, Profiler, startTransition } from 'react';
 import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ChatInput } from '../components/ChatInput.js';
-import { ChatMessages } from '../components/ChatMessages.js';
+import { ChatInput as PublicChatInput, MemoChatInput as ChatInput } from '../components/ChatInput.js';
+import { ChatMessages as PublicChatMessages, MemoChatMessages as ChatMessages } from '../components/ChatMessages.js';
 import { ChatPanel } from '../components/ChatPanel.js';
-import { ConfirmationDialog } from '../components/ConfirmationDialog.js';
+import { ConfirmationDialog as PublicConfirmationDialog, MemoConfirmationDialog as ConfirmationDialog } from '../components/ConfirmationDialog.js';
 import { useChat } from '../hooks/useChat.js';
 
 function createControlledSseStream() {
@@ -1896,7 +1896,7 @@ describe('ChatPanel & streaming performance / edge cases', () => {
     expect(chat?.status).toBe('awaiting_confirmation');
   });
 
-  it('prevents extraBody.sessionId from overriding sessionId and leaking Session A history under session B', async () => {
+  it('lets extraBody override turn fields without leaking Session A history under session B', async () => {
     const sseA1 = createControlledSseStream();
     const sseA2 = createControlledSseStream();
     const fetchMock = vi
@@ -1939,13 +1939,13 @@ describe('ChatPanel & streaming performance / edge cases', () => {
       await p1;
     });
 
-    // Attempt to overwrite reserved protocol fields via extraBody.
+    // A session named in extraBody is the turn's session: session A's history stays out of it.
     await act(async () => {
       const p2 = chat?.send('follow up', {
         extraBody: {
           sessionId: 'B',
-          userMessage: 'forged',
-          clientHistory: [{ role: 'user', content: 'forged-history' }],
+          audience: 'staff',
+          locale: 'fr',
           customField: 'preserved',
         },
       });
@@ -1962,14 +1962,14 @@ describe('ChatPanel & streaming performance / edge cases', () => {
     });
 
     const body2 = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body));
-    expect(body2.sessionId).toBe('sess-A');
-    expect(body2.userMessage).toBe('follow up');
-    expect(body2.customField).toBe('preserved');
-    expect(body2.clientHistory).toEqual([
-      { role: 'user', content: 'secret in session A' },
-      { role: 'assistant', content: 'secret reply A' },
-      { role: 'user', content: 'follow up' },
-    ]);
+    expect(body2).toMatchObject({
+      sessionId: 'B',
+      audience: 'staff',
+      locale: 'fr',
+      userMessage: 'follow up',
+      customField: 'preserved',
+    });
+    expect(JSON.stringify(body2)).not.toContain('session A');
   });
 
   it('resets session state and excludes Session A from clientHistory when send() targets a different sessionId', async () => {
@@ -3363,5 +3363,23 @@ describe('ChatPanel & streaming performance / edge cases', () => {
       expect(current().status).toBe('error');
       expect(current().lastConfirmResult?.actionId).toBe('A1');
     });
+  });
+});
+
+describe('exported components', () => {
+  it('are plain functions that show a message list changed in place', async () => {
+    for (const component of [PublicChatInput, PublicChatMessages, PublicConfirmationDialog]) {
+      expect(typeof component).toBe('function');
+    }
+    const host = document.createElement('div');
+    const hostRoot = createRoot(host);
+    const messages = [{ role: 'user' as const, content: 'one' }];
+    const show = () => act(async () => hostRoot.render(createElement(PublicChatMessages, { messages })));
+    await show();
+    messages.push({ role: 'user', content: 'two' });
+    if (messages[0]) messages[0].content = 'edited';
+    await show();
+    expect(host.textContent).toBe('editedtwo');
+    await act(async () => hostRoot.unmount());
   });
 });

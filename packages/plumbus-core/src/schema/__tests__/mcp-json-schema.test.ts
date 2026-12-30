@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { zodToProviderJsonSchema } from '../../ai/zod-to-provider-schema.js';
 import { defineCapability } from '../../define/defineCapability.js';
@@ -169,5 +169,35 @@ describe('zodToMcpOutputSchema', () => {
     ['root transform', z.object({ a: z.string() }).transform((v) => v.a)],
   ])('returns undefined for a %s output', (_name, schema) => {
     expect(zodToMcpOutputSchema(schema)).toBeUndefined();
+  });
+});
+
+describe('reuse of converted schemas', () => {
+  it('writes a Date default as an ISO string', () => {
+    const at = new Date('2026-01-02T03:04:05.000Z');
+    const schema = z.object({ at: z.date().default(at) });
+    for (let call = 0; call < 2; call++) {
+      const published = JSON.parse(JSON.stringify(zodToMcpInputSchema(schema)));
+      expect(published.properties.at.default).toBe('2026-01-02T03:04:05.000Z');
+    }
+  });
+
+  it('converts a schema with constant defaults once, and one with computed defaults per call', () => {
+    const constant = z.object({ limit: z.number().default(10) }).extend({ q: z.string() });
+    const shape = vi.spyOn(constant._def, 'shape');
+    const first = zodToMcpInputSchema(constant);
+    const callsForFirst = shape.mock.calls.length;
+    (first.properties as Record<string, unknown>).limit = 'changed by the caller';
+    const second = zodToMcpInputSchema(constant);
+    expect(shape.mock.calls.length).toBe(callsForFirst);
+    expect(second.properties).toMatchObject({ limit: { default: 10 }, q: { type: 'string' } });
+
+    let tenant = 'a';
+    const computed = z.object({
+      nested: z.array(z.object({ t: z.string().default(() => tenant) })),
+    });
+    expect(JSON.stringify(zodToMcpInputSchema(computed))).toContain('"default":"a"');
+    tenant = 'b';
+    expect(JSON.stringify(zodToMcpInputSchema(computed))).toContain('"default":"b"');
   });
 });

@@ -39,6 +39,14 @@ describe('Cost Tracker', () => {
       expect(records[0]?.cost).toBe(0.001);
     });
 
+    it('enforces limits changed on the budget object after creation', () => {
+      const budget = { maxTokensPerRequest: 100 };
+      const tracker = createCostTracker(budget);
+      expect(tracker.checkBudget({ estimatedTokens: 150 }).allowed).toBe(false);
+      budget.maxTokensPerRequest = 200;
+      expect(tracker.checkBudget({ estimatedTokens: 150 }).allowed).toBe(true);
+    });
+
     it('records voice/media operations with media usage metadata', () => {
       const tracker = createCostTracker();
       tracker.record({

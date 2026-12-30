@@ -1,9 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.3.3 — 2026-12-30
 
 ### Fixed
 
+- Declares `usageIsCumulative`, so `@plumbus/voice` charges each turn only its own usage.
 - Track all overlapping synthesis streams in a `Set` so `abortAll()` and `flush()` retire all active streams cleanly (including any waiting on a pending connect or reconnect, without opening a replacement socket after teardown), shared-client disconnects allow pre-audio streams to retry on a fresh client while retiring mid-stream siblings cleanly (waking sibling generators instead of hanging), cancelled queues are always discarded even after generation settles (without closing a reusable socket on `abortAll()`), and retired entries are removed without leaks.
 
 ### Performance
