@@ -65,6 +65,7 @@ const STATIC_LEAF_TYPE_NAMES = new Set<string>([
 function snapshotPlainArray(arr: unknown): unknown[] | null {
   if (
     !Array.isArray(arr) ||
+    nodeTypes.isProxy(arr) ||
     Object.getPrototypeOf(arr) !== Array.prototype ||
     Object.getOwnPropertyDescriptor(arr, Symbol.iterator) !== undefined
   ) {
@@ -83,7 +84,7 @@ function snapshotPlainArray(arr: unknown): unknown[] | null {
 }
 
 function snapshotPlainRecord(value: unknown): [string, unknown][] | null {
-  if (value === null || typeof value !== 'object') return null;
+  if (value === null || typeof value !== 'object' || nodeTypes.isProxy(value)) return null;
   const proto = Object.getPrototypeOf(value);
   if (proto !== Object.prototype && proto !== null) return null;
   if (Object.getOwnPropertySymbols(value).length > 0) return null;
@@ -109,6 +110,7 @@ function areCollectionGuardsValid(guards: readonly CollectionGuard[] | undefined
     if (guard.kind === 'array') {
       const arr = guard.ref;
       if (
+        nodeTypes.isProxy(arr) ||
         Object.getPrototypeOf(arr) !== Array.prototype ||
         Object.getOwnPropertyDescriptor(arr, Symbol.iterator) !== undefined ||
         arr.length !== guard.expected.length
@@ -129,6 +131,7 @@ function areCollectionGuardsValid(guards: readonly CollectionGuard[] | undefined
       }
     } else {
       const obj = guard.ref;
+      if (nodeTypes.isProxy(obj)) return false;
       const proto = Object.getPrototypeOf(obj);
       if (proto !== Object.prototype && proto !== null) return false;
       if (Object.getOwnPropertySymbols(obj).length > 0) return false;
@@ -329,7 +332,7 @@ function isCacheableZodSchema(
         if (typeof def.shape !== 'function') return false;
         const objectDef = (schema as z.AnyZodObject)._def;
         const shape = readShape(objectDef, snapshots);
-        if (shape === null || typeof shape !== 'object') {
+        if (shape === null || typeof shape !== 'object' || nodeTypes.isProxy(shape)) {
           return false;
         }
         const proto = Object.getPrototypeOf(shape);
@@ -396,7 +399,7 @@ function areShapeGuardsValid(
     const guard = guards[i];
     if (guard === undefined) continue;
     const shape = readShape(guard.def, snapshots);
-    if (shape === null || typeof shape !== 'object') return false;
+    if (shape === null || typeof shape !== 'object' || nodeTypes.isProxy(shape)) return false;
     const proto = Object.getPrototypeOf(shape);
     if (proto !== Object.prototype && proto !== null) return false;
     if (Object.getOwnPropertySymbols(shape).length > 0) return false;

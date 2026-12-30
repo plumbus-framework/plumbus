@@ -592,5 +592,38 @@ describe('zodToOpenApiSchema', () => {
     const proxiedDirect = JSON.parse(JSON.stringify(zodToOpenApiSchema(proxiedBoxedSchema)));
     expect(proxiedBody.properties.pNum.default).toEqual({});
     expect(proxiedBody.properties).toEqual(proxiedDirect.properties);
+
+    // R27 Astra #3: Proxy-backed object shapes and enum arrays bypass caching so Proxy `get`
+    // traps are never bypassed by raw descriptor snapshots or stale cached values.
+    const proxyShapeTarget = { x: z.string() };
+    const proxyShape = new Proxy(proxyShapeTarget, {
+      get(target, prop, receiver) {
+        if (prop === 'x') return z.number();
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const proxyShapeSchema = z.object(proxyShape);
+    const proxyShapeOut = zodToOpenApiSchema(proxyShapeSchema);
+    expect((proxyShapeOut.properties as Record<string, { type?: string }>).x?.type).toBe('number');
+
+    let enumChoice = 'alpha';
+    const proxyEnumArr = new Proxy(['alpha', 'beta'] as [string, ...string[]], {
+      get(target, prop, receiver) {
+        if (prop === '0') return enumChoice;
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const proxyEnumSchema = z.object({ choice: z.enum(proxyEnumArr) });
+    const proxyEnum1 = zodToOpenApiSchema(proxyEnumSchema);
+    expect((proxyEnum1.properties as Record<string, { enum?: unknown[] }>).choice?.enum).toEqual([
+      'alpha',
+      'beta',
+    ]);
+    enumChoice = 'gamma';
+    const proxyEnum2 = zodToOpenApiSchema(proxyEnumSchema);
+    expect((proxyEnum2.properties as Record<string, { enum?: unknown[] }>).choice?.enum).toEqual([
+      'gamma',
+      'beta',
+    ]);
   });
 });

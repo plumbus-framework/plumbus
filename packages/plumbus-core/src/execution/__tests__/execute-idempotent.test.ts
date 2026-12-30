@@ -4869,6 +4869,76 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
             'idempotency_conflict',
           );
         }
+
+        // R27 Astra #1 & Opus #1: Own `resizable` getter on backing ArrayBuffer (for ArrayBuffer,
+        // Uint8Array, Buffer, DataView) must NOT run during isolation before own-prop check, and
+        // must NOT replay a stored record for the mutated byte 2.
+        for (const kind of ['ab', 'u8', 'buf', 'dv'] as const) {
+          let resizableCalls = 0;
+          const ab = new ArrayBuffer(1);
+          new Uint8Array(ab)[0] = 1;
+          Object.defineProperty(ab, 'resizable', {
+            configurable: true,
+            get() {
+              resizableCalls += 1;
+              new Uint8Array(ab)[0] = 2;
+              return false;
+            },
+          });
+          const makeVal = (byte: number) => {
+            const b = new ArrayBuffer(1);
+            new Uint8Array(b)[0] = byte;
+            if (kind === 'ab') return b;
+            if (kind === 'u8') return new Uint8Array(b);
+            if (kind === 'buf') return Buffer.from(b);
+            return new DataView(b);
+          };
+          const liveVal =
+            kind === 'ab'
+              ? ab
+              : kind === 'u8'
+                ? new Uint8Array(ab)
+                : kind === 'buf'
+                  ? Buffer.from(ab)
+                  : new DataView(ab);
+          await seed(`r27-resizable-${kind}-${mode}`, hashForMode(makeVal(2)), {
+            tag: `wrong-res-${kind}`,
+          });
+          const resGetter = await executeIdempotent(cap, ctxFor(audit), liveVal, {
+            key: `r27-resizable-${kind}-${mode}`,
+            store,
+          });
+          expect(resizableCalls).toBe(0);
+          if (mode === 'v2' || kind === 'u8' || kind === 'buf') {
+            expect(resGetter.success === false && resGetter.error.code).toBe(
+              'idempotency_conflict',
+            );
+          }
+        }
+
+        // R27 Astra #2: Proxy prototype whose `getOwnPropertyDescriptor` trap throws must be
+        // treated as unsafe for cross-version fallback rather than rejecting a hashable input.
+        {
+          const throwingProto = new Proxy(
+            {},
+            {
+              getOwnPropertyDescriptor() {
+                throw new Error('descriptor trap boom');
+              },
+            },
+          );
+          const objWithThrowingProto = Object.create(throwingProto);
+          objWithThrowingProto.ok = 1;
+          const protoRes = await executeIdempotent(cap, ctxFor(audit), objWithThrowingProto, {
+            key: `r27-throwing-proto-${mode}`,
+            store,
+          });
+          expect(protoRes).toMatchObject({
+            success: true,
+            replayed: false,
+            data: { tag: 'fresh' },
+          });
+        }
       } finally {
         if (saved === undefined) delete process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION;
         else process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION = saved;

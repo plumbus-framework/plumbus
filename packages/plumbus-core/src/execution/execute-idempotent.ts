@@ -528,15 +528,19 @@ function isSafeForAlternateHash(root: unknown): boolean {
     return true;
   };
 
-  return visit(root, 0);
+  try {
+    return visit(root, 0);
+  } catch {
+    return false;
+  }
 }
 
 function isPlainFixedArrayBuffer(buf: ArrayBufferLike): buf is ArrayBuffer {
   return (
     buf instanceof ArrayBuffer &&
     Object.getPrototypeOf(buf) === ArrayBuffer.prototype &&
-    !(buf as { resizable?: boolean }).resizable &&
-    hasOnlyStandardOwnProps(buf)
+    hasOnlyStandardOwnProps(buf) &&
+    !(buf as { resizable?: boolean }).resizable
   );
 }
 
