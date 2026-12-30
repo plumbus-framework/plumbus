@@ -27,7 +27,6 @@ import {
   type BillingOwner,
   type CachedEntitlementSet,
   canMemoizeEntitlements,
-  ENTITLEMENT_CACHE_TTL_MS,
   type EntitlementCacheEntry,
   entitlementCacheState,
   notifyUsageBridgeCaches,
@@ -442,7 +441,8 @@ async function readEntitlements(
 }
 
 /**
- * Load and memoize all entitlements for the caller (or explicit owner) within `ctx`.
+ * Load all entitlements for the caller (or explicit owner). With `billing.entitlementCacheMs`
+ * they are memoized within `ctx`; without it every call reads the database.
  *
  * Scoped strictly to `(runtime, ctx, ctx.data, provider, livemode, tenantId, owner)`
  * using a single immutable identity snapshot captured before `resolveLivemode()`,
@@ -450,7 +450,7 @@ async function readEntitlements(
  * is pinned at the same point: every lookup of one load reads the data source the
  * entry is stored under, even if `ctx.data` is replaced while the load is running.
  *
- * Entries expire after a short TTL (`ENTITLEMENT_CACHE_TTL_MS`, 5 seconds) to bound
+ * Entries expire after `billing.entitlementCacheMs` to bound
  * staleness on long-lived contexts and across processes, and are invalidated
  * immediately plus on transaction commit/rollback by `applyEntitlements()`.
  * Inside a transaction that cannot report a rollback (core 0.8.3-0.8.7) the cache is
@@ -466,7 +466,8 @@ export async function loadEntitlementsForContext(
   const identity = captureEntitlementIdentity(ctx, runtime, explicit);
   const dataRef = ctx.data;
   const pinned: ExecutionContext = { ...ctx, data: dataRef };
-  const memoize = canMemoizeEntitlements(ctx);
+  const ttlMs = runtime.config.billing?.entitlementCacheMs ?? 0;
+  const memoize = ttlMs > 0 && canMemoizeEntitlements(ctx);
   const livemode = await runtime.provider.resolveLivemode();
   const providerId = runtime.provider.id;
   if (!memoize) return readEntitlements(pinned, identity, providerId, livemode);
@@ -496,7 +497,7 @@ export async function loadEntitlementsForContext(
     version: startVersion,
     dataRef,
     loadedAt: now,
-    expiresAt: now + ENTITLEMENT_CACHE_TTL_MS,
+    expiresAt: now + ttlMs,
     promise,
   };
   ctxMap.set(key, entry);
@@ -572,9 +573,17 @@ export function createBillingHelpers(runtime: PaymentsRuntime, platform: Platfor
       feature: string,
       owner?: Omit<BillingOwner, 'tenantId'>,
     ): Promise<boolean> {
-      requireBilling();
-      const loaded = await loadEntitlementsForContext(ctx, runtime, owner);
-      return loaded.features.has(feature);
+      if (requireBilling().entitlementCacheMs > 0) {
+        const loaded = await loadEntitlementsForContext(ctx, runtime, owner);
+        return loaded.features.has(feature);
+      }
+      const customer = await findBillingCustomer(ctx, runtime, await ownerOf(ctx, owner));
+      if (!customer) return false;
+      const rows = await entitlements(ctx).findMany(
+        { tenantId: customer.tenantId, billingCustomerId: customer.id, feature },
+        { limit: 1 },
+      );
+      return rows.length > 0;
     },
 
     /** Set the seat count of the caller's per-seat plan (e.g. the tenant's member count). */
@@ -732,6 +741,14 @@ export interface AiUsageBridgeOptions {
    * before the cache entry expires (default: 5 seconds; 0 turns the check off).
    */
   customerRevalidateMs?: number;
+  /**
+   * Opt-in: how long, in ms, the bridge remembers that an owner has no billing customer
+   * (default: 0, look it up on every AI call; at most 30 seconds and `customerCacheTtlMs`).
+   * Saves a query per AI call of an owner without a plan. The cost: when another process
+   * creates that owner's customer, usage before the next change check
+   * (`customerRevalidateMs`) or expiry is not metered.
+   */
+  missingCustomerCacheTtlMs?: number;
 }
 
 /** The `execute` of the database handle core passes to `onAICostRecorded`. */
@@ -852,7 +869,11 @@ function createAiUsageBridge(
     options.customerCacheTtlMs,
     AI_USAGE_CUSTOMER_CACHE_TTL_MS,
   );
-  const negativeCacheTtlMs = Math.min(cacheTtlMs, AI_USAGE_NEGATIVE_CACHE_MAX_TTL_MS);
+  const negativeCacheTtlMs = Math.min(
+    bridgeOption('missingCustomerCacheTtlMs', options.missingCustomerCacheTtlMs, 0),
+    cacheTtlMs,
+    AI_USAGE_NEGATIVE_CACHE_MAX_TTL_MS,
+  );
   const revalidateMs = bridgeOption(
     'customerRevalidateMs',
     options.customerRevalidateMs,

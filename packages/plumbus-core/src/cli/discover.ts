@@ -337,21 +337,8 @@ export async function discoverResources(
   const translationFiles = listResourceFiles(translationDir);
   const schemaFiles = listSchemaFiles(schemaDir);
 
-  const allFileLists = [
-    capFiles,
-    entityFiles,
-    flowFiles,
-    eventFiles,
-    promptFiles,
-    decisionFiles,
-    translationFiles,
-    schemaFiles,
-  ];
-  const hasTypeScriptFiles = allFileLists.some((list) => list.some((file) => file.endsWith('.ts')));
-
-  // Skip tsx for plain .js-only apps; register tsx upfront once for ESM TypeScript apps
-  // (and keep tsx unregistered for typeless packages so Node's native loader handles ESM .ts).
-  await prepareTsLoader(appRoot, hasTypeScriptFiles);
+  // Prepare the loader once, before the first import, so no module is resolved without it.
+  await prepareTsLoader(appRoot);
 
   const [
     capExports,

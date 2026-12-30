@@ -942,91 +942,13 @@ describe('streaming turn pipeline', () => {
     expect(turn2Published).toEqual([2]);
   });
 
-  it('rejects immediately when lookahead sentence 2 fails while sentence 1 is blocked', async () => {
-    const voice = defineVoice({
-      name: 'lookaheadImmediateErrorVoice',
-      access: {},
-      transport: { provider: 'websocket' },
-      stt: { provider: 'mock-stt' },
-      tts: { provider: 'mock-tts' },
-      brain: {
-        async run() {
-          return { text: 'unused' };
-        },
-      },
-    });
-
-    let sentence1Signal: AbortSignal | undefined;
-    let sentence1Timer: ReturnType<typeof setTimeout> | undefined;
-    let callIndex = 0;
-
-    const ttsProvider = createMockTTSProvider({
-      maxConcurrentSynthesis: 2,
-      async *synthesizeStream(_text: string, _params: unknown, signal?: AbortSignal) {
-        const idx = ++callIndex;
-        if (idx === 1) {
-          sentence1Signal = signal;
-          // Sentence 1 stalls waiting for its first chunk until aborted.
-          await new Promise<void>((resolve) => {
-            if (signal?.aborted) {
-              resolve();
-              return;
-            }
-            sentence1Timer = setTimeout(resolve, 3_000);
-            sentence1Timer.unref?.();
-            signal?.addEventListener(
-              'abort',
-              () => {
-                if (sentence1Timer) clearTimeout(sentence1Timer);
-                resolve();
-              },
-              { once: true },
-            );
-          });
-          if (!signal?.aborted) {
-            yield Uint8Array.from([1]);
-          }
-          return;
-        }
-        // Sentence 2 (lookahead) fails immediately!
-        throw new Error('lookahead sentence 2 boom');
-      },
-    });
-
-    const start = Date.now();
-    try {
-      await expect(
-        runStreamingTurnPipeline({
-          ctx: createTestContext(),
-          voice,
-          sessionId: 'session-lookahead-fail-fast',
-          transcriptText: 'fail lookahead',
-          ttsProvider,
-          transportProvider: createMockTransportProvider(),
-          mappedTone: { tone: undefined, providerParams: {} },
-          runBrain: async (onDelta) => {
-            await onDelta('First sentence is long enough to start synthesizing and stall. ');
-            await onDelta('Second sentence is long enough to prefetch and fail right away.');
-            return 'First. Second.';
-          },
-        }),
-      ).rejects.toThrow('lookahead sentence 2 boom');
-    } finally {
-      if (sentence1Timer) clearTimeout(sentence1Timer);
-    }
-
-    const elapsedMs = Date.now() - start;
-    expect(elapsedMs).toBeLessThan(1_000);
-    expect(sentence1Signal?.aborted).toBe(true);
-  });
-
   it.each([
-    'onEvent',
-    'onAudioChunk',
-    'publishAudio',
-  ] as const)('propagates lookahead sentence 2 failure promptly even when %s is blocked', async (blockedCallback) => {
+    ['synthesis', 2],
+    ['synthesis', 1],
+    ['preprocessForTts', 2],
+  ] as const)('plays earlier sentences in full before a later %s failure fails the turn (concurrency %s)', async (failure, maxConcurrentSynthesis) => {
     const voice = defineVoice({
-      name: `lookaheadBlocked_${blockedCallback}`,
+      name: 'laterSentenceFailureVoice',
       access: {},
       transport: { provider: 'websocket' },
       stt: { provider: 'mock-stt' },
@@ -1037,89 +959,52 @@ describe('streaming turn pipeline', () => {
         },
       },
     });
-
-    let callbackEntered!: () => void;
-    const enteredPromise = new Promise<void>((resolve) => {
-      callbackEntered = resolve;
-    });
-    let callbackTimer: ReturnType<typeof setTimeout> | undefined;
-    let sentence1Signal: AbortSignal | undefined;
-    let callIndex = 0;
-
-    const blockCallback = () => {
-      callbackEntered();
-      return new Promise<void>((_resolve, reject) => {
-        // Reject late after abort to also verify abandoned callbacks produce no unhandled rejections.
-        callbackTimer = setTimeout(
-          () => reject(new Error(`late ${blockedCallback} failure`)),
-          5_000,
-        );
-        callbackTimer.unref?.();
-      });
-    };
-
-    const ttsProvider = createMockTTSProvider({
-      maxConcurrentSynthesis: 2,
-      async *synthesizeStream(_text: string, _params: unknown, signal?: AbortSignal) {
-        const idx = ++callIndex;
-        if (idx === 1) {
-          sentence1Signal = signal;
-          yield Uint8Array.from([1, 2, 3]);
-          // Keep sentence 1 open until aborted so the publisher stays inside sentence 1's blocked callback.
-          await new Promise<void>((resolve) => {
-            if (signal?.aborted) {
-              resolve();
-              return;
+    const synthesized: string[] = [];
+    const published: number[] = [];
+    const resetAudioOutput = vi.fn();
+    await expect(
+      runStreamingTurnPipeline({
+        ctx: createTestContext(),
+        voice,
+        sessionId: 'session-later-sentence-failure',
+        transcriptText: 'fail sentence two',
+        ttsProvider: createMockTTSProvider({
+          maxConcurrentSynthesis,
+          async *synthesizeStream(text: string) {
+            synthesized.push(text.split(' ')[0] ?? '');
+            if (text.startsWith('Second')) throw new Error('sentence 2 boom');
+            for (let i = 1; i <= 10; i++) {
+              await new Promise((r) => setTimeout(r, 1));
+              yield Uint8Array.from([i]);
             }
-            const timer = setTimeout(resolve, 5_000);
-            timer.unref?.();
-            signal?.addEventListener(
-              'abort',
-              () => {
-                clearTimeout(timer);
-                resolve();
-              },
-              { once: true },
-            );
-          });
-          return;
-        }
-        // Wait until the publisher is actively blocked inside the target callback, then fail lookahead.
-        await enteredPromise;
-        throw new Error(`lookahead boom while ${blockedCallback} blocked`);
-      },
-    });
-
-    const start = Date.now();
-    try {
-      await expect(
-        runStreamingTurnPipeline({
-          ctx: createTestContext(),
-          voice,
-          sessionId: `session-lookahead-blocked-${blockedCallback}`,
-          transcriptText: 'fail while callback blocked',
-          ttsProvider,
-          transportProvider: createMockTransportProvider({
-            publishAudio:
-              blockedCallback === 'publishAudio' ? () => blockCallback() : async () => {},
-          }),
-          onEvent: blockedCallback === 'onEvent' ? () => blockCallback() : undefined,
-          onAudioChunk: blockedCallback === 'onAudioChunk' ? () => blockCallback() : undefined,
-          mappedTone: { tone: undefined, providerParams: {} },
-          runBrain: async (onDelta) => {
-            await onDelta('First sentence emits audio and blocks inside the consumer callback. ');
-            await onDelta('Second sentence prefetches concurrently and fails immediately.');
-            return 'First. Second.';
           },
         }),
-      ).rejects.toThrow(`lookahead boom while ${blockedCallback} blocked`);
-    } finally {
-      if (callbackTimer) clearTimeout(callbackTimer);
-    }
-
-    const elapsedMs = Date.now() - start;
-    expect(elapsedMs).toBeLessThan(1_000);
-    expect(sentence1Signal?.aborted).toBe(true);
+        transportProvider: createMockTransportProvider({
+          publishAudio: async (chunk) => {
+            await new Promise((r) => setTimeout(r, 1));
+            published.push(chunk[0] ?? 0);
+          },
+          resetAudioOutput,
+        }),
+        mappedTone: { tone: undefined, providerParams: {} },
+        preprocessForTts: async (text) => {
+          if (failure === 'preprocessForTts' && text.startsWith('Second')) {
+            throw new Error('sentence 2 boom');
+          }
+          return text;
+        },
+        runBrain: async (onDelta) => {
+          await onDelta('First sentence is long enough to be played in full. ');
+          await onDelta('Second sentence is long enough to fail right away. ');
+          await onDelta('Third sentence must never be sent to the vendor.');
+          return 'First. Second. Third.';
+        },
+      }),
+    ).rejects.toThrow('sentence 2 boom');
+    expect(published).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    expect(synthesized).not.toContain('Third');
+    // Audio the transport has accepted but not played yet must not be cut off.
+    expect(resetAudioOutput).not.toHaveBeenCalled();
   });
 
   it('enforces the 256 KiB audio queue bound accounting for incoming chunk bytes and allows a single oversized chunk without deadlock', async () => {
@@ -1243,9 +1128,9 @@ describe('streaming turn pipeline', () => {
     expect(oversizedPublished).toEqual([chunk300KiB, 16]);
   });
 
-  it('resets outbound audio on lookahead failure so blocked multi-frame publish emits zero further frames after rejection', async () => {
+  it('does not reset outbound audio when a turn completes', async () => {
     const voice = defineVoice({
-      name: 'resetAudioOnLookaheadFailVoice',
+      name: 'noResetOnCompletionVoice',
       access: {},
       transport: { provider: 'websocket' },
       stt: { provider: 'mock-stt' },
@@ -1256,91 +1141,6 @@ describe('streaming turn pipeline', () => {
         },
       },
     });
-
-    let generation = 0;
-    let capturedFrames = 0;
-    let firstFrameBlocked!: () => void;
-    const firstFrameEntered = new Promise<void>((resolve) => {
-      firstFrameBlocked = resolve;
-    });
-    let releaseFirstFrame!: () => void;
-    const firstFrameGate = new Promise<void>((resolve) => {
-      releaseFirstFrame = resolve;
-    });
-    const resetAudioOutput = vi.fn(() => {
-      generation += 1;
-    });
-
-    let callIndex = 0;
-    const ttsProvider = createMockTTSProvider({
-      maxConcurrentSynthesis: 2,
-      async *synthesizeStream(_text: string, _params: unknown, signal?: AbortSignal) {
-        const idx = ++callIndex;
-        if (idx === 1) {
-          // 10 frames represented as 10 bytes
-          yield new Uint8Array(10).fill(1);
-          await new Promise<void>((resolve) => {
-            if (signal?.aborted) {
-              resolve();
-              return;
-            }
-            const timer = setTimeout(resolve, 5_000);
-            timer.unref?.();
-            signal?.addEventListener(
-              'abort',
-              () => {
-                clearTimeout(timer);
-                resolve();
-              },
-              { once: true },
-            );
-          });
-          return;
-        }
-        await firstFrameEntered;
-        throw new Error('lookahead failure resets audio');
-      },
-    });
-
-    const transportProvider = createMockTransportProvider({
-      publishAudio: async (chunk) => {
-        const myGen = generation;
-        for (let i = 0; i < chunk.byteLength; i += 1) {
-          if (myGen !== generation) return;
-          capturedFrames += 1;
-          if (capturedFrames === 1) {
-            firstFrameBlocked();
-            await firstFrameGate;
-          }
-        }
-      },
-      resetAudioOutput,
-    });
-
-    await expect(
-      runStreamingTurnPipeline({
-        ctx: createTestContext(),
-        voice,
-        sessionId: 'session-reset-on-lookahead-fail',
-        transcriptText: 'stop audio on lookahead fail',
-        ttsProvider,
-        transportProvider,
-        mappedTone: { tone: undefined, providerParams: {} },
-        runBrain: async (onDelta) => {
-          await onDelta('First sentence streams ten frames and blocks on frame one. ');
-          await onDelta('Second sentence prefetches and fails immediately.');
-          return 'First. Second.';
-        },
-      }),
-    ).rejects.toThrow('lookahead failure resets audio');
-
-    expect(resetAudioOutput).toHaveBeenCalledTimes(1);
-    expect(capturedFrames).toBe(1);
-
-    // Releasing the blocked frame must NOT cause any additional frames to be captured.
-    releaseFirstFrame();
-    await new Promise((r) => setTimeout(r, 20));
-    expect(capturedFrames).toBe(1);
 
     // Normal completion must NOT call resetAudioOutput (would truncate native playout queue).
     const normalReset = vi.fn();
@@ -1417,15 +1217,11 @@ describe('streaming turn pipeline', () => {
     expect(singleRejected).toBe(true);
     expect(singleReason).toBeUndefined();
 
-    // 2) Lookahead sentence 2 synthesis rejecting with `undefined` while sentence 1 is blocked.
+    // 2) Lookahead sentence 2 synthesis rejecting with `undefined` while sentence 1 is playing.
     let callIndex = 0;
     let blockedEntered!: () => void;
     const blockedReady = new Promise<void>((resolve) => {
       blockedEntered = resolve;
-    });
-    let releasePublish!: () => void;
-    const publishGate = new Promise<void>((resolve) => {
-      releasePublish = resolve;
     });
 
     let lookaheadRejected = false;
@@ -1448,7 +1244,7 @@ describe('streaming turn pipeline', () => {
                     resolve();
                     return;
                   }
-                  const timer = setTimeout(resolve, 5_000);
+                  const timer = setTimeout(resolve, 20);
                   timer.unref?.();
                   signal?.addEventListener(
                     'abort',
@@ -1476,12 +1272,11 @@ describe('streaming turn pipeline', () => {
         transportProvider: createMockTransportProvider({
           publishAudio: async () => {
             blockedEntered();
-            await publishGate;
           },
         }),
         mappedTone: { tone: undefined, providerParams: {} },
         runBrain: async (onDelta) => {
-          await onDelta('First sentence emits audio and parks inside publishAudio. ');
+          await onDelta('First sentence emits audio and keeps playing. ');
           await onDelta('Second sentence prefetches and rejects with undefined.');
           return 'First. Second.';
         },
@@ -1489,8 +1284,6 @@ describe('streaming turn pipeline', () => {
     } catch (reason) {
       lookaheadRejected = true;
       lookaheadReason = reason;
-    } finally {
-      releasePublish();
     }
     expect(lookaheadRejected).toBe(true);
     expect(lookaheadReason).toBeUndefined();
@@ -1540,15 +1333,11 @@ describe('streaming turn pipeline', () => {
     expect(firstRejected).toBe(true);
     expect(firstReason).toBeUndefined();
 
-    // 2) Lookahead sentence 2 preprocessing rejecting with `undefined` while sentence 1 is blocked.
+    // 2) Lookahead sentence 2 preprocessing rejecting with `undefined` while sentence 1 is playing.
     let preprocessCalls = 0;
     let blockedEntered!: () => void;
     const blockedReady = new Promise<void>((resolve) => {
       blockedEntered = resolve;
-    });
-    let releasePublish!: () => void;
-    const publishGate = new Promise<void>((resolve) => {
-      releasePublish = resolve;
     });
 
     let secondRejected = false;
@@ -1568,7 +1357,7 @@ describe('streaming turn pipeline', () => {
                 resolve();
                 return;
               }
-              const timer = setTimeout(resolve, 5_000);
+              const timer = setTimeout(resolve, 20);
               timer.unref?.();
               signal?.addEventListener(
                 'abort',
@@ -1584,7 +1373,6 @@ describe('streaming turn pipeline', () => {
         transportProvider: createMockTransportProvider({
           publishAudio: async () => {
             blockedEntered();
-            await publishGate;
           },
         }),
         mappedTone: { tone: undefined, providerParams: {} },
@@ -1595,7 +1383,7 @@ describe('streaming turn pipeline', () => {
           return Promise.reject();
         },
         runBrain: async (onDelta) => {
-          await onDelta('First sentence plays and blocks inside publishAudio. ');
+          await onDelta('First sentence plays. ');
           await onDelta('Second sentence fails preprocessing with undefined.');
           return 'First. Second.';
         },
@@ -1603,8 +1391,6 @@ describe('streaming turn pipeline', () => {
     } catch (reason) {
       secondRejected = true;
       secondReason = reason;
-    } finally {
-      releasePublish();
     }
     expect(secondRejected).toBe(true);
     expect(secondReason).toBeUndefined();
@@ -1626,7 +1412,7 @@ describe('streaming turn pipeline', () => {
         },
       });
 
-      let callIndex = 0;
+      const bargeIn = new AbortController();
       let publishBlocked!: () => void;
       const publishStarted = new Promise<void>((resolve) => {
         publishBlocked = resolve;
@@ -1634,7 +1420,6 @@ describe('streaming turn pipeline', () => {
       const neverSettlingReset = vi.fn(() => new Promise<void>(() => {}));
 
       let settled = false;
-      let caughtError: unknown;
 
       const pipelinePromise = runStreamingTurnPipeline({
         ctx: createTestContext(),
@@ -1644,15 +1429,9 @@ describe('streaming turn pipeline', () => {
         ttsProvider: createMockTTSProvider({
           maxConcurrentSynthesis: 2,
           async *synthesizeStream() {
-            const idx = ++callIndex;
-            if (idx === 1) {
-              yield Uint8Array.from([1, 2, 3]);
-              // Intentionally ignore AbortSignal so pump teardown stalls.
-              await new Promise<void>(() => {});
-              return;
-            }
-            await publishStarted;
-            throw new Error('lookahead stall boom');
+            yield Uint8Array.from([1, 2, 3]);
+            // Intentionally ignore AbortSignal so pump teardown stalls.
+            await new Promise<void>(() => {});
           },
         }),
         transportProvider: createMockTransportProvider({
@@ -1662,23 +1441,20 @@ describe('streaming turn pipeline', () => {
           },
           resetAudioOutput: neverSettlingReset,
         }),
+        abortSignal: bargeIn.signal,
         mappedTone: { tone: undefined, providerParams: {} },
         runBrain: async (onDelta) => {
           await onDelta('First sentence stalls both pump and publish. ');
-          await onDelta('Second sentence fails during lookahead.');
+          await onDelta('Second sentence is prefetched.');
           return 'First. Second.';
         },
-      }).then(
-        () => {
-          settled = true;
-        },
-        (error: unknown) => {
-          settled = true;
-          caughtError = error;
-        },
-      );
+      }).then(() => {
+        settled = true;
+      });
 
-      // Flush microtasks so lookahead failure enters teardown.
+      await vi.advanceTimersByTimeAsync(0);
+      await publishStarted;
+      bargeIn.abort();
       await vi.advanceTimersByTimeAsync(0);
       expect(neverSettlingReset).toHaveBeenCalledTimes(1);
       expect(settled).toBe(false);
@@ -1687,12 +1463,10 @@ describe('streaming turn pipeline', () => {
       await vi.advanceTimersByTimeAsync(499);
       expect(settled).toBe(false);
 
-      // At 500 ms the single shared deadline expires and rejects immediately (not 1000 ms or 1500 ms).
+      // At 500 ms the single shared deadline expires and settles immediately (not 1000 ms or 1500 ms).
       await vi.advanceTimersByTimeAsync(1);
       await pipelinePromise;
       expect(settled).toBe(true);
-      expect(caughtError).toBeInstanceOf(Error);
-      expect((caughtError as Error).message).toBe('lookahead stall boom');
 
       // Also verify brain failure with a stalled resetAudioOutput settles within 500 ms (not 1000 ms).
       const brainReset = vi.fn(() => new Promise<void>(() => {}));
@@ -1839,7 +1613,7 @@ describe('streaming turn pipeline', () => {
     expect([resetA.mock.calls.length, resetB.mock.calls.length]).toEqual([1, 1]);
   });
 
-  it('does not suppress subsequent resets across sequential turn failures or a later abort on a shared session-long AbortSignal', async () => {
+  it('resets audio on abort, but not on synthesis failures, when turns share a session-long AbortSignal', async () => {
     const voice = defineVoice({
       name: 'sessionSignalFailuresVoice',
       access: {},
@@ -1898,9 +1672,9 @@ describe('streaming turn pipeline', () => {
       }),
     ).rejects.toThrow('turn 1 tts failure');
 
-    expect(resetAudioOutput).toHaveBeenCalledTimes(1);
+    expect(resetAudioOutput).not.toHaveBeenCalled();
 
-    // Turn 2 fails on the same transport + same un-aborted session signal -> must reset again.
+    // Turn 2 fails on the same transport + same un-aborted session signal.
     await expect(
       runStreamingTurnPipeline({
         ctx: createTestContext(),
@@ -1923,9 +1697,9 @@ describe('streaming turn pipeline', () => {
       }),
     ).rejects.toThrow('turn 2 tts failure');
 
-    expect(resetAudioOutput).toHaveBeenCalledTimes(2);
+    expect(resetAudioOutput).not.toHaveBeenCalled();
 
-    // Turn 3 is interrupted by aborting the same session signal -> resets a third time,
+    // Turn 3 is interrupted by aborting the same session signal -> resets once,
     // and deduplicates any further calls for that now-aborted signal.
     blockNextPublish = true;
     const turn3Promise = runStreamingTurnPipeline({
@@ -1952,8 +1726,8 @@ describe('streaming turn pipeline', () => {
     releaseTurn3Publish();
     await turn3Promise;
 
-    expect(resetAudioOutput).toHaveBeenCalledTimes(3);
+    expect(resetAudioOutput).toHaveBeenCalledTimes(1);
     await resetTransportAudioOutput(transportProvider, sessionAbort.signal);
-    expect(resetAudioOutput).toHaveBeenCalledTimes(3);
+    expect(resetAudioOutput).toHaveBeenCalledTimes(1);
   });
 });

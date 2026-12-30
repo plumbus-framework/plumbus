@@ -400,18 +400,22 @@ export function registerApiRoutes(
           throw err;
         }
 
+        // Refuse invalid input before anything else: it is not a run of the capability, so it is
+        // not audited, and it is reported ahead of a missing idempotency key. Execution parses
+        // the raw input itself, so transforms are applied once to what the handler gets.
+        const parsed = cap.input.safeParse(rawInput);
+        if (!parsed.success) {
+          const validationErr = ctx.errors.validation('Invalid input', {
+            capability: cap.name,
+            issues: parsed.error.issues,
+          });
+          const mapped = mapCoreError(validationErr, requestId, apiVersion);
+          return reply.status(mapped.status).send(mapped.body);
+        }
+
         const testRequested = isTestIntent(headers, query, allowQueryIntent);
 
         if (testRequested) {
-          const parsed = cap.input.safeParse(rawInput);
-          if (!parsed.success) {
-            const validationErr = ctx.errors.validation('Invalid input', {
-              capability: cap.name,
-              issues: parsed.error.issues,
-            });
-            const mapped = mapCoreError(validationErr, requestId, apiVersion);
-            return reply.status(mapped.status).send(mapped.body);
-          }
           if (isPublic && resolved.test?.enabled === true) {
             return reply.status(400).send({
               ok: false,
@@ -520,8 +524,7 @@ export function registerApiRoutes(
         }
 
         if (idempotency !== undefined && idemKey !== undefined && !anonymousCaller) {
-          // Pass the merged raw input directly so `executeIdempotent` parses it once
-          // (including transforming schemas) for both payload hashing and handler execution.
+          // The raw input: `executeIdempotent` parses it for the payload hash and the handler.
           const idemResult = await executeIdempotent(cap, ctx, rawInput, {
             key: idemKey,
             store: idempotencyStore,

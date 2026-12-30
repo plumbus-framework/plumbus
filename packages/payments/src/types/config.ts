@@ -120,6 +120,11 @@ export interface BillingConfig {
   automaticTax?: boolean;
   /** Prorate plan and seat changes (default true). */
   prorate?: boolean;
+  /**
+   * Reuse the plan features read in one context for this many ms (default 0, off). A change
+   * made by another process is then seen after at most this time.
+   */
+  entitlementCacheMs?: number;
 }
 
 export interface PaymentsConfig {
@@ -309,6 +314,7 @@ export interface NormalizedPaymentsConfig {
     allowPromotionCodes: boolean;
     automaticTax: boolean;
     prorate: boolean;
+    entitlementCacheMs: number;
   } | null;
   urls: {
     onboardingReturn: string | null;

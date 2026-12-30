@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-Query performance, concurrency, and fail-closed budget enforcement improvements. **Requires a database migration** to add three composite tenant indexes.
+Query performance, concurrency, and fail-closed budget enforcement improvements. Three new composite tenant indexes make budget checks faster on large tables; everything works without them until you migrate.
 
 ### Changed
 

@@ -322,7 +322,7 @@ describe('createBatchedAuditWriter', () => {
               persistedBatches.push(rows);
               return;
             }
-            if (callCount === 2) {
+            if ((rows as Array<{ action: string }>).some((row) => /^r[34]$/.test(row.action))) {
               throw new Error('second batch failed');
             }
             persistedBatches.push(rows);
@@ -352,12 +352,14 @@ describe('createBatchedAuditWriter', () => {
     releaseFirst();
     await closePromise.catch(() => {});
 
-    expect(callCount).toBe(3);
+    // The rejected batch is tried once whole and once per record.
+    expect(callCount).toBe(5);
     expect(persistedBatches).toHaveLength(2);
     expect(persistedBatches[0]).toHaveLength(2);
     expect(persistedBatches[1]).toHaveLength(2);
     expect(writer.pendingCount).toBe(0);
     expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError).toHaveBeenCalledWith(expect.any(Error), 2);
   });
 
   it('recordMany persists multiple entries in one multi-row INSERT via database writer', async () => {

@@ -350,6 +350,25 @@ describe('createTranslationService', () => {
     expect(spyAfter).toHaveBeenCalledWith('en', 'common.greeting', { name: 'Ada' });
   });
 
+  it('reads parameters a class instance inherits', () => {
+    class Person {
+      get name() {
+        return 'Ann';
+      }
+    }
+    const registry = new TranslationRegistry();
+    registry.register(
+      defineTranslation({
+        name: 'greet',
+        defaultLocale: 'en',
+        locales: ['en'],
+        messages: { en: { hi: 'Hi {name}' } },
+      }),
+    );
+    const svc = createTranslationService(registry, 'en');
+    expect(svc.t('greet.hi', new Person() as never)).toBe('Hi Ann');
+  });
+
   it('never leaks Object.prototype properties for prototype placeholder names', () => {
     const protoDef = defineTranslation({
       name: 'proto',

@@ -405,7 +405,7 @@ i18n/provider.tsx
 i18n/index.ts
 ```
 
-With `splitLocaleBundles: true`, the generator also emits one bundle per locale, makes `i18n/messages.ts` aggregate those bundles, and generates a lazy `TranslationProvider` that imports only `defaultLocale` synchronously and loads other locale chunks on demand (pass `initialMessages={messages[locale]}` alongside `initialLocale` for localized SSR first paint):
+With `splitLocaleBundles: true`, the generator also emits one bundle per locale and makes `i18n/messages.ts` aggregate those bundles. `lazyLocales: true` does the same and generates a `TranslationProvider` that imports only `defaultLocale` synchronously and loads other locale chunks on demand (pass `initialMessages={messages[locale]}` alongside `initialLocale` for localized SSR first paint):
 
 ```text
 i18n/locales/{locale}.ts

@@ -107,6 +107,13 @@ describe.each([
     expect(await storage.verify(large)).toMatchObject({ valid: true });
   });
 
+  it('accepts a plain iterable of chunks from untyped callers', async () => {
+    const storage = createMemoryObjectStorage();
+    const chunks = [Buffer.from('hel'), Buffer.from('lo')];
+    const stored = await storage.put('plain-iterable', chunks as never);
+    expect(stored.size).toBe(5);
+  });
+
   it('never overwrites: other content is refused, the same content is a retry', async () => {
     const storage = open();
     const first = await storage.put('k', 'original');

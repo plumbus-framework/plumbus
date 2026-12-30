@@ -223,7 +223,7 @@ export interface WorkerPoolConfig {
    * in the flow runner loop (`sweepFailedFlows`). `failFlow()` already writes
    * dead-letter rows inline; sweeping is a periodic crash-recovery safety net.
    * Runs on the first poll cycle and at most once per interval thereafter.
-   * Default: 60,000.
+   * Default: 0 (every poll cycle).
    */
   deadLetterSweepIntervalMs?: number;
   /** Whether to start the outbox dispatcher (default: true) */
@@ -292,7 +292,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
     outboxPollIntervalMs = 1000,
     schedulerPollIntervalMs = 60_000,
     flowPollIntervalMs: flowPollIntervalMsConfig = 1000,
-    deadLetterSweepIntervalMs: deadLetterSweepIntervalMsConfig = 60_000,
+    deadLetterSweepIntervalMs: deadLetterSweepIntervalMsConfig = 0,
     enableDispatcher = true,
     enableEventWorker = true,
     enableScheduler = poolConfig.config.workers?.enableScheduler ?? true,
@@ -1005,10 +1005,14 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
         (worker, index, all): worker is NonNullable<typeof worker> =>
           worker !== null && all.indexOf(worker) === index,
       );
+      // The poll running at shutdown still marks or releases the rows it claimed. Closing the
+      // queue or database under it would leave the whole batch claimed until `claimTimeoutMs`.
+      let outboxPollSettled: Promise<boolean> = Promise.resolve(true);
       const stopDeliveryIntake = (): void => {
         // Events written from now on stay in the outbox for the next dispatcher.
         if (dispatcher) {
           dispatcher.stop();
+          outboxPollSettled = settlesWithin(dispatcher.inFlight(), stopTimeoutMs);
           logger.info('Outbox dispatcher stopped');
         }
         for (const worker of deliveryWorkers) worker.stop();
@@ -1097,6 +1101,12 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
             await Promise.allSettled(pendingDeliveries());
           }
         }
+      }
+      if (!(await outboxPollSettled)) {
+        logger.warn(
+          'Outbox poll did not finish before the shutdown timeout; its claimed events are retried after the claim timeout',
+          { stopTimeoutMs },
+        );
       }
 
       if (flowDelayedPromoter) {

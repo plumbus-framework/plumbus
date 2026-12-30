@@ -21,6 +21,7 @@ import {
   type BatchedAuditWriterOptions,
   createBatchedAuditWriter,
   createDatabaseAuditWriter,
+  databaseErrorCode,
 } from '../audit/index.js';
 import type { AuthAdapter } from '../auth/adapter.js';
 import { createJwtAdapter } from '../auth/adapter.js';
@@ -429,10 +430,16 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
 
   const ownedBatchedAuditWriter: BatchedAuditWriter | undefined =
     !serverConfig.auditWriter && serverConfig.audit?.batched
-      ? createBatchedAuditWriter(
-          db,
-          typeof serverConfig.audit.batched === 'object' ? serverConfig.audit.batched : {},
-        )
+      ? createBatchedAuditWriter(db, {
+          // Error text can contain audited values, so only the code is logged.
+          onError: (error, droppedCount) =>
+            logger.error('Audit records were lost', {
+              droppedCount,
+              error:
+                databaseErrorCode(error) ?? (error instanceof Error ? error.name : typeof error),
+            }),
+          ...(typeof serverConfig.audit.batched === 'object' ? serverConfig.audit.batched : {}),
+        })
       : undefined;
   const auditWriter: AuditWriter =
     serverConfig.auditWriter ?? ownedBatchedAuditWriter ?? createDatabaseAuditWriter(db);
@@ -683,7 +690,11 @@ interface DynamicOverridesState {
   cachedResult: DynamicOverridesResult | undefined;
   expiresAt: number;
   inFlight: Promise<DynamicOverridesResult> | null;
+  inFlightSince: number;
 }
+
+/** Later calls stop waiting for a shared override lookup this old and start their own. */
+const MAX_SHARED_OVERRIDE_LOOKUP_MS = 1_000;
 
 function clonePromptOverrides(
   overrides: AIServiceConfig['promptOverrides'],
@@ -747,20 +758,29 @@ function createDynamicOverridesWrapper(
       return state.cachedResult;
     }
 
-    if (!state.inFlight) {
+    // Without a TTL every call reads its own overrides: a call made after a change sees it, a
+    // resolver may depend on its caller (e.g. AsyncLocalStorage), and one that hangs blocks
+    // only itself. With a TTL, results are shared anyway, so concurrent calls share a lookup.
+    if (state.cacheTtlMs === 0) {
+      return cloneDynamicOverridesResult(await resolver(db));
+    }
+
+    if (!state.inFlight || Date.now() - state.inFlightSince >= MAX_SHARED_OVERRIDE_LOOKUP_MS) {
       // Wrap via `Promise.resolve().then(...)` so both synchronous plain-JS resolvers and
       // synchronous throws normalize cleanly into a settled promise and always clear `inFlight`.
-      const pending = Promise.resolve()
+      const pending: Promise<DynamicOverridesResult> = Promise.resolve()
         .then(() => resolver(db))
         .then((dynamic) => {
           const snapshot = cloneDynamicOverridesResult(dynamic);
-          if (state.cacheTtlMs > 0) {
+          // A lookup that was given up on must not overwrite a newer result.
+          if (state.inFlight === pending) {
             state.cachedResult = snapshot;
             state.expiresAt = Date.now() + state.cacheTtlMs;
           }
           return snapshot;
         });
       state.inFlight = pending;
+      state.inFlightSince = Date.now();
       pending.then(
         () => {
           if (state.inFlight === pending) state.inFlight = null;
@@ -776,28 +796,24 @@ function createDynamicOverridesWrapper(
 
   async function refreshOverrides(): Promise<void> {
     const dynamic = await resolveDynamicOverrides();
-    // Apply strictly to this scope's private generation config so neither `state.baseSnapshot`,
-    // the caller's root config, sibling `withContext()` scopes, nor `extract()`/`classify()`
-    // are ever mutated.
+    // Apply to this scope's private config, so `state.baseSnapshot`, the caller's root config
+    // and sibling `withContext()` scopes are never mutated. `extract()` and `classify()` do not
+    // look overrides up themselves but use the ones a generation in this scope applied.
     applyDynamicOverrides(generateConfig, state.baseSnapshot, dynamic);
   }
 
   return {
     withContext(identity) {
       const { baseConfig, promptOverrides } = state.baseSnapshot;
-      const scopedBaseConfig: AIServiceConfig = {
-        ...baseConfig,
-        promptOverrides: clonePromptOverrides(promptOverrides),
-        budget: { ...identity },
-      };
       const scopedGenerateConfig: AIServiceConfig = {
         ...baseConfig,
         promptOverrides: clonePromptOverrides(promptOverrides),
         budget: { ...identity },
       };
+      const scopedService = createAIService(scopedGenerateConfig);
       return createDynamicOverridesWrapper(
-        createAIService(scopedBaseConfig),
-        createAIService(scopedGenerateConfig),
+        scopedService,
+        scopedService,
         scopedGenerateConfig,
         resolver,
         db,
@@ -825,10 +841,10 @@ function createDynamicOverridesWrapper(
       yield* generateService.streamGenerate(params);
     },
     extract(params) {
-      return base.extract(params);
+      return generateService.extract(params);
     },
     classify(params) {
-      return base.classify(params);
+      return generateService.classify(params);
     },
     retrieve(params) {
       return base.retrieve(params);
@@ -839,12 +855,12 @@ function createDynamicOverridesWrapper(
 /**
  * Wraps an AI service to call a resolver before each AI invocation.
  * The resolver returns dynamic overrides (e.g. from DB) that are merged
- * into the calling scope's private generation config, taking priority over env-based config
- * while leaving `extract()`, `classify()`, and the caller's root config untouched.
+ * into the calling scope's private config, taking priority over env-based config while
+ * leaving the caller's root config untouched.
  *
- * Concurrent calls (including across `withContext()` clones) coalesce onto a single
- * in-flight resolver call. Optional `options.cacheTtlMs` caches resolved overrides
- * across sequential calls; errors are never cached.
+ * By default every generation runs the resolver itself. `options.cacheTtlMs` shares resolved
+ * overrides between calls (including `withContext()` clones) and lets concurrent calls share
+ * one lookup; the resolver must then not depend on its caller. Errors are never cached.
  */
 export function wrapAIServiceWithDynamicOverrides(
   base: AIService,
@@ -881,6 +897,7 @@ export function wrapAIServiceWithDynamicOverrides(
     cachedResult: undefined,
     expiresAt: 0,
     inFlight: null,
+    inFlightSince: 0,
   };
   return createDynamicOverridesWrapper(
     base,

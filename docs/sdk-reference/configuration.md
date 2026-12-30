@@ -492,7 +492,7 @@ interface ServerConfig {
   onCapabilityError?: (info) => void | Promise<void>;
   onProcessError?: (info) => void | Promise<void>;
   resolveAiOverrides?: (db) => Promise<{ defaultModel?; defaultProvider?; promptOverrides? }>;
-  aiOverridesCacheTtlMs?: number; // Default: 0 (no cross-call TTL; concurrent calls still coalesce)
+  aiOverridesCacheTtlMs?: number; // Default: 0 (every generation runs the resolver itself)
   onAICostRecorded?: (record, costContext, db) => void | Promise<void>;
   enableStrictStructuredOutputs?: boolean;
   idempotencyStore?: IdempotencyStore; // for ctx.capabilities.invoke(name, input, { idempotencyKey })
@@ -613,8 +613,8 @@ interface WorkerPoolConfig {
   flowLeaseDurationMs?: number;       // Default: 300000 (5 min)
   flowHeartbeatIntervalMs?: number;   // Default: flowLeaseDurationMs / 3
   flowClaimBatchSize?: number;        // Default: 50
-  flowConcurrency?: number;           // Default: config.workers.flowConcurrency, else 16
-  deadLetterSweepIntervalMs?: number; // Default: 60000 (1 min) — throttles empty/partial failed-flow dead-letter sweeps; full 100-row backlog batches drain on consecutive cycles
+  flowConcurrency?: number;           // Default: config.workers.flowConcurrency, else unset
+  deadLetterSweepIntervalMs?: number; // Default: 0 (every flow poll) — set it to throttle empty/partial failed-flow dead-letter sweeps; full 100-row batches still drain on consecutive cycles
   flowStopTimeoutMs?: number;         // 0.8.9+: max ms to wait for in-flight flow steps during stop() (default: queue.shutdownTimeoutMs or 10000); steps still running are then abandoned and fenced (see workers-and-queues.md#worker-shutdown-and-abandoned-flow-steps)
 }
 ```

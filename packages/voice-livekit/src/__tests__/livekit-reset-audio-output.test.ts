@@ -83,7 +83,7 @@ function createFakeRoom() {
   return room;
 }
 
-describe('createRoomTransport resetAudioOutput and lookahead failure cancellation', () => {
+describe('createRoomTransport resetAudioOutput and barge-in cancellation', () => {
   beforeEach(() => {
     mockState.captureCalls = 0;
     mockState.clearQueueCalls = 0;
@@ -91,7 +91,8 @@ describe('createRoomTransport resetAudioOutput and lookahead failure cancellatio
     mockState.onPublishTrack = undefined;
   });
 
-  it('captures zero additional PCM frames after lookahead failure rejects the turn', async () => {
+  it('captures zero additional PCM frames after a barge-in ends the turn', async () => {
+    const bargeIn = new AbortController();
     let firstCaptureEntered!: () => void;
     const captureStarted = new Promise<void>((resolve) => {
       firstCaptureEntered = resolve;
@@ -154,31 +155,30 @@ describe('createRoomTransport resetAudioOutput and lookahead failure cancellatio
           return;
         }
         await captureStarted;
-        throw new Error('livekit lookahead boom');
+        bargeIn.abort();
       },
     });
 
-    await expect(
-      runStreamingTurnPipeline({
-        ctx: createTestContext(),
-        voice,
-        sessionId: 'session-livekit-lookahead-abort',
-        transcriptText: 'cancel remaining livekit frames',
-        ttsProvider,
-        transportProvider: transport,
-        mappedTone: { tone: undefined, providerParams: {} },
-        runBrain: async (onDelta) => {
-          await onDelta('First sentence produces ten PCM frames and blocks on frame one. ');
-          await onDelta('Second sentence fails during lookahead synthesis.');
-          return 'First. Second.';
-        },
-      }),
-    ).rejects.toThrow('livekit lookahead boom');
+    await runStreamingTurnPipeline({
+      ctx: createTestContext(),
+      voice,
+      abortSignal: bargeIn.signal,
+      sessionId: 'session-livekit-lookahead-abort',
+      transcriptText: 'cancel remaining livekit frames',
+      ttsProvider,
+      transportProvider: transport,
+      mappedTone: { tone: undefined, providerParams: {} },
+      runBrain: async (onDelta) => {
+        await onDelta('First sentence produces ten PCM frames and blocks on frame one. ');
+        await onDelta('Second sentence is prefetched when the user interrupts.');
+        return 'First. Second.';
+      },
+    });
 
     expect(mockState.captureCalls).toBe(1);
     expect(mockState.clearQueueCalls).toBe(1);
 
-    // Unblock frame 1 after rejection: the remaining 9 frames must NOT be captured.
+    // Unblock frame 1 after the barge-in: the remaining 9 frames must NOT be captured.
     releaseBlockedCapture();
     await new Promise((r) => setTimeout(r, 25));
     expect(mockState.captureCalls).toBe(1);

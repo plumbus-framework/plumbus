@@ -71,11 +71,19 @@ describe('lazy tsx loader & discovery compatibility', () => {
     expect(hasTsconfigPaths(root)).toBe(true);
   });
 
-  it('skips tsx completely for .js-only apps across loadAppConfig, discoverResources, and loadServerExtensions', async () => {
+  it('loads .js-only apps that use extensionless, directory, path alias and plain JSON imports', async () => {
     const root = await createAppRoot();
+    await mkdir(join(root, 'lib/dir'), { recursive: true });
+    await writeFile(join(root, 'lib/prefix.js'), `export const prefix = 'js-only';`);
+    await writeFile(join(root, 'lib/dir/index.js'), `export const kind = 'query';`);
+    await writeFile(join(root, 'lib/names.json'), `{ "ping": "ping" }`);
+    await writeFile(
+      join(root, 'tsconfig.json'),
+      `{ "compilerOptions": { "baseUrl": ".", "paths": { "@lib/*": ["lib/*"] } } }`,
+    );
     await writeFile(
       join(root, 'config/app.config.js'),
-      `export const config = { queue: { prefix: 'js-only' } };`,
+      `import { prefix } from '../lib/prefix';\nexport const config = { queue: { prefix } };`,
     );
     await writeFile(
       join(root, 'app/server.js'),
@@ -83,7 +91,7 @@ describe('lazy tsx loader & discovery compatibility', () => {
     );
     await writeFile(
       join(root, 'app/capabilities/ping.js'),
-      `export const ping = { name: 'ping', kind: 'query', domain: 'sys', handler: async () => ({}), effects: { data: [], events: [], external: [], ai: false } };`,
+      `import { kind } from '../../lib/dir';\nimport names from '@lib/names.json';\nexport const ping = { name: names.ping, kind, domain: 'sys', handler: async () => ({}), effects: { data: [], events: [], external: [], ai: false } };`,
     );
 
     const result = runSubprocess<{
@@ -112,8 +120,25 @@ describe('lazy tsx loader & discovery compatibility', () => {
       prefix: 'js-only',
       caps: ['ping'],
       strict: true,
-      tsxRegistered: false,
+      tsxRegistered: true,
     });
+  });
+
+  it('loads extensionless imports of .js-only apps without a module type', async () => {
+    const root = await createAppRoot();
+    await writeFile(join(root, 'package.json'), `{ "name": "typeless-js" }`);
+    await mkdir(join(root, 'lib'), { recursive: true });
+    await writeFile(join(root, 'lib/prefix.js'), `export const prefix = 'typeless-js';`);
+    await writeFile(
+      join(root, 'config/app.config.js'),
+      `import { prefix } from '../lib/prefix';\nexport const config = { queue: { prefix } };`,
+    );
+    const result = runSubprocess<{ prefix: string }>(`
+      const { loadAppConfig } = await import(${JSON.stringify(pathToFileURL(builtAppConfig).href)});
+      const cfg = await loadAppConfig({ env: {} }, ${JSON.stringify(root)});
+      process.stdout.write(JSON.stringify({ prefix: cfg.queue.prefix }));
+    `);
+    expect(result).toEqual({ prefix: 'typeless-js' });
   });
 
   it('registers tsx once upfront for .ts apps across loadAppConfig, discoverResources, and loadServerExtensions', async () => {

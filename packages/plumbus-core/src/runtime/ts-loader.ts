@@ -1,8 +1,8 @@
 // ── TypeScript / tsx ESM Loader ──
-// - Skips tsx entirely for compiled (`javascriptOnly`) and plain `.js`-only apps.
+// - Skips tsx entirely for compiled (`javascriptOnly`) imports.
 // - For ESM apps (`"type": "module"`), registers `tsx/esm/api` upfront once per process
-//   (or per distinct `tsconfig.json`) whenever TypeScript source files exist in the app,
-//   so Node 22/24/26 never split module identity or cache pre-tsx resolution failures.
+//   (or per distinct `tsconfig.json`), so Node 22/24/26 never split module identity or
+//   cache pre-tsx resolution failures.
 // - For non-ESM apps (typeless `package.json` or `"type": "commonjs"`), registers a
 //   lightweight ESM-preserving TypeScript loader hook scoped strictly to those app roots
 //   (avoiding `tsx.register()`'s CJS routing, which fails with ERR_REQUIRE_CYCLE_MODULE
@@ -27,19 +27,6 @@ const TSX_FALLBACK_ERROR_CODES = new Set([
   'ERR_IMPORT_ATTRIBUTE_MISSING',
   'ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE',
 ]);
-
-const SKIP_SCAN_DIRS = new Set([
-  'node_modules',
-  '.git',
-  'dist',
-  '.next',
-  'build',
-  'coverage',
-  '.turbo',
-]);
-
-const MAX_TS_SCAN_ENTRIES = 2000;
-const MAX_TS_SCAN_DEPTH = 6;
 
 interface TsxRegistrationState {
   tsconfigPath: string | undefined;
@@ -99,48 +86,6 @@ export function isNearestPackageEsm(targetPath: string): boolean {
     if (parent === dir) return false;
     dir = parent;
   }
-}
-
-function isNonTestTypeScriptFile(name: string): boolean {
-  if (name.endsWith('.d.ts') || name.endsWith('.d.mts') || name.endsWith('.d.cts')) return false;
-  if (name.endsWith('.test.ts') || name.endsWith('.spec.ts')) return false;
-  return (
-    name.endsWith('.ts') || name.endsWith('.mts') || name.endsWith('.cts') || name.endsWith('.tsx')
-  );
-}
-
-/**
- * True when `rootDir` contains any non-declaration, non-test TypeScript source file
- * (ignoring `node_modules`, `.git`, `dist`, and build output directories).
- */
-export function hasTypeScriptSourceFiles(rootDir: string): boolean {
-  const start = path.resolve(rootDir);
-  if (!fs.existsSync(start)) return false;
-
-  let visited = 0;
-  const stack: Array<{ dir: string; depth: number }> = [{ dir: start, depth: 0 }];
-  while (stack.length > 0 && visited < MAX_TS_SCAN_ENTRIES) {
-    const current = stack.pop();
-    if (!current) break;
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(current.dir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      visited++;
-      if (visited > MAX_TS_SCAN_ENTRIES) return false;
-      if (entry.isDirectory()) {
-        if (current.depth < MAX_TS_SCAN_DEPTH && !SKIP_SCAN_DIRS.has(entry.name)) {
-          stack.push({ dir: path.join(current.dir, entry.name), depth: current.depth + 1 });
-        }
-      } else if (entry.isFile() && isNonTestTypeScriptFile(entry.name)) {
-        return true;
-      }
-    }
-  }
-  return false;
 }
 
 /** Locate the tsconfig.json that applies to `appRoot`, honoring `TSX_TSCONFIG_PATH`. */
@@ -490,28 +435,22 @@ export async function ensureTsxRegistered(appRoot: string = process.cwd()): Prom
 
 /**
  * Upfront loader preparation for a batch of discovered files.
- * - Never registers a TypeScript loader for plain `.js`-only apps (no TypeScript source files).
  * - For ESM apps (`"type": "module"`), registers `tsx/esm/api` once upfront before the first
  *   import (including mixed `.js` → `.ts` apps) so Node's ESM module cache never splits
  *   module identity or caches pre-tsx resolution failures.
  * - For non-ESM apps (no `"type": "module"`), ensures `tsx.register()` is inactive and
- *   activates the scoped ESM-preserving TypeScript hook for `appRoot` so `.ts` files and
- *   `.js` → `.ts` imports load as native ESM with single module identity on Node 22/24/26.
+ *   activates the scoped ESM-preserving TypeScript hook for `appRoot` so `.ts` files,
+ *   `.js` → `.ts` and extensionless imports load as native ESM with single module identity on Node 22/24/26.
  */
-export async function prepareTsLoader(
-  appRoot: string,
-  hasTypeScriptFiles: boolean,
-): Promise<boolean> {
-  const needsTs = hasTypeScriptFiles || hasTypeScriptSourceFiles(appRoot);
+export async function prepareTsLoader(appRoot: string): Promise<boolean> {
+  // App files import `@plumbus/core`. Loading it before the hook is active keeps its several
+  // hundred modules from passing through the hook one by one.
+  if (!activeTsx) await import('../index.js');
   if (!isNearestPackageEsm(appRoot)) {
     if (activeTsx) {
       await resetTsxLoader();
     }
-    if (!needsTs) return false;
     return ensureTypelessEsmHook(appRoot);
-  }
-  if (!needsTs) {
-    return false;
   }
   return ensureTsxRegistered(appRoot);
 }
@@ -526,10 +465,11 @@ export interface ImportModuleOptions {
 /**
  * Dynamically import an ESM `.js` or `.ts` module.
  * - Compiled (`javascriptOnly`) imports always use Node's native loader without any TS hook.
- * - ESM (`"type": "module"`) apps register `tsx` upfront once per tsconfig whenever the
- *   target is TypeScript or the project contains TypeScript source files.
+ * - ESM (`"type": "module"`) apps register `tsx` upfront once per tsconfig, also when they
+ *   contain only JavaScript: such code may rely on it for extensionless and directory
+ *   imports, `tsconfig` path aliases, and JSON imports without an attribute.
  * - Non-ESM (typeless or `"type": "commonjs"`) apps activate a scoped ESM-preserving TS
- *   hook for `appRoot` whenever TypeScript sources exist, avoiding CJS routing and duplicate
+ *   hook for `appRoot`, avoiding CJS routing and duplicate
  *   evaluation across Node 22, 24, and 26.
  */
 export async function importModuleWithTsxFallback(
@@ -543,18 +483,9 @@ export async function importModuleWithTsxFallback(
   }
 
   const isEsm = isNearestPackageEsm(filePath);
-  const isTypeScript =
-    filePath.endsWith('.ts') || filePath.endsWith('.mts') || filePath.endsWith('.cts');
 
   if (isEsm) {
-    if (
-      !options.prechecked &&
-      (isTypeScript ||
-        hasTypeScriptSourceFiles(appRoot) ||
-        hasTypeScriptSourceFiles(path.dirname(filePath)))
-    ) {
-      await ensureTsxRegistered(appRoot);
-    }
+    if (!options.prechecked) await ensureTsxRegistered(appRoot);
     return (await import(fileUrl)) as Record<string, unknown>;
   }
 
@@ -564,14 +495,7 @@ export async function importModuleWithTsxFallback(
   if (activeTsx) {
     await resetTsxLoader();
   }
-  if (
-    !options.prechecked &&
-    (isTypeScript ||
-      hasTypeScriptSourceFiles(appRoot) ||
-      hasTypeScriptSourceFiles(path.dirname(filePath)))
-  ) {
-    await ensureTypelessEsmHook(appRoot);
-  }
+  if (!options.prechecked) await ensureTypelessEsmHook(appRoot);
   return (await import(fileUrl)) as Record<string, unknown>;
 }
 

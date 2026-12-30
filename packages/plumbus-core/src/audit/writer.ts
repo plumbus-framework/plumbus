@@ -81,7 +81,10 @@ export interface BatchedAuditWriterOptions {
   maxBatchSize?: number;
   /** Maximum queued rows retained in memory if the database is slow/unreachable (default: 10_000). */
   maxQueueSize?: number;
-  /** Optional callback invoked when a flush fails or drops records. */
+  /**
+   * Called when records are lost: the queue overflowed, or they could not be saved after
+   * retrying connection failures and inserting the batch's records one by one.
+   */
   onError?: (error: unknown, droppedCount: number) => void;
 }
 
@@ -98,6 +101,30 @@ const DEFAULT_FLUSH_INTERVAL_MS = 500;
 const DEFAULT_MAX_BATCH_SIZE = 50;
 const MAX_SAFE_BATCH_SIZE = 5_000;
 const DEFAULT_MAX_QUEUE_SIZE = 10_000;
+/** Waits between attempts when the database is briefly unavailable. */
+const TRANSIENT_RETRY_DELAYS_MS = [100, 400, 1_000];
+
+/** SQLSTATE or driver code of an error, looking through wrappers such as Drizzle's. */
+export function databaseErrorCode(error: unknown): string | undefined {
+  let current = error;
+  for (let depth = 0; depth < 5 && current && typeof current === 'object'; depth++) {
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === 'string') return code;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return undefined;
+}
+
+/** True when the same insert may succeed shortly: connection, resource or restart problems. */
+function isTransientDatabaseError(error: unknown): boolean {
+  const code = databaseErrorCode(error);
+  return (
+    code !== undefined &&
+    /^(08...|40001|40P01|53...|57P0[1-3]|CONNECT.*|ECONN.*|EPIPE|ETIMEDOUT|ENOTFOUND|EAI_AGAIN)$/.test(
+      code,
+    )
+  );
+}
 
 /**
  * Opt-in batched PostgreSQL audit writer.
@@ -160,6 +187,50 @@ export function createBatchedAuditWriter(
     }
   }
 
+  async function insertRows(rows: AuditInsertRow[]): Promise<void> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await db.insert(auditRecords).values(rows).onConflictDoNothing({ target: auditRecords.id });
+        return;
+      } catch (err) {
+        const delayMs = TRANSIENT_RETRY_DELAYS_MS[attempt];
+        if (delayMs === undefined || !isTransientDatabaseError(err)) throw err;
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+    }
+  }
+
+  /**
+   * Save a batch. One record the database rejects must not take the others with it, so a
+   * rejected batch is inserted record by record; ids make repeating an insert harmless.
+   * Returns what was lost, if anything.
+   */
+  async function persistBatch(
+    batch: AuditInsertRow[],
+  ): Promise<{ error: unknown; dropped: number } | undefined> {
+    try {
+      await insertRows(batch);
+      return undefined;
+    } catch (batchError) {
+      if (batch.length === 1 || isTransientDatabaseError(batchError)) {
+        return { error: batchError, dropped: batch.length };
+      }
+    }
+    let lost: { error: unknown; dropped: number } | undefined;
+    for (let i = 0; i < batch.length; i++) {
+      const row = batch[i];
+      if (!row) continue;
+      try {
+        await insertRows([row]);
+      } catch (error) {
+        const dropped = isTransientDatabaseError(error) ? batch.length - i : 1;
+        lost = { error: lost?.error ?? error, dropped: (lost?.dropped ?? 0) + dropped };
+        if (dropped !== 1) break;
+      }
+    }
+    return lost;
+  }
+
   type DrainMode = 'threshold' | 'timer' | 'all';
 
   async function drainQueue(rethrow: boolean, mode: DrainMode): Promise<void> {
@@ -188,15 +259,11 @@ export function createBatchedAuditWriter(
         timerRemaining = Math.max(0, timerRemaining - batch.length);
       }
       compactQueue();
-      try {
-        await db
-          .insert(auditRecords)
-          .values(batch)
-          .onConflictDoNothing({ target: auditRecords.id });
-      } catch (err) {
-        options.onError?.(err, batch.length);
+      const lost = await persistBatch(batch);
+      if (lost) {
+        options.onError?.(lost.error, lost.dropped);
         if (rethrow && !hasError) {
-          firstError = err;
+          firstError = lost.error;
           hasError = true;
         }
       }

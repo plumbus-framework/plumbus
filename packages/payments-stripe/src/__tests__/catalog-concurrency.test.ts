@@ -8,11 +8,13 @@ import Stripe from 'stripe';
 import { describe, expect, it } from 'vitest';
 import {
   catalogProductId,
+  createRequestPacer,
   findPricesByLookupKey,
   reconcileCatalog,
   STRIPE_CATALOG_CONCURRENCY,
   STRIPE_CATALOG_MAX_RATE_LIMIT_RETRIES,
   STRIPE_CATALOG_MAX_REQUESTS_PER_SECOND,
+  withStripeRateLimitRetry,
 } from '../catalog.js';
 import { createStripeHttpStub, type RecordedStripeRequest } from '../testing/index.js';
 import { list } from './fixtures.js';
@@ -755,6 +757,25 @@ describe('request-rate pacing and HTTP 429 retry', () => {
         minIntervalMs - 3,
       );
     }
+  });
+
+  it('by default never waits while no request is in flight, and still paces overlapping ones', async () => {
+    const pacer = createRequestPacer();
+    const request = (ms: number) =>
+      withStripeRateLimitRetry(() => new Promise<void>((r) => setTimeout(r, ms)), { pacer });
+    const elapsed = async (run: () => Promise<unknown>) => {
+      const startedAt = performance.now();
+      await run();
+      return performance.now() - startedAt;
+    };
+    // 20 requests of 5 ms: one after another at once, not one per 50 ms.
+    const fast = await elapsed(() => Promise.all(Array.from({ length: 20 }, () => request(5))));
+    expect(fast).toBeLessThan(500);
+    // 5 slow ones overlap, so their starts are 50 ms apart.
+    await request(1);
+    const slow = await elapsed(() => Promise.all(Array.from({ length: 5 }, () => request(400))));
+    expect(slow).toBeGreaterThan(590);
+    expect(slow).toBeLessThan(1_500);
   });
 
   it('paces standalone findPricesByLookupKey requests at or below maxRequestsPerSecond', async () => {

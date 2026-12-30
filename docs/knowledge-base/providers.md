@@ -49,7 +49,7 @@ await registry.get('help-kb').getBlock(ctx, { audience: 'user' }, { maxTokens: 5
 ```
 
 - Unscoped blocks match any request (wildcard).
-- Blocks are indexed in an in-memory 3-dimension scope index (`tenantId`, `locale`, `audience`) for O(1) bucket lookup and direct packing under the default `scopeSpecificityRanker`. Block scopes are treated as immutable after registration: narrowing or revoking a block's scope in place fails closed immediately on visited buckets, while widening or reassigning a block to a different tenant/locale/audience requires creating a new provider.
+- Blocks are indexed in an in-memory 3-dimension scope index (`tenantId`, `locale`, `audience`) for O(1) bucket lookup and direct packing under the default `scopeSpecificityRanker`. A block scope changed in place is followed on the next lookup.
 - Order matters as tie-breaker after specificity ranking. `documentCollection` loads files depth-first in byte order of their names within each directory (as in 0.3.1), so a numeric prefix such as `01-` controls which documents come first and survive `maxTokens`, `maxFiles` and `maxTotalBytes`.
 - Optional `ranker` on the provider factory replaces default `scopeSpecificityRanker` and receives request-local shallow copies of matching blocks and the request `scope` (including cloned `scope.custom`).
 - Optional `ranker` on `defineKnowledgeSource` applies when the registry calls `getBlock` and the provider does not pass a per-call override (provider ranker wins).
@@ -172,7 +172,7 @@ The **built-in** frontmatter parser recognizes only `audience`, `locale`, and `t
 - **Lazy** first read; cached in an indexed scope cache for provider instance lifetime (or until `ttlMs` expires).
 - Concurrent first load is promise-memoized.
 - Failed first load clears memo so retry works; TTL reload errors keep the loader unblocked for subsequent retries.
-- Block scopes are treated as immutable after load: narrowing or revoking a block's scope in place fails closed immediately on visited buckets, while widening or reassigning a block to a different tenant/locale/audience requires creating a new provider or reloading the document collection on `ttlMs` expiry.
+- A block scope changed in place is followed on the next lookup.
 - Custom rankers receive request-local shallow copies of matching blocks and the request `scope` (including cloned `scope.custom`), preventing cross-request contamination.
 - **No file watching** — redeploy or recreate registry to pick up edits (or configure `ttlMs`).
 

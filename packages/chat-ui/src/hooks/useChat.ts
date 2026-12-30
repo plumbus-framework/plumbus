@@ -451,7 +451,11 @@ export function useChat(args: {
         extraBody?: Record<string, unknown>;
       },
     ) => {
-      const effectiveSessionId = extras?.sessionId ?? sessionId;
+      // `extraBody` overrides the turn's own fields. A session named there is the session this
+      // turn belongs to, so it gets that session's history and never another one's.
+      const bodySessionId = extras?.extraBody?.sessionId;
+      const effectiveSessionId =
+        typeof bodySessionId === 'string' ? bodySessionId : (extras?.sessionId ?? sessionId);
       const { controller, requestGen, sessionGen } = beginRequest(effectiveSessionId, sessionId);
       lastSendFailedBusyRef.current = false;
       const isStale = () =>
@@ -504,12 +508,9 @@ export function useChat(args: {
         currentMessages: snapshot,
       });
       const body: Record<string, unknown> = {
-        ...(extras?.extraBody ?? {}),
         ...turnBody,
+        ...(extras?.extraBody ?? {}),
       };
-      if (persistence !== 'client') {
-        delete body.clientHistory;
-      }
 
       const csrf = readCsrfCookie();
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };

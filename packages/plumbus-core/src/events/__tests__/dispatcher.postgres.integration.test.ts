@@ -25,6 +25,57 @@ describe.skipIf(!hasPostgresBin)('OutboxDispatcher (PostgreSQL integration)', ()
     await pg.reset();
   });
 
+  it('publishes events emitted together in the order they were written, under a large backlog', async () => {
+    // Batches of 500 events share one timestamp, as `emitMany` writes them.
+    await pg.sql`
+      INSERT INTO event_outbox (event_type, payload, actor, correlation_id, occurred_at)
+      SELECT 'order.placed', jsonb_build_object('i', g), 'user-1', 'corr-1',
+             now() - interval '1 hour' + ((g - 1) / 500) * interval '1 second'
+      FROM generate_series(1, 20000) g`;
+    await pg.sql`ANALYZE event_outbox`;
+    const published: number[] = [];
+    const record = (event: { payload: unknown }) =>
+      published.push((event.payload as { i: number }).i);
+    const dispatcher = createOutboxDispatcher({
+      db: pg.db,
+      queue: {
+        publish: async (event) => void record(event),
+        publishMany: async (events) => events.forEach(record),
+        subscribe: () => () => {},
+        close: async () => {},
+      },
+    });
+    for (let i = 0; i < 6; i++) await dispatcher.poll();
+    expect(published).toEqual(Array.from({ length: 600 }, (_, i) => i + 1));
+  });
+
+  it('reports a running background poll until its claimed rows are released after stop()', async () => {
+    await pg.sql`
+      INSERT INTO event_outbox (event_type, payload, actor, correlation_id)
+      SELECT 'order.placed', '{}'::jsonb, 'user-1', 'corr-1' FROM generate_series(1, 20)`;
+    let failPublish!: (error: Error) => void;
+    const publishMany = vi.fn(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          failPublish = reject;
+        }),
+    );
+    const dispatcher = createOutboxDispatcher({
+      db: pg.db,
+      queue: { publish: vi.fn(), publishMany, subscribe: () => () => {}, close: async () => {} },
+      logger: { info() {}, debug() {}, warn() {}, error() {} },
+    });
+    dispatcher.start();
+    await vi.waitFor(() => expect(publishMany).toHaveBeenCalled());
+    dispatcher.stop();
+    expect(dispatcher.inFlight()).toHaveLength(1);
+    failPublish(new Error('connection closed'));
+    await Promise.all(dispatcher.inFlight());
+    expect(dispatcher.inFlight()).toHaveLength(0);
+    const rows = await pg.sql`SELECT 1 FROM event_outbox WHERE status = 'processing'`;
+    expect(rows).toHaveLength(0);
+  });
+
   it('fences finalization updates across lease expiry and reports accurate pending/retry gauge', async () => {
     const [inserted] = await pg.db
       .insert(outboxTable)

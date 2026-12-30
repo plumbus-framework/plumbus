@@ -5,6 +5,8 @@ import type { z } from 'zod';
  * enough to cache its converted JSON Schema safely.
  */
 export interface StaticZodSchemaGuards {
+  /** Values application code computes, which must still be the ones converted. */
+  liveValues?: Array<{ read: () => unknown; value: unknown }>;
   shapeGuards: Array<{
     def: Record<string, unknown>;
     shapeFn: () => unknown;
@@ -252,6 +254,13 @@ export function isCacheableStaticZodSchema(
 }
 
 export function areStaticZodSchemaGuardsValid(guards: StaticZodSchemaGuards): boolean {
+  for (const guard of guards.liveValues ?? []) {
+    try {
+      if (!Object.is(guard.read(), guard.value)) return false;
+    } catch {
+      return false;
+    }
+  }
   for (const guard of guards.shapeGuards) {
     if (guard.def.shape !== guard.shapeFn) return false;
     let shape: unknown;
@@ -316,7 +325,8 @@ export function areStaticZodSchemaGuardsValid(guards: StaticZodSchemaGuards): bo
 /**
  * Deeply clone a plain JSON-Schema-compatible value so callers get a fresh mutable
  * copy without ever freezing application-owned values or skipping properties named
- * `_def` / `safeParse`.
+ * `_def` / `safeParse`. A value of another kind (a `Date` in a `.default()`) is kept as it
+ * is, since only its own `toJSON()` knows how it is written.
  */
 export function cloneJsonValue<T>(value: T): T {
   if (value === null || typeof value !== 'object') return value;
@@ -327,12 +337,24 @@ export function cloneJsonValue<T>(value: T): T {
     }
     return out as unknown as T;
   }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return value;
   const src = value as Record<string, unknown>;
   const keys = Object.keys(src);
   const out: Record<string, unknown> = {};
   for (let i = 0; i < keys.length; i += 1) {
     const key = keys[i] as string;
-    out[key] = cloneJsonValue(src[key]);
+    const child = cloneJsonValue(src[key]);
+    if (key === '__proto__') {
+      Object.defineProperty(out, key, {
+        value: child,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    } else {
+      out[key] = child;
+    }
   }
   return out as T;
 }
@@ -350,6 +372,63 @@ export function canCacheZodSchemas(
     }
   }
   return guards;
+}
+
+type LiveValueGuard = { read: () => unknown; value: unknown };
+
+/**
+ * Collect what application code below `schema` contributes to its conversion, with the value
+ * now: every `.default()`, and whether a refinement makes its field optional.
+ */
+function collectLiveValues(schema: unknown, seen: Set<unknown>, found: LiveValueGuard[]): void {
+  if (schema === null || typeof schema !== 'object' || seen.has(schema)) return;
+  seen.add(schema);
+  if (Array.isArray(schema) || schema instanceof Map) {
+    for (const item of schema.values()) collectLiveValues(item, seen, found);
+    return;
+  }
+  const def = (schema as { _def?: Record<string, unknown> })._def;
+  if (def === undefined || def === null || typeof def !== 'object') return;
+  if (def.typeName === 'ZodDefault' && typeof def.defaultValue === 'function') {
+    const read = def.defaultValue as () => unknown;
+    found.push({ read, value: read() });
+  }
+  for (const [key, value] of Object.entries(def)) {
+    const isSchemaGetter = typeof value === 'function' && (key === 'shape' || key === 'getter');
+    const child: unknown = isSchemaGetter ? value() : value;
+    if (key === 'shape' && child !== null && typeof child === 'object') {
+      for (const field of Object.values(child)) {
+        if (!isDefinitelyNonOptional(field)) {
+          const read = () => (field as z.ZodTypeAny).isOptional();
+          found.push({ read, value: read() });
+        }
+        collectLiveValues(field, seen, found);
+      }
+    } else {
+      collectLiveValues(child, seen, found);
+    }
+  }
+}
+
+/**
+ * Guards for reusing the conversion of `schemas`, or `null` when it has to be repeated. A
+ * conversion contains values an application may compute per call (a tenant or a date in a
+ * `.default()`): it is reused only while they are the same. Other later changes to a
+ * schema that cannot be tracked (`.extend()`, effects...) are not noticed.
+ */
+export function guardsForReuse(
+  schemas: readonly (z.ZodTypeAny | undefined)[],
+): StaticZodSchemaGuards | null {
+  const guards = canCacheZodSchemas(schemas);
+  if (guards !== null) return guards;
+  try {
+    const liveValues: LiveValueGuard[] = [];
+    const seen = new Set<unknown>();
+    for (const schema of schemas) collectLiveValues(schema, seen, liveValues);
+    return { ...createStaticZodSchemaGuards(), liveValues };
+  } catch {
+    return null; // a shape that is not ready yet, or throws
+  }
 }
 
 const frozenDataObjectCache = new WeakSet<object>();
