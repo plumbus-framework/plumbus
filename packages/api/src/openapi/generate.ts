@@ -1,5 +1,4 @@
-import { createErrorService } from '@plumbus/core';
-import { isApiExposed, type CapabilityContract } from '@plumbus/core';
+import { type CapabilityContract, createErrorService, isApiExposed } from '@plumbus/core';
 import { apiVersionFromManifest } from '../manifest/api-version.js';
 import { extractPathParamNames } from '../manifest/path-params.js';
 import { resolveExposure } from '../manifest/resolve.js';
@@ -10,8 +9,8 @@ import {
   buildPathParameters,
   buildRequestBodySchema,
 } from './schema-params.js';
-import { zodToOpenApiSchema } from './zod-to-openapi-schema.js';
 import type { OpenApiDocument } from './types.js';
+import { zodToOpenApiSchema } from './zod-to-openapi-schema.js';
 
 function methodToOpenApi(method: string): string {
   return method.toLowerCase();
@@ -242,10 +241,16 @@ export function generateOpenApi(
     }
 
     const pathParamNames = extractPathParamNames(routePath);
-    const pathParameters = buildPathParameters(cap.input, routePath, pathParamNames);
+    const convertedInput = zodToOpenApiSchema(cap.input);
+    const pathParameters = buildPathParameters(
+      cap.input,
+      routePath,
+      pathParamNames,
+      convertedInput,
+    );
     const queryParameters =
       resolved.method === 'GET'
-        ? buildGetQueryParameters(cap.input, routePath, pathParamNames)
+        ? buildGetQueryParameters(cap.input, routePath, pathParamNames, convertedInput)
         : [];
     const allParameters =
       queryParameters.length === 0
@@ -262,7 +267,7 @@ export function generateOpenApi(
         required: true,
         content: {
           'application/json': {
-            schema: buildRequestBodySchema(cap.input, routePath, pathParamNames),
+            schema: buildRequestBodySchema(cap.input, routePath, pathParamNames, convertedInput),
           },
         },
       };

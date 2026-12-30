@@ -5436,10 +5436,10 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
               data: { filename: 'anon.pdf' },
             });
 
-            // R35 #2 & #3 (Opus): small subarray of a large backing ArrayBuffer and
-            // multi-buffer payloads exceeding the 8 KiB / 32 KiB binary isolation cap
-            // decline isolation cleanly (preserving identity without cloning the huge
-            // backing buffer) while still succeeding and replaying cleanly.
+            // R35–R36 (Opus & Astra): small subarray of a large backing ArrayBuffer and
+            // many views sharing one backing buffer (exceeding the cumulative 16 KiB element
+            // budget) decline isolation cleanly in O(1) without cloning huge buffers or stalling
+            // on repeated key enumeration, while still succeeding and replaying cleanly.
             let seenSubarray: Uint8Array | undefined;
             const subarrayCap = defineCapability({
               name: 'r35SubarrayCap',
@@ -5477,6 +5477,34 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
               replayed: true,
               data: { byte0: 0x5a, len: 1_000 },
             });
+
+            let seenManyViews: Uint8Array[] | undefined;
+            const manyViewsCap = defineCapability({
+              name: 'r36ManyViewsCap',
+              domain: 'billing',
+              kind: 'action',
+              access: { roles: ['admin'] },
+              idempotency: { mode: 'required', ttl: '1h' },
+              input: z.any(),
+              output: z.object({ count: z.number() }),
+              effects,
+              handler: async (_ctx, input: Uint8Array[]) => {
+                seenManyViews = input;
+                return { count: input.length };
+              },
+            });
+            const sharedSmallBuf = new ArrayBuffer(8_192);
+            const manyViews = Array.from({ length: 64 }, () => new Uint8Array(sharedSmallBuf));
+            const manyOut = await executeIdempotent(manyViewsCap, ctxFor(audit), manyViews, {
+              key: `r36-many-views-${mode}`,
+              store,
+            });
+            expect(manyOut).toMatchObject({
+              success: true,
+              replayed: false,
+              data: { count: 64 },
+            });
+            expect(seenManyViews).toBe(manyViews);
           }
         }
       } finally {

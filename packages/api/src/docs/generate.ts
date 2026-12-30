@@ -1,9 +1,9 @@
-import { isApiExposed, type CapabilityContract } from '@plumbus/core';
+import { type CapabilityContract, isApiExposed } from '@plumbus/core';
 import { apiVersionFromManifest, joinApiPath } from '../manifest/api-version.js';
 import { resolveExposure } from '../manifest/resolve.js';
 import { requiredApiScopes } from '../manifest/scopes.js';
-import { getCachedOpenApiSchema } from '../openapi/zod-to-openapi-schema.js';
 import type { ApiManifest, ApiManifestEntry } from '../manifest/types.js';
+import { zodToOpenApiSchema } from '../openapi/zod-to-openapi-schema.js';
 
 function indexManifestEntries(manifest: ApiManifest): Map<string, ApiManifestEntry> {
   const byCapability = new Map<string, ApiManifestEntry>();
@@ -64,8 +64,8 @@ export function generateApiDocs(
     const entry = manifestEntries.get(`${cap.domain}.${cap.name}`);
     const resolved = resolveExposure(cap, entry);
     const fullPath = joinApiPath(manifest.basePath, resolved.path);
-    const inputSchema = getCachedOpenApiSchema(cap.input);
-    const outputSchema = getCachedOpenApiSchema(cap.output);
+    const inputSchema = zodToOpenApiSchema(cap.input);
+    const outputSchema = zodToOpenApiSchema(cap.output);
 
     const lines = [
       `# ${resolved.operationId}`,

@@ -266,6 +266,7 @@ function hasOwnTypedArrayBuiltinProp(obj: object): boolean {
 }
 
 const MAX_EXACT_TYPED_ARRAY_ISOLATION_LEN = 8_192;
+const MAX_TOTAL_EXACT_TYPED_ARRAY_ISOLATION_ELEMENTS = 16_384;
 const MAX_SINGLE_BINARY_ISOLATION_BYTES = Math.max(8_192, Buffer.poolSize + 256);
 const MAX_TOTAL_BINARY_ISOLATION_BYTES = Math.max(65_536, Buffer.poolSize * 2);
 
@@ -273,6 +274,7 @@ function hasExtraOwnPropsOnTypedArray(
   obj: ArrayBufferView,
   makeCleanView: () => ArrayBufferView,
   exactOnlyLimit?: number,
+  elementBudget?: { elements: number },
 ): boolean {
   if (Object.getOwnPropertySymbols(obj).length > 0) return true;
   // Check built-in TypedArray/Buffer property names (including `constructor` and `toJSON`)
@@ -281,11 +283,17 @@ function hasExtraOwnPropsOnTypedArray(
   if (hasOwnTypedArrayBuiltinProp(obj)) return true;
   const len = (obj as Uint8Array).length;
   if (exactOnlyLimit !== undefined) {
-    // Isolation path: use exact `Object.getOwnPropertyNames` up to 8 KiB (zero JS traps,
-    // sub-millisecond latency, full hidden-metadata preservation); above the cap decline
-    // isolation cleanly so large buffers never stall the event loop or allocate O(N) strings,
-    // while `verify()` still guards against mutations across `await store.claim()`.
+    // Isolation path: use exact `Object.getOwnPropertyNames` up to 8 KiB per view and 16 KiB
+    // cumulative elements across all views in one call (zero JS traps, sub-millisecond latency,
+    // full hidden-metadata preservation); above the cap decline isolation cleanly so large or
+    // repeated views never stall the event loop, while `verify()` still guards mutations.
     if (len > exactOnlyLimit) return true;
+    if (elementBudget !== undefined) {
+      if (elementBudget.elements + len > MAX_TOTAL_EXACT_TYPED_ARRAY_ISOLATION_ELEMENTS) {
+        return true;
+      }
+      elementBudget.elements += len;
+    }
     return Object.getOwnPropertyNames(obj).length !== len;
   }
   if (len <= 1024) {
@@ -573,7 +581,7 @@ function isolateValidatedValue(
   clonedBuffers: Map<ArrayBuffer, ArrayBuffer>,
   ancestors: Set<object>,
   depth: number,
-  binaryBudget: { bytes: number },
+  binaryBudget: { bytes: number; elements: number },
 ): IsolateResult {
   const canCloneArrayBuffer = (buf: ArrayBuffer): boolean =>
     clonedBuffers.has(buf) ||
@@ -672,6 +680,7 @@ function isolateValidatedValue(
         obj,
         () => Buffer.from(obj.buffer as ArrayBuffer, obj.byteOffset, obj.byteLength),
         MAX_EXACT_TYPED_ARRAY_ISOLATION_LEN,
+        binaryBudget,
       )
     ) {
       return { ok: false };
@@ -710,6 +719,7 @@ function isolateValidatedValue(
         typed,
         () => new TypedCtor(typed.buffer as ArrayBuffer, typed.byteOffset, typed.length),
         MAX_EXACT_TYPED_ARRAY_ISOLATION_LEN,
+        binaryBudget,
       )
     ) {
       return { ok: false };
@@ -873,14 +883,18 @@ function isolateValidatedValue(
  * reference-preserving schemas (such as `z.custom` or `z.any().refine`) across an async
  * `store.claim()` or handler await cannot alter the payload between hashing and handler execution.
  * Requires exact built-in prototypes, preserves shared object and backing `ArrayBuffer`
- * references as well as view offsets (up to 8 KiB per backing buffer and 32 KiB total per call),
+ * references as well as view offsets (bounded to 8 KiB elements per view, 16 KiB cumulative
+ * elements per call, and `MAX_SINGLE_BINARY_ISOLATION_BYTES` / `MAX_TOTAL_BINARY_ISOLATION_BYTES`),
  * and rejects non-enumerable/symbol/accessor/custom properties, subclasses, `SharedArrayBuffer`,
  * cycles, and excessive nesting depth (`{ ok: false }`). Non-detachable values run a single-pass
  * hash verification immediately before invoking the handler.
  */
 function tryIsolateValidatedInput(value: unknown): IsolateResult {
   try {
-    return isolateValidatedValue(value, new Map(), new Map(), new Set(), 0, { bytes: 0 });
+    return isolateValidatedValue(value, new Map(), new Map(), new Set(), 0, {
+      bytes: 0,
+      elements: 0,
+    });
   } catch {
     return { ok: false };
   }
