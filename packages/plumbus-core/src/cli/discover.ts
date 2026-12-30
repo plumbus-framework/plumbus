@@ -1,7 +1,11 @@
 import type { DecisionDefinition, DecisionRuntimeModule } from '@plumbus/ai-decision/types';
 import { z } from 'zod';
 import { PlumbusError } from '../errors/index.js';
-import { importModuleWithTsxFallback, prepareTsLoader } from '../runtime/ts-loader.js';
+import {
+  importModuleWithTsxFallback,
+  prepareTsLoader,
+  releaseTsLoader,
+} from '../runtime/ts-loader.js';
 import {
   type DiscoveryFailure,
   describeDiscoveryFailure,
@@ -365,7 +369,7 @@ export async function discoverResources(
       onLoadError,
     ),
     scanSchemaDirFiles(schemaDir, schemaFiles, appRoot, strict.has('schemas'), onLoadError),
-  ]);
+  ]).finally(() => releaseTsLoader(appRoot));
 
   const decisions: DecisionDefinition[] = [];
   if (decisionExports.length > 0) {

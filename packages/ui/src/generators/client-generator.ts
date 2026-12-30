@@ -102,6 +102,11 @@ function hasSharedQueries(config?: ClientGeneratorConfig): boolean {
   return Boolean(config?.dedupeQueries) || resolveQueryCacheTtlMs(config) > 0;
 }
 
+// Only with the opt-in TTL cache: the name could be that of an application's own capability.
+function exportsClearQueryCache(config?: ClientGeneratorConfig): boolean {
+  return resolveQueryCacheTtlMs(config) > 0;
+}
+
 const sharedQueryHelper = (exp: string, identity: string, cacheTtlMs = 0) => {
   if (cacheTtlMs <= 0) {
     return `const inFlightQueries = new Map<string, Promise<unknown>>();
@@ -196,11 +201,12 @@ function generateClientFetchHelpers(
   const transport = config?.authTransport ?? 'bearer';
   const exp = exportHelpers ? 'export ' : '';
   const share = hasSharedQueries(config);
-  // An application's own auth module may not have these exports, which came later.
+  // An application's own auth module may not have these exports, which came later. The leading
+  // underscore keeps the names apart from those of capabilities in the same file.
   const authExtras = share
-    ? `import * as authModule from "${authImport}";
+    ? `import * as _authModule from "${authImport}";
 
-const { getStoredToken, registerQueryCacheInvalidator } = authModule as unknown as {
+const _auth = _authModule as unknown as {
   getStoredToken?: () => string | null;
   registerQueryCacheInvalidator?: (clear: () => void) => unknown;
 };
@@ -208,13 +214,14 @@ const { getStoredToken, registerQueryCacheInvalidator } = authModule as unknown 
     : '';
   const identity =
     transport === 'session'
-      ? 'getStoredToken?.()'
-      : 'getStoredToken ? getStoredToken() : getAuthHeaders()';
+      ? '_auth.getStoredToken?.()'
+      : '_auth.getStoredToken ? _auth.getStoredToken() : getAuthHeaders()';
   const shared = share
     ? `\n\n${sharedQueryHelper(exp, identity, resolveQueryCacheTtlMs(config))}
 
-registerQueryCacheInvalidator?.(forgetSharedQueries);
-export { forgetSharedQueries as clearQueryCache };`
+_auth.registerQueryCacheInvalidator?.(forgetSharedQueries);${
+        exportsClearQueryCache(config) ? '\nexport { forgetSharedQueries as clearQueryCache };' : ''
+      }`
     : '';
   if (transport === 'session') {
     return `import { csrfHeaders } from "${authImport}";
@@ -780,7 +787,7 @@ export function generateSplitClientFiles(
   }
 
   const sharedQueries = hasSharedQueries(config);
-  if (sharedQueries) {
+  if (exportsClearQueryCache(config)) {
     barrel.push(`export { clearQueryCache } from "./client/_runtime${ext}";`);
   }
   for (const cap of capabilities) {

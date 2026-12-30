@@ -1054,6 +1054,15 @@ export function useChat(args: {
     get messages(): ChatUiMessage[] {
       return getCombinedMessages(committedMessages, streamingMessage);
     },
+    // Assignable, like the plain property it was before.
+    set messages(value: ChatUiMessage[]) {
+      Object.defineProperty(this, 'messages', {
+        value,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    },
     committedMessages,
     streamingMessage,
     status: visibleState.status,

@@ -1109,11 +1109,12 @@ export async function runIdempotent<T>(
   // then, guarded by its primary hash. Any other live input (`toJSON()`, getters, functions...)
   // may change unnoticed while the claim is awaited, so it is hashed now; so is every live input
   // in v1-primary mode, where v1 ignores details v2 observes (symbol keys, `undefined`).
-  // Non-static inputs with a lot of binary data skip the fallback instead of paying for it each call.
+  // A non-static input that is costly to hash twice gets it on the conflict, as in core 0.8.12.
   // Inspected BEFORE hashing, which can run code that replaces a getter with a data property.
   const isStaticGraph = !hashSnapshot.ok && isSafeForAlternateHash(hashData);
   const deferAlternateHash = isStaticGraph && !legacyPrimary;
   let eagerAlternateHash: string | undefined;
+  let costlyAlternateHash = false;
   try {
     // Always hash the primary version directly from `hashData` (detached when isolated,
     // live otherwise) so primary hashing is byte-for-byte identical to direct hashing
@@ -1121,11 +1122,10 @@ export async function runIdempotent<T>(
     payloadHash = computePayloadHash(hashData);
     executionHash =
       !isolated.ok && distinctHashInput ? computePayloadHash(parsed.data) : payloadHash;
-    if (
-      !hashSnapshot.ok &&
-      !deferAlternateHash &&
-      (isStaticGraph || !isCostlyToHashAgain(hashData))
-    ) {
+    if (!hashSnapshot.ok && !deferAlternateHash) {
+      costlyAlternateHash = !isStaticGraph && isCostlyToHashAgain(hashData);
+    }
+    if (!hashSnapshot.ok && !deferAlternateHash && !costlyAlternateHash) {
       const candidate = alternateHash(hashData, legacyPrimary);
       // Hashing can run code of the input that changes it; then the two hashes describe
       // different payloads and must not be used as one.
@@ -1253,14 +1253,17 @@ export async function runIdempotent<T>(
       let alternate: string | undefined;
       if (hashSnapshot.ok) {
         alternate = alternateHash(hashSnapshot.value, legacyPrimary);
-      } else if (!deferAlternateHash) {
+      } else if (!deferAlternateHash && !costlyAlternateHash) {
         alternate = eagerAlternateHash;
       } else {
-        // Accept the live input's version 1 hash only if it is still a static graph with the
-        // claimed version 2 hash, before and after.
+        // Accept the live input's other hash only if it still has the claimed hash, before and
+        // after (and, unless it was too costly to hash early, is still a static graph).
         try {
-          if (isSafeForAlternateHash(hashData) && computePayloadHash(hashData) === payloadHash) {
-            const candidate = alternateHash(hashData, false);
+          if (
+            (costlyAlternateHash || isSafeForAlternateHash(hashData)) &&
+            computePayloadHash(hashData) === payloadHash
+          ) {
+            const candidate = alternateHash(hashData, legacyPrimary);
             if (computePayloadHash(hashData) === payloadHash) alternate = candidate;
           }
         } catch {

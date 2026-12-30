@@ -304,12 +304,13 @@ export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOpt
             result: claimResult,
             claimedAt,
             record: claimedRecord,
+            mismatch,
           } = await jobs.claimForExecution(payload.jobExecutionId, staleAfterMs, {
             domain: cap.domain,
             name: cap.name,
           });
           const fence = { claimedAt };
-          if (claimResult === JobClaimResult.Mismatch) {
+          if (mismatch) {
             throw new DataValidationError('Job capability mismatch at dequeue', {
               skipJobDeadLetter: true,
             });

@@ -186,6 +186,13 @@ function freezeJsonSchema<T>(value: T, seen = new Set<object>()): T {
   return Object.freeze(value);
 }
 
+/** A provider adapter gets its own copy, which it may change without touching the cache. */
+function schemaForRequest(
+  schema: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  return schema && structuredClone(schema);
+}
+
 interface ProviderSchemaGuards {
   shapeGuards: NonNullable<CachedProviderSchemaEntry['shapeGuards']>;
   arrayGuards: NonNullable<CachedProviderSchemaEntry['arrayGuards']>;
@@ -865,7 +872,7 @@ export function createAIService(config: AIServiceConfig): AIService {
       reasoning: resolvedReasoning,
       reasoningEffort: resolvedLegacyReasoningEffort,
       responseFormat: skipStructuredOutput ? undefined : structuredResponseFormat,
-      responseSchema: skipStructuredOutput ? undefined : responseSchema,
+      responseSchema: skipStructuredOutput ? undefined : schemaForRequest(responseSchema),
       structuredOutputTransport: skipStructuredOutput
         ? undefined
         : promptDef?.structuredOutputTransport,
@@ -1336,7 +1343,7 @@ export function createAIService(config: AIServiceConfig): AIService {
         reasoning: resolvedReasoning,
         reasoningEffort: resolvedLegacyReasoningEffort,
         responseFormat: streamTextMode ? 'text' : 'json',
-        responseSchema: streamTextMode ? undefined : responseSchema,
+        responseSchema: streamTextMode ? undefined : schemaForRequest(responseSchema),
         structuredOutputTransport: promptDef?.structuredOutputTransport,
         signal: params.signal,
         seed: params.seed,
@@ -1742,7 +1749,7 @@ export function createAIService(config: AIServiceConfig): AIService {
         model: config.defaultModel,
         responseFormat: 'json',
         responseSchema: config.enableStrictStructuredOutputs
-          ? getCachedProviderJsonSchema(params.schema, 'extract')
+          ? schemaForRequest(getCachedProviderJsonSchema(params.schema, 'extract'))
           : undefined,
         signal: params.signal,
       };
@@ -1895,7 +1902,9 @@ export function createAIService(config: AIServiceConfig): AIService {
         prompt: `Labels: ${JSON.stringify(params.labels)}\n\nText: ${textForAI}`,
         model: requestedModel,
         responseFormat: 'json',
-        responseSchema: config.enableStrictStructuredOutputs ? classifyOutputJsonSchema : undefined,
+        responseSchema: config.enableStrictStructuredOutputs
+          ? schemaForRequest(classifyOutputJsonSchema)
+          : undefined,
         signal: params.signal,
       };
       let validated: Awaited<ReturnType<typeof generateWithValidation<string[]>>>;

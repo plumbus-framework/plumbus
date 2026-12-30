@@ -348,7 +348,17 @@ function resolveAndCache(
   }
 
   const entry: CompiledEntry = { raw: template, compiled: undefined };
-  localeMap.set(key, entry);
+  // `defineTranslation` freezes its catalogs. One built by hand may still change, so it is read
+  // again every time.
+  const defaultMessages = definition.messages[definition.defaultLocale];
+  if (
+    Object.isFrozen(definition) &&
+    Object.isFrozen(definition.messages) &&
+    (!localeMessages || Object.isFrozen(localeMessages)) &&
+    (!defaultMessages || Object.isFrozen(defaultMessages))
+  ) {
+    localeMap.set(key, entry);
+  }
   return entry;
 }
 

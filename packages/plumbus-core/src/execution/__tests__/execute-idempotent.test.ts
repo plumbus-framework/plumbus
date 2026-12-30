@@ -2135,8 +2135,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     );
 
     // 11. R10 regressions:
-    //   a) >16 KiB mutation-during-claim probes (tagged Uint8Array, custom Buffer.toJSON in v2
-    //      and v1 modes, custom Map.entries alongside 16,385-byte view) all conflict.
+    //   a) >16 KiB of binary data and >100,000 values replay across hash versions.
     //   b) Mixed graph { meta, bytes, byBytes: Map([[bytes, 'ok']]) } preserves BOTH reference
     //      integrity AND mutation isolation during async handler execution.
     //   c) Cumulative >16 KiB views (16 × 16 KiB), 1 MiB TypedArray subclass, and 1 MiB Buffer
@@ -2166,91 +2165,42 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       }
     };
 
-    // 11a-1: Tagged 16,385-byte Uint8Array mutated from tag 'a' to 'b' during claim (v2 primary)
-    const taggedB = Object.assign(new Uint8Array(16_385), { tag: 'b' });
-    await seedRecord('r10-tagged-16k', legacyIdempotencyPayloadHash(taggedB), { tag: 'wrong-b' });
-    const taggedA = Object.assign(new Uint8Array(16_385), { tag: 'a' });
-    const taggedRace = executeIdempotent(getterLegacyCap, ctx, taggedA, {
-      key: 'r10-tagged-16k',
-      store: r10Store,
+    // Just under the size up to which both hashes are taken before the claim.
+    const largeSibling = new Uint8Array(16_000);
+    // 11a: inputs too costly to hash twice up front still replay a record of the other version.
+    const large = () => ({
+      bytes: Object.assign(Buffer.alloc(16_385, 5), { toJSON: () => ({ meta: 'constant' }) }),
     });
-    taggedA.tag = 'b';
-    const taggedRaceRes = await taggedRace;
-    expect(taggedRaceRes.success === false && taggedRaceRes.error.code).toBe(
-      'idempotency_conflict',
-    );
-
-    // 11a-2: Custom Buffer.toJSON (16,385 bytes) mutated during claim (v2 primary)
-    let largeBufMeta = 'meta-a';
-    const largeCustomBuf = Object.assign(Buffer.alloc(16_385, 5), {
-      toJSON() {
-        return { meta: largeBufMeta };
-      },
+    const manyNodes = () => ({
+      amount: { toJSON: () => '1.23' },
+      rows: new Array(100_001).fill(shared),
     });
-    await seedRecord('r10-buf-tojson-v2', legacyIdempotencyPayloadHash({ meta: 'meta-b' }), {
-      tag: 'wrong-meta-b',
-    });
-    const largeBufRaceV2 = executeIdempotent(getterLegacyCap, ctx, largeCustomBuf, {
-      key: 'r10-buf-tojson-v2',
-      store: r10Store,
-    });
-    largeBufMeta = 'meta-b';
-    const largeBufRaceV2Res = await largeBufRaceV2;
-    expect(largeBufRaceV2Res.success === false && largeBufRaceV2Res.error.code).toBe(
-      'idempotency_conflict',
-    );
-
-    // 11a-3: Custom Buffer.toJSON (16,385 bytes) raw bytes mutated during claim (v1 primary)
+    const shared = {};
     const prevHashVer = process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION;
-    process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION = 'v1';
     try {
-      const seedBytesB = Buffer.alloc(16_385, 2);
-      await seedRecord('r10-buf-tojson-v1', hashIdempotencyPayload(seedBytesB), {
-        tag: 'wrong-v2-bytes',
-      });
-      const racingBufV1 = Object.assign(Buffer.alloc(16_385, 1), {
-        toJSON() {
-          return { meta: 'constant' };
-        },
-      });
-      const largeBufRaceV1 = executeIdempotent(getterLegacyCap, ctx, racingBufV1, {
-        key: 'r10-buf-tojson-v1',
-        store: r10Store,
-      });
-      racingBufV1.fill(2);
-      const largeBufRaceV1Res = await largeBufRaceV1;
-      expect(largeBufRaceV1Res.success === false && largeBufRaceV1Res.error.code).toBe(
-        'idempotency_conflict',
-      );
+      for (const [name, build] of [
+        ['large', large],
+        ['many-nodes', manyNodes],
+      ] as const) {
+        await seedRecord(`r10-${name}-v1`, legacyIdempotencyPayloadHash(build()), { tag: 'old' });
+        await seedRecord(`r10-${name}-v2`, hashIdempotencyPayload(build()), { tag: 'old' });
+        for (const [primary, stored] of [
+          [undefined, 'v1'],
+          ['v1', 'v2'],
+        ] as const) {
+          if (primary) process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION = primary;
+          else delete process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION;
+          const res = await executeIdempotent(getterLegacyCap, ctx, build(), {
+            key: `r10-${name}-${stored}`,
+            store: r10Store,
+          });
+          expect(res).toMatchObject({ success: true, replayed: true });
+        }
+      }
     } finally {
-      if (prevHashVer === undefined) {
-        delete process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION;
-      } else {
-        process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION = prevHashVer;
-      }
+      if (prevHashVer === undefined) delete process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION;
+      else process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION = prevHashVer;
     }
-
-    // 11a-4: Custom Map.entries() alongside 16,385-byte Uint8Array mutated during claim (v2 primary)
-    let mapEntryVal = 'a';
-    class MutatingEntriesMap extends Map<string, string> {
-      override *entries(): MapIterator<[string, string]> {
-        yield ['k', mapEntryVal];
-      }
-    }
-    const largeSibling = new Uint8Array(16_385);
-    await seedRecord(
-      'r10-map-entries-16k',
-      legacyIdempotencyPayloadHash({ m: new Map([['k', 'b']]), bytes: largeSibling }),
-      { tag: 'wrong-map-b' },
-    );
-    const mapRaceInput = { m: new MutatingEntriesMap([['k', 'iter']]), bytes: largeSibling };
-    const mapRacePromise = executeIdempotent(getterLegacyCap, ctx, mapRaceInput, {
-      key: 'r10-map-entries-16k',
-      store: r10Store,
-    });
-    mapEntryVal = 'b';
-    const mapRaceRes = await mapRacePromise;
-    expect(mapRaceRes.success === false && mapRaceRes.error.code).toBe('idempotency_conflict');
 
     // 11b: Non-isolated mixed graphs preserve object/private-field/symbol/custom-Map/shared-buffer
     //      identity AND allow handlers to mutate their own parsed input (e.g. sort/trim/lazy cache)
@@ -2299,20 +2249,20 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     }
     expect(sortRuns).toBe(1);
 
-    // R12 cross-version probes: tagged boxed primitive / WeakMap alongside >16 KiB view, and
+    // R12 cross-version probes: tagged boxed primitive / WeakMap alongside a view of almost 16 KiB, and
     // v1-primary enumerable symbol key mutated during claim all conflict instead of replaying.
     const boxedB = Object.assign(new Number(1), { tag: 'b' });
     await seedRecord(
-      'r12-boxed-16k',
-      legacyIdempotencyPayloadHash({ b: boxedB, pad: new Uint8Array(16_385) }),
+      'r12-boxed',
+      legacyIdempotencyPayloadHash({ b: boxedB, pad: new Uint8Array(16_000) }),
       { tag: 'wrong-boxed' },
     );
     const boxedA = Object.assign(new Number(1), { tag: 'a' });
     const boxedRace = executeIdempotent(
       getterLegacyCap,
       ctx,
-      { b: boxedA, pad: new Uint8Array(16_385) },
-      { key: 'r12-boxed-16k', store: r10Store },
+      { b: boxedA, pad: new Uint8Array(16_000) },
+      { key: 'r12-boxed', store: r10Store },
     );
     boxedA.tag = 'b';
     const boxedRes = await boxedRace;
@@ -2322,9 +2272,9 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION = 'v1';
     try {
       const sym = Symbol.for('r12-sym');
-      const symObjB = { pad: new Uint8Array(16_385), [sym]: 'b' };
+      const symObjB = { pad: new Uint8Array(16_000), [sym]: 'b' };
       await seedRecord('r12-v1-sym', hashIdempotencyPayload(symObjB), { tag: 'wrong-sym-v2' });
-      const symObjA = { pad: new Uint8Array(16_385), [sym]: 'a' };
+      const symObjA = { pad: new Uint8Array(16_000), [sym]: 'a' };
       const symRace = executeIdempotent(getterLegacyCap, ctx, symObjA, {
         key: 'r12-v1-sym',
         store: r10Store,
@@ -2403,7 +2353,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     // R11 >16 KiB nested mutation probes: nested object in Buffer.toJSON(), nested object in
     // Map.entries(), second Date subclass, and array-valued tag all conflict rather than replay.
     const nestedBufMeta = { nested: 'a' };
-    const largeNestedBuf = Object.assign(Buffer.alloc(16_385, 6), {
+    const largeNestedBuf = Object.assign(Buffer.alloc(16_000, 6), {
       toJSON() {
         return nestedBufMeta;
       },
@@ -2419,11 +2369,11 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     const nestedBufRes = await nestedBufPromise;
     expect(nestedBufRes.success === false && nestedBufRes.error.code).toBe('idempotency_conflict');
 
-    const arrTagB = Object.assign(new Uint8Array(16_385), { tag: ['b'] });
+    const arrTagB = Object.assign(new Uint8Array(16_000), { tag: ['b'] });
     await seedRecord('r11-arr-tag-16k', legacyIdempotencyPayloadHash(arrTagB), {
       tag: 'wrong-arr-tag',
     });
-    const arrTagA = Object.assign(new Uint8Array(16_385), { tag: ['a'] });
+    const arrTagA = Object.assign(new Uint8Array(16_000), { tag: ['a'] });
     const arrTagPromise = executeIdempotent(getterLegacyCap, ctx, arrTagA, {
       key: 'r11-arr-tag-16k',
       store: r10Store,
@@ -2433,7 +2383,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     expect(arrTagRes.success === false && arrTagRes.error.code).toBe('idempotency_conflict');
 
     // R13: frozen Array subclass with custom `map()` and plain object with `toJSON()`
-    // alongside a >16 KiB binary view cannot replay a mutated v1 record.
+    // alongside a binary view of almost 16 KiB cannot replay a mutated v1 record.
     let mapLimit = 1;
     class CustomMapArray extends Array<number> {
       override map<U>(fn: (value: number, index: number, array: number[]) => U): U[] {
@@ -2517,7 +2467,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     expect(canonicalReplayRes).toMatchObject({ success: true, replayed: true });
 
     // R14 #2: function with custom `toJSON()` and array with own `constructor[Symbol.species]`
-    // alongside a >16 KiB binary view cannot replay a mutated v1 record.
+    // alongside a binary view of almost 16 KiB cannot replay a mutated v1 record.
     let fnState = 'a';
     const fnWithToJson = Object.assign(() => {}, {
       toJSON() {

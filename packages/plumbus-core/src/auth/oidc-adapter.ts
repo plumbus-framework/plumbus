@@ -387,11 +387,17 @@ function verifyAndMap(
     const data = `${headerStr}.${payloadStr}`;
     // JWTs carry ECDSA signatures as raw r||s, 64 bytes for P-256 (RFC 7518, 3.4). Node reads
     // DER by default; issuers that send DER have always been accepted and still are.
-    const key =
-      alg === 'ES256' && signatureBuffer.length === P256_RAW_SIGNATURE_BYTES
-        ? { key: publicKey, dsaEncoding: 'ieee-p1363' as const }
-        : publicKey;
-    const valid = verify(algorithm, Buffer.from(data), key, signatureBuffer);
+    const signed = Buffer.from(data);
+    const valid =
+      (alg === 'ES256' &&
+        signatureBuffer.length === P256_RAW_SIGNATURE_BYTES &&
+        verify(
+          algorithm,
+          signed,
+          { key: publicKey, dsaEncoding: 'ieee-p1363' },
+          signatureBuffer,
+        )) ||
+      verify(algorithm, signed, publicKey, signatureBuffer);
     if (!valid) return null;
   } catch {
     return null;

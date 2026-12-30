@@ -354,7 +354,7 @@ describe('createJobService claim fencing', () => {
     );
   });
 
-  it('claimForExecution fences claim and stale reclaim by expectedCapability and returns Mismatch without modifying unrelated jobs', async () => {
+  it('claimForExecution fences claim and stale reclaim by expectedCapability and reports a mismatch without modifying unrelated jobs', async () => {
     const jobId = '00000000-0000-4000-8000-000000000088';
     const { db, calls } = recordingDb(0);
     // Simulate a queued row belonging to a different capability (ops.otherJob)
@@ -387,7 +387,7 @@ describe('createJobService claim fencing', () => {
       domain: 'ops',
       name: 'restrictedSync',
     });
-    expect(res.result).toBe(JobClaimResult.Mismatch);
+    expect(res).toMatchObject({ result: JobClaimResult.Terminal, mismatch: true });
     expect(calls).toHaveLength(1);
     expect(calls[0]?.where.sql).toContain('"capability_domain" =');
     expect(calls[0]?.where.sql).toContain('"capability_name" =');

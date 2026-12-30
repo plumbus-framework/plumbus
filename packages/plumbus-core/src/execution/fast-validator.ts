@@ -656,13 +656,18 @@ function compileObject(def: ZodDefLike, depth: number, seen: Set<object>): Compi
   const shape = def.shape();
   const shapeKeys = Object.keys(shape);
   const fields: CompiledField[] = [];
+  const fieldSchemas: unknown[] = [];
   let hasOptional = false;
 
   for (let i = 0; i < shapeKeys.length; i++) {
     const key = shapeKeys[i];
     if (key === undefined || isUnsafeObjectKey(key)) return null;
+    // A getter may return another schema on every parse; Zod reads it each time.
+    const descriptor = Object.getOwnPropertyDescriptor(shape, key);
+    if (!descriptor || !('value' in descriptor)) return null;
     const fieldSchema = shape[key];
     if (!fieldSchema) return null;
+    fieldSchemas.push(fieldSchema);
     const compiled = compileNode(fieldSchema, depth + 1, seen);
     if (!compiled) return null;
     if (compiled.acceptsUndefined) hasOptional = true;
@@ -674,10 +679,18 @@ function compileObject(def: ZodDefLike, depth: number, seen: Set<object>): Compi
     });
   }
 
-  const parse =
+  const parseFields =
     unknownKeys === 'strip' && !hasOptional
       ? buildAllRequiredStripObjectParser(fields)
       : buildGeneralObjectParser(fields, unknownKeys);
+  const fieldCount = shapeKeys.length;
+  const parse: FastParseFn = (v) => {
+    // A field replaced on the live shape since compilation: let Zod decide.
+    for (let i = 0; i < fieldCount; i++) {
+      if (shape[shapeKeys[i] as string] !== fieldSchemas[i]) return PARSE_FAIL;
+    }
+    return parseFields(v);
+  };
 
   return {
     parse,

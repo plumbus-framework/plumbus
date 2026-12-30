@@ -370,6 +370,51 @@ describe('registerApiRoutes — single-pass input validation', () => {
     expect(replay.json().data).toEqual({ cents: 700 });
   });
 
+  it('runs transforms and generated defaults once per request', async () => {
+    let transforms = 0;
+    let sequence = 0;
+    const cap = defineCapability({
+      name: 'numbered',
+      kind: 'action',
+      domain: 'billing',
+      input: z.object({
+        amount: z.number().transform((n) => {
+          transforms += 1;
+          return n * 100;
+        }),
+        // Accepts only the first generated value: a second parse would be refused.
+        seq: z
+          .number()
+          .refine((n) => n === 1)
+          .default(() => ++sequence),
+      }),
+      output: z.object({ amount: z.number(), seq: z.number() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'optional', ttl: '1h' },
+      exposeAs: ['api'],
+      api: { operationId: 'numbered', method: 'POST', path: '/numbered' },
+      handler: async (_ctx, input) => input,
+    });
+    app = Fastify();
+    registerApiRoutes(app, routeConfig(), [cap], {
+      idempotencyStore: createInMemoryIdempotencyStore(),
+    });
+    await app.ready();
+    for (const extra of [{}, { 'idempotency-key': 'n-1' }]) {
+      transforms = 0;
+      sequence = 0;
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/v1/numbered',
+        headers: { authorization: 'Bearer ada', ...extra },
+        payload: { amount: 5 },
+      });
+      expect(res.json().data).toEqual({ amount: 500, seq: 1 });
+      expect({ transforms, sequence }).toEqual({ transforms: 1, sequence: 1 });
+    }
+  });
+
   it('refuses invalid input before auditing, and reports it ahead of a missing key', async () => {
     const audit = mockAudit();
     audit.record = async () => {

@@ -137,6 +137,34 @@ describe('generateSplitHooksFiles', () => {
   });
 });
 
+describe('clearQueryCache export', () => {
+  it('exists only with the TTL cache, so a capability of that name still works with dedupeQueries', () => {
+    const clear = {
+      ...(capabilities[1] as (typeof capabilities)[number]),
+      name: 'clearQueryCache',
+    };
+    const all = [...capabilities, clear];
+    const barrel = (config: { dedupeQueries?: boolean; queryCacheTtlMs?: number }) =>
+      file(generateSplitClientFiles(capabilities, flows, config), 'lib/client.ts');
+    expect(barrel({ dedupeQueries: true })).not.toContain('clearQueryCache');
+    expect(barrel({ queryCacheTtlMs: 1000 })).toContain('export { clearQueryCache }');
+    expect(generateClientModule(capabilities, flows, { queryCacheTtlMs: 1000 })).toContain(
+      'as clearQueryCache',
+    );
+    const single = generateClientModule(all, flows, { dedupeQueries: true });
+    expect(single.match(/export .*clearQueryCache/g)).toHaveLength(1);
+    // Names a capability cannot have: generated function names never start with an underscore.
+    for (const name of ['getStoredToken', 'registerQueryCacheInvalidator', 'authModule']) {
+      const client = generateClientModule([...capabilities, { ...clear, name }], flows, {
+        dedupeQueries: true,
+      });
+      expect(client.match(new RegExp(`(?:function|const|as) ${name}\\b`, 'g')), name).toHaveLength(
+        1,
+      );
+    }
+  });
+});
+
 describe('split output compiles', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'plumbus-split-'));
   afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -157,9 +185,9 @@ describe('split output compiles', () => {
       {
         path: 'consumer.ts',
         content: [
-          'import { clearQueryCache, getInvoice, isPlumbusApiError, startRefundReview, type GetInvoiceOutput } from "./lib/client";',
+          'import { getInvoice, isPlumbusApiError, startRefundReview, type GetInvoiceOutput } from "./lib/client";',
           'import { useApproveRefund, useGetInvoice } from "./hooks/hooks";',
-          'export const used: unknown[] = [clearQueryCache, getInvoice, isPlumbusApiError, startRefundReview, useApproveRefund, useGetInvoice];',
+          'export const used: unknown[] = [getInvoice, isPlumbusApiError, startRefundReview, useApproveRefund, useGetInvoice];',
           'export type Out = GetInvoiceOutput;',
         ].join('\n'),
       },

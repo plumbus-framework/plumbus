@@ -82,11 +82,11 @@ const helpKb = defineKnowledgeSource({
 | `keysByNamespace` only | Tests or minimal catalogs without full `TranslationDefinition` objects — you must list keys explicitly |
 | `getCatalog: (locale, ctx) => …` | Catalog comes from DB, CMS, or another service; you own the full namespace → key → string map per call |
 
-`namespaces`, `definitions`, `keysByNamespace`, and `getCatalog` are captured at provider creation, while `keyFilter` is evaluated dynamically on each request.
+`namespaces`, `definitions`, `keysByNamespace` and `keyFilter` are read on each request, so changes to them take effect; `getCatalog` is captured at provider creation.
 
 **Default resolution (no `getCatalog`):**
 
-1. Precompute normalized namespace/key entries once at factory time from `definitions` or `keysByNamespace` (preserving JavaScript object key enumeration order, including ascending integer keys).
+1. List the namespace/key entries, reused between requests until they change, from `definitions` or `keysByNamespace` (preserving JavaScript object key enumeration order, including ascending integer keys).
 2. Stream entries per request, reading `opts.keyFilter` dynamically on every call (preserving `this === opts` for method-based filters) so dynamic or replaced filters take effect immediately without rebuilding the provider, and stop resolving once `maxTokens` is filled.
 3. If `scope.locale === ctx.translations.locale` → resolve via `ctx.translations.t(key)`.
 4. Else → resolve from `definitions` (falling back to `defaultLocale`, or `createTranslationResolver(definitions).t(locale, key)` when a namespace contains `.`).

@@ -869,3 +869,27 @@ describe('fast-validator: executeCapability integration parity', () => {
     spy.mockRestore();
   });
 });
+
+describe('fast-validator: shapes that change after compilation', () => {
+  it('delegates getter-backed fields to Zod on every parse', () => {
+    let min = 1;
+    const schema = z.object({
+      get count() {
+        return z.number().min(min);
+      },
+    });
+    expect(fastSafeParse(schema, { count: 2 }).success).toBe(true);
+    min = 3;
+    expect(fastSafeParse(schema, { count: 2 }).success).toBe(false);
+    expect(getFastValidator(schema)).toBeNull();
+  });
+
+  it('follows a field replaced on the live shape, also in a nested object', () => {
+    const inner = z.object({ count: z.number() });
+    const schema = z.object({ inner });
+    expect(fastSafeParse(schema, { inner: { count: 2 } }).success).toBe(true);
+    (inner.shape as { count: z.ZodNumber }).count = z.number().min(3);
+    expect(schema.safeParse({ inner: { count: 2 } }).success).toBe(false);
+    expect(fastSafeParse(schema, { inner: { count: 2 } }).success).toBe(false);
+  });
+});

@@ -27,7 +27,22 @@ interface TsxRegistrationState {
   unregister: () => void | Promise<void>;
 }
 
-let activeTsx: TsxRegistrationState | null = null;
+interface TsxLoaderState {
+  active: TsxRegistrationState | null;
+  pending: { tsconfigPath: string | undefined; promise: Promise<boolean> } | null;
+  /** Imports in progress in apps without `"type": "module"`. */
+  users: number;
+}
+
+/**
+ * One tsx registration per process, shared with `@plumbus/voice` (same symbol and shape there).
+ * Two active registrations break TypeScript files in apps without `"type": "module"`.
+ */
+const shared = globalThis as { [key: symbol]: TsxLoaderState | undefined };
+const loaderKey = Symbol.for('@plumbus/tsx-loader');
+const loader: TsxLoaderState = shared[loaderKey] ?? { active: null, pending: null, users: 0 };
+shared[loaderKey] = loader;
+
 let preloadModules: (() => Promise<unknown>) | undefined;
 
 /**
@@ -38,11 +53,6 @@ let preloadModules: (() => Promise<unknown>) | undefined;
 export function preloadBeforeAppFiles(load: () => Promise<unknown>): void {
   preloadModules = load;
 }
-
-let pendingTsx: {
-  tsconfigPath: string | undefined;
-  promise: Promise<boolean>;
-} | null = null;
 
 /** True when the current Node.js runtime supports native TypeScript type-stripping. */
 export function hasNativeTypeStripping(): boolean {
@@ -146,13 +156,13 @@ export function shouldFallbackToTsx(error: unknown): boolean {
 }
 
 function isTsxActiveForTsconfig(tsconfigPath: string | undefined): boolean {
-  if (!activeTsx) return false;
-  return tsconfigPath === undefined || activeTsx.tsconfigPath === tsconfigPath;
+  if (!loader.active) return false;
+  return tsconfigPath === undefined || loader.active.tsconfigPath === tsconfigPath;
 }
 
 /** True when `tsx` has been registered in this process (optionally for a specific appRoot). */
 export function isTsxRegistered(appRoot?: string): boolean {
-  if (!activeTsx) return false;
+  if (!loader.active) return false;
   if (appRoot === undefined) return true;
   return isTsxActiveForTsconfig(findTsconfigPath(appRoot));
 }
@@ -168,8 +178,8 @@ export async function ensureTsxRegistered(appRoot: string = process.cwd()): Prom
   if (isTsxActiveForTsconfig(tsconfigPath)) {
     return true;
   }
-  if (pendingTsx && pendingTsx.tsconfigPath === tsconfigPath) {
-    return pendingTsx.promise;
+  if (loader.pending && loader.pending.tsconfigPath === tsconfigPath) {
+    return loader.pending.promise;
   }
 
   const pending: { tsconfigPath: string | undefined; promise: Promise<boolean> } = {
@@ -178,9 +188,9 @@ export async function ensureTsxRegistered(appRoot: string = process.cwd()): Prom
   };
   pending.promise = (async (): Promise<boolean> => {
     try {
-      if (activeTsx) {
-        await activeTsx.unregister();
-        activeTsx = null;
+      if (loader.active) {
+        await loader.active.unregister();
+        loader.active = null;
       }
       // Import tsx/esm/api directly through ESM package exports (never createRequire().resolve,
       // which resolves the CJS entry and fails on Node 22.12–22.22.2 and 24.0–24.11.0).
@@ -188,30 +198,42 @@ export async function ensureTsxRegistered(appRoot: string = process.cwd()): Prom
         register: (opts?: { tsconfig?: string }) => () => void | Promise<void>;
       };
       const unregister = tsx.register(tsconfigPath ? { tsconfig: tsconfigPath } : undefined);
-      activeTsx = { tsconfigPath, unregister };
+      loader.active = { tsconfigPath, unregister };
       return true;
     } catch {
       // tsx not available; only natively supported modules can be imported
       return false;
     } finally {
-      if (pendingTsx === pending) {
-        pendingTsx = null;
+      if (loader.pending === pending) {
+        loader.pending = null;
       }
     }
   })();
 
-  pendingTsx = pending;
+  loader.pending = pending;
   return pending.promise;
 }
 
 /**
  * Prepare the loader for a batch of discovered files: registers `tsx/esm/api` once before the
  * first import (including mixed `.js` → `.ts` apps), so Node's ESM module cache never splits
- * module identity or caches pre-tsx resolution failures.
+ * module identity or caches pre-tsx resolution failures. Call {@link releaseTsLoader} afterwards.
  */
 export async function prepareTsLoader(appRoot: string): Promise<boolean> {
-  if (!activeTsx) await preloadModules?.();
+  if (!isNearestPackageEsm(appRoot)) loader.users += 1;
+  if (!loader.active) await preloadModules?.();
   return ensureTsxRegistered(appRoot);
+}
+
+/**
+ * End a batch started with {@link prepareTsLoader}. An app without `"type": "module"` gets tsx
+ * unregistered again once nothing else is loading, so another package that registers its own
+ * (as releases before core 0.8.13 do) can still load the app's files.
+ */
+export async function releaseTsLoader(appRoot: string): Promise<void> {
+  if (isNearestPackageEsm(appRoot)) return;
+  loader.users = Math.max(0, loader.users - 1);
+  if (loader.users === 0) await resetTsxLoader();
 }
 
 export interface ImportModuleOptions {
@@ -234,8 +256,16 @@ export async function importModuleWithTsxFallback(
   options: ImportModuleOptions = {},
 ): Promise<Record<string, unknown>> {
   const fileUrl = pathToFileURL(filePath).href;
-  if (!options.javascriptOnly && !options.prechecked) await ensureTsxRegistered(appRoot);
-  return (await import(fileUrl)) as Record<string, unknown>;
+  if (options.javascriptOnly || options.prechecked) {
+    return (await import(fileUrl)) as Record<string, unknown>;
+  }
+  if (!isNearestPackageEsm(appRoot)) loader.users += 1;
+  try {
+    await ensureTsxRegistered(appRoot);
+    return (await import(fileUrl)) as Record<string, unknown>;
+  } finally {
+    await releaseTsLoader(appRoot);
+  }
 }
 
 /**
@@ -256,12 +286,12 @@ export async function importAppConfigModule(
 
 /** Unregister any active `tsx` hook. Intended for test isolation. */
 export async function resetTsxLoader(): Promise<void> {
-  if (pendingTsx) {
-    await pendingTsx.promise;
+  if (loader.pending) {
+    await loader.pending.promise;
   }
-  if (activeTsx) {
-    const prev = activeTsx;
-    activeTsx = null;
+  if (loader.active) {
+    const prev = loader.active;
+    loader.active = null;
     await prev.unregister();
   }
 }

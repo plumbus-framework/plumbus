@@ -390,16 +390,7 @@ export function createEventWorker(config: WorkerConfig) {
     // fan-out via `consumerConcurrency > 1`.
     const rejections: unknown[] = [];
     if (consumerConcurrency === 1 || matched.length === 1) {
-      for (const consumer of matched) {
-        try {
-          await deliverToConsumer(consumer);
-        } catch (err) {
-          if (signal.aborted && err === signal.reason) {
-            throw err;
-          }
-          rejections.push(err);
-        }
-      }
+      for (const consumer of matched) await deliverToConsumer(consumer);
     } else {
       let nextIdx = 0;
       const workerCount = Math.min(consumerConcurrency, matched.length);
