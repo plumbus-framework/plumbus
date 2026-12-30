@@ -4,10 +4,12 @@ import {
   decodeKeysetCursor,
   defaultReadCeilingPolicy,
   encodeKeysetCursor,
+  evaluateInMemoryTextSearch,
   planReadBound,
   type ReadCeilingPolicy,
   resolveKeysetKeys,
   resolveSelectedFields,
+  TEXT_SEARCH_MAX_QUERY_LENGTH,
 } from '../data/index.js';
 import {
   DataForbiddenError,
@@ -34,31 +36,32 @@ import {
 import type { IdempotencyStore } from '../idempotency/index.js';
 import type { AuditService } from '../types/audit.js';
 import type { CapabilityContract } from '../types/capability.js';
-import type {
-  AggregateRow,
-  AggregateValue,
-  AIDocument,
-  AIService,
-  AIToolEnabledGenerateResult,
-  ContextDependencies,
-  DataService,
-  EventService,
-  ExecutionContext,
-  FlowDescription,
-  FlowExecution,
-  FlowService,
-  FlowWakeResult,
-  LoggerService,
-  Page,
-  PageOptions,
-  ProgressService,
-  QueryOptions,
-  Repository,
-  SetWriteOptions,
-  TimeService,
-  UpdateOptions,
+import {
+  type AggregateRow,
+  type AggregateValue,
+  type AIDocument,
+  type AIService,
+  type AIToolEnabledGenerateResult,
+  type ContextDependencies,
+  type DataService,
+  type EventService,
+  type ExecutionContext,
+  type FlowDescription,
+  type FlowExecution,
+  type FlowService,
+  type FlowWakeResult,
+  type LoggerService,
+  type Page,
+  type PageOptions,
+  type ProgressService,
+  type QueryOptions,
+  type Repository,
+  type SetWriteOptions,
+  TextSearchMode,
+  type TimeService,
+  type UpdateOptions,
 } from '../types/context.js';
-import type { EntityDefinition } from '../types/entity.js';
+import type { EntityDefinition, SearchVectorDefinition } from '../types/entity.js';
 import type { FieldDescriptor } from '../types/fields.js';
 import type { AuthContext } from '../types/security.js';
 import { validateRecord } from './field-validation.js';
@@ -349,6 +352,8 @@ export function mockLogger(): MockLoggerService {
 
 // ── In-Memory Repository ──
 
+const TEXT_SEARCH_MODES = new Set<string>(Object.values(TextSearchMode));
+
 /** Options of {@link createInMemoryRepository}. */
 export interface InMemoryRepositoryOptions {
   /** Entity name used in read-ceiling reports and errors (default `InMemory`). */
@@ -366,6 +371,8 @@ export interface InMemoryRepositoryOptions {
    * and stored as PostgreSQL would, and compared, sorted, summed and averaged exactly.
    */
   exactDecimals?: ReadonlyMap<string, DecimalSize>;
+  /** Search vectors for `textSearch`, as the entity declares them (`entity.searchVectors`). */
+  searchVectors?: Record<string, SearchVectorDefinition>;
 }
 
 /**
@@ -458,6 +465,37 @@ export function createInMemoryRepository<
       const id = (item as any).id ?? `test-${++idCounter}`;
       store.set(id, { ...toStored(item), id });
     }
+  }
+
+  /**
+   * The vector, query and mode of a `textSearch`, checked as the database repository checks them.
+   * `undefined` for a blank query, which filters nothing.
+   */
+  function resolveTextSearch(options: QueryOptions | undefined) {
+    const ts = options?.textSearch;
+    if (!ts) return undefined;
+    const refuse = (message: string, details?: Record<string, unknown>) =>
+      new DataValidationError(message, { entity: entityName, field: 'textSearch', ...details });
+    const vectors = repositoryOptions.searchVectors;
+    const def = vectors && Object.hasOwn(vectors, ts.vector) ? vectors[ts.vector] : undefined;
+    if (!def) {
+      throw refuse(`Unknown search vector "${ts.vector}" on entity "${entityName}"`, {
+        vector: ts.vector,
+      });
+    }
+    const mode = ts.mode ?? TextSearchMode.websearch;
+    if (!TEXT_SEARCH_MODES.has(mode)) {
+      throw refuse(`Invalid textSearch mode "${String(mode)}"`, { mode });
+    }
+    if (typeof ts.query !== 'string') throw refuse('textSearch.query must be a string');
+    if (ts.query.includes('\u0000')) throw refuse('textSearch.query must not contain NUL bytes');
+    if (ts.query.length > TEXT_SEARCH_MAX_QUERY_LENGTH) {
+      throw refuse(
+        `textSearch.query exceeds maximum length of ${TEXT_SEARCH_MAX_QUERY_LENGTH} characters`,
+        { length: ts.query.length, maxLength: TEXT_SEARCH_MAX_QUERY_LENGTH },
+      );
+    }
+    return ts.query.trim().length === 0 ? undefined : { def, query: ts.query, mode };
   }
 
   function filterRows(query?: Partial<T>, options?: QueryOptions, skipSort = false): T[] {
@@ -558,7 +596,7 @@ export function createInMemoryRepository<
     const searchTerm = options?.search?.term ? options.search.term.toLowerCase() : null;
     const searchCols = searchTerm !== null ? (options?.search?.columns ?? null) : null;
 
-    const results: T[] = [];
+    let results: T[] = [];
     for (const item of store.values()) {
       if (hasTenantScope && item.tenantId !== scopeTenantId) continue;
 
@@ -674,6 +712,22 @@ export function createInMemoryRepository<
       results.push(item);
     }
 
+    const textSearch = resolveTextSearch(options);
+    if (textSearch) {
+      const scored = evaluateInMemoryTextSearch(
+        results,
+        textSearch.def,
+        textSearch.query,
+        textSearch.mode,
+      );
+      if (!skipSort && !options?.orderBy) {
+        // Best match first, then by id, as the database repository orders them.
+        const idOf = (hit: { row: T }) => String((hit.row as { id?: unknown }).id ?? '');
+        scored.sort((a, b) => b.score - a.score || (idOf(a) < idOf(b) ? -1 : 1));
+      }
+      results = scored.map((hit) => hit.row);
+    }
+
     if (!skipSort && options?.orderBy && results.length > 1) {
       const rawSpecs =
         typeof options.orderBy === 'string'
@@ -730,9 +784,17 @@ export function createInMemoryRepository<
         },
       );
     }
+    if (options.textSearch && !resolveTextSearch(options)) {
+      throw new DataValidationError(`${operation}: textSearch.query must not be blank`, {
+        entity: entityName,
+        operation,
+        field: 'textSearch',
+      });
+    }
     const rows = filterRows(query, {
       dateFilters: options.dateFilters,
       search: options.search,
+      textSearch: options.textSearch,
       in: options.in,
       notIn: options.notIn,
       notEq: options.notEq,
@@ -774,6 +836,7 @@ export function createInMemoryRepository<
     let rows = filterRows(query, {
       dateFilters: options.dateFilters,
       search: options.search,
+      textSearch: options.textSearch,
       in: options.in,
       notIn: options.notIn,
       notEq: options.notEq,
@@ -913,6 +976,7 @@ export function createInMemoryRepository<
       const rows = filterRows(query, {
         dateFilters: options?.dateFilters,
         search: options?.search,
+        textSearch: options?.textSearch,
         in: options?.in,
         notIn: options?.notIn,
         notEq: options?.notEq,
@@ -1356,8 +1420,10 @@ export function createTestData(
         exactDecimals = exactDecimalFields(fields);
       }
     }
+    const searchVectors = entityDefs?.filter((e) => e.name === name).pop()?.searchVectors;
     const repo = createInMemoryRepository(records, {
       entityName: name,
+      ...(searchVectors ? { searchVectors } : {}),
       readCeiling: options?.readCeiling,
       ...(tenantScope && entityMeta?.tenantScoped.has(name) ? { tenantScope } : {}),
       ...(exactDecimals ? { exactDecimals } : {}),

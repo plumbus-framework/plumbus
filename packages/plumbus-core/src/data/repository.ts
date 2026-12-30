@@ -41,22 +41,24 @@ import {
   sumDecimals,
 } from '../fields/index.js';
 import type { AuditService } from '../types/audit.js';
-import type {
-  AggregateOptions,
-  AggregateRow,
-  AggregateValue,
-  ConditionalUpdateResult,
-  CreateManyOptions,
-  FrameworkRepository,
-  Page,
-  PageOptions,
-  QueryFilters,
-  QueryOptions,
-  SetWriteOptions,
-  SetWriteResult,
-  UpdateOptions,
+import {
+  type AggregateOptions,
+  type AggregateRow,
+  type AggregateValue,
+  type ConditionalUpdateResult,
+  type CreateManyOptions,
+  type FrameworkRepository,
+  type Page,
+  type PageOptions,
+  type QueryFilters,
+  type QueryOptions,
+  type SetWriteOptions,
+  type SetWriteResult,
+  TextSearchMode,
+  type TextSearchOptions,
+  type UpdateOptions,
 } from '../types/context.js';
-import type { EntityDefinition } from '../types/entity.js';
+import type { EntityDefinition, SearchVectorDefinition } from '../types/entity.js';
 import type { AuthContext } from '../types/security.js';
 import {
   decryptFieldValue,
@@ -82,6 +84,14 @@ import {
   type ReadCeilingPolicy,
   resolveKeysetKeys,
 } from './read-ceiling.js';
+import {
+  buildSearchVectorExpression,
+  getTsQueryFunction,
+  normalizeSearchVectorColumns,
+  TEXT_SEARCH_MAX_QUERY_LENGTH,
+} from './search-vector.js';
+
+const VALID_TEXT_SEARCH_MODES = new Set<string>(Object.values(TextSearchMode));
 
 /**
  * Column types whose `in` list is sent as one typed array parameter. Other types (enums named by
@@ -471,7 +481,93 @@ export function createRepository<
     return sql`${column} @> ${JSON.stringify(value)}::jsonb`;
   }
 
-  function buildConditions(query?: Partial<T>, options?: QueryOptions): SQL[] {
+  interface ResolvedTextSearch {
+    exprSql: SQL;
+    tsQuerySql: SQL;
+  }
+
+  function resolveTextSearch(
+    options: QueryOptions | undefined,
+    operation: string,
+  ): ResolvedTextSearch | null {
+    const ts = options?.textSearch;
+    if (!ts) return null;
+
+    const vectors = entity.searchVectors;
+    if (!vectors || !Object.hasOwn(vectors, ts.vector)) {
+      throw new DataValidationError(
+        `Unknown search vector "${ts.vector}" on entity "${entity.name}"`,
+        { entity: entity.name, field: 'textSearch', vector: ts.vector, operation },
+      );
+    }
+    const def = vectors[ts.vector] as SearchVectorDefinition;
+
+    const mode = ts.mode ?? TextSearchMode.websearch;
+    if (!VALID_TEXT_SEARCH_MODES.has(mode)) {
+      throw new DataValidationError(`Invalid textSearch mode "${String(mode)}"`, {
+        entity: entity.name,
+        field: 'textSearch',
+        mode,
+        operation,
+      });
+    }
+
+    if (typeof ts.query !== 'string') {
+      throw new DataValidationError('textSearch.query must be a string', {
+        entity: entity.name,
+        field: 'textSearch',
+        operation,
+      });
+    }
+    if (ts.query.includes('\u0000')) {
+      throw new DataValidationError('textSearch.query must not contain NUL bytes', {
+        entity: entity.name,
+        field: 'textSearch',
+        operation,
+      });
+    }
+    if (ts.query.length > TEXT_SEARCH_MAX_QUERY_LENGTH) {
+      throw new DataValidationError(
+        `textSearch.query exceeds maximum length of ${TEXT_SEARCH_MAX_QUERY_LENGTH} characters`,
+        {
+          entity: entity.name,
+          field: 'textSearch',
+          length: ts.query.length,
+          maxLength: TEXT_SEARCH_MAX_QUERY_LENGTH,
+          operation,
+        },
+      );
+    }
+
+    for (const col of normalizeSearchVectorColumns(def)) {
+      assertQueryableField(col.field, operation);
+    }
+
+    if (ts.query.trim().length === 0) {
+      // For a read, a blank query is no filter. A write with it would change every row.
+      if (operation === 'deleteMany' || operation === 'updateMany') {
+        throw new DataValidationError(`${operation}: textSearch.query must not be blank`, {
+          entity: entity.name,
+          field: 'textSearch',
+          operation,
+        });
+      }
+      return null;
+    }
+
+    const exprSql = sql.raw(buildSearchVectorExpression(def));
+    const tsQueryFn = getTsQueryFunction(mode);
+    const tsQuerySql = sql`${sql.raw(tsQueryFn)}(${sql.raw(`'${def.config}'::regconfig`)}, ${ts.query})`;
+
+    return { exprSql, tsQuerySql };
+  }
+
+  function buildConditions(
+    query?: Partial<T>,
+    options?: QueryOptions,
+    operation = 'findMany',
+    textSearch = resolveTextSearch(options, operation),
+  ): SQL[] {
     assertQueryableFields(query, options);
     const conditions: SQL[] = [];
     const tf = tenantFilter();
@@ -534,6 +630,7 @@ export function createRepository<
         conditions.push((ors.length === 1 ? ors[0] : or(...ors)) as SQL);
       }
     }
+    if (textSearch) conditions.push(sql`${textSearch.exprSql} @@ ${textSearch.tsQuerySql}`);
     return conditions;
   }
 
@@ -568,7 +665,7 @@ export function createRepository<
         field: 'audit',
       });
     }
-    const conditions = buildConditions(query, filtersOf(setOptions));
+    const conditions = buildConditions(query, filtersOf(setOptions), operation);
     const idColumn = (table as any).id;
     let inner: any = db.select({ id: idColumn }).from(table).where(combine(conditions));
     inner = setOptions.orderBy
@@ -576,6 +673,17 @@ export function createRepository<
       : inner.orderBy(asc(idColumn));
     inner = inner.limit(limit);
     return { limit, conditions, inner };
+  }
+
+  /** `textSearch` as an audit row records it: no query text when a searched field is masked. */
+  function auditedTextSearch(
+    textSearch: TextSearchOptions | undefined,
+    maskedSet: ReadonlySet<string>,
+  ): TextSearchOptions | undefined {
+    const def = textSearch && entity.searchVectors?.[textSearch.vector];
+    if (!def) return undefined;
+    const masked = normalizeSearchVectorColumns(def).some((column) => maskedSet.has(column.field));
+    return masked ? { ...textSearch, query: AUDIT_MASK_TOKEN } : textSearch;
   }
 
   /** The filter of a set-based write as a summary audit row records it, masked. */
@@ -623,6 +731,7 @@ export function createRepository<
         dateFilters: maskEach(setOptions.dateFilters as Record<string, unknown> | undefined),
         contains: maskEach(setOptions.contains),
         search,
+        textSearch: auditedTextSearch(setOptions.textSearch, maskedSet),
         orderBy: setOptions.orderBy,
       }).filter(([, v]) => v !== undefined),
     );
@@ -688,6 +797,7 @@ export function createRepository<
       ? {
           dateFilters: options.dateFilters,
           search: options.search,
+          textSearch: options.textSearch,
           in: options.in,
           notIn: options.notIn,
           notEq: options.notEq,
@@ -746,9 +856,17 @@ export function createRepository<
         }
       }
     }
-    const where = combine(buildConditions(query, options));
+    const textSearch = resolveTextSearch(options, operation);
+    const where = combine(buildConditions(query, options, operation, textSearch));
     let qb = (selection ? db.select(selection as any) : db.select()).from(table).where(where);
-    qb = applyOrder(qb, options);
+    if (textSearch && !options?.orderBy) {
+      qb = qb.orderBy(
+        desc(sql`ts_rank(${textSearch.exprSql}, ${textSearch.tsQuerySql})`),
+        asc((table as any).id),
+      ) as typeof qb;
+    } else {
+      qb = applyOrder(qb, options);
+    }
     if (bound.sqlLimit !== undefined) {
       qb = qb.limit(bound.sqlLimit) as typeof qb;
     }
@@ -1153,7 +1271,7 @@ export function createRepository<
 
     async exists(query?: Partial<T>, options?: QueryFilters): Promise<boolean> {
       await assertTenantContext('exists');
-      const where = combine(buildConditions(query, filtersOf(options)));
+      const where = combine(buildConditions(query, filtersOf(options), 'exists'));
       const rows = await db.select({ one: sql<number>`1` }).from(table).where(where).limit(1);
       return Array.isArray(rows) && rows.length > 0;
     },
@@ -1171,7 +1289,7 @@ export function createRepository<
       const pageSize = bound.sqlLimit ?? options.limit;
       const keys = resolveKeysetKeys(options.orderBy, options.orderDir);
       const keyColumns = keys.map((key) => keysetColumn(key));
-      const conditions = buildConditions(query, filtersOf(options));
+      const conditions = buildConditions(query, filtersOf(options), 'findPage');
       if (options.after !== undefined) {
         const values = decodeKeysetValues(entity.name, keys, options.after);
         conditions.push(keysetAfter(keys, keyColumns, values));
@@ -1248,7 +1366,7 @@ export function createRepository<
 
     async count(query?: Partial<T>, options?: QueryFilters): Promise<number> {
       await assertTenantContext('count');
-      const where = combine(buildConditions(query, filtersOf(options)));
+      const where = combine(buildConditions(query, filtersOf(options), 'count'));
       const res = await db.select({ count: count() }).from(table).where(where);
       return Number(res[0]?.count ?? 0);
     },
@@ -1261,7 +1379,7 @@ export function createRepository<
       // the filter subset is forwarded — an aggregate `orderBy` may reference
       // aggregate aliases (e.g. `sum_cost`) that are not table columns, so it
       // must not flow into the WHERE/field-validation pass.
-      const where = combine(buildConditions(query, filtersOf(options)));
+      const where = combine(buildConditions(query, filtersOf(options), 'aggregate'));
 
       const selection: Record<string, any> = {};
       // `sum_*`/`count`/`countDistinct_*` are always numeric; `sum_*` additionally

@@ -8,8 +8,8 @@ import { z } from 'zod';
  * million junk values costs ~530 MB and ~1.8 s before the `too_big` issue is reported. zod 4.6.6
  * fixed the bounded case only; an array with no limit is walked in full in every version.
  *
- * {@link safeParseBounded} runs one allocation-free pass over the value first, guided by the
- * schema, and refuses before zod sees the elements when:
+ * {@link safeParseBounded} runs one allocation-free pass over the value first, guided by a check
+ * compiled once per schema, and refuses before zod sees the elements when:
  *
  * - an array is longer than its schema's `.max()` or `.length()`;
  * - an array the schema puts no limit on, or that sits where the schema cannot be followed (a
@@ -68,58 +68,49 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** True when `schema` (unwrapping transparent wrappers) can never contain an array. */
-function isScalarLeafSchema(schema: unknown, depth = 0): boolean {
-  if (depth > MAX_DEPTH) return false;
-  const def = defOf(schema);
-  switch (def?.type) {
-    case 'optional':
-    case 'nullable':
-    case 'default':
-    case 'prefault':
-    case 'nonoptional':
-    case 'catch':
-    case 'readonly':
-      return isScalarLeafSchema(def.innerType, depth + 1);
-    case 'pipe':
-      return isScalarLeafSchema(def.in, depth + 1);
-    case 'string':
-    case 'number':
-    case 'int':
-    case 'bigint':
-    case 'boolean':
-    case 'date':
-    case 'literal':
-    case 'enum':
-    case 'null':
-    case 'undefined':
-    case 'nan':
-    case 'template_literal':
-      return true;
-    default:
-      return false;
+/** Finds the first over-long array in a value; the path is filled in while unwinding. */
+type BoundCheck = (value: unknown, bound: LazyLimit, depth: number) => Violation | undefined;
+
+interface Violation {
+  /** Keys from the array up to the root (reversed). */
+  readonly reversedPath: (string | number)[];
+  readonly maximum: number;
+  readonly exact: boolean;
+}
+
+/** The default limit, read from the environment only when an array without its own bound is met. */
+class LazyLimit {
+  #value: number | undefined;
+  constructor(value?: number) {
+    this.#value = value;
+  }
+  get value(): number {
+    this.#value ??= resolveInputArrayMaxItems();
+    return this.#value;
   }
 }
 
+function violationAt(maximum: number, exact: boolean): Violation {
+  return { reversedPath: [], maximum, exact };
+}
+
+function under(found: Violation, key: string | number): Violation {
+  found.reversedPath.push(key);
+  return found;
+}
+
 /** Every array in `value` against the default limit, with no schema to follow. */
-function walkUnguided(
-  value: unknown,
-  path: (string | number)[],
-  limit: number,
-  depth: number,
-): CollectionBoundViolation | undefined {
+function walkUnguided(value: unknown, bound: LazyLimit, depth: number): Violation | undefined {
   if (depth > MAX_DEPTH || value === null || typeof value !== 'object') return undefined;
   // A Buffer or typed array holds only numbers; walking it would visit every byte.
   if (ArrayBuffer.isView(value)) return undefined;
   if (Array.isArray(value)) {
-    if (value.length > limit) return { path: path.slice(), maximum: limit, exact: false };
+    if (value.length > bound.value) return violationAt(bound.value, false);
     for (let i = 0; i < value.length; i++) {
       const item = value[i];
       if (item !== null && typeof item === 'object') {
-        path.push(i);
-        const found = walkUnguided(item, path, limit, depth + 1);
-        path.pop();
-        if (found) return found;
+        const found = walkUnguided(item, bound, depth + 1);
+        if (found) return under(found, i);
       }
     }
     return undefined;
@@ -129,28 +120,67 @@ function walkUnguided(
     if (!Object.hasOwn(obj, key)) continue;
     const child = obj[key];
     if (child !== null && typeof child === 'object') {
-      path.push(key);
-      const found = walkUnguided(child, path, limit, depth + 1);
-      path.pop();
-      if (found) return found;
+      const found = walkUnguided(child, bound, depth + 1);
+      if (found) return under(found, key);
     }
   }
   return undefined;
 }
 
+/** The check of a schema that can never hold an array. */
+const NOTHING_TO_CHECK: BoundCheck = () => undefined;
+
 /**
- * The first array in `value` that is over its bound, following `schema` where it can and
- * falling back to the default limit where it cannot. Never throws and never allocates per
- * element.
+ * One compiled check per schema. A schema is read once, on its first use, as zod 4 itself does:
+ * following it again for every value cost several times more than zod's own parse.
  */
-export function findCollectionBoundViolation(
-  schema: unknown,
-  value: unknown,
-  limit: number = resolveInputArrayMaxItems(),
-  path: (string | number)[] = [],
-  depth = 0,
-): CollectionBoundViolation | undefined {
-  if (depth > MAX_DEPTH) return undefined;
+const compiledChecks = new WeakMap<object, BoundCheck>();
+
+function checkFor(schema: unknown): BoundCheck {
+  if (typeof schema !== 'object' || schema === null) return walkUnguided;
+  const known = compiledChecks.get(schema);
+  if (known) return known;
+  // Children are compiled when a value first reaches them, so a schema that refers to itself
+  // through a getter ends here.
+  const compiled = compileCheck(schema);
+  compiledChecks.set(schema, compiled);
+  return compiled;
+}
+
+/** Reads a child schema on first use and keeps its check. */
+function lazyCheck(read: () => unknown): () => BoundCheck {
+  let check: BoundCheck | undefined;
+  return () => {
+    check ??= checkFor(read());
+    return check;
+  };
+}
+
+/** Whether `schema` can never hold an array (its wrappers opened). */
+function isScalar(schema: unknown): boolean {
+  return checkFor(schema) === NOTHING_TO_CHECK;
+}
+
+/** The checks of an object's fields, by name. A getter is read for every value, as zod does. */
+function fieldChecks(shape: Record<string, unknown>): (key: string) => BoundCheck | undefined {
+  const checks = new Map<string, BoundCheck>();
+  return (key) => {
+    const known = checks.get(key);
+    if (known) return known;
+    const property = Object.getOwnPropertyDescriptor(shape, key);
+    if (!property) return undefined;
+    if (property.get) return checkOfField(shape[key]);
+    const check = checkOfField(property.value);
+    checks.set(key, check);
+    return check;
+  };
+}
+
+function checkOfField(schema: unknown): BoundCheck {
+  return schema === undefined || defOf(schema)?.type === 'never' ? walkUnguided : checkFor(schema);
+}
+
+function compileCheck(schema: unknown): BoundCheck {
   const def = defOf(schema);
   switch (def?.type) {
     case 'optional':
@@ -160,81 +190,89 @@ export function findCollectionBoundViolation(
     case 'nonoptional':
     case 'catch':
     case 'readonly':
-      return findCollectionBoundViolation(def.innerType, value, limit, path, depth + 1);
+      return checkFor(def.innerType);
     case 'pipe':
-      return findCollectionBoundViolation(def.in, value, limit, path, depth + 1);
+      return checkFor(def.in);
     case 'array': {
-      if (!Array.isArray(value)) return undefined;
-      const bound = arrayBound(def);
-      if (bound) {
-        if (value.length > bound.maximum) return { path: path.slice(), ...bound };
-      } else if (value.length > limit) {
-        return { path: path.slice(), maximum: limit, exact: false };
-      }
-      if (isScalarLeafSchema(def.element)) return undefined;
-      for (let i = 0; i < value.length; i++) {
-        path.push(i);
-        const found = findCollectionBoundViolation(def.element, value[i], limit, path, depth + 1);
-        path.pop();
-        if (found) return found;
-      }
-      return undefined;
+      const own = arrayBound(def);
+      const element = lazyCheck(() => def.element);
+      return (value, bound, depth) => {
+        if (depth > MAX_DEPTH || !Array.isArray(value)) return undefined;
+        if (value.length > (own ? own.maximum : bound.value)) {
+          return violationAt(own ? own.maximum : bound.value, own?.exact ?? false);
+        }
+        if (value.length === 0) return undefined;
+        const check = element();
+        if (check === NOTHING_TO_CHECK) return undefined;
+        for (let i = 0; i < value.length; i++) {
+          const item = value[i];
+          if (item === null || typeof item !== 'object') continue;
+          const found = check(item, bound, depth + 1);
+          if (found) return under(found, i);
+        }
+        return undefined;
+      };
     }
     case 'object': {
-      if (!isPlainObject(value)) return undefined;
-      const shape = (def.shape ?? {}) as Record<string, unknown>;
-      for (const key in value) {
-        if (!Object.hasOwn(value, key)) continue;
-        const propVal = value[key];
-        if (propVal === null || typeof propVal !== 'object') continue;
-        const child = Object.hasOwn(shape, key) ? shape[key] : def.catchall;
-        path.push(key);
-        const found =
-          child === undefined || defOf(child)?.type === 'never'
-            ? walkUnguided(propVal, path, limit, depth + 1)
-            : findCollectionBoundViolation(child, propVal, limit, path, depth + 1);
-        path.pop();
-        if (found) return found;
-      }
-      return undefined;
+      const fieldCheck = fieldChecks((def.shape ?? {}) as Record<string, unknown>);
+      const rest = lazyCheck(() => def.catchall);
+      const unknownKeys = (): BoundCheck =>
+        def.catchall === undefined || defOf(def.catchall)?.type === 'never' ? walkUnguided : rest();
+      return (value, bound, depth) => {
+        if (depth > MAX_DEPTH || !isPlainObject(value)) return undefined;
+        for (const key in value) {
+          if (!Object.hasOwn(value, key)) continue;
+          const child = value[key];
+          if (child === null || typeof child !== 'object') continue;
+          const check = fieldCheck(key) ?? unknownKeys();
+          const found = check(child, bound, depth + 1);
+          if (found) return under(found, key);
+        }
+        return undefined;
+      };
     }
     case 'record': {
-      if (!isPlainObject(value)) return undefined;
-      if (isScalarLeafSchema(def.valueType)) return undefined;
-      for (const key in value) {
-        if (!Object.hasOwn(value, key)) continue;
-        const propVal = value[key];
-        if (propVal === null || typeof propVal !== 'object') continue;
-        path.push(key);
-        const found = findCollectionBoundViolation(def.valueType, propVal, limit, path, depth + 1);
-        path.pop();
-        if (found) return found;
-      }
-      return undefined;
+      if (isScalar(def.valueType)) return NOTHING_TO_CHECK;
+      const valueCheck = lazyCheck(() => def.valueType);
+      return (value, bound, depth) => {
+        if (depth > MAX_DEPTH || !isPlainObject(value)) return undefined;
+        for (const key in value) {
+          if (!Object.hasOwn(value, key)) continue;
+          const child = value[key];
+          if (child === null || typeof child !== 'object') continue;
+          const found = valueCheck()(child, bound, depth + 1);
+          if (found) return under(found, key);
+        }
+        return undefined;
+      };
     }
     case 'tuple': {
-      if (!Array.isArray(value)) return undefined;
-      const items = (def.items as unknown[]) ?? [];
-      if (def.rest === null && value.length > items.length) {
+      const items = ((def.items as unknown[]) ?? []).map((item) => lazyCheck(() => item));
+      const rest = def.rest === null ? undefined : lazyCheck(() => def.rest);
+      return (value, bound, depth) => {
+        if (depth > MAX_DEPTH || !Array.isArray(value)) return undefined;
         // zod reports a too_big here itself and walks nothing past the tuple: bounded.
+        if (!rest && value.length > items.length) return undefined;
+        if (value.length > items.length && value.length > items.length + bound.value) {
+          return violationAt(items.length + bound.value, false);
+        }
+        for (let i = 0; i < value.length; i++) {
+          const item = value[i];
+          if (item === null || typeof item !== 'object') continue;
+          const found = (items[i] ?? rest)?.()(item, bound, depth + 1);
+          if (found) return under(found, i);
+        }
         return undefined;
-      }
-      if (value.length > items.length + limit)
-        return { path: path.slice(), maximum: items.length + limit, exact: false };
-      for (let i = 0; i < value.length; i++) {
-        const child = i < items.length ? items[i] : def.rest;
-        path.push(i);
-        const found = findCollectionBoundViolation(child, value[i], limit, path, depth + 1);
-        path.pop();
-        if (found) return found;
-      }
-      return undefined;
+      };
     }
-    case 'intersection':
-      return (
-        findCollectionBoundViolation(def.left, value, limit, path, depth + 1) ??
-        findCollectionBoundViolation(def.right, value, limit, path, depth + 1)
-      );
+    case 'intersection': {
+      const left = lazyCheck(() => def.left);
+      const right = lazyCheck(() => def.right);
+      return (value, bound, depth) =>
+        depth > MAX_DEPTH
+          ? undefined
+          : (left()(value, bound, depth + 1) ?? right()(value, bound, depth + 1));
+    }
     case 'string':
     case 'number':
     case 'int':
@@ -247,12 +285,33 @@ export function findCollectionBoundViolation(
     case 'undefined':
     case 'nan':
     case 'template_literal':
-      return undefined;
+      return NOTHING_TO_CHECK;
     default:
       // Unions, `any`, `unknown`, lazy schemas, sets, maps, custom: the schema cannot be followed
       // here, so every array inside gets the default limit.
-      return walkUnguided(value, path, limit, depth);
+      return walkUnguided;
   }
+}
+
+/**
+ * The first array in `value` that is over its bound, following `schema` where it can and
+ * falling back to the default limit where it cannot. Never throws for a value, whatever it holds,
+ * and never allocates per element. `path` is where `value` sits in a larger input.
+ */
+export function findCollectionBoundViolation(
+  schema: unknown,
+  value: unknown,
+  limit?: number,
+  path: readonly (string | number)[] = [],
+  depth = 0,
+): CollectionBoundViolation | undefined {
+  const found = checkFor(schema)(value, new LazyLimit(limit), depth);
+  if (!found) return undefined;
+  return {
+    path: [...path, ...found.reversedPath.reverse()],
+    maximum: found.maximum,
+    exact: found.exact,
+  };
 }
 
 /** `schema.safeParse(value)`, refusing an over-long array first (see the module comment). */
@@ -261,11 +320,7 @@ export function safeParseBounded<S extends z.ZodType>(
   value: unknown,
   limit?: number,
 ): z.ZodSafeParseResult<z.output<S>> {
-  const violation = findCollectionBoundViolation(
-    schema,
-    value,
-    limit ?? resolveInputArrayMaxItems(),
-  );
+  const violation = findCollectionBoundViolation(schema, value, limit);
   if (violation) {
     return {
       success: false,

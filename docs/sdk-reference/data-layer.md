@@ -208,7 +208,7 @@ for (;;) {
 await ctx.data.Hold.updateMany({ batchId }, { releasedAt: now }, { limit: 1000 });
 ```
 
-`SetWriteOptions` = the filters (`dateFilters`, `search`, `in`, `notIn`, `notEq`, `contains`) plus:
+`SetWriteOptions` = the filters (`dateFilters`, `search`, `textSearch` (never blank), `in`, `notIn`, `notEq`, `contains`) plus:
 
 | Option | Meaning |
 |---|---|
@@ -335,6 +335,8 @@ interface QueryOptions {
   dateFilters?: Record<string, { gte?: Date; lte?: Date }>;
   /** OR-of-ILIKE across the given entity fields for a free-text term */
   search?: { columns: string[]; term: string };
+  /** Full-text search against one of the entity's `searchVectors`; see [Full-text search](../core-concepts/entities.md#full-text-search-core-090-beta36) */
+  textSearch?: { vector: string; query: string; mode?: 'websearch' | 'plain' | 'phrase' };
   /** field → allowed values (SQL IN). An empty array matches no row. */
   in?: Record<string, Array<string | number>>;
   /**
@@ -349,7 +351,7 @@ interface QueryOptions {
 }
 
 /** The WHERE filters alone, as `count`, `exists`, `aggregate`, `findPage` and the set-based writes take them. */
-type QueryFilters = Pick<QueryOptions, 'dateFilters' | 'search' | 'in' | 'notIn' | 'notEq' | 'contains'>;
+type QueryFilters = Pick<QueryOptions, 'dateFilters' | 'search' | 'textSearch' | 'in' | 'notIn' | 'notEq' | 'contains'>;
 ```
 
 **`in` lists of any length.** For `uuid`, `text`, `varchar`, integer, `numeric`, `real`/`double precision` and `boolean` columns an `in` list is sent as **one array parameter** (`col = ANY($1::uuid[])`) instead of one bind parameter per value. A list of 70,000 ids no longer fails on PostgreSQL's 65,535-parameter limit, every list length shares one statement text (one prepared statement), and the column's index serves it as before. Other column types (timestamps, json, host-named enums) keep one parameter per value.
@@ -429,7 +431,7 @@ the `orderBy` keys plus `id` (in the last key's direction). A deep page costs th
 first, and rows inserted meanwhile do not shift the pages (unlike `offset`).
 
 ```typescript
-interface PageOptions extends Pick<QueryOptions, 'dateFilters' | 'search' | 'in' | 'notEq'> {
+interface PageOptions extends QueryFilters {
   limit: number;                    // 1 .. read ceiling
   orderBy?: string | Array<{ column: string; dir?: 'asc' | 'desc' }>; // default: id asc
   orderDir?: 'asc' | 'desc';        // default 'asc'
@@ -463,7 +465,7 @@ type AggregateValue = string | number | boolean | Date | null;
 type AggregateRow = Record<string, AggregateValue>;
 
 interface AggregateOptions
-  extends Pick<QueryOptions, 'dateFilters' | 'search' | 'in' | 'notEq'> {
+  extends QueryFilters {
   groupBy?: string | string[];
   sum?: string | string[];
   avg?: string | string[];

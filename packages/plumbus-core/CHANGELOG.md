@@ -18,6 +18,7 @@ Peer ranges unchanged. Contains the performance work and fixes of stable core 0.
 
 ### Added (all opt-in)
 
+- **Full-text search on entities**, as in stable core 0.8.11: `searchVectors` on `defineEntity`, `textSearch` in queries. On the beta it also works in `exists`, `findPage`, `deleteMany` and `updateMany`; the last two refuse a blank query. Index names are those of the stable line. See `docs/core-concepts/entities.md`.
 - `plumbus ui generate --lazy-locales` and `--query-cache-ttl <ms>` (with `@plumbus/ui` 0.10.0-beta.13).
 - `createServer({ auditWriter, audit: { batched } })`: audit rows in batches, never for a request that runs on another data plane.
 - `aiOverridesCacheTtlMs`: reuses the answer of `resolveAiOverrides`, per tenant. `0` asks every time, as before.
@@ -30,6 +31,7 @@ Peer ranges unchanged. Contains the performance work and fixes of stable core 0.
 
 ### Faster
 
+- **Input validation:** the array limit check follows a schema once, not for every value. A call with a list of 100 items takes about a third of the time.
 - **Outbox, jobs and schedules work in batches** on every data plane: one claim, one publish and one update for many rows. A plane with a full batch is visited again at once; quiet tenants keep their turn.
 - **Flows:** steps reuse the row the worker already holds and write only what changed. Before every step the worker still checks its claim, lease and cancellation in the execution's own database.
 - **`createMany`** with 25 or more rows sends one JSON parameter instead of one per value.
@@ -49,8 +51,7 @@ Peer ranges unchanged. Contains the performance work and fixes of stable core 0.
 
 ### Not taken from 0.8.13
 
-- The compiled input validator: it reads zod 3 internals, and the beta uses zod 4.
-- The full-text search cache: entity text search (`searchVectors`, `textSearch`) of the stable line is not part of the beta.
+- The compiled input validator itself: zod 4 is already as fast. What it was for, a schema followed once instead of for every value, is done for the array limit check (see Faster).
 - Lowering `flowConcurrency` to half the connection pool: the beta writes a step's audit row on the step's own connection.
 
 ## 0.9.0-beta.35 — 2026-12-28 — safer retries, hard AI spending limits, lossless schedules, exact decimals

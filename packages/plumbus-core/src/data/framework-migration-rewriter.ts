@@ -66,6 +66,8 @@ export interface RewriteSummary {
   droppedCreateTables: FrameworkTableName[];
   /** CREATE INDEX statements we wrapped with IF NOT EXISTS. */
   wrappedIndexes: string[];
+  /** DROP INDEX statements we wrapped with IF EXISTS. */
+  droppedIndexes?: string[];
   /**
    * `ALTER TABLE … ADD COLUMN` statements we rewrote to `ADD COLUMN IF NOT
    * EXISTS` so the migration is idempotent against partial-state databases
@@ -104,10 +106,12 @@ export function rewriteFrameworkDriftMigration(
   driftReport: DriftReport,
   _schemas?: Record<string, PgTableWithColumns<any>>,
 ): RewriteResult {
+  const droppedIndexes: string[] = [];
   const summary: RewriteSummary = {
     alteredTables: [],
     droppedCreateTables: [],
     wrappedIndexes: [],
+    droppedIndexes,
     idempotentAddColumns: [],
     warnings: [],
     createdSchemas: [],
@@ -193,6 +197,13 @@ export function rewriteFrameworkDriftMigration(
     if (indexWrapped !== trimmed) {
       summary.wrappedIndexes.push(extractIndexName(trimmed) ?? '<anonymous>');
       out.push(indexWrapped);
+      continue;
+    }
+
+    const dropIndexWrapped = trimmed.replace(DROP_INDEX_RE, 'DROP INDEX IF EXISTS ');
+    if (dropIndexWrapped !== trimmed) {
+      droppedIndexes.push(trimmed.match(DROP_INDEX_NAME_RE)?.[1] ?? '<anonymous>');
+      out.push(dropIndexWrapped);
       continue;
     }
 
@@ -383,6 +394,9 @@ function extractIndexName(stmt: string): string | null {
   return m?.[1] ?? null;
 }
 
+const DROP_INDEX_RE = /^DROP\s+INDEX(?!\s+(?:IF\s+EXISTS|CONCURRENTLY)\b)\s+/i;
+const DROP_INDEX_NAME_RE = /^DROP\s+INDEX\s+(?:"?[^"\s.;]+"?\.)?"?([^"\s;]+)"?/i;
+
 // Match `ALTER TABLE [IF EXISTS] <tbl> ADD COLUMN [IF NOT EXISTS]`. We only
 // want to rewrite when IF NOT EXISTS is *not* already present. Multiple
 // ADD COLUMN clauses can appear in one ALTER TABLE statement separated by
@@ -459,6 +473,11 @@ export function formatRewriteSummary(summary: RewriteSummary): string[] {
       `Framework drift rewrite: wrapped ${summary.wrappedIndexes.length} CREATE INDEX statement(s) with IF NOT EXISTS.`,
     );
   }
+  if ((summary.droppedIndexes?.length ?? 0) > 0) {
+    lines.push(
+      `Framework drift rewrite: wrapped ${summary.droppedIndexes?.length} DROP INDEX statement(s) with IF EXISTS.`,
+    );
+  }
   if (summary.idempotentAddColumns.length > 0) {
     lines.push(
       `Framework drift rewrite: made ${summary.idempotentAddColumns.length} ALTER TABLE ADD COLUMN statement(s) idempotent.`,
@@ -484,6 +503,7 @@ export function rewriteHadEffect(summary: RewriteSummary): boolean {
     summary.alteredTables.length > 0 ||
     summary.droppedCreateTables.length > 0 ||
     summary.wrappedIndexes.length > 0 ||
+    (summary.droppedIndexes?.length ?? 0) > 0 ||
     summary.idempotentAddColumns.length > 0 ||
     (summary.createdSchemas?.length ?? 0) > 0 ||
     summary.warnings.length > 0

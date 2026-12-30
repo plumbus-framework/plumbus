@@ -178,6 +178,38 @@ handler: async (ctx, input) => {
 
 For totals, averages, grouped rollups, or `COUNT(DISTINCT)`, use `aggregate()` instead of loading rows with `findMany` and reducing in memory. Filtering matches `findMany`/`count` (tenant scoping, soft-delete, and encrypted-field guards all apply). See [Data Layer → aggregate](../sdk-reference/data-layer.md#aggregatequery-options).
 
+## Full-text search (core 0.9.0-beta.36+)
+
+`searchVectors` declares which text fields are searched together, in which language, and which count more:
+
+```ts
+export const Article = defineEntity({
+  name: "Article",
+  tenantScoped: true,
+  fields: {
+    id: field.id(),
+    title: field.string({ required: true }),
+    body: field.string({ nullable: true }),
+  },
+  searchVectors: {
+    content: { config: "english", columns: [{ field: "title", weight: "A" }, "body"] },
+  },
+});
+
+const hits = await ctx.data.Article.findMany(
+  {},
+  { textSearch: { vector: "content", query: 'postgres "full text" -draft' }, limit: 20 },
+);
+```
+
+- **Storage:** each vector is a GIN expression index (`<table>_<vector>_fts_<hash>`). The table gets no column, so rows, audit records and generated types do not change. Create it with `plumbus migrate generate` and `plumbus migrate apply`; changing the definition makes a new index and drops the old one. `CREATE INDEX` blocks writes while it runs; on a large table make the migration concurrent.
+- **Query:** `mode` is `"websearch"` (default: words, `"phrases"`, `OR`, `-not`), `"plain"` or `"phrase"`. At most 1,024 characters.
+- **Order:** `findMany` and `findManyFields` return the best matches first when `orderBy` is left out. Ranking reads every match again, so give an `orderBy` where relevance does not matter.
+- **Everywhere filters work:** `count`, `exists`, `aggregate`, `findPage` (which keeps its own order), `deleteMany` and `updateMany`. Tenant scope and soft delete apply as always.
+- **A blank query** filters nothing in a read. `deleteMany` and `updateMany` refuse it, since it would match every row.
+- **Limits:** 1 to 8 `string` or `enum` fields, none of them `encrypted`. PostgreSQL keeps at most 1 MB of search data per row (use RAG for longer texts), and a query of only `-not` words cannot use the index.
+- **Tests:** `createTestContext({ entities: [Article] })` supports `textSearch` in memory: words, phrases, `OR`, `-not` and weights. Word forms and stop words ("run" finds "running") exist only in PostgreSQL.
+
 ## Database Schema Generation
 
 Entities are compiled into Drizzle ORM schemas:

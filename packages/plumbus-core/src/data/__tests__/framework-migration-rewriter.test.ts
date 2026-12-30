@@ -348,6 +348,26 @@ describe('ADD COLUMN idempotency', () => {
     expect(summary.idempotentAddColumns).toEqual(['"x"."a","b"']);
   });
 
+  it('wraps DROP INDEX with IF EXISTS and leaves other forms untouched', () => {
+    const { statements, summary } = rewriteFrameworkDriftMigration(
+      [
+        `DROP INDEX "article_content_fts_1a2b3c4d";`,
+        `DROP INDEX "core_plumbus"."flow_old_idx";`,
+        `DROP INDEX IF EXISTS "already_safe_idx";`,
+        `DROP INDEX CONCURRENTLY "by_hand_idx";`,
+      ],
+      makeReport({}),
+    );
+    expect(statements).toEqual([
+      `DROP INDEX IF EXISTS "article_content_fts_1a2b3c4d";`,
+      `DROP INDEX IF EXISTS "core_plumbus"."flow_old_idx";`,
+      `DROP INDEX IF EXISTS "already_safe_idx";`,
+      `DROP INDEX CONCURRENTLY "by_hand_idx";`,
+    ]);
+    expect(summary.droppedIndexes).toEqual(['article_content_fts_1a2b3c4d', 'flow_old_idx']);
+    expect(rewriteHadEffect(summary)).toBe(true);
+  });
+
   it('does not rewrite ALTER TABLE … ADD CONSTRAINT or ALTER COLUMN', () => {
     const stmts = [
       `ALTER TABLE "x" ADD CONSTRAINT "c" UNIQUE ("a");`,

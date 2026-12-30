@@ -44,6 +44,68 @@ export interface EntityIndexDefinition {
   name?: string;
 }
 
+// ── Full-Text Search Vectors ──
+
+/** Built-in PostgreSQL text-search configurations (PG 15+). */
+export const SearchConfig = {
+  simple: 'simple',
+  arabic: 'arabic',
+  armenian: 'armenian',
+  basque: 'basque',
+  catalan: 'catalan',
+  danish: 'danish',
+  dutch: 'dutch',
+  english: 'english',
+  finnish: 'finnish',
+  french: 'french',
+  german: 'german',
+  greek: 'greek',
+  hindi: 'hindi',
+  hungarian: 'hungarian',
+  indonesian: 'indonesian',
+  irish: 'irish',
+  italian: 'italian',
+  lithuanian: 'lithuanian',
+  nepali: 'nepali',
+  norwegian: 'norwegian',
+  portuguese: 'portuguese',
+  romanian: 'romanian',
+  russian: 'russian',
+  serbian: 'serbian',
+  spanish: 'spanish',
+  swedish: 'swedish',
+  tamil: 'tamil',
+  turkish: 'turkish',
+  yiddish: 'yiddish',
+} as const;
+export type SearchConfig = (typeof SearchConfig)[keyof typeof SearchConfig];
+
+export const SearchWeight = {
+  A: 'A',
+  B: 'B',
+  C: 'C',
+  D: 'D',
+} as const;
+export type SearchWeight = (typeof SearchWeight)[keyof typeof SearchWeight];
+
+export interface SearchVectorColumn {
+  field: string;
+  /** Weight class for relevance ranking. Default: `'D'` (PostgreSQL unlabeled). */
+  weight?: SearchWeight;
+}
+
+export interface SearchVectorDefinition {
+  config: SearchConfig;
+  /** Order is significant: it defines token positions for phrase matching. */
+  columns: Array<string | SearchVectorColumn>;
+  /**
+   * Optional base name override for the generated GIN expression index
+   * (`<indexName>_fts_<hash8>`, total <= 63 bytes, leaving 49 bytes for `indexName`).
+   * Useful when long entity names exceed PostgreSQL's 63-byte identifier limit.
+   */
+  indexName?: string;
+}
+
 // ── Entity Definition ──
 export interface EntityDefinition {
   name: string;
@@ -55,6 +117,8 @@ export interface EntityDefinition {
   fields: Record<string, FieldDescriptor>;
   /** Backward compatible: legacy `string[][]` still valid; new entries may declare `unique`. */
   indexes?: Array<string[] | EntityIndexDefinition>;
+  /** Declarative PostgreSQL full-text search vectors backed by GIN expression indexes. */
+  searchVectors?: Record<string, SearchVectorDefinition>;
   retention?: EntityRetention;
   tenantScoped?: boolean;
   /**

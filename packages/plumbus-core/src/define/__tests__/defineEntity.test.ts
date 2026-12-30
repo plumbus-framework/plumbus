@@ -137,3 +137,162 @@ describe('indexes beyond fields: framework columns, order, expressions, partial,
     }
   });
 });
+
+describe('searchVectors', () => {
+  const ftsConfig = () => ({
+    name: 'Article',
+    tenantScoped: true,
+    fields: {
+      id: field.id(),
+      title: field.string({ required: true }),
+      body: field.string(),
+      category: field.enum(['news', 'guide']),
+      views: field.number(),
+      metadata: field.json(),
+      secret: field.string({ encrypted: true }),
+    },
+  });
+
+  it('accepts valid searchVectors and freezes them', () => {
+    const entity = defineEntity({
+      ...ftsConfig(),
+      searchVectors: {
+        content: {
+          config: 'english',
+          columns: [{ field: 'title', weight: 'A' }, 'body', { field: 'category', weight: 'C' }],
+        },
+      },
+    });
+    expect(entity.searchVectors?.content?.config).toBe('english');
+    expect(Object.isFrozen(entity.searchVectors)).toBe(true);
+    expect(Object.isFrozen(entity.searchVectors?.content)).toBe(true);
+  });
+
+  it('rejects bad vector names and field/system name collisions', () => {
+    expect(() =>
+      defineEntity({
+        ...ftsConfig(),
+        searchVectors: { Bad_Name: { config: 'simple', columns: ['title'] } },
+      }),
+    ).toThrow(/must match/);
+
+    expect(() =>
+      defineEntity({
+        ...ftsConfig(),
+        searchVectors: { title: { config: 'simple', columns: ['title'] } },
+      }),
+    ).toThrow(/collides with a field or system column/);
+
+    expect(() =>
+      defineEntity({
+        ...ftsConfig(),
+        searchVectors: { deletedAt: { config: 'simple', columns: ['title'] } },
+      }),
+    ).toThrow(/collides with a field or system column/);
+  });
+
+  it('rejects unknown config, empty or >8 columns, duplicates, non-string/enum, and encrypted fields', () => {
+    expect(() =>
+      defineEntity({
+        ...ftsConfig(),
+        searchVectors: { content: { config: 'klingon' as any, columns: ['title'] } },
+      }),
+    ).toThrow(/invalid search vector/);
+
+    expect(() =>
+      defineEntity({
+        ...ftsConfig(),
+        searchVectors: { content: { config: 'simple', columns: [] } },
+      }),
+    ).toThrow(/invalid search vector/);
+
+    expect(() =>
+      defineEntity({
+        ...ftsConfig(),
+        fields: {
+          id: field.id(),
+          c1: field.string(),
+          c2: field.string(),
+          c3: field.string(),
+          c4: field.string(),
+          c5: field.string(),
+          c6: field.string(),
+          c7: field.string(),
+          c8: field.string(),
+          c9: field.string(),
+        },
+        searchVectors: {
+          content: {
+            config: 'simple',
+            columns: ['c1', 'c2', 'c3', 'c4', 'c5', 'c6', 'c7', 'c8', 'c9'],
+          },
+        },
+      }),
+    ).toThrow(/invalid search vector/);
+
+    expect(() =>
+      defineEntity({
+        ...ftsConfig(),
+        searchVectors: { content: { config: 'simple', columns: ['title', 'title'] } },
+      }),
+    ).toThrow(/more than once/);
+
+    expect(() =>
+      defineEntity({
+        ...ftsConfig(),
+        searchVectors: { content: { config: 'simple', columns: ['unknown'] } },
+      }),
+    ).toThrow(/unknown field "unknown"/);
+
+    expect(() =>
+      defineEntity({
+        ...ftsConfig(),
+        searchVectors: { content: { config: 'simple', columns: ['views'] } },
+      }),
+    ).toThrow(/must be string or enum/);
+
+    expect(() =>
+      defineEntity({
+        ...ftsConfig(),
+        searchVectors: { content: { config: 'simple', columns: ['metadata'] } },
+      }),
+    ).toThrow(/must be string or enum/);
+
+    expect(() =>
+      defineEntity({
+        ...ftsConfig(),
+        searchVectors: { content: { config: 'simple', columns: ['secret'] } },
+      }),
+    ).toThrow(/cannot index encrypted field "secret"/);
+  });
+
+  it('rejects over-long FTS index names unless indexName override is given, and rejects prototype keys', () => {
+    expect(() =>
+      defineEntity({
+        ...ftsConfig(),
+        name: 'VeryLongOrganizationEnterpriseDocumentRevisionHistoryRecord',
+        searchVectors: { fullTextSearchContent: { config: 'simple', columns: ['title'] } },
+      }),
+    ).toThrow(/63-byte limit/);
+
+    const overridden = defineEntity({
+      ...ftsConfig(),
+      name: 'VeryLongOrganizationEnterpriseDocumentRevisionHistoryRecord',
+      searchVectors: {
+        fullTextSearchContent: {
+          config: 'simple',
+          columns: ['title'],
+          indexName: 'org_doc_rev_content',
+        },
+      },
+    });
+    expect(overridden.searchVectors?.fullTextSearchContent?.indexName).toBe('org_doc_rev_content');
+
+    expect(() =>
+      defineEntity({
+        ...ftsConfig(),
+        searchVectors: { content: { config: 'simple', columns: ['constructor'] } },
+      }),
+    ).toThrow(/unknown field "constructor"/);
+  });
+});

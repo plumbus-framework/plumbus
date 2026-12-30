@@ -17,6 +17,8 @@ Prepared for repository release `v0.9.0-beta.44` under npm dist-tag `plumbus-nex
 - **Generated UI:** regenerate the client. `dedupeQueries` no longer shares requests during server rendering, and GET requests send no `Content-Type`.
 - **Tokens:** `createOidcAdapter()` remembers a verified token for up to 60 seconds. Set `tokenCacheTtlSeconds: 0` if revoked keys must take effect at once.
 
+New: [full-text search](./core-concepts/entities.md#full-text-search-core-090-beta36) on entities, as in stable core 0.8.11.
+
 No migration is required. `plumbus migrate generate` adds indexes for flows, schedules, dead letters, chat, payments, MCP tasks and spending limits; on large tables create them with `CREATE INDEX CONCURRENTLY` first.
 
 ## v0.9.0-beta.43 (2026-12-28): safer retries, spending limits, lossless schedules, exact decimals

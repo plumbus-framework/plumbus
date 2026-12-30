@@ -19,6 +19,11 @@ import {
 import { sql } from 'drizzle-orm';
 import type { EntityDefinition, EntityIndexDefinition } from '../types/entity.js';
 import type { FieldDescriptor } from '../types/fields.js';
+import {
+  buildSearchVectorExpression,
+  buildSearchVectorIndexName,
+  camelToSnake,
+} from './search-vector.js';
 
 /**
  * Table constructor signature shared by the unqualified `pgTable` and by
@@ -242,6 +247,16 @@ export function generateDrizzleSchema(
       }
     }
 
+    // Full-text search vectors: GIN expression indexes, no column of their own.
+    for (const [vectorName, vector] of Object.entries(entity.searchVectors ?? {})) {
+      indexes.push(
+        index(buildSearchVectorIndexName(tableName, vectorName, vector)).using(
+          'gin',
+          sql.raw(buildSearchVectorExpression(vector)),
+        ),
+      );
+    }
+
     // Auto-index tenantId for tenant-scoped entities
     if (entity.tenantScoped) {
       const tenantCol = (table as any).tenantId;
@@ -389,14 +404,4 @@ export function generateSchemas(
     schemas.set(entity.name, generateDrizzleSchema(entity, options));
   }
   return schemas;
-}
-
-/**
- * Convert camelCase to snake_case for database naming.
- */
-function camelToSnake(str: string): string {
-  return str
-    .replace(/([A-Z])/g, '_$1')
-    .toLowerCase()
-    .replace(/^_/, '');
 }
