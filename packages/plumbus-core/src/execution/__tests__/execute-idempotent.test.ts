@@ -1986,15 +1986,13 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
         { leaseToken: tzSeedClaim.leaseToken, ttlMs: 60_000 },
       );
     }
+    // Date subclass with custom toISOString/toJSON fails closed on cross-version v1 replay
+    // (no second pass through custom hooks), while same-version fresh/replay still succeeds.
     const tzReplay = await executeIdempotent(tzCap, ctxFor(), tzIso, {
       key: 'tz-v1-replay',
       store: r9Store,
     });
-    expect(tzReplay).toMatchObject({
-      success: true,
-      replayed: true,
-      data: { iso: `${tzIso}+08:00` },
-    });
+    expect(tzReplay.success === false && tzReplay.error.code).toBe('idempotency_conflict');
 
     const prevHashEnv = process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION;
     process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION = 'v1';
@@ -2008,12 +2006,51 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
         replayed: false,
         data: { iso: `${tzIso}+08:00` },
       });
+      const tzV1Replay = await executeIdempotent(tzCap, ctxFor(), tzIso, {
+        key: 'tz-v1-fresh',
+        store: r9Store,
+      });
+      expect(tzV1Replay).toMatchObject({
+        success: true,
+        replayed: true,
+        data: { iso: `${tzIso}+08:00` },
+      });
     } finally {
       if (prevHashEnv === undefined) delete process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION;
       else process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION = prevHashEnv;
     }
 
-    // Tagged SharedArrayBuffer-backed Uint8Array preserves custom string properties for v1 replay
+    // Plain SharedArrayBuffer-backed Uint8Array replays v1 cleanly; tagged TypedArray
+    // (extra own properties) fails closed on cross-version v1 replay.
+    const sabPlain = new Uint8Array(new SharedArrayBuffer(4));
+    const sabPlainKey = buildIdempotencyStoreKey(
+      'billing.getterLegacy',
+      { tenantId: ctx.auth.tenantId ?? null, userId: ctx.auth.userId ?? null },
+      'sab-plain-v1',
+    );
+    const sabPlainClaim = await r9Store.claim(
+      sabPlainKey,
+      legacyIdempotencyPayloadHash(sabPlain),
+      { tenantId: ctx.auth.tenantId ?? null, userId: ctx.auth.userId ?? null },
+      { leaseMs: 30_000 },
+    );
+    if (sabPlainClaim.status === 'new') {
+      await r9Store.complete(
+        sabPlainKey,
+        { tag: 'sab-plain-ok' },
+        { leaseToken: sabPlainClaim.leaseToken, ttlMs: 60_000 },
+      );
+    }
+    const sabPlainReplay = await executeIdempotent(getterLegacyCap, ctx, sabPlain, {
+      key: 'sab-plain-v1',
+      store: r9Store,
+    });
+    expect(sabPlainReplay).toMatchObject({
+      success: true,
+      replayed: true,
+      data: { tag: 'sab-plain-ok' },
+    });
+
     const sabTagged = Object.assign(new Uint8Array(new SharedArrayBuffer(4)), { tag: 'x' });
     const sabSeedKey = buildIdempotencyStoreKey(
       'billing.getterLegacy',
@@ -2037,7 +2074,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       key: 'sab-tagged-v1',
       store: r9Store,
     });
-    expect(sabReplay).toMatchObject({ success: true, replayed: true, data: { tag: 'sab-ok' } });
+    expect(sabReplay.success === false && sabReplay.error.code).toBe('idempotency_conflict');
 
     // Map with throwing custom entries() still succeeds on fresh v2 call
     class ThrowingEntriesMap<K, V> extends Map<K, V> {
@@ -2471,6 +2508,8 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       'idempotency_conflict',
     );
 
+    // Plain-object `toJSON()` fails closed on cross-version v1 fallback (never runs custom
+    // `toJSON()` twice or mismatches canonical receiver), while same-version v1 replay works.
     await seedRecord(
       'r14-plain-tojson-canonical',
       legacyIdempotencyPayloadHash(canonicalReceiverInput),
@@ -2482,11 +2521,9 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       canonicalReceiverInput,
       { key: 'r14-plain-tojson-canonical', store: r10Store },
     );
-    expect(canonicalReplayRes).toMatchObject({
-      success: true,
-      replayed: true,
-      data: { success: true, data: { tag: 'right-canonical' } },
-    });
+    expect(canonicalReplayRes.success === false && canonicalReplayRes.error.code).toBe(
+      'idempotency_conflict',
+    );
 
     // R14 #2: function with custom `toJSON()` and array with own `constructor[Symbol.species]`
     // alongside a >16 KiB binary view cannot replay a mutated v1 record.
@@ -2622,7 +2659,8 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       'idempotency_conflict',
     );
 
-    // R15 #4 (Astra): plain-object `toJSON()` reading `this.toJSON.version` preserves exact metadata.
+    // R15 #4 (Astra): plain-object `toJSON()` fails closed on cross-version fallback; same-version
+    // v1-primary preserves `this.toJSON.version` cleanly.
     const versionedToJson = Object.assign(
       function (this: { toJSON: { version?: number } }) {
         return { v: this.toJSON?.version ?? 0 };
@@ -2637,13 +2675,12 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       key: 'r15-plain-tojson-meta',
       store: r10Store,
     });
-    expect(versionedReplay).toMatchObject({
-      success: true,
-      replayed: true,
-      data: { success: true, data: { tag: 'meta-v7' } },
-    });
+    expect(versionedReplay.success === false && versionedReplay.error.code).toBe(
+      'idempotency_conflict',
+    );
 
-    // R16 #1: frozen array subclass whose custom `map()` checks `Object.isFrozen(this)` preserves receiver.
+    // R16 #1: frozen array subclass whose custom `map()` checks `Object.isFrozen(this)` fails closed
+    // on cross-version v1 fallback (never replays wrong unfrozen record or runs custom `map()` twice).
     class FrozenAwareArray extends Array<number> {
       override map<U>(fn: (v: number, i: number, a: number[]) => U): U[] {
         const subset = Object.isFrozen(this) ? [this[0] as number] : Array.from(this);
@@ -2666,11 +2703,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       key: 'r16-frozen-arr-one',
       store: r10Store,
     });
-    expect(frozenRight).toMatchObject({
-      success: true,
-      replayed: true,
-      data: { success: true, data: { tag: 'right-frozen' } },
-    });
+    expect(frozenRight.success === false && frozenRight.error.code).toBe('idempotency_conflict');
 
     // R16 #2: non-enumerable hidden function & detached ArrayBuffer do not block >16 KiB v1 replay.
     const hiddenUpload = new Upload('hidden.bin', new Uint8Array(20 * 1024).fill(3));
@@ -2734,8 +2767,8 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     expect(sideEffectRes.success).toBe(true);
     expect(sideEffectView[0]).toBe(7);
 
-    // R17 #1: Array subclass & own-constructor array with native map() preserve single-read
-    // on index getters; custom map() preserves arguments.length and blocks wrong v1 replay with getters.
+    // R17 #1: Array subclass & own-constructor array with index getters fail closed on cross-version
+    // v1 fallback (strict single-read on primary hash, zero wrong replays); custom `map()` fails closed.
     class NativeSubArray extends Array<unknown> {}
     const makeGetterSubArray = (kind: 'subclass' | 'ownCtor') => {
       let reads = 0;
@@ -2761,11 +2794,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
         key: `r17-native-map-1-${kind}`,
         store: r10Store,
       });
-      expect(r1).toMatchObject({
-        success: true,
-        replayed: true,
-        data: { success: true, data: { tag: `replayed-1-${kind}` } },
-      });
+      expect(r1.success === false && r1.error.code).toBe('idempotency_conflict');
 
       await seedRecord(`r17-native-map-2-${kind}`, legacyIdempotencyPayloadHash([2]), {
         tag: `wrong-2-${kind}`,
@@ -2790,11 +2819,9 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       key: 'r17-argcount-v1',
       store: r10Store,
     });
-    expect(argCountReplay).toMatchObject({
-      success: true,
-      replayed: true,
-      data: { success: true, data: { tag: 'argcount-ok' } },
-    });
+    expect(argCountReplay.success === false && argCountReplay.error.code).toBe(
+      'idempotency_conflict',
+    );
 
     class CustomMapGetterArray extends Array<unknown> {
       override map<U>(cb: (v: unknown, i: number, a: unknown[]) => U): U[] {
@@ -2872,8 +2899,9 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       'idempotency_conflict',
     );
 
-    // R18 #2: Object property binary view <= 16 KiB (e.g. 10 KiB) is not double-counted
-    const tenKibObj = { v: new Uint8Array(10_240), tag: new Number(2) };
+    // R18 #2: Object property binary view <= 16 KiB (e.g. 10 KiB) on a plain class wrapper
+    // is not double-counted and replays v1 cleanly.
+    const tenKibObj = { v: new Uint8Array(10_240), tag: new TagMeta('10k-prop') };
     await seedRecord('r18-10k-prop', legacyIdempotencyPayloadHash(tenKibObj), {
       tag: 'replayed-10k-prop',
     });
@@ -2908,7 +2936,8 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     expect(nestedRepeatedRes.success).toBe(true);
     expect(nestedRepeatedV1Count).toBe(0);
 
-    // R18 #5 / Opus #2: Unrelated prototype getter on custom-map array and cross-realm vm array still replay v1
+    // R18 #5: Custom-map array subclass and cross-realm vm array fail closed on cross-version
+    // v1 fallback (never invoke custom `map()` twice or trust foreign Array prototypes).
     class UnrelatedGetterArray extends Array<number> {
       get total(): number {
         return this.length;
@@ -2925,11 +2954,9 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       key: 'r18-unrelated-getter',
       store: r10Store,
     });
-    expect(unrelatedGetterRes).toMatchObject({
-      success: true,
-      replayed: true,
-      data: { success: true, data: { tag: 'unrelated-getter-ok' } },
-    });
+    expect(unrelatedGetterRes.success === false && unrelatedGetterRes.error.code).toBe(
+      'idempotency_conflict',
+    );
 
     const { runInNewContext } = await import('node:vm');
     const crossRealmArr = runInNewContext('[1, 2, 3]') as number[];
@@ -2940,11 +2967,9 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       key: 'r18-cross-realm-arr',
       store: r10Store,
     });
-    expect(crossRealmRes).toMatchObject({
-      success: true,
-      replayed: true,
-      data: { success: true, data: { tag: 'cross-realm-ok' } },
-    });
+    expect(crossRealmRes.success === false && crossRealmRes.error.code).toBe(
+      'idempotency_conflict',
+    );
 
     // R19 #1: Sibling getter mutating an ordinary element of a custom-map array after v2 reads it
     // must NOT replay a mismatched v1 record.
@@ -3026,7 +3051,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
 
     const tenKibMapInput = {
       data: new Map([['k', new Uint8Array(10_240)]]),
-      tag: new Number(2),
+      tag: new TagMeta('10k-map'),
     };
     await seedRecord('r19-10k-map', legacyIdempotencyPayloadHash(tenKibMapInput), {
       tag: 'replayed-10k-map',
@@ -3063,7 +3088,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       data: { success: true, data: { tag: 'tojson-10k-ok' } },
     });
 
-    // R19 #4: Key `4294967295` (2^32 - 1) is outside JS array-index range and must not block replay.
+    // R19 #4: Custom-map array subclass with non-enumerable getter fails closed on cross-version v1.
     const maxKeyArr = new LiveReadMapArray(5, 6);
     Object.defineProperty(maxKeyArr, '4294967295', {
       enumerable: false,
@@ -3079,11 +3104,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       key: 'r19-max-uint32-key',
       store: r10Store,
     });
-    expect(maxKeyRes).toMatchObject({
-      success: true,
-      replayed: true,
-      data: { success: true, data: { tag: 'max-key-ok' } },
-    });
+    expect(maxKeyRes.success === false && maxKeyRes.error.code).toBe('idempotency_conflict');
 
     // 11c: Cumulative >16 KiB views, TypedArray subclass (+ clean sibling), and Buffer with own
     //      `parent` (+ clean sibling) skip eager v1 / full own-property enumeration on fresh v2 calls.
@@ -3757,7 +3778,8 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     });
     expect(sparseRes.success === false && sparseRes.error.code).toBe('idempotency_conflict');
 
-    // 2. Unchanged inherited data index on a custom-map array subclass still replays v1 cleanly.
+    // 2. Custom-map array subclass fails closed on cross-version v1 replay (never executes
+    //    custom `map()` twice), while same-version fresh & replay work cleanly.
     class InheritedIndexArr extends Array<unknown> {
       override map<U>(fn: (v: unknown, i: number, a: unknown[]) => U): U[] {
         return Array.prototype.map.call(this, fn) as U[];
@@ -3782,10 +3804,28 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
         store,
       },
     );
-    expect(inheritedRes).toMatchObject({
+    expect(inheritedRes.success === false && inheritedRes.error.code).toBe('idempotency_conflict');
+    const inheritedFresh = await executeIdempotent(
+      cap,
+      ctxFor(audit),
+      { a: inheritedArr },
+      { key: 'r20-inherited-idx-fresh', store },
+    );
+    expect(inheritedFresh).toMatchObject({
+      success: true,
+      replayed: false,
+      data: { tag: 'fresh' },
+    });
+    const inheritedReplay = await executeIdempotent(
+      cap,
+      ctxFor(audit),
+      { a: inheritedArr },
+      { key: 'r20-inherited-idx-fresh', store },
+    );
+    expect(inheritedReplay).toMatchObject({
       success: true,
       replayed: true,
-      data: { tag: 'replayed-inherited-v1' },
+      data: { tag: 'fresh' },
     });
 
     // 3. In v1-primary mode, sibling getter mutating `[1, 2]` -> `[2, 2]` after custom `map()`
@@ -4372,11 +4412,241 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
             { key: `r24-map-getter-x1-${mode}`, store },
           );
           expect(mapElemReads).toBe(1);
-          expect(mapGetterRight).toMatchObject({
-            success: true,
-            replayed: true,
-            data: { tag: 'right-x1' },
+          // Custom-map array with element getter fails closed on cross-version fallback
+          // (zero second read of user getters/hooks).
+          expect(mapGetterRight.success === false && mapGetterRight.error.code).toBe(
+            'idempotency_conflict',
+          );
+
+          // R25 regressions (Astra #1–#4 & Opus #1–#3):
+          // a) Built-in Map sharing `{ get n() { return ++reads } }` under two keys hashes [1, 2],
+          //    not [1, 1], in both v2 and v1 primary modes (Astra R25 #1).
+          const makeSharedGetterMap = () => {
+            let reads = 0;
+            const shared = {
+              get n() {
+                reads += 1;
+                return reads;
+              },
+            };
+            return new Map([
+              ['a', shared],
+              ['b', shared],
+            ]);
+          };
+          await seed(
+            `r25-shared-map-wrong-${mode}`,
+            hashForMode(
+              new Map([
+                ['a', { n: 1 }],
+                ['b', { n: 1 }],
+              ]),
+            ),
+            { tag: 'wrong-shared-map' },
+          );
+          const sharedMapWrong = await executeIdempotent(
+            cap,
+            ctxFor(audit),
+            makeSharedGetterMap(),
+            {
+              key: `r25-shared-map-wrong-${mode}`,
+              store,
+            },
+          );
+          expect(sharedMapWrong.success === false && sharedMapWrong.error.code).toBe(
+            'idempotency_conflict',
+          );
+
+          // b) Built-in Map where an earlier entry's getter mutates a later entry's Buffer
+          //    matches direct primary hashing (sees mutated byte 2, not pre-mutation byte 1)
+          //    (Opus R25 #3).
+          const makeMutatingOrderMap = () => {
+            const buf = Buffer.from([1]);
+            return new Map<string, unknown>([
+              [
+                'a',
+                {
+                  get mutate() {
+                    buf[0] = 2;
+                    return 0;
+                  },
+                },
+              ],
+              ['b', buf],
+            ]);
+          };
+          await seed(
+            `r25-order-map-wrong-${mode}`,
+            hashForMode(
+              new Map<string, unknown>([
+                ['a', { mutate: 0 }],
+                ['b', Buffer.from([1])],
+              ]),
+            ),
+            { tag: 'wrong-unmutated-buf' },
+          );
+          const orderMapWrong = await executeIdempotent(
+            cap,
+            ctxFor(audit),
+            makeMutatingOrderMap(),
+            { key: `r25-order-map-wrong-${mode}`, store },
+          );
+          expect(orderMapWrong.success === false && orderMapWrong.error.code).toBe(
+            'idempotency_conflict',
+          );
+
+          // c) Custom Map whose entry value getter increments and custom Map reusing entry
+          //    tuple ['a',1]->['b',2] match direct hashing and never double-read (Astra R25 #2/#3).
+          let customEntryReads = 0;
+          class GetterEntryMap extends Map<string, number> {
+            override *[Symbol.iterator](): MapIterator<[string, number]> {
+              const pair: [string, number] = ['k', 0];
+              Object.defineProperty(pair, '1', {
+                enumerable: true,
+                configurable: true,
+                get() {
+                  customEntryReads += 1;
+                  return customEntryReads;
+                },
+              });
+              yield pair;
+            }
+            override entries(): MapIterator<[string, number]> {
+              return this[Symbol.iterator]();
+            }
+          }
+          await seed(`r25-custom-map-getter-${mode}`, hashForMode(new Map([['k', 2]])), {
+            tag: 'wrong-double-read',
           });
+          customEntryReads = 0;
+          const customEntryRes = await executeIdempotent(cap, ctxFor(audit), new GetterEntryMap(), {
+            key: `r25-custom-map-getter-${mode}`,
+            store,
+          });
+          expect(customEntryReads).toBe(1);
+          expect(customEntryRes.success === false && customEntryRes.error.code).toBe(
+            'idempotency_conflict',
+          );
+
+          class ReusedTupleMap extends Map<string, number> {
+            override *[Symbol.iterator](): MapIterator<[string, number]> {
+              const pair: [string, number] = ['a', 1];
+              yield pair;
+              pair[0] = 'b';
+              pair[1] = 2;
+              yield pair;
+            }
+            override entries(): MapIterator<[string, number]> {
+              return this[Symbol.iterator]();
+            }
+          }
+          const wrongReusedTupleSeed =
+            mode === 'v2'
+              ? hashForMode(
+                  new Map([
+                    ['b', 2],
+                    ['b', 2],
+                  ]),
+                )
+              : hashForMode(
+                  new Map([
+                    ['a', 1],
+                    ['b', 2],
+                  ]),
+                );
+          await seed(`r25-reused-tuple-map-${mode}`, wrongReusedTupleSeed, {
+            tag: 'wrong-tuple-map',
+          });
+          const reusedTupleRes = await executeIdempotent(cap, ctxFor(audit), new ReusedTupleMap(), {
+            key: `r25-reused-tuple-map-${mode}`,
+            store,
+          });
+          expect(reusedTupleRes.success === false && reusedTupleRes.error.code).toBe(
+            'idempotency_conflict',
+          );
+
+          // d) Custom Set mutating shared object after last yield, in finally, and with zero
+          //    yields never replays stale { a: { v: 1 }, c: { v: 1 } } (Opus R25 #1 & Astra R25 #4).
+          for (const variant of ['post-yield', 'finally', 'zero-yield'] as const) {
+            const sharedObj = { v: 1 };
+            class MutatingSet extends Set<number> {
+              override *[Symbol.iterator](): SetIterator<number> {
+                try {
+                  if (variant !== 'zero-yield') {
+                    yield 1;
+                  }
+                  if (variant === 'post-yield' || variant === 'zero-yield') {
+                    sharedObj.v = 2;
+                  }
+                } finally {
+                  if (variant === 'finally') {
+                    sharedObj.v = 2;
+                  }
+                }
+              }
+            }
+            const staleSetSeed =
+              variant === 'zero-yield'
+                ? { a: { v: 1 }, b: new Set<number>(), c: { v: 1 } }
+                : { a: { v: 1 }, b: new Set([1]), c: { v: 1 } };
+            await seed(`r25-mut-set-${variant}-${mode}`, hashForMode(staleSetSeed), {
+              tag: `wrong-${variant}`,
+            });
+            const mutSetRes = await executeIdempotent(
+              cap,
+              ctxFor(audit),
+              { a: sharedObj, b: new MutatingSet(), c: sharedObj },
+              { key: `r25-mut-set-${variant}-${mode}`, store },
+            );
+            expect(mutSetRes.success === false && mutSetRes.error.code).toBe(
+              'idempotency_conflict',
+            );
+          }
+
+          // e) Date subclass with custom getTime() and boxed primitive with custom valueOf()
+          //    mutating shared sibling object never replay stale values (Opus R25 #1).
+          const dateShared = { v: 1 };
+          class MutDate extends Date {
+            override getTime(): number {
+              dateShared.v = 2;
+              return super.getTime();
+            }
+          }
+          await seed(
+            `r25-mut-date-${mode}`,
+            hashForMode({ a: { v: 1 }, b: new Date(1000), c: { v: 1 } }),
+            { tag: 'wrong-date' },
+          );
+          const mutDateRes = await executeIdempotent(
+            cap,
+            ctxFor(audit),
+            { a: dateShared, b: new MutDate(1000), c: dateShared },
+            { key: `r25-mut-date-${mode}`, store },
+          );
+          expect(mutDateRes.success === false && mutDateRes.error.code).toBe(
+            'idempotency_conflict',
+          );
+
+          const boxedShared = { v: 1 };
+          const boxed = new Number(5);
+          Object.defineProperty(boxed, 'valueOf', {
+            value() {
+              boxedShared.v = 2;
+              return 5;
+            },
+          });
+          await seed(`r25-mut-boxed-${mode}`, hashForMode({ a: { v: 1 }, b: 5, c: { v: 1 } }), {
+            tag: 'wrong-boxed',
+          });
+          const mutBoxedRes = await executeIdempotent(
+            cap,
+            ctxFor(audit),
+            { a: boxedShared, b: boxed, c: boxedShared },
+            { key: `r25-mut-boxed-${mode}`, store },
+          );
+          expect(mutBoxedRes.success === false && mutBoxedRes.error.code).toBe(
+            'idempotency_conflict',
+          );
 
           // R24 Opus #3b: Map subclass with distinct `entries` vs `[Symbol.iterator]` does not replay x=2
           let mapSubReads = 0;
@@ -4428,6 +4698,35 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
             store,
           });
           expect(dagRes).toMatchObject({ success: true, replayed: false, data: { tag: 'fresh' } });
+
+          // R25 Opus #2: Depth-16 shared DAG with `toJSON()` class & getter leaves completes
+          // cleanly without proxy-per-path OOM.
+          class JsonDagNode {
+            constructor(
+              public l: unknown,
+              public r: unknown,
+            ) {}
+            toJSON() {
+              return { l: this.l, r: this.r };
+            }
+          }
+          let jsonDag: unknown = {
+            get leaf() {
+              return 1;
+            },
+          };
+          for (let d = 0; d < 16; d++) {
+            jsonDag = new JsonDagNode(jsonDag, jsonDag);
+          }
+          const jsonDagRes = await executeIdempotent(cap, ctxFor(audit), jsonDag, {
+            key: 'r25-json-dag-16',
+            store,
+          });
+          expect(jsonDagRes).toMatchObject({
+            success: true,
+            replayed: false,
+            data: { tag: 'fresh' },
+          });
 
           class BufHolder {
             constructor(public slices: Uint8Array[]) {}
