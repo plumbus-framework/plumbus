@@ -3358,7 +3358,13 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
 
       // Anonymous caller (optional mode): runs handler cleanly with zero RangeError.
       const anonCtx = createTestContext({
-        auth: { userId: undefined, roles: [], scopes: [], provider: 'anonymous' },
+        auth: {
+          userId: undefined,
+          tenantId: undefined,
+          roles: [],
+          scopes: [],
+          provider: 'anonymous',
+        },
       });
       const anon = await executeIdempotent(publicDeepCap, anonCtx, deep, {
         key: `deep-anon-${depth}`,
