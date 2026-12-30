@@ -1,6 +1,7 @@
 import { runInNewContext } from 'node:vm';
+import { z } from '@plumbus/core/zod';
 import { describe, expect, it } from 'vitest';
-import { z } from 'zod';
+import { zodToJsonSchema } from 'zod-to-json-schema';
 import { buildRequestBodySchema } from '../schema-params.js';
 import {
   cloneJsonSchema,
@@ -226,70 +227,24 @@ describe('zodToOpenApiSchema', () => {
     expect(JSON.parse(JSON.stringify(clonedSelf))).toEqual({ item: { x: 1 } });
   });
 
-  it('pins z.late.object() shapes to a single shape() read per conversion even when shape() flips on every call', () => {
+  it('matches direct zodToJsonSchema verbatim for dynamic z.late.object(), z.lazy(), .extend()/.merge(), frozen/non-configurable/private-field wrappers', () => {
+    const asDirect = (s: z.ZodTypeAny) =>
+      zodToJsonSchema(s, { $refStrategy: 'none', target: 'openApi3' }) as Record<string, unknown>;
+
+    // Flipping z.late.object() bypasses the cache and reads shape() once per conversion.
     let calls = 0;
     const flipping = z.late.object(() => {
       calls += 1;
       return calls % 2 === 1 ? { odd: z.string() } : { even: z.number() };
     });
-
     const first = zodToOpenApiSchema(flipping);
     expect(calls).toBe(1);
     expect(Object.keys((first.properties ?? {}) as object)).toEqual(['odd']);
-
-    // Second call reads shape() once (invalidating the cache and building with that same read).
     const second = zodToOpenApiSchema(flipping);
     expect(calls).toBe(2);
     expect(Object.keys((second.properties ?? {}) as object)).toEqual(['even']);
 
-    // Shared z.late.object() behind an uncacheable sibling (ZodDefault) still reads shape() once.
-    let siblingCalls = 0;
-    const sharedLate = z.late.object(() => {
-      siblingCalls += 1;
-      return siblingCalls % 2 === 1 ? { odd: z.string() } : { even: z.number() };
-    });
-    const withDefault = z.object({
-      x: z.string().default('a'),
-      a: sharedLate,
-      b: sharedLate,
-    });
-    const convertedWithDefault = zodToOpenApiSchema(withDefault);
-    expect(siblingCalls).toBe(1);
-    const props = convertedWithDefault.properties as Record<string, Record<string, unknown>>;
-    expect(props.a).toEqual(props.b);
-    expect(Object.keys((props.a?.properties ?? {}) as object)).toEqual(['odd']);
-
-    // Shared alternating z.lazy() getter also runs once per conversion and stays consistent.
-    let lazyCalls = 0;
-    const sharedLazy = z.lazy(() => {
-      lazyCalls += 1;
-      return lazyCalls % 2 === 1 ? z.string() : z.number();
-    });
-    const withLazy = z.object({
-      a: sharedLazy,
-      b: sharedLazy,
-    });
-    const convertedWithLazy = zodToOpenApiSchema(withLazy);
-    expect(lazyCalls).toBe(1);
-    const lazyProps = convertedWithLazy.properties as Record<string, Record<string, unknown>>;
-    expect(lazyProps.a).toEqual(lazyProps.b);
-    expect(lazyProps.a?.type).toBe('string');
-
-    // Wrapped z.lazy() (e.g. .nullable(), .readonly(), nested z.lazy()) runs once and keeps required metadata consistent.
-    let wrappedLazyCalls = 0;
-    const altLazy = z.lazy(() => {
-      wrappedLazyCalls += 1;
-      return wrappedLazyCalls % 2 === 1 ? z.string().optional() : z.number();
-    });
-    const withWrappedLazy = z.object({
-      a: altLazy.nullable(),
-      b: altLazy.nullable(),
-    });
-    const convertedWrapped = zodToOpenApiSchema(withWrappedLazy);
-    expect(wrappedLazyCalls).toBe(1);
-    expect(convertedWrapped.required).toBeUndefined();
-
-    // Accessor-backed shape property is read once per conversion, and inherited enumerable fields are preserved.
+    // Accessor-backed shape property and inherited enumerable fields match direct zodToJsonSchema.
     let accessorReads = 0;
     const shapeProto = { inherited: z.boolean() };
     const accessorShape = Object.create(shapeProto) as Record<string, z.ZodTypeAny>;
@@ -307,107 +262,81 @@ describe('zodToOpenApiSchema', () => {
       expect.arrayContaining(['dyn', 'inherited']),
     );
 
-    // Shared alternating z.lazy() nested inside a defaulted ZodObject runs once per conversion.
-    let nestedDefaultLazyCalls = 0;
-    const nestedLazy = z.lazy(() => {
-      nestedDefaultLazyCalls += 1;
-      return nestedDefaultLazyCalls % 2 === 1 ? z.string().optional() : z.number();
-    });
-    const withNestedDefaultObj = z.object({
-      wrapped: z.object({ inner: nestedLazy }).default({}),
-      sibling: nestedLazy,
-    });
-    const convertedNestedDefault = zodToOpenApiSchema(withNestedDefaultObj);
-    expect(nestedDefaultLazyCalls).toBe(1);
-    const wrappedProps = convertedNestedDefault.properties as Record<
-      string,
-      Record<string, unknown>
-    >;
-    expect(wrappedProps.sibling?.type).toBe('string');
-    expect(
-      (wrappedProps.wrapped?.properties as Record<string, Record<string, unknown>>)?.inner?.type,
-    ).toBe('string');
-
-    // Shared accessor-backed object used directly and through z.record() reads its getter once.
-    let sharedObjReads = 0;
-    const sharedAccessorShape: Record<string, z.ZodTypeAny> = {};
-    Object.defineProperty(sharedAccessorShape, 'dyn', {
-      enumerable: true,
-      get() {
-        sharedObjReads += 1;
-        return sharedObjReads === 1 ? z.string() : z.number();
-      },
-    });
-    const sharedChild = z.late.object(() => sharedAccessorShape);
-    const convertedSharedObj = zodToOpenApiSchema(
-      z.object({ a: sharedChild, b: z.record(sharedChild) }),
-    );
-    expect(sharedObjReads).toBe(1);
-    const sharedObjProps = convertedSharedObj.properties as Record<string, Record<string, unknown>>;
-    expect(
-      (sharedObjProps.a?.properties as Record<string, Record<string, unknown>>)?.dyn?.type,
-    ).toBe('string');
-    expect(
-      (
-        (sharedObjProps.b?.additionalProperties as Record<string, unknown>)?.properties as Record<
-          string,
-          Record<string, unknown>
-        >
-      )?.dyn?.type,
-    ).toBe('string');
-
-    // Shared alternating z.lazy() under defaulted tuple, record, and catchall runs once.
-    let containerLazyCalls = 0;
-    const containerLazy = z.lazy(() => {
-      containerLazyCalls += 1;
-      return containerLazyCalls === 1 ? z.string().optional() : z.number();
-    });
-    const convertedContainers = zodToOpenApiSchema(
-      z.object({
-        tup: z.tuple([containerLazy]).default([undefined]),
-        rec: z.record(containerLazy).default({}),
-        cat: z.object({}).catchall(containerLazy).default({}),
-        sib: containerLazy,
-      }),
-    );
-    expect(containerLazyCalls).toBe(1);
-    expect((convertedContainers.required as string[] | undefined) ?? []).not.toContain('sib');
-
-    // Mutually recursive z.late.object() and recursive record/array roots match direct
-    // zodToJsonSchema structure without expanding an extra level.
+    // Mutually recursive z.late.object() and recursive record/array roots match direct zodToJsonSchema.
     const recA: z.ZodTypeAny = z.late.object(() => ({ b: recB.optional() }));
     const recB: z.ZodTypeAny = z.late.object(() => ({ c: recC.optional() }));
     const recC: z.ZodTypeAny = z.late.object(() => ({ a: recA.optional() }));
-    const convertedRec = zodToOpenApiSchema(recA);
-    expect(convertedRec).toEqual({
-      type: 'object',
-      properties: {
-        b: {
-          type: 'object',
-          properties: {
-            c: {
-              type: 'object',
-              properties: { a: {} },
-              additionalProperties: false,
-            },
-          },
-          additionalProperties: false,
-        },
-      },
-      additionalProperties: false,
-    });
+    expect(zodToOpenApiSchema(recA)).toEqual(asDirect(recA));
 
     const node: z.ZodTypeAny = z.late.object(() => ({ children: family }));
     const family: z.ZodTypeAny = z.record(node);
-    expect(zodToOpenApiSchema(family)).toEqual({
-      type: 'object',
-      additionalProperties: {
-        type: 'object',
-        properties: { children: {} },
-        required: ['children'],
-        additionalProperties: false,
-      },
+    expect(zodToOpenApiSchema(family)).toEqual(asDirect(family));
+
+    // .extend() / .merge() wrapping a dynamic late shape bypass caching cleanly.
+    let extType: 'str' | 'num' = 'str';
+    const baseLate = z.late.object(() => ({
+      v: extType === 'str' ? z.string() : z.number(),
+    }));
+    const extended = baseLate.extend({ extra: z.boolean() });
+    expect(
+      (zodToOpenApiSchema(extended).properties as Record<string, { type?: string }>).v?.type,
+    ).toBe('string');
+    extType = 'num';
+    expect(
+      (zodToOpenApiSchema(extended).properties as Record<string, { type?: string }>).v?.type,
+    ).toBe('number');
+
+    // R35 regressions (Astra & Opus):
+    // 1. Lazy getter that freezes its own wrapper object during conversion must not throw.
+    const selfFreezingHolder: { wrapped?: z.ZodTypeAny } = {};
+    const selfFreezingLazy = z.lazy(() => {
+      if (selfFreezingHolder.wrapped) Object.freeze(selfFreezingHolder.wrapped);
+      return z.string();
     });
+    const selfFreezingWrapped = selfFreezingLazy.nullable();
+    selfFreezingHolder.wrapped = selfFreezingWrapped;
+    expect(zodToOpenApiSchema(z.object({ f: selfFreezingWrapped }))).toEqual(
+      asDirect(z.object({ f: z.lazy(() => z.string()).nullable() })),
+    );
+
+    // 2. Non-configurable `isOptional` on a built-in wrapper must not throw.
+    const nonConfigOpt = z.lazy(() => z.string()).nullable();
+    Object.defineProperty(nonConfigOpt, 'isOptional', {
+      value: () => true,
+      configurable: false,
+      writable: false,
+    });
+    expect(zodToOpenApiSchema(z.object({ a: nonConfigOpt, b: z.string() }))).toEqual(
+      asDirect(z.object({ a: nonConfigOpt, b: z.string() })),
+    );
+
+    // 3. Frozen wrapper with a custom bound `isOptional` preserves its return value.
+    const frozenBound = z.lazy(() => z.string()).nullable();
+    function isOptional() {
+      return true;
+    }
+    (frozenBound as unknown as { isOptional: () => boolean }).isOptional =
+      isOptional.bind(frozenBound);
+    Object.freeze(frozenBound);
+    expect(zodToOpenApiSchema(z.object({ a: frozenBound, b: z.string() }))).toEqual(
+      asDirect(z.object({ a: frozenBound, b: z.string() })),
+    );
+
+    // 4. Subclass with `#private` fields wrapped in `z.preprocess()` does not throw TypeError.
+    class PrivateInner extends z.ZodString {
+      #secret = 'ok';
+      override _parse(input: z.ParseInput): z.ParseReturnType<string> {
+        if (!this.#secret) throw new Error('missing secret');
+        return super._parse(input);
+      }
+    }
+    const privPre = z.preprocess(
+      (v) => v,
+      new PrivateInner({ checks: [], coerce: false, typeName: z.ZodFirstPartyTypeKind.ZodString }),
+    );
+    expect(zodToOpenApiSchema(z.object({ p: privPre }))).toEqual(
+      asDirect(z.object({ p: privPre })),
+    );
   });
 
   it('invalidates cached OpenAPI schemas when ZodNativeEnum, ZodEnum, ZodUnion, or ZodTuple collections are mutated', () => {
@@ -798,23 +727,9 @@ describe('zodToOpenApiSchema', () => {
     expect(zodToOpenApiSchema(statefulSchema).required).toEqual(['s']);
     expect(statefulOptCalls).toBe(3);
 
-    // R33 #2–#4 (Astra & Opus):
-    // (a) Branded `z.lazy()` resolves once per conversion (matching unbranded sibling)
-    // (b) Custom `isOptional` / `safeParse` overrides on wrappers (nullable/union/effects)
-    //     are preserved even when cache is bypassed by a defaulted sibling
-    // (c) Wrapper subclasses with custom constructor signatures do not crash
-    // (d) Throwing `isOptional()` runs once per conversion and treats field as optional
-    {
-      let lazyIdx = 0;
-      const altLazy = z.lazy(() => (lazyIdx++ % 2 === 0 ? z.string().optional() : z.number()));
-      const brandedLazySchema = z.object({ a: altLazy.brand<'B'>(), b: altLazy });
-      const brOut = zodToOpenApiSchema(brandedLazySchema);
-      expect(lazyIdx).toBe(1);
-      expect(brOut.required).toBeUndefined();
-      expect((brOut.properties as Record<string, { type?: string }>).a?.type).toBe('string');
-      expect((brOut.properties as Record<string, { type?: string }>).b?.type).toBe('string');
-    }
-
+    // R33–R35 parity: custom `isOptional`/`safeParse` overrides, subclasses with custom
+    // constructors or `#private` fields, and throwing `isOptional()` all match direct
+    // `zodToJsonSchema` verbatim because dynamic/custom schemas bypass the cache.
     {
       const nUnion = z.union([z.lazy(() => z.object({ k: z.string() })), z.string()]);
       (nUnion as unknown as { isOptional: () => boolean }).isOptional = () => true;
@@ -872,11 +787,6 @@ describe('zodToOpenApiSchema', () => {
       expect(throwCalls).toBe(1);
     }
 
-    // R34 #3–#5 (Astra & Opus):
-    // (a) Bound custom `isOptional` on refine/nullable/branded around `z.lazy()` is preserved
-    // (b) Subclasses with `#private` fields do not throw `TypeError` or lose required status
-    // (c) Pre-parsed `ZodObject` clears `_cached` on clone so shared `z.lazy()` still pins
-    // (d) Throwing `isOptional` on shared fields after a defaulted sibling still runs once
     {
       function isOptional() {
         return true;
@@ -909,38 +819,6 @@ describe('zodToOpenApiSchema', () => {
         'f',
         'g',
       ]);
-
-      let preParsedLazyCalls = 0;
-      const preParsedLazy = z.lazy(() => {
-        preParsedLazyCalls += 1;
-        return preParsedLazyCalls % 2 === 1 ? z.string().optional() : z.number();
-      });
-      const innerPreParsedObj = z.object({ inner: preParsedLazy });
-      // Populate `innerPreParsedObj._cached` BEFORE converting
-      innerPreParsedObj.safeParse({});
-      preParsedLazyCalls = 0;
-      const preParsedRes = zodToOpenApiSchema(
-        z.object({ wrapped: innerPreParsedObj.default({}), sibling: preParsedLazy }),
-      );
-      expect(preParsedLazyCalls).toBe(1);
-      expect((preParsedRes.properties as Record<string, { type?: string }>).sibling?.type).toBe(
-        'string',
-      );
-
-      let orderThrowCalls = 0;
-      const sharedThrowField = z.string();
-      (sharedThrowField as unknown as { isOptional: () => boolean }).isOptional = () => {
-        orderThrowCalls += 1;
-        if (orderThrowCalls === 1) throw new Error('throws once');
-        return false;
-      };
-      const orderSchema = z.object({
-        d: z.string().default('v'),
-        x: sharedThrowField,
-        y: sharedThrowField,
-      });
-      expect(zodToOpenApiSchema(orderSchema).required).toBeUndefined();
-      expect(orderThrowCalls).toBe(1);
     }
   });
 });

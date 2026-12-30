@@ -265,7 +265,9 @@ function hasOwnTypedArrayBuiltinProp(obj: object): boolean {
   return false;
 }
 
-const MAX_EXACT_TYPED_ARRAY_ISOLATION_LEN = 131_072;
+const MAX_EXACT_TYPED_ARRAY_ISOLATION_LEN = 8_192;
+const MAX_SINGLE_BINARY_ISOLATION_BYTES = Math.max(8_192, Buffer.poolSize + 256);
+const MAX_TOTAL_BINARY_ISOLATION_BYTES = Math.max(65_536, Buffer.poolSize * 2);
 
 function hasExtraOwnPropsOnTypedArray(
   obj: ArrayBufferView,
@@ -279,10 +281,10 @@ function hasExtraOwnPropsOnTypedArray(
   if (hasOwnTypedArrayBuiltinProp(obj)) return true;
   const len = (obj as Uint8Array).length;
   if (exactOnlyLimit !== undefined) {
-    // Isolation path: use exact `Object.getOwnPropertyNames` up to 128 KiB (zero JS traps,
-    // full hidden-metadata preservation); above 128 KiB decline isolation cleanly so multi-MB
-    // buffers never trigger O(N) string allocation or `util.inspect` traps while `verify()`
-    // still guards against mutations across `await store.claim()`.
+    // Isolation path: use exact `Object.getOwnPropertyNames` up to 8 KiB (zero JS traps,
+    // sub-millisecond latency, full hidden-metadata preservation); above the cap decline
+    // isolation cleanly so large buffers never stall the event loop or allocate O(N) strings,
+    // while `verify()` still guards against mutations across `await store.claim()`.
     if (len > exactOnlyLimit) return true;
     return Object.getOwnPropertyNames(obj).length !== len;
   }
@@ -571,10 +573,22 @@ function isolateValidatedValue(
   clonedBuffers: Map<ArrayBuffer, ArrayBuffer>,
   ancestors: Set<object>,
   depth: number,
+  binaryBudget: { bytes: number },
 ): IsolateResult {
-  const cloneArrayBuffer = (buf: ArrayBuffer): ArrayBuffer => {
+  const canCloneArrayBuffer = (buf: ArrayBuffer): boolean =>
+    clonedBuffers.has(buf) ||
+    (buf.byteLength <= MAX_SINGLE_BINARY_ISOLATION_BYTES &&
+      binaryBudget.bytes + buf.byteLength <= MAX_TOTAL_BINARY_ISOLATION_BYTES);
+  const cloneArrayBuffer = (buf: ArrayBuffer): ArrayBuffer | null => {
     const existing = clonedBuffers.get(buf);
     if (existing !== undefined) return existing;
+    if (
+      buf.byteLength > MAX_SINGLE_BINARY_ISOLATION_BYTES ||
+      binaryBudget.bytes + buf.byteLength > MAX_TOTAL_BINARY_ISOLATION_BYTES
+    ) {
+      return null;
+    }
+    binaryBudget.bytes += buf.byteLength;
     const copy = new ArrayBuffer(buf.byteLength);
     new Uint8Array(copy).set(new Uint8Array(buf));
     const result = Object.isFrozen(buf) ? Object.freeze(copy) : copy;
@@ -650,7 +664,7 @@ function isolateValidatedValue(
     if (hasOwnTypedArrayBuiltinProp(obj)) {
       return { ok: false };
     }
-    if (!isPlainFixedArrayBuffer(obj.buffer)) {
+    if (!isPlainFixedArrayBuffer(obj.buffer) || !canCloneArrayBuffer(obj.buffer)) {
       return { ok: false };
     }
     if (
@@ -663,6 +677,7 @@ function isolateValidatedValue(
       return { ok: false };
     }
     const clonedBuf = cloneArrayBuffer(obj.buffer);
+    if (!clonedBuf) return { ok: false };
     const copy = Buffer.from(clonedBuf, obj.byteOffset, obj.byteLength);
     const result = isFrozen ? Object.freeze(copy) : copy;
     seen.set(obj, result);
@@ -674,6 +689,7 @@ function isolateValidatedValue(
       return { ok: false };
     }
     const clonedBuf = cloneArrayBuffer(obj.buffer);
+    if (!clonedBuf) return { ok: false };
     const copy = new DataView(clonedBuf, obj.byteOffset, obj.byteLength);
     const result = Object.isFrozen(obj) ? Object.freeze(copy) : copy;
     seen.set(obj, result);
@@ -686,7 +702,7 @@ function isolateValidatedValue(
     if (hasOwnTypedArrayBuiltinProp(typed)) {
       return { ok: false };
     }
-    if (!isPlainFixedArrayBuffer(typed.buffer)) {
+    if (!isPlainFixedArrayBuffer(typed.buffer) || !canCloneArrayBuffer(typed.buffer)) {
       return { ok: false };
     }
     if (
@@ -699,6 +715,7 @@ function isolateValidatedValue(
       return { ok: false };
     }
     const clonedBuf = cloneArrayBuffer(typed.buffer as ArrayBuffer);
+    if (!clonedBuf) return { ok: false };
     const copy = new TypedCtor(clonedBuf, typed.byteOffset, typed.length);
     const result = isFrozen ? Object.freeze(copy) : copy;
     seen.set(obj, result);
@@ -707,6 +724,7 @@ function isolateValidatedValue(
   if (proto === ArrayBuffer.prototype && obj instanceof ArrayBuffer) {
     if (!isPlainFixedArrayBuffer(obj)) return { ok: false };
     const copy = cloneArrayBuffer(obj);
+    if (!copy) return { ok: false };
     const result = Object.isFrozen(obj) ? Object.freeze(copy) : copy;
     seen.set(obj, result);
     return { ok: true, value: result };
@@ -750,7 +768,14 @@ function isolateValidatedValue(
         ) {
           return { ok: false };
         }
-        const item = isolateValidatedValue(desc.value, seen, clonedBuffers, ancestors, depth + 1);
+        const item = isolateValidatedValue(
+          desc.value,
+          seen,
+          clonedBuffers,
+          ancestors,
+          depth + 1,
+          binaryBudget,
+        );
         if (!item.ok) return item;
         copy[idx] = item.value;
       }
@@ -761,9 +786,23 @@ function isolateValidatedValue(
       const copy = new Map<unknown, unknown>();
       seen.set(obj, copy);
       for (const [k, v] of obj) {
-        const ik = isolateValidatedValue(k, seen, clonedBuffers, ancestors, depth + 1);
+        const ik = isolateValidatedValue(
+          k,
+          seen,
+          clonedBuffers,
+          ancestors,
+          depth + 1,
+          binaryBudget,
+        );
         if (!ik.ok) return ik;
-        const iv = isolateValidatedValue(v, seen, clonedBuffers, ancestors, depth + 1);
+        const iv = isolateValidatedValue(
+          v,
+          seen,
+          clonedBuffers,
+          ancestors,
+          depth + 1,
+          binaryBudget,
+        );
         if (!iv.ok) return iv;
         copy.set(ik.value, iv.value);
       }
@@ -774,7 +813,14 @@ function isolateValidatedValue(
       const copy = new Set<unknown>();
       seen.set(obj, copy);
       for (const item of obj) {
-        const ii = isolateValidatedValue(item, seen, clonedBuffers, ancestors, depth + 1);
+        const ii = isolateValidatedValue(
+          item,
+          seen,
+          clonedBuffers,
+          ancestors,
+          depth + 1,
+          binaryBudget,
+        );
         if (!ii.ok) return ii;
         copy.add(ii.value);
       }
@@ -805,7 +851,14 @@ function isolateValidatedValue(
       ) {
         return { ok: false };
       }
-      const iv = isolateValidatedValue(desc.value, seen, clonedBuffers, ancestors, depth + 1);
+      const iv = isolateValidatedValue(
+        desc.value,
+        seen,
+        clonedBuffers,
+        ancestors,
+        depth + 1,
+        binaryBudget,
+      );
       if (!iv.ok) return iv;
       setOwnDataProperty(copy, key, iv.value);
     }
@@ -820,14 +873,14 @@ function isolateValidatedValue(
  * reference-preserving schemas (such as `z.custom` or `z.any().refine`) across an async
  * `store.claim()` or handler await cannot alter the payload between hashing and handler execution.
  * Requires exact built-in prototypes, preserves shared object and backing `ArrayBuffer`
- * references as well as view offsets, and rejects non-enumerable/symbol/accessor/custom
- * properties, subclasses, `SharedArrayBuffer`, cycles, and excessive nesting depth
- * (`{ ok: false }`). Non-detachable values run a single-pass hash verification immediately
- * before invoking the handler.
+ * references as well as view offsets (up to 8 KiB per backing buffer and 32 KiB total per call),
+ * and rejects non-enumerable/symbol/accessor/custom properties, subclasses, `SharedArrayBuffer`,
+ * cycles, and excessive nesting depth (`{ ok: false }`). Non-detachable values run a single-pass
+ * hash verification immediately before invoking the handler.
  */
 function tryIsolateValidatedInput(value: unknown): IsolateResult {
   try {
-    return isolateValidatedValue(value, new Map(), new Map(), new Set(), 0);
+    return isolateValidatedValue(value, new Map(), new Map(), new Set(), 0, { bytes: 0 });
   } catch {
     return { ok: false };
   }

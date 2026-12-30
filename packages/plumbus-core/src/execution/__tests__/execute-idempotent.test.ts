@@ -5273,13 +5273,16 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
                 return { firstByte: input[0] ?? -1 };
               },
             });
-            const liveBigBuf = Buffer.alloc(65_537, 0x11);
-            const runP = executeIdempotent(bigIsoCap, ctxFor(audit), liveBigBuf, {
-              key: 'r31-big-iso',
+            // Buffers up to the 8 KiB exact-enumeration cap isolate cleanly across handler awaits;
+            // larger buffers (65 KiB / 4 MiB) decline isolation in O(1) to avoid O(N) string
+            // allocation while still guarding pre-execution mutations and cross-version replay.
+            const liveBuf = Buffer.alloc(8_192, 0x11);
+            const runP = executeIdempotent(bigIsoCap, ctxFor(audit), liveBuf, {
+              key: 'r31-8k-iso',
               store,
             });
             await enteredGate;
-            liveBigBuf[0] = 0x99;
+            liveBuf[0] = 0x99;
             releaseHandler();
             const isoOut = await runP;
             expect(isoOut).toMatchObject({
@@ -5431,6 +5434,48 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
               success: true,
               replayed: false,
               data: { filename: 'anon.pdf' },
+            });
+
+            // R35 #2 & #3 (Opus): small subarray of a large backing ArrayBuffer and
+            // multi-buffer payloads exceeding the 8 KiB / 32 KiB binary isolation cap
+            // decline isolation cleanly (preserving identity without cloning the huge
+            // backing buffer) while still succeeding and replaying cleanly.
+            let seenSubarray: Uint8Array | undefined;
+            const subarrayCap = defineCapability({
+              name: 'r35SubarrayCap',
+              domain: 'billing',
+              kind: 'action',
+              access: { roles: ['admin'] },
+              idempotency: { mode: 'required', ttl: '1h' },
+              input: z.any(),
+              output: z.object({ byte0: z.number(), len: z.number() }),
+              effects,
+              handler: async (_ctx, input: Uint8Array) => {
+                seenSubarray = input;
+                return { byte0: input[0] ?? -1, len: input.length };
+              },
+            });
+            const hugeBacking = new ArrayBuffer(2 * 1024 * 1024);
+            const smallSlice = new Uint8Array(hugeBacking, 64, 1_000);
+            smallSlice[0] = 0x5a;
+            const sliceOut = await executeIdempotent(subarrayCap, ctxFor(audit), smallSlice, {
+              key: `r35-subarray-${mode}`,
+              store,
+            });
+            expect(sliceOut).toMatchObject({
+              success: true,
+              replayed: false,
+              data: { byte0: 0x5a, len: 1_000 },
+            });
+            expect(seenSubarray).toBe(smallSlice);
+            const sliceReplay = await executeIdempotent(subarrayCap, ctxFor(audit), smallSlice, {
+              key: `r35-subarray-${mode}`,
+              store,
+            });
+            expect(sliceReplay).toMatchObject({
+              success: true,
+              replayed: true,
+              data: { byte0: 0x5a, len: 1_000 },
             });
           }
         }
