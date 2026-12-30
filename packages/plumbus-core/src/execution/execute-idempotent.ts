@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { inspect, isDeepStrictEqual, types as nodeTypes } from 'node:util';
+import { isDeepStrictEqual, types as nodeTypes } from 'node:util';
 import type { z } from 'zod';
 import {
   IdempotencyAbortedError,
@@ -265,37 +265,12 @@ function hasOwnTypedArrayBuiltinProp(obj: object): boolean {
   return false;
 }
 
-interface DeferredLargeBinaryCheck {
-  orig: ArrayBufferView;
-  clean: ArrayBufferView;
-}
-
-const HIDDEN_PROP_INSPECT_OPTIONS = {
-  showHidden: true,
-  customInspect: false,
-  getters: false,
-  maxArrayLength: 0,
-  depth: 0,
-} as const;
-
-function hasHiddenPropsOnLargeTypedArray(checks: readonly DeferredLargeBinaryCheck[]): boolean {
-  for (let i = 0; i < checks.length; i++) {
-    const entry = checks[i];
-    if (!entry) continue;
-    if (
-      inspect(entry.orig, HIDDEN_PROP_INSPECT_OPTIONS) !==
-      inspect(entry.clean, HIDDEN_PROP_INSPECT_OPTIONS)
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
+const MAX_EXACT_TYPED_ARRAY_ISOLATION_LEN = 131_072;
 
 function hasExtraOwnPropsOnTypedArray(
   obj: ArrayBufferView,
   makeCleanView: () => ArrayBufferView,
-  deferredChecks?: DeferredLargeBinaryCheck[],
+  exactOnlyLimit?: number,
 ): boolean {
   if (Object.getOwnPropertySymbols(obj).length > 0) return true;
   // Check built-in TypedArray/Buffer property names (including `constructor` and `toJSON`)
@@ -303,20 +278,21 @@ function hasExtraOwnPropsOnTypedArray(
   // (`Symbol.hasInstance`), non-enumerable `toJSON`, and built-in getters are caught in O(1).
   if (hasOwnTypedArrayBuiltinProp(obj)) return true;
   const len = (obj as Uint8Array).length;
+  if (exactOnlyLimit !== undefined) {
+    // Isolation path: use exact `Object.getOwnPropertyNames` up to 128 KiB (zero JS traps,
+    // full hidden-metadata preservation); above 128 KiB decline isolation cleanly so multi-MB
+    // buffers never trigger O(N) string allocation or `util.inspect` traps while `verify()`
+    // still guards against mutations across `await store.claim()`.
+    if (len > exactOnlyLimit) return true;
+    return Object.getOwnPropertyNames(obj).length !== len;
+  }
   if (len <= 1024) {
     return Object.getOwnPropertyNames(obj).length !== len;
   }
-  // Above 1,024 elements, `Object.getOwnPropertyNames` allocates one string per byte index
-  // (hundreds of MiB on multi-megabyte buffers). `util.isDeepStrictEqual` compares the
+  // Alternate-hash safety path above 1,024 elements: `util.isDeepStrictEqual` compares the
   // view against a clean view over the same buffer in ~1–2 ms with zero RSS blowup and
-  // without invoking getters or proxy traps; non-enumerable own properties are checked
-  // post-hash via `deferredChecks` so `util.inspect` can never run before primary hashing.
-  const clean = makeCleanView();
-  if (!isDeepStrictEqual(obj, clean)) return true;
-  if (deferredChecks) {
-    deferredChecks.push({ orig: obj, clean });
-  }
-  return false;
+  // zero JS traps (and `toJSON` / symbols / built-ins were already checked above).
+  return !isDeepStrictEqual(obj, makeCleanView());
 }
 
 function isArrayIndexKey(key: PropertyKey, len: number): boolean {
@@ -595,7 +571,6 @@ function isolateValidatedValue(
   clonedBuffers: Map<ArrayBuffer, ArrayBuffer>,
   ancestors: Set<object>,
   depth: number,
-  deferredBinaryChecks: DeferredLargeBinaryCheck[],
 ): IsolateResult {
   const cloneArrayBuffer = (buf: ArrayBuffer): ArrayBuffer => {
     const existing = clonedBuffers.get(buf);
@@ -682,7 +657,7 @@ function isolateValidatedValue(
       hasExtraOwnPropsOnTypedArray(
         obj,
         () => Buffer.from(obj.buffer as ArrayBuffer, obj.byteOffset, obj.byteLength),
-        deferredBinaryChecks,
+        MAX_EXACT_TYPED_ARRAY_ISOLATION_LEN,
       )
     ) {
       return { ok: false };
@@ -718,7 +693,7 @@ function isolateValidatedValue(
       hasExtraOwnPropsOnTypedArray(
         typed,
         () => new TypedCtor(typed.buffer as ArrayBuffer, typed.byteOffset, typed.length),
-        deferredBinaryChecks,
+        MAX_EXACT_TYPED_ARRAY_ISOLATION_LEN,
       )
     ) {
       return { ok: false };
@@ -775,14 +750,7 @@ function isolateValidatedValue(
         ) {
           return { ok: false };
         }
-        const item = isolateValidatedValue(
-          desc.value,
-          seen,
-          clonedBuffers,
-          ancestors,
-          depth + 1,
-          deferredBinaryChecks,
-        );
+        const item = isolateValidatedValue(desc.value, seen, clonedBuffers, ancestors, depth + 1);
         if (!item.ok) return item;
         copy[idx] = item.value;
       }
@@ -793,23 +761,9 @@ function isolateValidatedValue(
       const copy = new Map<unknown, unknown>();
       seen.set(obj, copy);
       for (const [k, v] of obj) {
-        const ik = isolateValidatedValue(
-          k,
-          seen,
-          clonedBuffers,
-          ancestors,
-          depth + 1,
-          deferredBinaryChecks,
-        );
+        const ik = isolateValidatedValue(k, seen, clonedBuffers, ancestors, depth + 1);
         if (!ik.ok) return ik;
-        const iv = isolateValidatedValue(
-          v,
-          seen,
-          clonedBuffers,
-          ancestors,
-          depth + 1,
-          deferredBinaryChecks,
-        );
+        const iv = isolateValidatedValue(v, seen, clonedBuffers, ancestors, depth + 1);
         if (!iv.ok) return iv;
         copy.set(ik.value, iv.value);
       }
@@ -820,14 +774,7 @@ function isolateValidatedValue(
       const copy = new Set<unknown>();
       seen.set(obj, copy);
       for (const item of obj) {
-        const ii = isolateValidatedValue(
-          item,
-          seen,
-          clonedBuffers,
-          ancestors,
-          depth + 1,
-          deferredBinaryChecks,
-        );
+        const ii = isolateValidatedValue(item, seen, clonedBuffers, ancestors, depth + 1);
         if (!ii.ok) return ii;
         copy.add(ii.value);
       }
@@ -858,14 +805,7 @@ function isolateValidatedValue(
       ) {
         return { ok: false };
       }
-      const iv = isolateValidatedValue(
-        desc.value,
-        seen,
-        clonedBuffers,
-        ancestors,
-        depth + 1,
-        deferredBinaryChecks,
-      );
+      const iv = isolateValidatedValue(desc.value, seen, clonedBuffers, ancestors, depth + 1);
       if (!iv.ok) return iv;
       setOwnDataProperty(copy, key, iv.value);
     }
@@ -885,12 +825,9 @@ function isolateValidatedValue(
  * (`{ ok: false }`). Non-detachable values run a single-pass hash verification immediately
  * before invoking the handler.
  */
-function tryIsolateValidatedInput(
-  value: unknown,
-  deferredBinaryChecks: DeferredLargeBinaryCheck[] = [],
-): IsolateResult {
+function tryIsolateValidatedInput(value: unknown): IsolateResult {
   try {
-    return isolateValidatedValue(value, new Map(), new Map(), new Set(), 0, deferredBinaryChecks);
+    return isolateValidatedValue(value, new Map(), new Map(), new Set(), 0);
   } catch {
     return { ok: false };
   }
@@ -934,15 +871,9 @@ export async function runIdempotent<T>(
     return result.success ? { ...result, replayed: false } : result;
   }
 
-  const executeWithoutClaim = async (
-    skipIsolation = false,
-  ): Promise<IdempotentCapabilityResult<T>> => {
-    const input = skipIsolation
-      ? parsed.data
-      : (() => {
-          const snapshot = tryIsolateValidatedInput(parsed.data);
-          return snapshot.ok ? snapshot.value : parsed.data;
-        })();
+  const executeWithoutClaim = async (): Promise<IdempotentCapabilityResult<T>> => {
+    // Non-idempotent paths (denied caller, anonymous optional-key caller) never claim or
+    // hash, so pass `parsed.data` directly without cloning or stripping hidden metadata.
     const result = await execute(
       ctx,
       attachInputValidation(
@@ -950,7 +881,7 @@ export async function runIdempotent<T>(
         {
           status: 'valid',
           capability,
-          input,
+          input: parsed.data,
         },
       ),
     );
@@ -958,8 +889,7 @@ export async function runIdempotent<T>(
   };
 
   if (!evaluateAccess(capability.access, ctx.auth).allowed) {
-    // Denied callers fail before the handler runs, so skip input cloning overhead.
-    return executeWithoutClaim(true);
+    return executeWithoutClaim();
   }
 
   const principal: IdempotencyPrincipal = {
@@ -1029,9 +959,8 @@ export async function runIdempotent<T>(
     );
   };
 
-  const parsedDeferredChecks: DeferredLargeBinaryCheck[] = [];
-  const isolatedRes = tryIsolateValidatedInput(parsed.data, parsedDeferredChecks);
-  const hashSnapshot = distinctHashInput ? tryIsolateValidatedInput(hashedData) : isolatedRes;
+  const isolated = tryIsolateValidatedInput(parsed.data);
+  const hashSnapshot = distinctHashInput ? tryIsolateValidatedInput(hashedData) : isolated;
   const hashData = hashSnapshot.ok ? hashSnapshot.value : hashedData;
   let payloadHash: string;
   let executionHash: string;
@@ -1052,29 +981,12 @@ export async function runIdempotent<T>(
     // with zero proxy overhead or DAG memory blowup.
     payloadHash = computePayloadHash(hashData);
     executionHash =
-      !isolatedRes.ok && distinctHashInput ? computePayloadHash(parsed.data) : payloadHash;
+      !isolated.ok && distinctHashInput ? computePayloadHash(parsed.data) : payloadHash;
     if (safeAltBeforeHash && legacyPrimary) {
       eagerV2FallbackHash = alternateHash(hashData, true);
     }
   } catch (err) {
     return hashErrorFailure(err);
-  }
-
-  // Check non-enumerable own properties on >1,024-element TypedArrays/Buffers AFTER
-  // primary hashing so `util.inspect` can never run before `computePayloadHash`, while
-  // still declining isolation when handler-visible non-enumerable metadata is attached.
-  const isolated: IsolateResult =
-    isolatedRes.ok &&
-    parsedDeferredChecks.length > 0 &&
-    hasHiddenPropsOnLargeTypedArray(parsedDeferredChecks)
-      ? { ok: false }
-      : isolatedRes;
-  if (!isolated.ok && isolatedRes.ok && distinctHashInput) {
-    try {
-      executionHash = computePayloadHash(parsed.data);
-    } catch (err) {
-      return hashErrorFailure(err);
-    }
   }
 
   const verify = (_input?: unknown): void => {

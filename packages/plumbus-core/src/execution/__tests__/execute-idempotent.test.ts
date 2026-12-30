@@ -5366,6 +5366,72 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
                 'idempotency_conflict',
               );
             }
+
+            // R34 #1 & #2 (Astra & Opus):
+            // (a) Hidden metadata containing throwing `fn.name` getter or mutating
+            //     `Symbol.toStringTag` getter never executes during isolation checks.
+            // (b) Anonymous caller with optional idempotency preserves hidden binary metadata.
+            let trapCalls = 0;
+            const evilFn = () => {};
+            Object.defineProperty(evilFn, 'name', {
+              get() {
+                trapCalls += 1;
+                throw new Error('hidden fn.name getter must not execute');
+              },
+            });
+            const evilBuf = Buffer.alloc(1_025, 0x43);
+            Object.defineProperty(evilBuf, 'hiddenFn', { value: evilFn, enumerable: false });
+            Object.defineProperty(evilBuf, 'hiddenTag', {
+              value: {
+                get [Symbol.toStringTag]() {
+                  trapCalls += 1;
+                  evilBuf[0] = 0x99;
+                  return 'Evil';
+                },
+              },
+              enumerable: false,
+            });
+            const evilOut = await executeIdempotent(cap, ctxFor(audit), evilBuf, {
+              key: `r34-hidden-traps-${mode}`,
+              store,
+            });
+            expect(evilOut).toMatchObject({ success: true, replayed: false });
+            expect(trapCalls).toBe(0);
+            expect(evilBuf[0]).toBe(0x43);
+
+            const anonOptCap = defineCapability({
+              name: 'r34AnonOptCap',
+              domain: 'billing',
+              kind: 'action',
+              access: { public: true },
+              idempotency: { mode: 'optional', ttl: '1h' },
+              input: z.any(),
+              output: z.object({ filename: z.string().optional() }),
+              effects,
+              handler: async (_ctx, input: Buffer & { filename?: string }) => ({
+                filename: input.filename,
+              }),
+            });
+            const anonCtx = createTestContext({
+              auth: {
+                roles: [],
+                scopes: [],
+                provider: 'test',
+                authenticatedAt: new Date(),
+              },
+              audit,
+            });
+            const anonBuf = Buffer.alloc(1_025, 0x44);
+            Object.defineProperty(anonBuf, 'filename', { value: 'anon.pdf', enumerable: false });
+            const anonOut = await executeIdempotent(anonOptCap, anonCtx, anonBuf, {
+              key: `r34-anon-meta-${mode}`,
+              store,
+            });
+            expect(anonOut).toMatchObject({
+              success: true,
+              replayed: false,
+              data: { filename: 'anon.pdf' },
+            });
           }
         }
       } finally {

@@ -871,5 +871,76 @@ describe('zodToOpenApiSchema', () => {
       expect(zodToOpenApiSchema(throwSchema).required).toEqual(['y']);
       expect(throwCalls).toBe(1);
     }
+
+    // R34 #3–#5 (Astra & Opus):
+    // (a) Bound custom `isOptional` on refine/nullable/branded around `z.lazy()` is preserved
+    // (b) Subclasses with `#private` fields do not throw `TypeError` or lose required status
+    // (c) Pre-parsed `ZodObject` clears `_cached` on clone so shared `z.lazy()` still pins
+    // (d) Throwing `isOptional` on shared fields after a defaulted sibling still runs once
+    {
+      function isOptional() {
+        return true;
+      }
+      const refinedWithBound = z.object({ k: z.string() }).refine(() => true);
+      (refinedWithBound as unknown as { isOptional: () => boolean }).isOptional =
+        isOptional.bind(refinedWithBound);
+      expect(zodToOpenApiSchema(z.object({ x: refinedWithBound, y: z.string() })).required).toEqual(
+        ['y'],
+      );
+
+      const lazyBrandedWithBound = z.lazy(() => z.string()).brand<'B'>();
+      (lazyBrandedWithBound as unknown as { isOptional: () => boolean }).isOptional =
+        isOptional.bind(lazyBrandedWithBound);
+      expect(
+        zodToOpenApiSchema(z.object({ x: lazyBrandedWithBound, y: z.string() })).required,
+      ).toEqual(['y']);
+
+      class PrivateFieldNullable<T extends z.ZodTypeAny> extends z.ZodNullable<T> {
+        #required = true;
+        override isOptional(): boolean {
+          return !this.#required;
+        }
+      }
+      const privSub = new PrivateFieldNullable({
+        innerType: z.lazy(() => z.string()),
+        typeName: z.ZodFirstPartyTypeKind.ZodNullable,
+      });
+      expect(zodToOpenApiSchema(z.object({ f: privSub, g: z.string() })).required).toEqual([
+        'f',
+        'g',
+      ]);
+
+      let preParsedLazyCalls = 0;
+      const preParsedLazy = z.lazy(() => {
+        preParsedLazyCalls += 1;
+        return preParsedLazyCalls % 2 === 1 ? z.string().optional() : z.number();
+      });
+      const innerPreParsedObj = z.object({ inner: preParsedLazy });
+      // Populate `innerPreParsedObj._cached` BEFORE converting
+      innerPreParsedObj.safeParse({});
+      preParsedLazyCalls = 0;
+      const preParsedRes = zodToOpenApiSchema(
+        z.object({ wrapped: innerPreParsedObj.default({}), sibling: preParsedLazy }),
+      );
+      expect(preParsedLazyCalls).toBe(1);
+      expect((preParsedRes.properties as Record<string, { type?: string }>).sibling?.type).toBe(
+        'string',
+      );
+
+      let orderThrowCalls = 0;
+      const sharedThrowField = z.string();
+      (sharedThrowField as unknown as { isOptional: () => boolean }).isOptional = () => {
+        orderThrowCalls += 1;
+        if (orderThrowCalls === 1) throw new Error('throws once');
+        return false;
+      };
+      const orderSchema = z.object({
+        d: z.string().default('v'),
+        x: sharedThrowField,
+        y: sharedThrowField,
+      });
+      expect(zodToOpenApiSchema(orderSchema).required).toBeUndefined();
+      expect(orderThrowCalls).toBe(1);
+    }
   });
 });
