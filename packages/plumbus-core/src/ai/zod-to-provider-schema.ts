@@ -596,20 +596,30 @@ function refreshMutatedSnapshots(
 }
 
 function collectSharedRawShapes(...maps: readonly ReadonlyMap<unknown, ObjectShapeSnapshot>[]): {
-  owners: Map<Record<string, unknown>, unknown>;
+  owners: Map<Record<string, unknown>, { def: unknown; snap: ObjectShapeSnapshot }>;
   shared: Set<Record<string, unknown>>;
 } {
-  const owners = new Map<Record<string, unknown>, unknown>();
+  const owners = new Map<Record<string, unknown>, { def: unknown; snap: ObjectShapeSnapshot }>();
   const shared = new Set<Record<string, unknown>>();
   for (let m = 0; m < maps.length; m += 1) {
     const map = maps[m];
     if (!map) continue;
     for (const [def, snap] of map) {
       if (snap.rawShape === null) continue;
-      const existingOwner = owners.get(snap.rawShape);
-      if (existingOwner === undefined) {
-        owners.set(snap.rawShape, def);
-      } else if (existingOwner !== def) {
+      const existing = owners.get(snap.rawShape);
+      if (existing === undefined) {
+        owners.set(snap.rawShape, { def, snap });
+      } else if (
+        existing.def !== def &&
+        (existing.snap.expectedFields === null ||
+          snap.expectedFields === null ||
+          !doFieldsMatch(existing.snap.expectedFields, snap.expectedFields))
+      ) {
+        // Distinct objects returning the SAME mutable rawShape with DIFFERENT field contents
+        // (e.g., two `z.late.object()` getters reusing a scratchpad object) must preserve
+        // their own snapshots rather than reading live scratchpad state. Distinct wrappers
+        // over the exact same unmodified backing shape (e.g., `obj.describe(...)`) keep
+        // occurrence-tracked live hybrid handling so post-mutation reuses see live fields.
         shared.add(snap.rawShape);
       }
     }
@@ -1395,6 +1405,10 @@ function inspectSchemaForCache(
             index: i,
             expected: expectedItems[i],
           });
+          // Record entry into slot `i` (with count `i`, not `i + 1`) BEFORE recursing so if
+          // `childInspect` exits early (e.g., `.default()` alongside `.push()`), the pre-append
+          // length cap stays active while self-slot replacement at `i` still reads live.
+          if (!visitedArraySlots.has(def)) visitedArraySlots.set(def, i);
           let ok: boolean;
           try {
             ok = childInspect(expectedItems[i]);
@@ -1458,6 +1472,7 @@ function inspectSchemaForCache(
             index: i,
             expected: expectedOptions[i],
           });
+          if (!visitedArraySlots.has(def)) visitedArraySlots.set(def, i);
           let ok: boolean;
           try {
             ok = childInspect(expectedOptions[i]);
@@ -1780,11 +1795,26 @@ export function zodToProviderJsonSchema(
     schemaObj: unknown,
     memo = new Map<unknown, unknown>(),
   ): unknown => {
-    if (hybridArrayByDef.size === 0 || !isRecord(schemaObj)) return schemaObj;
+    if ((hybridArrayByDef.size === 0 && hybridEnumByDef.size === 0) || !isRecord(schemaObj)) {
+      return schemaObj;
+    }
     if (memo.has(schemaObj)) return memo.get(schemaObj);
     const defObj = schemaObj._def;
     if (!isRecord(defObj)) return schemaObj;
     memo.set(schemaObj, schemaObj);
+    const enumGuard = hybridEnumByDef.get(defObj);
+    if (enumGuard) {
+      const shadow = Object.create(Object.getPrototypeOf(schemaObj)) as Record<string, unknown>;
+      shadow._def = {
+        ...defObj,
+        values:
+          enumGuard.kind === 'array'
+            ? [...enumGuard.expected]
+            : Object.fromEntries(enumGuard.expected),
+      };
+      memo.set(schemaObj, shadow);
+      return shadow;
+    }
     const hybrid = hybridArrayByDef.get(defObj);
     const arrGuard = hybrid ? arrayGuardByDef.get(defObj) : undefined;
     const shadowMemberList = (list: unknown[]): unknown[] | null => {
@@ -1860,7 +1890,9 @@ export function zodToProviderJsonSchema(
   };
 
   const wrapShapeForHybridOptional = (shape: unknown): unknown => {
-    if (hybridArrayByDef.size === 0 || !isRecord(shape)) return shape;
+    if ((hybridArrayByDef.size === 0 && hybridEnumByDef.size === 0) || !isRecord(shape)) {
+      return shape;
+    }
     // Use a fresh null-prototype target so frozen parent shapes (`Object.freeze(shape)`)
     // never trip JavaScript Proxy invariants when returning shadowed field wrappers.
     return new Proxy(Object.create(null) as Record<string, unknown>, {
@@ -1882,7 +1914,13 @@ export function zodToProviderJsonSchema(
       },
       get(_target, prop) {
         const val = Reflect.get(shape, prop, shape);
-        if (hybridArrayByDef.size === 0 || !isRecord(val) || !isRecord(val._def)) return val;
+        if (
+          (hybridArrayByDef.size === 0 && hybridEnumByDef.size === 0) ||
+          !isRecord(val) ||
+          !isRecord(val._def)
+        ) {
+          return val;
+        }
         const optionalShadow = shadowSchemaForOptional(val);
         if (optionalShadow === val) return val;
         // Return a lightweight proxy whose `isOptional()` evaluates against the unmutated
@@ -1901,6 +1939,46 @@ export function zodToProviderJsonSchema(
           },
         );
       },
+    });
+  };
+
+  /**
+   * `zod-to-json-schema`'s `parseUnionDef` fast-paths all-`ZodEnum` unions by reading
+   * `option._def.values` directly without invoking `parseDef` / `override`. When any member
+   * of an all-`ZodEnum` union has a pending hybrid enum snapshot, return a shallow options
+   * array with snapshotted `values` and consume one occurrence per shadowed member.
+   */
+  const shadowAllEnumUnionOptions = (options: unknown[]): unknown[] | null => {
+    if (hybridEnumByDef.size === 0 || options.length === 0) return null;
+    const rawOpts: unknown[] = new Array(options.length);
+    let hasHybridEnum = false;
+    for (let i = 0; i < options.length; i += 1) {
+      const opt = options[i];
+      if (!isRecord(opt) || !isRecord(opt._def) || opt._def.typeName !== 'ZodEnum') {
+        return null;
+      }
+      rawOpts[i] = opt;
+      if (hybridEnumByDef.has(opt._def)) {
+        hasHybridEnum = true;
+      }
+    }
+    if (!hasHybridEnum) return null;
+    return rawOpts.map((opt) => {
+      const optRec = opt as Record<string, unknown>;
+      const optDef = optRec._def as Record<string, unknown>;
+      const eg = hybridEnumByDef.get(optDef);
+      if (!eg || eg.kind !== 'array') return opt;
+      const left = (remainingEnumUses.get(optDef) ?? 1) - 1;
+      if (left <= 0) {
+        remainingEnumUses.delete(optDef);
+        hybridEnumByDef.delete(optDef);
+      } else {
+        remainingEnumUses.set(optDef, left);
+      }
+      return {
+        ...optRec,
+        _def: { ...optDef, values: [...eg.expected] },
+      };
     });
   };
 
@@ -1963,6 +2041,10 @@ export function zodToProviderJsonSchema(
           }
           const newItem: Seen = { def, path: refs.currentPath, jsonSchema: undefined };
           refs.seen.set(def, newItem);
+          const unionOpts =
+            arrGuard.prop === 'options'
+              ? (shadowAllEnumUnionOptions(hybridArr) ?? hybridArr)
+              : hybridArr;
           const jsonSchema = (
             arrGuard.prop === 'items'
               ? parseTupleDef(
@@ -1975,7 +2057,7 @@ export function zodToProviderJsonSchema(
               : parseUnionDef(
                   {
                     ...(def as unknown as Parameters<typeof parseUnionDef>[0]),
-                    options: hybridArr as Parameters<typeof parseUnionDef>[0]['options'],
+                    options: unionOpts as Parameters<typeof parseUnionDef>[0]['options'],
                   },
                   refs,
                 )
@@ -1985,6 +2067,33 @@ export function zodToProviderJsonSchema(
           }
           newItem.jsonSchema = jsonSchema;
           return jsonSchema;
+        }
+        if (hybridEnumByDef.size > 0 && def.typeName === 'ZodUnion' && Array.isArray(def.options)) {
+          const shadowedOpts = shadowAllEnumUnionOptions(def.options as unknown[]);
+          if (shadowedOpts !== null) {
+            if (
+              seenItem &&
+              !forceResolution &&
+              seenItem.path.length < refs.currentPath.length &&
+              seenItem.path.every((value, index) => refs.currentPath[index] === value)
+            ) {
+              return ignoreOverride;
+            }
+            const newItem: Seen = { def, path: refs.currentPath, jsonSchema: undefined };
+            refs.seen.set(def, newItem);
+            const jsonSchema = parseUnionDef(
+              {
+                ...(def as unknown as Parameters<typeof parseUnionDef>[0]),
+                options: shadowedOpts as Parameters<typeof parseUnionDef>[0]['options'],
+              },
+              refs,
+            ) as JsonSchema7Type | undefined;
+            if (jsonSchema && def.description) {
+              jsonSchema.description = def.description as string;
+            }
+            newItem.jsonSchema = jsonSchema;
+            return jsonSchema;
+          }
         }
       }
 
@@ -2016,8 +2125,13 @@ export function zodToProviderJsonSchema(
         if (snap.rawShape !== null) {
           const existingOwner = rawShapeOwners.get(snap.rawShape);
           if (existingOwner === undefined) {
-            rawShapeOwners.set(snap.rawShape, def);
-          } else if (existingOwner !== def) {
+            rawShapeOwners.set(snap.rawShape, { def, snap });
+          } else if (
+            existingOwner.def !== def &&
+            (existingOwner.snap.expectedFields === null ||
+              snap.expectedFields === null ||
+              !doFieldsMatch(existingOwner.snap.expectedFields, snap.expectedFields))
+          ) {
             sharedRawShapes.add(snap.rawShape);
           }
         }
@@ -2041,7 +2155,7 @@ export function zodToProviderJsonSchema(
         }
       }
       const shapeForConvert =
-        !isCacheable && hybridArrayByDef.size > 0
+        !isCacheable && (hybridArrayByDef.size > 0 || hybridEnumByDef.size > 0)
           ? wrapShapeForHybridOptional(baseShapeForConvert)
           : baseShapeForConvert;
       const newItem: Seen = { def, path: refs.currentPath, jsonSchema: undefined };

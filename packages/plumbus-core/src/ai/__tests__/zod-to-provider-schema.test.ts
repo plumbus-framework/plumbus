@@ -2668,6 +2668,7 @@ describe('zodToProviderJsonSchema', () => {
         expect(reuseProps.b?.properties?.v?.type).toBe('number');
 
         let doMutEnum = phase === 'cold';
+        let enumGetterCalls = 0;
         const enumVals: [string, ...string[]] = ['alpha', 'beta'];
         const enumSchema = z.enum(enumVals);
         const nativeEnumObj: Record<string, string> = { A: 'one', B: 'two' };
@@ -2681,6 +2682,7 @@ describe('zodToProviderJsonSchema', () => {
                 configurable: true,
                 enumerable: true,
                 get() {
+                  enumGetterCalls += 1;
                   throw new Error('mutated enum getter must not run');
                 },
               });
@@ -2688,6 +2690,7 @@ describe('zodToProviderJsonSchema', () => {
                 configurable: true,
                 enumerable: true,
                 get() {
+                  enumGetterCalls += 1;
                   throw new Error('mutated native enum getter must not run');
                 },
               });
@@ -2703,6 +2706,125 @@ describe('zodToProviderJsonSchema', () => {
         const enumProps = resEnumMut.schema.properties as Record<string, { enum?: unknown[] }>;
         expect(enumProps.e?.enum).toEqual(['alpha', 'beta']);
         expect(enumProps.ne?.enum).toEqual(['one', 'two']);
+        expect(resEnumMut.schema.required).toEqual(['e', 'ne', 'l']);
+        expect(resEnumMut.optionalParameterCount).toBe(0);
+        expect(enumGetterCalls).toBe(0);
+
+        // 18i. Cold append alongside `.default()` in member 0 never invokes the appended getter (Astra R25 #1)
+        for (const kind of ['tuple', 'union'] as const) {
+          let appendedCalls = 0;
+          const throwingLate = z.late.object(() => {
+            appendedCalls += 1;
+            throw new Error('appended getter must not run');
+          });
+          let arrRef: z.ZodTypeAny[] = [];
+          const member0 = z.late.object(() => {
+            arrRef.push(throwingLate);
+            return { x: z.string().default('hi') };
+          });
+          const col =
+            kind === 'tuple'
+              ? z.tuple([member0])
+              : z.union([member0, z.string()] as [z.ZodTypeAny, z.ZodTypeAny]);
+          arrRef = (kind === 'tuple' ? col._def.items : col._def.options) as z.ZodTypeAny[];
+          const sCol = z.object({ c: col });
+          const resCol = zodToProviderJsonSchema(sCol, { keepConstraints });
+          expect(appendedCalls).toBe(0);
+          expect(resCol.schema.required).toEqual(['c']);
+        }
+
+        // 18j. Shared rawShape across `obj` and `obj.describe(...)` keeps pre-mutation fields for
+        // `a`/`x` and reads live mutated fields for `b` after `l` (Astra R25 #2)
+        {
+          let doMutDesc = phase === 'cold';
+          const sharedShape: Record<string, z.ZodTypeAny> = { v: z.string() };
+          const obj = z.object(sharedShape);
+          const descObj = obj.describe('also');
+          const sSharedDesc = z.object({
+            a: obj,
+            x: descObj,
+            l: z.late.object(() => {
+              if (doMutDesc) sharedShape.v = z.number();
+              return { ok: z.string() };
+            }),
+            b: obj,
+          });
+          if (phase === 'warm') {
+            zodToProviderJsonSchema(sSharedDesc, { keepConstraints });
+            doMutDesc = true;
+          }
+          const resSharedDesc = zodToProviderJsonSchema(sSharedDesc, { keepConstraints });
+          const sdProps = resSharedDesc.schema.properties as Record<
+            string,
+            { properties?: Record<string, { type?: string }> }
+          >;
+          expect(sdProps.a?.properties?.v?.type).toBe('string');
+          expect(sdProps.x?.properties?.v?.type).toBe('string');
+          expect(sdProps.b?.properties?.v?.type).toBe('number');
+        }
+
+        // 18k. All-enum `z.union([e, z.enum(['c'])])` consumes the pre-mutation enum snapshot so
+        // `u` preserves `['a','b','c']` and later `f: e` sees `['q','b']` (Astra R25 #3 & Opus R25 #2/#3)
+        {
+          let doMutUnionEnum = phase === 'cold';
+          const vals: [string, ...string[]] = ['a', 'b'];
+          const e = z.enum(vals);
+          const sAllEnumUnion = z.object({
+            u: z.union([e, z.enum(['c'])]),
+            l: z.late.object(() => {
+              if (doMutUnionEnum) vals[0] = 'q';
+              return { ok: z.string() };
+            }),
+            f: e,
+          });
+          if (phase === 'warm') {
+            zodToProviderJsonSchema(sAllEnumUnion, { keepConstraints });
+            doMutUnionEnum = true;
+          }
+          const resAllEnum = zodToProviderJsonSchema(sAllEnumUnion, { keepConstraints });
+          const aeProps = resAllEnum.schema.properties as Record<string, { enum?: unknown[] }>;
+          expect(aeProps.u?.enum).toEqual(['a', 'b', 'c']);
+          expect(aeProps.f?.enum).toEqual(['q', 'b']);
+          expect(resAllEnum.schema.required).toEqual(['u', 'l', 'f']);
+          expect(resAllEnum.optionalParameterCount).toBe(0);
+        }
+
+        // 18l. All-enum union whose enum element is replaced with a throwing getter succeeds and stays required
+        {
+          let doThrowEnum = phase === 'cold';
+          let throwEnumCalls = 0;
+          const vals: [string, ...string[]] = ['a', 'b'];
+          const e = z.enum(vals);
+          const sThrowAllEnum = z.object({
+            u: z.union([e, z.enum(['c'])]),
+            l: z.late.object(() => {
+              if (doThrowEnum) {
+                Object.defineProperty(vals, 0, {
+                  configurable: true,
+                  enumerable: true,
+                  get() {
+                    throwEnumCalls += 1;
+                    throw new Error('all-enum union mutated getter must not run');
+                  },
+                });
+              }
+              return { ok: z.string() };
+            }),
+          });
+          if (phase === 'warm') {
+            zodToProviderJsonSchema(sThrowAllEnum, { keepConstraints });
+            doThrowEnum = true;
+          }
+          const resThrowAllEnum = zodToProviderJsonSchema(sThrowAllEnum, { keepConstraints });
+          const taeProps = resThrowAllEnum.schema.properties as Record<
+            string,
+            { enum?: unknown[] }
+          >;
+          expect(taeProps.u?.enum).toEqual(['a', 'b', 'c']);
+          expect(resThrowAllEnum.schema.required).toEqual(['u', 'l']);
+          expect(resThrowAllEnum.optionalParameterCount).toBe(0);
+          expect(throwEnumCalls).toBe(0);
+        }
       }
 
       // 18g. Initially empty tuple does not leak later sibling `.push()` into current conversion (Astra R21 #3)
