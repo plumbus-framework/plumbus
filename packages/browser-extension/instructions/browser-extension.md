@@ -59,7 +59,7 @@ Load the unpacked build from `.output/` (WXT prints the path).
 ## Architecture
 
 - **Popup** — login `fetch` to `${apiBaseUrl}/api/auth/login`, writes token to storage.
-- **Background** — routes capability calls; attaches `Authorization`; explicit capability registry; on `401`, calls `refreshAuth()` once (concurrent callers share the same in-flight refresh).
+- **Background** — routes capability calls; attaches `Authorization`; explicit capability registry; on `401`, calls `refreshAuthForToken()` once (concurrent callers for the same token share the same in-flight refresh; returns `AUTH_CHANGED` if credentials switched to another account or `AUTH_EXPIRED` if expired) and `clearAuthIfToken()` if the retry still returns `401` (`refreshAuth()` remains exported from `src/auth-store.ts` for direct use).
 - **Content scripts** — call capabilities via `invoke()` only; never read the token directly.
 
 Re-run `plumbus browser-extension scaffold` after capability changes to refresh `src/client/api.ts`.

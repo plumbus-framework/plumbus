@@ -27,6 +27,7 @@ export type {
   IdempotentCapabilityResult,
 } from './execute-idempotent.js';
 
+export { hasAuthRole } from './auth-roles.js';
 export { evaluateAccess } from './authorization.js';
 export type { AuthorizationResult } from './authorization.js';
 

@@ -65,5 +65,32 @@ describe('provider-kit barrel', () => {
     expect(Array.from(hex)).toEqual([10, 11, 12]);
     expect(hex.byteOffset).toBe(0);
     expect(hex.buffer.byteLength).toBe(3);
+
+    const large = Buffer.alloc(16_384, 0x5a);
+    const largeB64 = kit.decodeBase64Audio(large.toString('base64'));
+    expect(largeB64.byteLength).toBe(16_384);
+    expect(largeB64.byteOffset).toBe(0);
+    expect(largeB64.buffer.byteLength).toBe(16_384);
+    expect(largeB64[0]).toBe(0x5a);
+    expect(largeB64[16_383]).toBe(0x5a);
+
+    const largeHex = kit.decodeHexAudio(large.toString('hex'));
+    expect(largeHex.byteLength).toBe(16_384);
+    expect(largeHex.byteOffset).toBe(0);
+    expect(largeHex.buffer.byteLength).toBe(16_384);
+    expect(largeHex[0]).toBe(0x5a);
+
+    expect(kit.decodeBase64Audio('').byteLength).toBe(0);
+    expect(kit.decodeHexAudio('').byteLength).toBe(0);
+
+    const whitespaceB64 = kit.decodeBase64Audio('  AQID  ');
+    expect(Array.from(whitespaceB64)).toEqual([1, 2, 3]);
+    expect(whitespaceB64.byteOffset).toBe(0);
+    expect(whitespaceB64.buffer.byteLength).toBe(3);
+
+    const malformedHex = kit.decodeHexAudio('0azz0b');
+    expect(Array.from(malformedHex)).toEqual([10]);
+    expect(malformedHex.byteOffset).toBe(0);
+    expect(malformedHex.buffer.byteLength).toBe(1);
   });
 });

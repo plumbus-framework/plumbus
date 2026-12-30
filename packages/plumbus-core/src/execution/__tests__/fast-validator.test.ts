@@ -1,9 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
+import { createInMemoryIdempotencyStore } from '../../idempotency/index.js';
+import { simulateFlow } from '../../testing/index.js';
 import type { CapabilityContract } from '../../types/capability.js';
+import type { FlowDefinition } from '../../types/flow.js';
 import type { AuthContext } from '../../types/security.js';
 import { executeCapability } from '../capability-executor.js';
 import { createExecutionContext } from '../context-factory.js';
+import { executeIdempotent } from '../execute-idempotent.js';
 import { fastSafeParse, getFastValidator } from '../fast-validator.js';
 
 /**
@@ -162,7 +166,7 @@ describe('fast-validator: primitive and composite parity vectors', () => {
     const vectors: [z.ZodTypeAny, unknown[]][] = [
       [z.string(), ['', 'hello', 123, null, undefined, {}, []]],
       [
-        z.string().min(2).max(5).startsWith('a').endsWith('z').includes('m', 1),
+        z.string().min(2).max(5).startsWith('a').endsWith('z').includes('m', { position: 1 }),
         ['amz', 'ammz', 'az', 'ammmzz', 'bmz', 'amx', 'mza', 123],
       ],
       [
@@ -486,7 +490,10 @@ describe('fast-validator: adversarial & bad-condition stress tests', () => {
     const fastRes = fastSafeParse(listSchema, valid);
     expect(fastRes.success).toBe(true);
     if (fastRes.success) {
-      expect(fastRes.data).toBe(valid);
+      expect(fastRes.data).toEqual(valid);
+      expect(fastRes.data).not.toBe(valid);
+      expect(fastRes.data.items).not.toBe(valid.items);
+      expect(fastRes.data.items[0]).not.toBe(valid.items[0]);
     }
 
     const tailInvalid = {
@@ -669,5 +676,196 @@ describe('fast-validator: executeCapability integration parity', () => {
     if (res.success) {
       expect(res.data).toEqual({ greeting: 'Hello Alice', doubled: 6 });
     }
+  });
+
+  it('detaches caller objects, arrays, tuples, and records while keeping z.any()/z.unknown() references', () => {
+    const opaque = { keepRef: true };
+    const schema = z.object({
+      nested: z.object({ count: z.number() }),
+      items: z.array(z.object({ label: z.string() })),
+      pair: z.tuple([z.string(), z.object({ ok: z.boolean() })]),
+      attrs: z.record(z.string(), z.array(z.string())),
+      rawAny: z.any(),
+      rawUnknown: z.unknown(),
+    });
+    const shared = { label: 'a' };
+    const input = Object.freeze({
+      nested: Object.freeze({ count: 1 }),
+      items: Object.freeze([shared, shared]),
+      pair: ['k', { ok: true }] as [string, { ok: boolean }],
+      attrs: { g: ['x'] },
+      rawAny: opaque,
+      rawUnknown: opaque,
+    });
+
+    const res = fastSafeParse(schema, input);
+    expect(res.success).toBe(true);
+    if (!res.success) return;
+
+    expect(res.data).not.toBe(input);
+    expect(res.data.nested).not.toBe(input.nested);
+    expect(res.data.items).not.toBe(input.items);
+    expect(res.data.items[0]).not.toBe(res.data.items[1]);
+    expect(res.data.pair).not.toBe(input.pair);
+    expect(res.data.attrs).not.toBe(input.attrs);
+    expect(res.data.attrs.g).not.toBe(input.attrs.g);
+    expect(res.data.rawAny).toBe(opaque);
+    expect(res.data.rawUnknown).toBe(opaque);
+
+    // Mutating returned output does not throw on previously frozen inputs or affect caller data
+    res.data.nested.count = 99;
+    if (res.data.items[0]) {
+      res.data.items[0].label = 'changed';
+    }
+    expect(input.nested.count).toBe(1);
+    expect(shared.label).toBe('a');
+    expect(res.data.items[1]?.label).toBe('a');
+  });
+
+  it('prevents handler input mutation from corrupting caller retries, idempotency keys, flow state, or cached outputs', async () => {
+    // 1. Handler mutates input + caller retries with same object & idempotency key
+    const store = createInMemoryIdempotencyStore();
+    const chargeCap = {
+      name: 'charge',
+      kind: 'action',
+      domain: 'billing',
+      input: z.object({ amount: z.number() }),
+      output: z.object({ total: z.number() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'optional' as const },
+      handler: async (_ctx: unknown, input: { amount: number }) => {
+        input.amount += 5;
+        return { total: input.amount };
+      },
+    } as unknown as CapabilityContract;
+
+    const callerPayload = { amount: 100 };
+    const first = await executeIdempotent(chargeCap, makeCtx(), callerPayload, {
+      key: 'idem-1',
+      store,
+    });
+    expect(first).toEqual({ success: true, data: { total: 105 }, replayed: false });
+    expect(callerPayload.amount).toBe(100);
+
+    const retry = await executeIdempotent(chargeCap, makeCtx(), callerPayload, {
+      key: 'idem-1',
+      store,
+    });
+    expect(retry).toEqual({ success: true, data: { total: 105 }, replayed: true });
+
+    // 2. Handler returning a module-level cached object: caller mutating output does not mutate cache
+    const cachedOutput = { id: 'c1', tags: ['v1'] };
+    const cachedCap = {
+      name: 'getCached',
+      kind: 'query',
+      domain: 'billing',
+      input: z.object({ id: z.string() }),
+      output: z.object({ id: z.string(), tags: z.array(z.string()) }),
+      effects: { data: [], events: [], external: [], ai: false },
+      access: { roles: ['admin'] },
+      handler: async () => cachedOutput,
+    } as unknown as CapabilityContract;
+
+    const out1 = await executeCapability(cachedCap, makeCtx(), { id: 'c1' });
+    expect(out1.success).toBe(true);
+    if (out1.success) {
+      out1.data.tags.push('mutated');
+    }
+    expect(cachedOutput.tags).toEqual(['v1']);
+
+    // 3. Output with non-enumerable toJSON does not leak undeclared private fields on JSON.stringify
+    const toJsonCap = {
+      name: 'publicView',
+      kind: 'query',
+      domain: 'billing',
+      input: z.object({ id: z.string() }),
+      output: z.object({ id: z.string() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      access: { roles: ['admin'] },
+      handler: async () => {
+        const val = { id: 'u1' };
+        Object.defineProperty(val, 'toJSON', {
+          enumerable: false,
+          value: () => ({ id: 'u1', secret: 'leaked' }),
+        });
+        return val;
+      },
+    } as unknown as CapabilityContract;
+
+    const pubRes = await executeCapability(toJsonCap, makeCtx(), { id: 'u1' });
+    expect(pubRes.success).toBe(true);
+    if (pubRes.success) {
+      expect(JSON.stringify(pubRes.data)).toBe('{"id":"u1"}');
+    }
+
+    // 4. Flow step mutating literal frozen input and $input.items does not crash or corrupt later steps
+    const mutatingStepCap = {
+      name: 'mutateTags',
+      kind: 'action',
+      domain: 'billing',
+      input: z.object({ tags: z.array(z.string()) }),
+      output: z.object({ count: z.number() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      access: { roles: ['admin'] },
+      handler: async (_ctx: unknown, input: { tags: string[] }) => {
+        input.tags.push('x');
+        return { count: input.tags.length };
+      },
+    } as unknown as CapabilityContract;
+
+    const flow = Object.freeze({
+      name: 'tagFlow',
+      domain: 'billing',
+      input: z.object({ tags: z.array(z.string()) }),
+      steps: Object.freeze([
+        Object.freeze({
+          name: 'step1',
+          type: 'capability' as const,
+          capability: 'billing.mutateTags',
+          input: Object.freeze({ tags: Object.freeze(['a']) }),
+        }),
+        Object.freeze({
+          name: 'step2',
+          type: 'capability' as const,
+          capability: 'billing.mutateTags',
+          input: { tags: '$input.tags' },
+        }),
+        Object.freeze({
+          name: 'step3',
+          type: 'capability' as const,
+          capability: 'billing.mutateTags',
+          input: { tags: '$input.tags' },
+        }),
+      ]),
+    }) as unknown as FlowDefinition;
+
+    const sim = await simulateFlow(
+      flow,
+      { tags: ['init1', 'init2'] },
+      { capabilities: [mutatingStepCap], auth: { roles: ['admin'] } },
+    );
+    expect(sim.status).toBe('completed');
+    expect(sim.stepResults.get('step1')?.data).toEqual({ count: 2 });
+    expect(sim.stepResults.get('step2')?.data).toEqual({ count: 3 });
+    expect(sim.stepResults.get('step3')?.data).toEqual({ count: 3 });
+  });
+
+  it('takes the compiled fast path without calling schema._parse on valid input', () => {
+    const schema = z.object({ id: z.string(), count: z.number().int() });
+    const parseSpy = vi.spyOn(schema, '_parse');
+    const res = fastSafeParse(schema, { id: 'ok', count: 42 });
+    expect(res).toEqual({ success: true, data: { id: 'ok', count: 42 } });
+    expect(parseSpy).not.toHaveBeenCalled();
+    parseSpy.mockRestore();
+  });
+
+  it('respects spied schema.safeParse methods', () => {
+    const schema = z.object({ id: z.string() });
+    const spy = vi.spyOn(schema, 'safeParse');
+    const res = fastSafeParse(schema, { id: 'ok' });
+    expect(res).toEqual({ success: true, data: { id: 'ok' } });
+    expect(spy).toHaveBeenCalledTimes(1);
+    spy.mockRestore();
   });
 });

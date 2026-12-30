@@ -382,6 +382,17 @@ export function parseAwsOfferRates(offers: OfferJson[]): Map<string, BedrockMode
   return rates;
 }
 
+const finiteRateSchema = z.number().finite().nonnegative();
+const bedrockModelRateSchema = z.object({
+  inputPerMTok: finiteRateSchema,
+  outputPerMTok: finiteRateSchema,
+  kind: z.enum(['text', 'embedding', 'moderation', 'image', 'audio']).optional().catch(undefined),
+  cacheReadPerMTok: finiteRateSchema.optional(),
+  cacheWritePerMTok: finiteRateSchema.optional(),
+  globalInputPerMTok: finiteRateSchema.optional(),
+  globalOutputPerMTok: finiteRateSchema.optional(),
+});
+
 export function parsePricingFile(raw: unknown): Map<string, BedrockModelRate> {
   if (raw == null || typeof raw !== 'object') {
     throw new Error('Bedrock pricing file must be a JSON object');
@@ -395,45 +406,30 @@ export function parsePricingFile(raw: unknown): Map<string, BedrockModelRate> {
   }
   const rates = new Map<string, BedrockModelRate>();
   for (const [id, rate] of Object.entries(doc.models)) {
-    const finiteRate = z.number().finite().nonnegative();
-    if (
-      !z
-        .object({
-          inputPerMTok: finiteRate,
-          outputPerMTok: finiteRate,
-          cacheReadPerMTok: finiteRate.optional(),
-          cacheWritePerMTok: finiteRate.optional(),
-          globalInputPerMTok: finiteRate.optional(),
-          globalOutputPerMTok: finiteRate.optional(),
-        })
-        .safeParse(rate).success
-    ) {
+    const parsed = bedrockModelRateSchema.safeParse(rate);
+    if (!parsed.success) {
       throw createErrorService().validation(
         `Invalid rate for model "${id}": rates must be finite nonnegative numbers`,
       );
     }
-    if (typeof rate.inputPerMTok !== 'number' || typeof rate.outputPerMTok !== 'number') {
-      throw new Error(
-        `Invalid rate for model "${id}": inputPerMTok and outputPerMTok are required numbers`,
-      );
-    }
+    const data = parsed.data;
     const parsedRate: BedrockModelRate = {
-      inputPerMTok: rate.inputPerMTok,
-      outputPerMTok: rate.outputPerMTok,
-      kind: rate.kind,
+      inputPerMTok: data.inputPerMTok,
+      outputPerMTok: data.outputPerMTok,
+      kind: data.kind,
     };
     // Optional refinements — omitted keys fall back to multipliers / regional.
-    if (typeof rate.cacheReadPerMTok === 'number') {
-      parsedRate.cacheReadPerMTok = rate.cacheReadPerMTok;
+    if (typeof data.cacheReadPerMTok === 'number') {
+      parsedRate.cacheReadPerMTok = data.cacheReadPerMTok;
     }
-    if (typeof rate.cacheWritePerMTok === 'number') {
-      parsedRate.cacheWritePerMTok = rate.cacheWritePerMTok;
+    if (typeof data.cacheWritePerMTok === 'number') {
+      parsedRate.cacheWritePerMTok = data.cacheWritePerMTok;
     }
-    if (typeof rate.globalInputPerMTok === 'number') {
-      parsedRate.globalInputPerMTok = rate.globalInputPerMTok;
+    if (typeof data.globalInputPerMTok === 'number') {
+      parsedRate.globalInputPerMTok = data.globalInputPerMTok;
     }
-    if (typeof rate.globalOutputPerMTok === 'number') {
-      parsedRate.globalOutputPerMTok = rate.globalOutputPerMTok;
+    if (typeof data.globalOutputPerMTok === 'number') {
+      parsedRate.globalOutputPerMTok = data.globalOutputPerMTok;
     }
     rates.set(id, parsedRate);
     // Also index by normalized family so versioned ids resolve.

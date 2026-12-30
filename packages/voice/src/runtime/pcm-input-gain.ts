@@ -13,25 +13,37 @@ export interface Pcm16LevelStats {
 const DEFAULT_TARGET_RMS_DB = -24;
 const DEFAULT_MAX_GAIN_DB = 18;
 const PEAK_LIMIT_LINEAR = 0.95;
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 
 export function analyzePcm16Levels(data: Uint8Array): Pcm16LevelStats {
   if (data.byteLength < 2) {
     return { rmsDb: -Infinity, peakDb: -Infinity };
   }
 
-  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  const sampleCount = Math.floor(data.byteLength / 2);
-  let sumSquares = 0;
-  let peak = 0;
+  const sampleCount = data.byteLength >>> 1;
+  let sumSquaresInt = 0;
+  let peakInt = 0;
 
-  for (let index = 0; index < sampleCount; index += 1) {
-    const sample = view.getInt16(index * 2, true) / 32_768;
-    const magnitude = Math.abs(sample);
-    peak = Math.max(peak, magnitude);
-    sumSquares += sample * sample;
+  if (IS_LITTLE_ENDIAN && (data.byteOffset & 1) === 0) {
+    const samples = new Int16Array(data.buffer, data.byteOffset, sampleCount);
+    for (let index = 0; index < sampleCount; index += 1) {
+      const sample = samples[index] as number;
+      const magnitude = sample < 0 ? -sample : sample;
+      if (magnitude > peakInt) peakInt = magnitude;
+      sumSquaresInt += sample * sample;
+    }
+  } else {
+    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    for (let index = 0; index < sampleCount; index += 1) {
+      const sample = view.getInt16(index * 2, true);
+      const magnitude = sample < 0 ? -sample : sample;
+      if (magnitude > peakInt) peakInt = magnitude;
+      sumSquaresInt += sample * sample;
+    }
   }
 
-  const rms = Math.sqrt(sumSquares / Math.max(1, sampleCount));
+  const rms = Math.sqrt(sumSquaresInt / Math.max(1, sampleCount)) / 32_768;
+  const peak = peakInt / 32_768;
   return {
     rmsDb: linearToDb(rms),
     peakDb: linearToDb(peak),
@@ -67,25 +79,50 @@ export function applyPcm16InputGain(
       ? PEAK_LIMIT_LINEAR / inputPeakLinear
       : gainLinear;
 
-  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  const sampleCount = Math.floor(data.byteLength / 2);
+  const sampleCount = data.byteLength >>> 1;
   const output = new Uint8Array(data.byteLength);
-  const outputView = new DataView(output.buffer);
+  const scale = effectiveGain * (32_767 / 32_768);
 
-  let outSumSquares = 0;
-  let outPeak = 0;
-  for (let index = 0; index < sampleCount; index += 1) {
-    const sample = (view.getInt16(index * 2, true) / 32_768) * effectiveGain;
-    const clamped = sample > 1 ? 1 : sample < -1 ? -1 : sample;
-    const int16 = Math.round(clamped * 32_767);
-    outputView.setInt16(index * 2, int16, true);
-    const outNormalized = int16 / 32_768;
-    const magnitude = Math.abs(outNormalized);
-    if (magnitude > outPeak) outPeak = magnitude;
-    outSumSquares += outNormalized * outNormalized;
+  let outSumSquaresInt = 0;
+  let outPeakInt = 0;
+
+  if (IS_LITTLE_ENDIAN && (data.byteOffset & 1) === 0) {
+    const in16 = new Int16Array(data.buffer, data.byteOffset, sampleCount);
+    const out16 = new Int16Array(output.buffer, 0, sampleCount);
+    for (let index = 0; index < sampleCount; index += 1) {
+      const scaled = (in16[index] as number) * scale;
+      const int16 = scaled >= 32_767 ? 32_767 : scaled <= -32_767 ? -32_767 : Math.round(scaled);
+      out16[index] = int16;
+      const magnitude = int16 < 0 ? -int16 : int16;
+      if (magnitude > outPeakInt) outPeakInt = magnitude;
+      outSumSquaresInt += int16 * int16;
+    }
+  } else if (IS_LITTLE_ENDIAN) {
+    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    const out16 = new Int16Array(output.buffer, 0, sampleCount);
+    for (let index = 0; index < sampleCount; index += 1) {
+      const scaled = view.getInt16(index * 2, true) * scale;
+      const int16 = scaled >= 32_767 ? 32_767 : scaled <= -32_767 ? -32_767 : Math.round(scaled);
+      out16[index] = int16;
+      const magnitude = int16 < 0 ? -int16 : int16;
+      if (magnitude > outPeakInt) outPeakInt = magnitude;
+      outSumSquaresInt += int16 * int16;
+    }
+  } else {
+    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    const outputView = new DataView(output.buffer);
+    for (let index = 0; index < sampleCount; index += 1) {
+      const scaled = view.getInt16(index * 2, true) * scale;
+      const int16 = scaled >= 32_767 ? 32_767 : scaled <= -32_767 ? -32_767 : Math.round(scaled);
+      outputView.setInt16(index * 2, int16, true);
+      const magnitude = int16 < 0 ? -int16 : int16;
+      if (magnitude > outPeakInt) outPeakInt = magnitude;
+      outSumSquaresInt += int16 * int16;
+    }
   }
 
-  const outRms = Math.sqrt(outSumSquares / Math.max(1, sampleCount));
+  const outRms = Math.sqrt(outSumSquaresInt / Math.max(1, sampleCount)) / 32_768;
+  const outPeak = outPeakInt / 32_768;
   return {
     data: output,
     stats: {

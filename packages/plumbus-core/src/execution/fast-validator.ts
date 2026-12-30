@@ -1,29 +1,33 @@
 import type { z } from 'zod';
 
+const PARSE_FAIL = Symbol('plumbus.fastValidator.fail');
+
 /**
- * Pure, non-mutating predicate compiled from an eligible Zod schema AST.
+ * Pure, single-pass validating parser compiled from an eligible Zod schema AST.
  *
  * Contract:
- * - Returning `true` guarantees that `schema.safeParse(value)` would succeed
- *   AND return a value structurally identical to `value` (no defaults, coercions,
- *   transforms, unknown-key stripping, or prototype/sparse-array normalization).
- * - Returning `false` does NOT necessarily mean `value` is invalid — it signals
- *   that `fastSafeParse` must delegate to `schema.safeParse(value)` to produce
- *   exact Zod error issues, strip unknown keys, or normalize edge-case inputs.
+ * - Returning a value other than the internal failure sentinel guarantees that
+ *   `schema.safeParse(value)` would succeed and return a structurally identical
+ *   value with fresh copies of objects, arrays, tuples, and records (matching
+ *   Zod 3's container-copy semantics, while preserving references for `z.any()`
+ *   and `z.unknown()`).
+ * - Returning the failure sentinel signals that `fastSafeParse` must delegate to
+ *   `schema.safeParse(value)` to produce exact Zod error issues or handle
+ *   edge-case inputs (non-plain prototypes, sparse arrays, getters, etc.).
  */
-export type FastCheckFn = (value: unknown) => boolean;
+export type FastParseFn = (value: unknown) => unknown;
 
 interface CompiledNode {
-  check: FastCheckFn;
-  /** True iff `check(undefined)` is guaranteed to return `true`. */
+  parse: FastParseFn;
+  /** True iff `parse(undefined)` is guaranteed to succeed. */
   acceptsUndefined: boolean;
   /**
-   * True iff there exists any input that Zod accepts (with normalization/stripping)
-   * where `check(value)` conservatively returns `false`. Used to keep `ZodUnion`
-   * branch ordering 100% sound (non-last union branches must have `mayNormalize === false`).
+   * True iff there exists any input that Zod accepts where `parse(value)`
+   * conservatively returns `PARSE_FAIL`. Non-last union branches must have
+   * `mayNormalize === false` so branch selection order always matches Zod.
    */
   mayNormalize: boolean;
-  /** Optional primitive kind tag for specialized tight array loops. */
+  /** Optional primitive kind tag for specialized tight array/object loops. */
   primitiveTag?: 'string' | 'number' | 'boolean';
 }
 
@@ -52,43 +56,58 @@ interface ZodDefLike {
 
 const OBJECT_PROTOTYPE = Object.prototype;
 const hasOwn = Object.hasOwn;
+const lookupGetter = (
+  OBJECT_PROTOTYPE as unknown as {
+    __lookupGetter__: (this: object, prop: PropertyKey) => (() => unknown) | undefined;
+  }
+).__lookupGetter__;
 const MAX_COMPILE_DEPTH = 128;
 const MAX_UNION_OPTIONS = 16;
 
-const validatorCache = new WeakMap<object, FastCheckFn | null>();
+const validatorCache = new WeakMap<object, FastParseFn | null>();
 
-// ── Shared Primitive Predicates ──
+// ── Shared Primitive Parsers ──
 
-function isPlainString(v: unknown): boolean {
-  return typeof v === 'string';
+function parsePlainString(v: unknown): unknown {
+  return typeof v === 'string' ? v : PARSE_FAIL;
 }
 
-function isPlainNumber(v: unknown): boolean {
-  return typeof v === 'number' && !Number.isNaN(v);
+function parsePlainNumber(v: unknown): unknown {
+  return typeof v === 'number' && !Number.isNaN(v) ? v : PARSE_FAIL;
 }
 
-function isPlainBoolean(v: unknown): boolean {
-  return typeof v === 'boolean';
+function parsePlainBoolean(v: unknown): unknown {
+  return typeof v === 'boolean' ? v : PARSE_FAIL;
 }
 
-function isNull(v: unknown): boolean {
-  return v === null;
+function parseNull(v: unknown): unknown {
+  return v === null ? null : PARSE_FAIL;
 }
 
-function isUndefined(v: unknown): boolean {
-  return v === undefined;
+function parseUndefined(v: unknown): unknown {
+  return v === undefined ? undefined : PARSE_FAIL;
 }
 
-function alwaysTrue(): boolean {
-  return true;
+function parsePassthrough(v: unknown): unknown {
+  return v;
 }
 
-function alwaysFalse(): boolean {
-  return false;
+function parseNever(): unknown {
+  return PARSE_FAIL;
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
-  return typeof v === 'object' && v !== null && Object.getPrototypeOf(v) === OBJECT_PROTOTYPE;
+  if (typeof v !== 'object' || v === null || Object.getPrototypeOf(v) !== OBJECT_PROTOTYPE) {
+    return false;
+  }
+  const rec = v as Record<string, unknown>;
+  if (
+    hasOwn(rec, 'then') &&
+    (lookupGetter.call(rec, 'then') !== undefined || typeof rec.then === 'function')
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function isUnsafeObjectKey(key: string): boolean {
@@ -102,7 +121,7 @@ function compileString(def: ZodDefLike): CompiledNode | null {
   const checks = def.checks;
   if (!checks || checks.length === 0) {
     return {
-      check: isPlainString,
+      parse: parsePlainString,
       acceptsUndefined: false,
       mayNormalize: false,
       primitiveTag: 'string',
@@ -168,7 +187,7 @@ function compileString(def: ZodDefLike): CompiledNode | null {
     const p0 = predicates[0];
     if (!p0) return null;
     return {
-      check: (v) => typeof v === 'string' && p0(v),
+      parse: (v) => (typeof v === 'string' && p0(v) ? v : PARSE_FAIL),
       acceptsUndefined: false,
       mayNormalize: false,
     };
@@ -178,20 +197,20 @@ function compileString(def: ZodDefLike): CompiledNode | null {
     const p1 = predicates[1];
     if (!p0 || !p1) return null;
     return {
-      check: (v) => typeof v === 'string' && p0(v) && p1(v),
+      parse: (v) => (typeof v === 'string' && p0(v) && p1(v) ? v : PARSE_FAIL),
       acceptsUndefined: false,
       mayNormalize: false,
     };
   }
 
   return {
-    check: (v) => {
-      if (typeof v !== 'string') return false;
+    parse: (v) => {
+      if (typeof v !== 'string') return PARSE_FAIL;
       for (let i = 0; i < predicates.length; i++) {
         const pred = predicates[i];
-        if (pred && !pred(v)) return false;
+        if (pred && !pred(v)) return PARSE_FAIL;
       }
-      return true;
+      return v;
     },
     acceptsUndefined: false,
     mayNormalize: false,
@@ -205,7 +224,7 @@ function compileNumber(def: ZodDefLike): CompiledNode | null {
   const checks = def.checks;
   if (!checks || checks.length === 0) {
     return {
-      check: isPlainNumber,
+      parse: parsePlainNumber,
       acceptsUndefined: false,
       mayNormalize: false,
       primitiveTag: 'number',
@@ -247,7 +266,7 @@ function compileNumber(def: ZodDefLike): CompiledNode | null {
     const p0 = predicates[0];
     if (!p0) return null;
     return {
-      check: (v) => typeof v === 'number' && !Number.isNaN(v) && p0(v),
+      parse: (v) => (typeof v === 'number' && !Number.isNaN(v) && p0(v) ? v : PARSE_FAIL),
       acceptsUndefined: false,
       mayNormalize: false,
     };
@@ -257,20 +276,20 @@ function compileNumber(def: ZodDefLike): CompiledNode | null {
     const p1 = predicates[1];
     if (!p0 || !p1) return null;
     return {
-      check: (v) => typeof v === 'number' && !Number.isNaN(v) && p0(v) && p1(v),
+      parse: (v) => (typeof v === 'number' && !Number.isNaN(v) && p0(v) && p1(v) ? v : PARSE_FAIL),
       acceptsUndefined: false,
       mayNormalize: false,
     };
   }
 
   return {
-    check: (v) => {
-      if (typeof v !== 'number' || Number.isNaN(v)) return false;
+    parse: (v) => {
+      if (typeof v !== 'number' || Number.isNaN(v)) return PARSE_FAIL;
       for (let i = 0; i < predicates.length; i++) {
         const pred = predicates[i];
-        if (pred && !pred(v)) return false;
+        if (pred && !pred(v)) return PARSE_FAIL;
       }
-      return true;
+      return v;
     },
     acceptsUndefined: false,
     mayNormalize: false,
@@ -292,10 +311,10 @@ function compileLiteral(def: ZodDefLike): CompiledNode | null {
     return null;
   }
   if (t === 'number' && Number.isNaN(expected as number)) {
-    return { check: alwaysFalse, acceptsUndefined: false, mayNormalize: false };
+    return { parse: parseNever, acceptsUndefined: false, mayNormalize: false };
   }
   return {
-    check: (v) => v === expected,
+    parse: (v) => (v === expected ? v : PARSE_FAIL),
     acceptsUndefined: expected === undefined,
     mayNormalize: false,
   };
@@ -305,15 +324,19 @@ function compileEnum(def: ZodDefLike): CompiledNode | null {
   if (!Array.isArray(def.values)) return null;
   const values = def.values;
   if (values.length === 0) {
-    return { check: alwaysFalse, acceptsUndefined: false, mayNormalize: false };
+    return { parse: parseNever, acceptsUndefined: false, mayNormalize: false };
   }
   if (values.length === 1) {
     const only = values[0];
-    return { check: (v) => v === only, acceptsUndefined: false, mayNormalize: false };
+    return {
+      parse: (v) => (v === only ? v : PARSE_FAIL),
+      acceptsUndefined: false,
+      mayNormalize: false,
+    };
   }
   const set = new Set<unknown>(values);
   return {
-    check: (v) => typeof v === 'string' && set.has(v),
+    parse: (v) => (typeof v === 'string' && set.has(v) ? v : PARSE_FAIL),
     acceptsUndefined: false,
     mayNormalize: false,
   };
@@ -339,7 +362,7 @@ function compileNativeEnum(def: ZodDefLike): CompiledNode | null {
   }
   const set = new Set<unknown>(validValues);
   return {
-    check: (v) => (typeof v === 'string' || typeof v === 'number') && set.has(v),
+    parse: (v) => ((typeof v === 'string' || typeof v === 'number') && set.has(v) ? v : PARSE_FAIL),
     acceptsUndefined: false,
     mayNormalize: false,
   };
@@ -361,12 +384,16 @@ function compileArray(def: ZodDefLike, depth: number, seen: Set<object>): Compil
   if (!hasLengthBounds) {
     if (elem.primitiveTag === 'string') {
       return {
-        check: (v) => {
-          if (!Array.isArray(v)) return false;
-          for (let i = 0, len = v.length; i < len; i++) {
-            if (typeof v[i] !== 'string') return false;
+        parse: (v) => {
+          if (!Array.isArray(v)) return PARSE_FAIL;
+          const len = v.length;
+          const out = new Array<string>(len);
+          for (let i = 0; i < len; i++) {
+            const el = v[i];
+            if (typeof el !== 'string') return PARSE_FAIL;
+            out[i] = el;
           }
-          return true;
+          return out;
         },
         acceptsUndefined: false,
         mayNormalize: false,
@@ -374,13 +401,16 @@ function compileArray(def: ZodDefLike, depth: number, seen: Set<object>): Compil
     }
     if (elem.primitiveTag === 'number') {
       return {
-        check: (v) => {
-          if (!Array.isArray(v)) return false;
-          for (let i = 0, len = v.length; i < len; i++) {
+        parse: (v) => {
+          if (!Array.isArray(v)) return PARSE_FAIL;
+          const len = v.length;
+          const out = new Array<number>(len);
+          for (let i = 0; i < len; i++) {
             const el = v[i];
-            if (typeof el !== 'number' || Number.isNaN(el)) return false;
+            if (typeof el !== 'number' || Number.isNaN(el)) return PARSE_FAIL;
+            out[i] = el;
           }
-          return true;
+          return out;
         },
         acceptsUndefined: false,
         mayNormalize: false,
@@ -388,12 +418,16 @@ function compileArray(def: ZodDefLike, depth: number, seen: Set<object>): Compil
     }
     if (elem.primitiveTag === 'boolean') {
       return {
-        check: (v) => {
-          if (!Array.isArray(v)) return false;
-          for (let i = 0, len = v.length; i < len; i++) {
-            if (typeof v[i] !== 'boolean') return false;
+        parse: (v) => {
+          if (!Array.isArray(v)) return PARSE_FAIL;
+          const len = v.length;
+          const out = new Array<boolean>(len);
+          for (let i = 0; i < len; i++) {
+            const el = v[i];
+            if (typeof el !== 'boolean') return PARSE_FAIL;
+            out[i] = el;
           }
-          return true;
+          return out;
         },
         acceptsUndefined: false,
         mayNormalize: false,
@@ -401,17 +435,21 @@ function compileArray(def: ZodDefLike, depth: number, seen: Set<object>): Compil
     }
   }
 
-  const elemCheck = elem.check;
+  const elemParse = elem.parse;
   const guardSparse = elem.acceptsUndefined;
 
   if (!hasLengthBounds && !guardSparse) {
     return {
-      check: (v) => {
-        if (!Array.isArray(v)) return false;
-        for (let i = 0, len = v.length; i < len; i++) {
-          if (!elemCheck(v[i])) return false;
+      parse: (v) => {
+        if (!Array.isArray(v)) return PARSE_FAIL;
+        const len = v.length;
+        const out = new Array<unknown>(len);
+        for (let i = 0; i < len; i++) {
+          const parsed = elemParse(v[i]);
+          if (parsed === PARSE_FAIL) return PARSE_FAIL;
+          out[i] = parsed;
         }
-        return true;
+        return out;
       },
       acceptsUndefined: false,
       mayNormalize,
@@ -419,18 +457,21 @@ function compileArray(def: ZodDefLike, depth: number, seen: Set<object>): Compil
   }
 
   return {
-    check: (v) => {
-      if (!Array.isArray(v)) return false;
+    parse: (v) => {
+      if (!Array.isArray(v)) return PARSE_FAIL;
       const len = v.length;
-      if (minLen !== undefined && len < minLen) return false;
-      if (maxLen !== undefined && len > maxLen) return false;
-      if (exactLen !== undefined && len !== exactLen) return false;
+      if (minLen !== undefined && len < minLen) return PARSE_FAIL;
+      if (maxLen !== undefined && len > maxLen) return PARSE_FAIL;
+      if (exactLen !== undefined && len !== exactLen) return PARSE_FAIL;
+      const out = new Array<unknown>(len);
       for (let i = 0; i < len; i++) {
         const el = v[i];
-        if (guardSparse && el === undefined && !(i in v)) return false;
-        if (!elemCheck(el)) return false;
+        if (guardSparse && el === undefined && !(i in v)) return PARSE_FAIL;
+        const parsed = elemParse(el);
+        if (parsed === PARSE_FAIL) return PARSE_FAIL;
+        out[i] = parsed;
       }
-      return true;
+      return out;
     },
     acceptsUndefined: false,
     mayNormalize,
@@ -455,19 +496,23 @@ function compileTuple(def: ZodDefLike, depth: number, seen: Set<object>): Compil
   }
 
   const len = items.length;
-  const checks = items.map((c) => c.check);
+  const parsers = items.map((c) => c.parse);
   const sparseFlags = items.map((c) => c.acceptsUndefined);
 
   return {
-    check: (v) => {
-      if (!Array.isArray(v) || v.length !== len) return false;
+    parse: (v) => {
+      if (!Array.isArray(v) || v.length !== len) return PARSE_FAIL;
+      const out = new Array<unknown>(len);
       for (let i = 0; i < len; i++) {
         const el = v[i];
-        if (sparseFlags[i] && el === undefined && !(i in v)) return false;
-        const fn = checks[i];
-        if (fn && !fn(el)) return false;
+        if (sparseFlags[i] && el === undefined && !(i in v)) return PARSE_FAIL;
+        const fn = parsers[i];
+        if (!fn) return PARSE_FAIL;
+        const parsed = fn(el);
+        if (parsed === PARSE_FAIL) return PARSE_FAIL;
+        out[i] = parsed;
       }
-      return true;
+      return out;
     },
     acceptsUndefined: false,
     mayNormalize,
@@ -478,361 +523,119 @@ function compileTuple(def: ZodDefLike, depth: number, seen: Set<object>): Compil
 
 interface CompiledField {
   key: string;
-  check: FastCheckFn;
+  parse: FastParseFn;
   acceptsUndefined: boolean;
+  primKind: 0 | 1 | 2 | 3;
 }
 
-function buildAllRequiredExactObjectCheck(fields: readonly CompiledField[]): FastCheckFn {
+function toPrimKind(tag: 'string' | 'number' | 'boolean' | undefined): 0 | 1 | 2 | 3 {
+  if (tag === 'string') return 1;
+  if (tag === 'number') return 2;
+  if (tag === 'boolean') return 3;
+  return 0;
+}
+
+function buildAllRequiredStripObjectParser(fields: readonly CompiledField[]): FastParseFn {
   const len = fields.length;
-
   if (len === 0) {
-    return (v) => {
-      if (!isPlainObject(v)) return false;
-      for (const _ in v) return false;
-      return true;
-    };
+    return (v) => (isPlainObject(v) ? {} : PARSE_FAIL);
   }
 
-  if (len === 1) {
-    const f0 = fields[0];
-    if (f0) {
-      const k0 = f0.key;
-      const c0 = f0.check;
-      return (v) => {
-        if (!isPlainObject(v)) return false;
-        if (!c0(v[k0])) return false;
-        let count = 0;
-        for (const k in v) {
-          if (k !== k0) return false;
-          count++;
-        }
-        return count === 1;
-      };
-    }
-  }
-
-  if (len === 2) {
-    const f0 = fields[0];
-    const f1 = fields[1];
-    if (f0 && f1) {
-      const k0 = f0.key;
-      const k1 = f1.key;
-      const c0 = f0.check;
-      const c1 = f1.check;
-      return (v) => {
-        if (!isPlainObject(v)) return false;
-        if (!c0(v[k0]) || !c1(v[k1])) return false;
-        let count = 0;
-        for (const k in v) {
-          if (k !== k0 && k !== k1) return false;
-          count++;
-        }
-        return count === 2;
-      };
-    }
-  }
-
-  if (len === 3) {
-    const f0 = fields[0];
-    const f1 = fields[1];
-    const f2 = fields[2];
-    if (f0 && f1 && f2) {
-      const k0 = f0.key;
-      const k1 = f1.key;
-      const k2 = f2.key;
-      const c0 = f0.check;
-      const c1 = f1.check;
-      const c2 = f2.check;
-      return (v) => {
-        if (!isPlainObject(v)) return false;
-        if (!c0(v[k0]) || !c1(v[k1]) || !c2(v[k2])) return false;
-        let count = 0;
-        for (const k in v) {
-          if (k !== k0 && k !== k1 && k !== k2) return false;
-          count++;
-        }
-        return count === 3;
-      };
-    }
-  }
-
-  if (len === 4) {
-    const f0 = fields[0];
-    const f1 = fields[1];
-    const f2 = fields[2];
-    const f3 = fields[3];
-    if (f0 && f1 && f2 && f3) {
-      const k0 = f0.key;
-      const k1 = f1.key;
-      const k2 = f2.key;
-      const k3 = f3.key;
-      const c0 = f0.check;
-      const c1 = f1.check;
-      const c2 = f2.check;
-      const c3 = f3.check;
-      return (v) => {
-        if (!isPlainObject(v)) return false;
-        if (!c0(v[k0]) || !c1(v[k1]) || !c2(v[k2]) || !c3(v[k3])) return false;
-        let count = 0;
-        for (const k in v) {
-          if (k !== k0 && k !== k1 && k !== k2 && k !== k3) return false;
-          count++;
-        }
-        return count === 4;
-      };
-    }
-  }
-
-  if (len === 5) {
-    const [f0, f1, f2, f3, f4] = fields;
-    if (f0 && f1 && f2 && f3 && f4) {
-      const { key: k0, check: c0 } = f0;
-      const { key: k1, check: c1 } = f1;
-      const { key: k2, check: c2 } = f2;
-      const { key: k3, check: c3 } = f3;
-      const { key: k4, check: c4 } = f4;
-      return (v) => {
-        if (!isPlainObject(v)) return false;
-        if (!c0(v[k0]) || !c1(v[k1]) || !c2(v[k2]) || !c3(v[k3]) || !c4(v[k4])) return false;
-        let count = 0;
-        for (const k in v) {
-          if (k !== k0 && k !== k1 && k !== k2 && k !== k3 && k !== k4) return false;
-          count++;
-        }
-        return count === 5;
-      };
-    }
-  }
-
-  if (len === 6) {
-    const [f0, f1, f2, f3, f4, f5] = fields;
-    if (f0 && f1 && f2 && f3 && f4 && f5) {
-      const { key: k0, check: c0 } = f0;
-      const { key: k1, check: c1 } = f1;
-      const { key: k2, check: c2 } = f2;
-      const { key: k3, check: c3 } = f3;
-      const { key: k4, check: c4 } = f4;
-      const { key: k5, check: c5 } = f5;
-      return (v) => {
-        if (!isPlainObject(v)) return false;
-        if (!c0(v[k0]) || !c1(v[k1]) || !c2(v[k2]) || !c3(v[k3]) || !c4(v[k4]) || !c5(v[k5])) {
-          return false;
-        }
-        let count = 0;
-        for (const k in v) {
-          if (k !== k0 && k !== k1 && k !== k2 && k !== k3 && k !== k4 && k !== k5) return false;
-          count++;
-        }
-        return count === 6;
-      };
-    }
-  }
-
-  if (len === 7) {
-    const [f0, f1, f2, f3, f4, f5, f6] = fields;
-    if (f0 && f1 && f2 && f3 && f4 && f5 && f6) {
-      const { key: k0, check: c0 } = f0;
-      const { key: k1, check: c1 } = f1;
-      const { key: k2, check: c2 } = f2;
-      const { key: k3, check: c3 } = f3;
-      const { key: k4, check: c4 } = f4;
-      const { key: k5, check: c5 } = f5;
-      const { key: k6, check: c6 } = f6;
-      return (v) => {
-        if (!isPlainObject(v)) return false;
-        if (
-          !c0(v[k0]) ||
-          !c1(v[k1]) ||
-          !c2(v[k2]) ||
-          !c3(v[k3]) ||
-          !c4(v[k4]) ||
-          !c5(v[k5]) ||
-          !c6(v[k6])
-        ) {
-          return false;
-        }
-        let count = 0;
-        for (const k in v) {
-          if (k !== k0 && k !== k1 && k !== k2 && k !== k3 && k !== k4 && k !== k5 && k !== k6) {
-            return false;
-          }
-          count++;
-        }
-        return count === 7;
-      };
-    }
-  }
-
-  if (len === 8) {
-    const [f0, f1, f2, f3, f4, f5, f6, f7] = fields;
-    if (f0 && f1 && f2 && f3 && f4 && f5 && f6 && f7) {
-      const { key: k0, check: c0 } = f0;
-      const { key: k1, check: c1 } = f1;
-      const { key: k2, check: c2 } = f2;
-      const { key: k3, check: c3 } = f3;
-      const { key: k4, check: c4 } = f4;
-      const { key: k5, check: c5 } = f5;
-      const { key: k6, check: c6 } = f6;
-      const { key: k7, check: c7 } = f7;
-      return (v) => {
-        if (!isPlainObject(v)) return false;
-        if (
-          !c0(v[k0]) ||
-          !c1(v[k1]) ||
-          !c2(v[k2]) ||
-          !c3(v[k3]) ||
-          !c4(v[k4]) ||
-          !c5(v[k5]) ||
-          !c6(v[k6]) ||
-          !c7(v[k7])
-        ) {
-          return false;
-        }
-        let count = 0;
-        for (const k in v) {
-          if (
-            k !== k0 &&
-            k !== k1 &&
-            k !== k2 &&
-            k !== k3 &&
-            k !== k4 &&
-            k !== k5 &&
-            k !== k6 &&
-            k !== k7
-          ) {
-            return false;
-          }
-          count++;
-        }
-        return count === 8;
-      };
-    }
-  }
-
-  const keySet = new Set<string>(fields.map((f) => f.key));
   const keys = fields.map((f) => f.key);
-  const checks = fields.map((f) => f.check);
+  const parsers = fields.map((f) => f.parse);
+  const kinds = fields.map((f) => f.primKind);
+
   return (v) => {
-    if (!isPlainObject(v)) return false;
+    if (!isPlainObject(v)) return PARSE_FAIL;
+    const out: Record<string, unknown> = {};
     for (let i = 0; i < len; i++) {
-      const k = keys[i];
-      const fn = checks[i];
-      if (k === undefined || !fn || !fn(v[k])) return false;
-    }
-    let count = 0;
-    for (const k in v) {
-      if (!keySet.has(k)) return false;
-      count++;
-    }
-    return count === len;
-  };
-}
-
-function buildMixedExactObjectCheck(fields: readonly CompiledField[]): FastCheckFn {
-  const reqFields: CompiledField[] = [];
-  const optFields: CompiledField[] = [];
-  for (let i = 0; i < fields.length; i++) {
-    const f = fields[i];
-    if (!f) continue;
-    if (f.acceptsUndefined) {
-      optFields.push(f);
-    } else {
-      reqFields.push(f);
-    }
-  }
-
-  const reqKeys = reqFields.map((f) => f.key);
-  const reqChecks = reqFields.map((f) => f.check);
-  const reqLen = reqKeys.length;
-  const optKeys = optFields.map((f) => f.key);
-  const optChecks = optFields.map((f) => f.check);
-  const optLen = optKeys.length;
-
-  const totalDeclared = fields.length;
-  const keySet = totalDeclared > 4 ? new Set<string>(fields.map((f) => f.key)) : null;
-
-  // Fast inline key check for small objects (<= 4 fields) without Set lookup overhead
-  const k0 = fields[0]?.key;
-  const k1 = fields[1]?.key;
-  const k2 = fields[2]?.key;
-  const k3 = fields[3]?.key;
-
-  return (v) => {
-    if (!isPlainObject(v)) return false;
-    for (let i = 0; i < reqLen; i++) {
-      const k = reqKeys[i];
-      const fn = reqChecks[i];
-      if (k === undefined || !fn || !fn(v[k])) return false;
-    }
-    let knownCount = reqLen;
-    for (let i = 0; i < optLen; i++) {
-      const k = optKeys[i];
-      const fn = optChecks[i];
-      if (k === undefined || !fn) return false;
+      const k = keys[i] as string;
       const val = v[k];
-      if (val !== undefined) {
-        if (!fn(val)) return false;
-        knownCount++;
-      } else if (hasOwn(v, k)) {
-        knownCount++;
+      const kind = kinds[i];
+      if (kind === 1) {
+        if (typeof val !== 'string') return PARSE_FAIL;
+        out[k] = val;
+      } else if (kind === 2) {
+        if (typeof val !== 'number' || Number.isNaN(val)) return PARSE_FAIL;
+        out[k] = val;
+      } else if (kind === 3) {
+        if (typeof val !== 'boolean') return PARSE_FAIL;
+        out[k] = val;
+      } else {
+        const fn = parsers[i] as FastParseFn;
+        const parsed = fn(val);
+        if (parsed === PARSE_FAIL) return PARSE_FAIL;
+        out[k] = parsed;
       }
     }
-    let count = 0;
-    if (keySet !== null) {
-      for (const k in v) {
-        if (!keySet.has(k)) return false;
-        count++;
-      }
-    } else {
-      for (const k in v) {
-        if (k !== k0 && k !== k1 && k !== k2 && k !== k3) return false;
-        count++;
-      }
-    }
-    return count === knownCount;
+    return out;
   };
 }
 
-function buildPassthroughObjectCheck(fields: readonly CompiledField[]): FastCheckFn {
+function buildGeneralObjectParser(
+  fields: readonly CompiledField[],
+  unknownKeys: 'strip' | 'strict' | 'passthrough',
+): FastParseFn {
+  const len = fields.length;
   const keys = fields.map((f) => f.key);
-  const checks = fields.map((f) => f.check);
+  const parsers = fields.map((f) => f.parse);
+  const kinds = fields.map((f) => f.primKind);
   const acceptsUndef = fields.map((f) => f.acceptsUndefined);
-  const keySet = new Set<string>(keys);
-  const len = keys.length;
+  const keySet = unknownKeys === 'strip' ? null : new Set<string>(keys);
+
   return (v) => {
-    if (!isPlainObject(v)) return false;
-    let knownCount = 0;
+    if (!isPlainObject(v)) return PARSE_FAIL;
+    if (unknownKeys === 'strict' && keySet !== null) {
+      for (const k in v) {
+        if (!keySet.has(k)) return PARSE_FAIL;
+      }
+    }
+
+    const out: Record<string, unknown> = {};
     for (let i = 0; i < len; i++) {
-      const k = keys[i];
-      const fn = checks[i];
-      if (k === undefined || !fn) return false;
+      const k = keys[i] as string;
       const val = v[k];
       if (acceptsUndef[i]) {
-        if (val !== undefined) {
-          if (!fn(val)) return false;
-          knownCount++;
-        } else if (hasOwn(v, k)) {
-          knownCount++;
+        const fn = parsers[i] as FastParseFn;
+        const parsed = fn(val);
+        if (parsed === PARSE_FAIL) return PARSE_FAIL;
+        if (parsed !== undefined || hasOwn(v, k)) {
+          out[k] = parsed;
         }
       } else {
-        if (!fn(val)) return false;
-        knownCount++;
+        const kind = kinds[i];
+        if (kind === 1) {
+          if (typeof val !== 'string') return PARSE_FAIL;
+          out[k] = val;
+        } else if (kind === 2) {
+          if (typeof val !== 'number' || Number.isNaN(val)) return PARSE_FAIL;
+          out[k] = val;
+        } else if (kind === 3) {
+          if (typeof val !== 'boolean') return PARSE_FAIL;
+          out[k] = val;
+        } else {
+          const fn = parsers[i] as FastParseFn;
+          const parsed = fn(val);
+          if (parsed === PARSE_FAIL) return PARSE_FAIL;
+          out[k] = parsed;
+        }
       }
     }
-    let seenKnown = 0;
-    for (const k in v) {
-      if (k === '__proto__') return false;
-      if (k === 'then' && typeof v.then === 'function' && typeof v.catch === 'function') {
-        return false;
-      }
-      if (keySet.has(k)) {
-        seenKnown++;
-      } else if (v[k] === undefined) {
-        // Zod passthrough omits unknown keys whose value is undefined
-        return false;
+
+    if (unknownKeys === 'passthrough' && keySet !== null) {
+      for (const k in v) {
+        if (keySet.has(k)) continue;
+        if (k === '__proto__') return PARSE_FAIL;
+        const extra = v[k];
+        if (extra === undefined) {
+          // Zod passthrough omits unknown keys whose value is undefined
+          continue;
+        }
+        out[k] = extra;
       }
     }
-    return seenKnown === knownCount;
+
+    return out;
   };
 }
 
@@ -865,23 +668,22 @@ function compileObject(def: ZodDefLike, depth: number, seen: Set<object>): Compi
     if (compiled.acceptsUndefined) hasOptional = true;
     fields.push({
       key,
-      check: compiled.check,
+      parse: compiled.parse,
       acceptsUndefined: compiled.acceptsUndefined,
+      primKind: toPrimKind(compiled.primitiveTag),
     });
   }
 
-  const check =
-    unknownKeys === 'passthrough'
-      ? buildPassthroughObjectCheck(fields)
-      : hasOptional
-        ? buildMixedExactObjectCheck(fields)
-        : buildAllRequiredExactObjectCheck(fields);
+  const parse =
+    unknownKeys === 'strip' && !hasOptional
+      ? buildAllRequiredStripObjectParser(fields)
+      : buildGeneralObjectParser(fields, unknownKeys);
 
   return {
-    check,
+    parse,
     acceptsUndefined: false,
-    // Zod accepts class instances / null-proto objects and strips unknown keys in strip mode,
-    // so any ZodObject may conservatively fall back on a Zod-valid input.
+    // Zod accepts class instances / null-proto objects, so any ZodObject may
+    // conservatively fall back on a Zod-valid input.
     mayNormalize: true,
   };
 }
@@ -900,21 +702,21 @@ function compileRecord(def: ZodDefLike, depth: number, seen: Set<object>): Compi
   if (!compiledVal) return null;
 
   const keyIsPlainString = compiledKey.primitiveTag === 'string';
-  const keyCheck = compiledKey.check;
-  const valCheck = compiledVal.check;
+  const keyParse = compiledKey.parse;
+  const valParse = compiledVal.parse;
 
   return {
-    check: (v) => {
-      if (!isPlainObject(v)) return false;
+    parse: (v) => {
+      if (!isPlainObject(v)) return PARSE_FAIL;
+      const out: Record<string, unknown> = {};
       for (const k in v) {
-        if (k === '__proto__') return false;
-        if (k === 'then' && typeof v.then === 'function' && typeof v.catch === 'function') {
-          return false;
-        }
-        if (!keyIsPlainString && !keyCheck(k)) return false;
-        if (!valCheck(v[k])) return false;
+        if (k === '__proto__') return PARSE_FAIL;
+        if (!keyIsPlainString && keyParse(k) === PARSE_FAIL) return PARSE_FAIL;
+        const parsed = valParse(v[k]);
+        if (parsed === PARSE_FAIL) return PARSE_FAIL;
+        out[k] = parsed;
       }
-      return true;
+      return out;
     },
     acceptsUndefined: false,
     mayNormalize: true,
@@ -938,7 +740,7 @@ function compileDiscriminatedUnion(
   }
 
   const branchBySchema = new Map<z.ZodTypeAny, CompiledNode>();
-  const branchMap = new Map<unknown, FastCheckFn>();
+  const branchMap = new Map<unknown, FastParseFn>();
 
   for (const [discVal, optionSchema] of optionsMap.entries()) {
     let compiled = branchBySchema.get(optionSchema);
@@ -948,14 +750,15 @@ function compileDiscriminatedUnion(
       compiled = node;
       branchBySchema.set(optionSchema, compiled);
     }
-    branchMap.set(discVal, compiled.check);
+    branchMap.set(discVal, compiled.parse);
   }
 
   return {
-    check: (v) => {
-      if (!isPlainObject(v)) return false;
+    parse: (v) => {
+      if (!isPlainObject(v)) return PARSE_FAIL;
+      if (lookupGetter.call(v, discriminator) !== undefined) return PARSE_FAIL;
       const branch = branchMap.get(v[discriminator]);
-      return branch?.(v) === true;
+      return branch ? branch(v) : PARSE_FAIL;
     },
     acceptsUndefined: false,
     mayNormalize: true,
@@ -977,8 +780,8 @@ function compileUnion(def: ZodDefLike, depth: number, seen: Set<object>): Compil
     const node = compileNode(opt, depth + 1, seen);
     if (!node) return null;
     // Soundness guard: non-last branches must never conservatively reject a Zod-valid
-    // value, otherwise the fast check could fall through to a later branch that Zod
-    // would never reach (e.g. stripping object branch before wider object/any branch).
+    // value, otherwise the fast path could fall through to a later branch that Zod
+    // would never reach (e.g. an object branch before a wider object/any branch).
     if (i < options.length - 1 && node.mayNormalize) {
       return null;
     }
@@ -998,10 +801,13 @@ function compileUnion(def: ZodDefLike, depth: number, seen: Set<object>): Compil
     const c0 = compiled[0];
     const c1 = compiled[1];
     if (!c0 || !c1) return null;
-    const f0 = c0.check;
-    const f1 = c1.check;
+    const f0 = c0.parse;
+    const f1 = c1.parse;
     return {
-      check: (v) => f0(v) || f1(v),
+      parse: (v) => {
+        const r0 = f0(v);
+        return r0 !== PARSE_FAIL ? r0 : f1(v);
+      },
       acceptsUndefined,
       mayNormalize,
     };
@@ -1011,24 +817,31 @@ function compileUnion(def: ZodDefLike, depth: number, seen: Set<object>): Compil
     const c1 = compiled[1];
     const c2 = compiled[2];
     if (!c0 || !c1 || !c2) return null;
-    const f0 = c0.check;
-    const f1 = c1.check;
-    const f2 = c2.check;
+    const f0 = c0.parse;
+    const f1 = c1.parse;
+    const f2 = c2.parse;
     return {
-      check: (v) => f0(v) || f1(v) || f2(v),
+      parse: (v) => {
+        const r0 = f0(v);
+        if (r0 !== PARSE_FAIL) return r0;
+        const r1 = f1(v);
+        return r1 !== PARSE_FAIL ? r1 : f2(v);
+      },
       acceptsUndefined,
       mayNormalize,
     };
   }
 
-  const checks = compiled.map((c) => c.check);
+  const parsers = compiled.map((c) => c.parse);
   return {
-    check: (v) => {
-      for (let i = 0; i < checks.length; i++) {
-        const fn = checks[i];
-        if (fn?.(v)) return true;
+    parse: (v) => {
+      for (let i = 0; i < parsers.length; i++) {
+        const fn = parsers[i];
+        if (!fn) continue;
+        const res = fn(v);
+        if (res !== PARSE_FAIL) return res;
       }
-      return false;
+      return PARSE_FAIL;
     },
     acceptsUndefined,
     mayNormalize,
@@ -1057,21 +870,21 @@ function compileNode(schema: z.ZodTypeAny, depth: number, seen: Set<object>): Co
       case 'ZodBoolean':
         if (def.coerce === true) return null;
         return {
-          check: isPlainBoolean,
+          parse: parsePlainBoolean,
           acceptsUndefined: false,
           mayNormalize: false,
           primitiveTag: 'boolean',
         };
       case 'ZodNull':
-        return { check: isNull, acceptsUndefined: false, mayNormalize: false };
+        return { parse: parseNull, acceptsUndefined: false, mayNormalize: false };
       case 'ZodUndefined':
       case 'ZodVoid':
-        return { check: isUndefined, acceptsUndefined: true, mayNormalize: false };
+        return { parse: parseUndefined, acceptsUndefined: true, mayNormalize: false };
       case 'ZodAny':
       case 'ZodUnknown':
-        return { check: alwaysTrue, acceptsUndefined: true, mayNormalize: false };
+        return { parse: parsePassthrough, acceptsUndefined: true, mayNormalize: false };
       case 'ZodNever':
-        return { check: alwaysFalse, acceptsUndefined: false, mayNormalize: false };
+        return { parse: parseNever, acceptsUndefined: false, mayNormalize: false };
       case 'ZodLiteral':
         return compileLiteral(def);
       case 'ZodEnum':
@@ -1082,9 +895,9 @@ function compileNode(schema: z.ZodTypeAny, depth: number, seen: Set<object>): Co
         if (!def.innerType) return null;
         const inner = compileNode(def.innerType, depth + 1, seen);
         if (!inner) return null;
-        const innerCheck = inner.check;
+        const innerParse = inner.parse;
         return {
-          check: (v) => v === undefined || innerCheck(v),
+          parse: (v) => (v === undefined ? undefined : innerParse(v)),
           acceptsUndefined: true,
           mayNormalize: inner.mayNormalize,
         };
@@ -1093,9 +906,9 @@ function compileNode(schema: z.ZodTypeAny, depth: number, seen: Set<object>): Co
         if (!def.innerType) return null;
         const inner = compileNode(def.innerType, depth + 1, seen);
         if (!inner) return null;
-        const innerCheck = inner.check;
+        const innerParse = inner.parse;
         return {
-          check: (v) => v === null || innerCheck(v),
+          parse: (v) => (v === null ? null : innerParse(v)),
           acceptsUndefined: inner.acceptsUndefined,
           mayNormalize: inner.mayNormalize,
         };
@@ -1125,36 +938,51 @@ function compileNode(schema: z.ZodTypeAny, depth: number, seen: Set<object>): Co
 }
 
 /**
- * Compile (or retrieve from cache) a fast non-mutating validator predicate for
+ * Compile (or retrieve from cache) a fast single-pass validating parser for
  * `schema`, or `null` if the schema is ineligible and must use `schema.safeParse`.
  */
-export function getFastValidator(schema: z.ZodTypeAny): FastCheckFn | null {
+export function getFastValidator(schema: z.ZodTypeAny): FastParseFn | null {
   if (typeof schema !== 'object' || schema === null) return null;
   const cached = validatorCache.get(schema);
   if (cached !== undefined) return cached;
 
   const compiled = compileNode(schema, 0, new Set<object>());
-  const fn = compiled ? compiled.check : null;
+  const fn = compiled ? compiled.parse : null;
   validatorCache.set(schema, fn);
   return fn;
+}
+
+function isStockSafeParse(schema: object): boolean {
+  const sp = (schema as { safeParse?: unknown }).safeParse;
+  // ZodType's constructor binds `this.safeParse = this.safeParse.bind(this)`
+  // (a native bound function has `name === 'bound safeParse'` and no `.prototype`).
+  // Spies (`vi.spyOn`) and custom overrides fail this check and delegate to Zod.
+  return typeof sp === 'function' && sp.name === 'bound safeParse' && !('prototype' in sp);
 }
 
 /**
  * Fast-path drop-in replacement for `schema.safeParse(value)`.
  *
- * For eligible pure-check Zod schemas, validates `value` without allocating
- * intermediate parse contexts, objects, or arrays. When the schema is ineligible
- * or the fast check returns `false` (invalid input, unknown keys to strip,
- * non-plain prototypes, sparse arrays, etc.), falls back to `schema.safeParse(value)`
- * so results and Zod error issues are 100% identical.
+ * For eligible Zod schemas, validates `value` and constructs fresh copies of
+ * objects, arrays, tuples, and records in a single pass (matching Zod 3's
+ * container-copy semantics without allocating intermediate parse contexts).
+ * Falls back to `schema.safeParse(value)` on ineligible schemas, spied
+ * `safeParse` methods, validation errors, or edge-case inputs so results and
+ * Zod error issues are identical.
  */
 export function fastSafeParse<T extends z.ZodTypeAny>(
   schema: T,
   value: unknown,
 ): z.SafeParseReturnType<z.input<T>, z.output<T>> {
-  const fastCheck = getFastValidator(schema);
-  if (fastCheck?.(value)) {
-    return { success: true, data: value as z.output<T> };
+  if (typeof schema === 'object' && schema !== null && !isStockSafeParse(schema)) {
+    return schema.safeParse(value);
+  }
+  const fastParse = getFastValidator(schema);
+  if (fastParse) {
+    const parsed = fastParse(value);
+    if (parsed !== PARSE_FAIL) {
+      return { success: true, data: parsed as z.output<T> };
+    }
   }
   return schema.safeParse(value);
 }

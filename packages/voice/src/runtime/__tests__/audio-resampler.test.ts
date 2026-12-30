@@ -87,4 +87,44 @@ describe('audio resampler', () => {
     );
     expect(stereoUpsampled.byteLength).toBe(600);
   });
+
+  it('produces bit-for-bit identical output for odd-offset (unaligned) and aligned PCM16 slices', () => {
+    const sampleCount = 960; // 20ms @ 48kHz mono (also 10ms @ 48kHz stereo)
+    const aligned = new Uint8Array(sampleCount * 2);
+    const alignedView = new DataView(aligned.buffer);
+    for (let i = 0; i < sampleCount; i += 1) {
+      alignedView.setInt16(i * 2, Math.round(Math.sin(i * 0.17) * 28_000), true);
+    }
+
+    // Place exact same bytes at an odd byteOffset inside a larger backing buffer.
+    const backing = new Uint8Array(aligned.byteLength + 3);
+    backing.fill(0xaa);
+    backing.set(aligned, 1);
+    const unaligned = backing.subarray(1, 1 + aligned.byteLength);
+    expect(unaligned.byteOffset % 2).toBe(1);
+
+    const pairs: [
+      { sampleRate: number; channels: number },
+      { sampleRate: number; channels: number },
+    ][] = [
+      [
+        { sampleRate: 48_000, channels: 1 },
+        { sampleRate: 16_000, channels: 1 },
+      ],
+      [
+        { sampleRate: 16_000, channels: 1 },
+        { sampleRate: 24_000, channels: 1 },
+      ],
+      [
+        { sampleRate: 48_000, channels: 2 },
+        { sampleRate: 16_000, channels: 1 },
+      ],
+    ];
+
+    for (const [src, dst] of pairs) {
+      const fromAligned = resamplePcm16(aligned, src, dst);
+      const fromUnaligned = resamplePcm16(unaligned, src, dst);
+      expect(fromUnaligned).toEqual(fromAligned);
+    }
+  });
 });

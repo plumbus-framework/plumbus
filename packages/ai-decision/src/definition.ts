@@ -2,7 +2,7 @@
 import { z } from '@plumbus/core/zod';
 import { DecisionProviderError } from './errors/index.js';
 import type { DecisionDefinition, DecisionQuestions } from './types.js';
-import { validateDecisionRequest } from './validation.js';
+import { prepareDecisionQuestions } from './validation.js';
 
 const DefinitionSchema = z.object({
   name: z.string().trim().min(1).max(256),
@@ -13,23 +13,33 @@ const DefinitionSchema = z.object({
   model: z.string().trim().min(1).max(256).optional(),
 });
 
-function freeze<T>(value: T): T {
-  if (value === null || typeof value !== 'object' || value instanceof z.ZodType) return value;
-  for (const child of Object.values(value)) freeze(child);
-  return Object.freeze(value);
+const validatedDefinitions = new WeakSet<DecisionDefinition>();
+
+export function isValidatedDefinition(value: unknown): value is DecisionDefinition {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    validatedDefinitions.has(value as DecisionDefinition)
+  );
 }
 
 export function defineDecision<const Q extends DecisionQuestions>(
   input: Omit<DecisionDefinition<Q>, 'kind'>,
 ): DecisionDefinition<Q> {
+  if (isValidatedDefinition(input)) {
+    return input as DecisionDefinition<Q>;
+  }
   const parsed = DefinitionSchema.safeParse(input);
   if (!parsed.success)
     throw new DecisionProviderError('decision', 'invalid_request', 'Invalid decision definition');
-  const { questions } = validateDecisionRequest(
-    { state: '', questions: input.questions },
-    'decision',
-  );
-  return freeze({ ...parsed.data, kind: 'decision' as const, questions });
+  const { questions } = prepareDecisionQuestions(input.questions, 'decision', true);
+  const definition = Object.freeze({
+    ...parsed.data,
+    kind: 'decision' as const,
+    questions,
+  }) as DecisionDefinition<Q>;
+  validatedDefinitions.add(definition);
+  return definition;
 }
 
 export class DecisionRegistry {
