@@ -1067,7 +1067,7 @@ function inspectSchemaForCache(
   visitedArraySlots: Map<unknown, number>,
   completedArrayDefs: Set<unknown>,
   preMutationOccurrences: Map<unknown, number>,
-  seenCollections = new Map<unknown, Extract<CollectionGuard, { kind: 'array' }>[]>(),
+  seenCollections = new Map<unknown, Map<Extract<CollectionGuard, { kind: 'array' }>, number>>(),
   visiting = new Set<unknown>(),
   activeSlotStack: AncestorSlotGuard[] = [],
 ): boolean {
@@ -1076,16 +1076,16 @@ function inspectSchemaForCache(
   const cachedCols = seenCollections.get(schema);
   if (cachedCols !== undefined) {
     // Re-visiting a previously inspected schema (DAG reuse): record every still-unmutated
-    // nested union/tuple occurrence so hybrid snapshots remain active for all occurrences
-    // preceding a mutating sibling and stop before occurrences following it.
-    for (let c = 0; c < cachedCols.length; c += 1) {
-      const cg = cachedCols[c];
-      if (!cg) continue;
+    // nested union/tuple occurrence (preserving exact multiplicity) so hybrid snapshots remain
+    // active for all occurrences preceding a mutating sibling and stop before occurrences following it.
+    for (const [cg, count] of cachedCols) {
       if (cg.def[cg.prop] !== cg.ref || !doesArrayMatchGuard(cg.ref, cg.expected)) {
         return false;
       }
-      cg.occurrenceGuardIndices?.push(objectGuards.length);
-      preMutationOccurrences.set(cg.def, (preMutationOccurrences.get(cg.def) ?? 0) + 1);
+      for (let m = 0; m < count; m += 1) {
+        cg.occurrenceGuardIndices?.push(objectGuards.length);
+      }
+      preMutationOccurrences.set(cg.def, (preMutationOccurrences.get(cg.def) ?? 0) + count);
     }
     return true;
   }
@@ -1104,12 +1104,8 @@ function inspectSchemaForCache(
   }
 
   visiting.add(schema);
-  const colStart = collectionGuards.length;
-  const replayedCols: Extract<CollectionGuard, { kind: 'array' }>[] = [];
+  const ownColCounts = new Map<Extract<CollectionGuard, { kind: 'array' }>, number>();
   const childInspect = (child: unknown): boolean => {
-    const beforeLen = collectionGuards.length;
-    const prevCached =
-      typeof child === 'object' && child !== null ? seenCollections.get(child) : undefined;
     const ok = inspectSchemaForCache(
       child,
       objectGuards,
@@ -1124,18 +1120,11 @@ function inspectSchemaForCache(
       visiting,
       activeSlotStack,
     );
-    if (ok) {
-      if (prevCached !== undefined) {
-        for (let k = 0; k < prevCached.length; k += 1) {
-          const item = prevCached[k];
-          if (item) replayedCols.push(item);
-        }
-      } else {
-        for (let k = beforeLen; k < collectionGuards.length; k += 1) {
-          const cg = collectionGuards[k];
-          if (cg && cg.kind === 'array' && (cg.prop === 'options' || cg.prop === 'items')) {
-            replayedCols.push(cg);
-          }
+    if (ok && typeof child === 'object' && child !== null) {
+      const childCols = seenCollections.get(child);
+      if (childCols) {
+        for (const [cg, count] of childCols) {
+          ownColCounts.set(cg, (ownColCounts.get(cg) ?? 0) + count);
         }
       }
     }
@@ -1325,6 +1314,7 @@ function inspectSchemaForCache(
         tupleGuard.completedAtGuardIndex = objectGuards.length;
         tupleGuard.occurrenceGuardIndices?.push(objectGuards.length);
         preMutationOccurrences.set(def, (preMutationOccurrences.get(def) ?? 0) + 1);
+        ownColCounts.set(tupleGuard, (ownColCounts.get(tupleGuard) ?? 0) + 1);
         completedArrayDefs.add(def);
         if (activeSlotStack.length > 0 && !validateAncestorSlots(activeSlotStack)) {
           resultOk = false;
@@ -1387,6 +1377,7 @@ function inspectSchemaForCache(
         unionGuard.completedAtGuardIndex = objectGuards.length;
         unionGuard.occurrenceGuardIndices?.push(objectGuards.length);
         preMutationOccurrences.set(def, (preMutationOccurrences.get(def) ?? 0) + 1);
+        ownColCounts.set(unionGuard, (ownColCounts.get(unionGuard) ?? 0) + 1);
         completedArrayDefs.add(def);
         break;
       }
@@ -1416,19 +1407,9 @@ function inspectSchemaForCache(
     visiting.delete(schema);
   }
   if (resultOk) {
-    // Store all union/tuple guards directly owned or transitively referenced by `schema`.
-    const ownCols: Extract<CollectionGuard, { kind: 'array' }>[] = [];
-    for (let k = colStart; k < collectionGuards.length; k += 1) {
-      const cg = collectionGuards[k];
-      if (cg && cg.kind === 'array' && (cg.prop === 'options' || cg.prop === 'items')) {
-        ownCols.push(cg);
-      }
-    }
-    for (let k = 0; k < replayedCols.length; k += 1) {
-      const cg = replayedCols[k];
-      if (cg && !ownCols.includes(cg)) ownCols.push(cg);
-    }
-    seenCollections.set(schema, ownCols);
+    // Store all union/tuple guards directly owned or transitively referenced by `schema`,
+    // preserving exact occurrence multiplicity so nested DAG reuse replays accurately.
+    seenCollections.set(schema, ownColCounts);
   }
   return resultOk;
 }
@@ -1506,19 +1487,26 @@ export function zodToProviderJsonSchema(
   // When warm validation already observed a mutation, skip speculative cache inspection so
   // `zodToJsonSchema` evaluates remaining unvisited fields in exact original left-to-right
   // order via `liveHybridShape` without invoking detached or out-of-order sibling getters.
-  let isCacheable = !warmHadMutation
-    ? inspectSchemaForCache(
-        zodSchema,
-        objectGuards,
-        collectionGuards,
-        snapshottedShapes,
-        prefetchedShapes,
-        visitedFieldCounts,
-        visitedArraySlots,
-        completedArrayDefs,
-        preMutationOccurrences,
-      )
-    : false;
+  // When warm validation failed WITHOUT mutating collections (e.g. an unrelated late object
+  // changed shape), clear warm occurrence/slot counts before fresh inspection so pre-mutation
+  // occurrences are never double-counted into post-mutation fields.
+  let isCacheable = false;
+  if (!warmHadMutation) {
+    preMutationOccurrences.clear();
+    visitedArraySlots.clear();
+    completedArrayDefs.clear();
+    isCacheable = inspectSchemaForCache(
+      zodSchema,
+      objectGuards,
+      collectionGuards,
+      snapshottedShapes,
+      prefetchedShapes,
+      visitedFieldCounts,
+      visitedArraySlots,
+      completedArrayDefs,
+      preMutationOccurrences,
+    );
+  }
   for (let c = 0; c < collectionGuards.length; c += 1) {
     const cg = collectionGuards[c];
     if (cg && cg.kind === 'array' && (cg.prop === 'options' || cg.prop === 'items')) {

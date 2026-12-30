@@ -2507,6 +2507,100 @@ describe('zodToProviderJsonSchema', () => {
               expect(oneShotReads).toBe(1);
               expect((resUnrel.schema.properties as Record<string, unknown>).other).toBeDefined();
             }
+
+            // #10: Nested repeats inside a reused outer collection preserve exact occurrence
+            // multiplicity across cold/warm, union/tuple, swap/optional/accessor (Astra R23 #1 & Opus R23 #1)
+            for (const phase of ['cold', 'warm'] as const) {
+              for (const mutKind of ['swap', 'optional', 'accessor'] as const) {
+                let triggerPair = phase === 'cold';
+                let pairAccReads = 0;
+                const pairM: z.ZodTypeAny[] = [z.string().min(1), z.number()];
+                const innerCol = makeCol(pairM);
+                const outerPair = z.tuple([innerCol, innerCol]);
+                const outerUnionPair = z.union([innerCol, z.boolean(), innerCol]);
+                const stableP = z.string();
+                const sPair = z.object({
+                  a: outerPair,
+                  b: outerPair,
+                  c: outerUnionPair,
+                  l: z.late.object(() => {
+                    if (triggerPair) {
+                      if (mutKind === 'swap') {
+                        pairM[0] = z.boolean();
+                      } else if (mutKind === 'optional') {
+                        pairM[0] = z.string().min(1).optional();
+                      } else {
+                        Object.defineProperty(pairM, 0, {
+                          configurable: true,
+                          enumerable: true,
+                          get() {
+                            pairAccReads += 1;
+                            throw new Error('post-mutation nested-repeat getter must not run');
+                          },
+                        });
+                      }
+                    }
+                    return { k: stableP };
+                  }),
+                });
+                if (phase === 'warm') {
+                  zodToProviderJsonSchema(sPair, { keepConstraints });
+                  triggerPair = true;
+                }
+                const resPair = zodToProviderJsonSchema(sPair, { keepConstraints });
+                expect(pairAccReads).toBe(0);
+                expect((resPair.schema.required as string[]) ?? []).toEqual(['a', 'b', 'c', 'l']);
+                const refInner = makeCol([z.string().min(1), z.number()]);
+                const refPair = z.tuple([refInner, refInner]);
+                const refUnionPair = z.union([refInner, z.boolean(), refInner]);
+                const expectedPairSchema = zodToProviderJsonSchema(
+                  z.object({
+                    a: refPair,
+                    b: refPair,
+                    c: refUnionPair,
+                    l: z.object({ k: z.string() }),
+                  }),
+                  { keepConstraints },
+                ).schema;
+                expect(resPair.schema).toEqual(expectedPairSchema);
+              }
+            }
+
+            // #11: Failed warm validation from an unrelated late object clears warm occurrence
+            // counts before fresh inspection so post-mutation sibling `c: u` reads live (Astra R23 #2)
+            {
+              let flipD = false;
+              let mutAfterD = false;
+              const warmM: z.ZodTypeAny[] = [z.string().min(1), z.number()];
+              const warmCol = makeCol(warmM);
+              const stableK1 = z.string();
+              const stableK2 = z.number();
+              const sWarmInv = z.object({
+                a: warmCol,
+                d: z.late.object(() => ({ k: flipD ? stableK2 : stableK1 })),
+                l: z.late.object(() => {
+                  if (mutAfterD) warmM[0] = z.boolean();
+                  return { ok: stableK1 };
+                }),
+                c: warmCol,
+              });
+              // Warm the cache first
+              zodToProviderJsonSchema(sWarmInv, { keepConstraints });
+              // Now invalidate cache via `d` changing shape AND have `l` mutate `warmCol`
+              flipD = true;
+              mutAfterD = true;
+              const resWarmInv = zodToProviderJsonSchema(sWarmInv, { keepConstraints });
+              const propsWarmInv = resWarmInv.schema.properties as Record<string, unknown>;
+              const expectedPre = zodToProviderJsonSchema(
+                makeCol([z.string().min(1), z.number()]),
+                { keepConstraints },
+              ).schema;
+              const expectedPost = zodToProviderJsonSchema(makeCol([z.boolean(), z.number()]), {
+                keepConstraints,
+              }).schema;
+              expect(propsWarmInv.a).toEqual(expectedPre);
+              expect(propsWarmInv.c).toEqual(expectedPost);
+            }
           }
         }
       }
