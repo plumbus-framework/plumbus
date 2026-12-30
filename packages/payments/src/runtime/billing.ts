@@ -801,6 +801,7 @@ type CustomerLookupResult =
 interface CoalescedLookupOutcome {
   readonly res: CustomerLookupResult;
   readonly invalidated: boolean;
+  readonly overflowInvalidated: boolean;
   readonly readSeq: number;
   readonly changeEpoch: number;
 }
@@ -818,6 +819,7 @@ interface DbBridgeState {
   seq: number;
   globalWriteEpoch: number;
   globalChangeEpoch: number;
+  globalOverflowEpoch: number;
   prunedFloor: number;
   keyEpoch: Map<string, number>;
   changePrunedFloor: number;
@@ -828,6 +830,8 @@ interface DbBridgeState {
   confirmedByKey: Map<string, { customerId: string; readSeq: number }>;
   /** DB read start sequence (`readSeq`) of the latest positive/negative cache write per key. */
   latestCacheWriteReadSeq: Map<string, number>;
+  /** Highest sequence number of any pruned rejection entry so paused reads never lose rejection visibility. */
+  rejectedPrunedFloor: number;
   /** Sequence number at which a specific provider customer id was reported rejected via webhook. */
   rejectedCustomerSeqs: Map<string, number>;
   checkedAt: number | null;
@@ -873,6 +877,7 @@ function createAiUsageBridge(
         seq: 0,
         globalWriteEpoch: 0,
         globalChangeEpoch: 0,
+        globalOverflowEpoch: 0,
         prunedFloor: 0,
         keyEpoch: new Map(),
         changePrunedFloor: 0,
@@ -880,6 +885,7 @@ function createAiUsageBridge(
         seenChangeCustomerIds: new Map(),
         confirmedByKey: new Map(),
         latestCacheWriteReadSeq: new Map(),
+        rejectedPrunedFloor: 0,
         rejectedCustomerSeqs: new Map(),
         checkedAt: null,
         checking: null,
@@ -939,8 +945,11 @@ function createAiUsageBridge(
         }
       }
     }
-    if (state.pendingLookups === 0 && state.rejectedCustomerSeqs.size > 1_024) {
-      for (const rejectedId of state.rejectedCustomerSeqs.keys()) {
+    if (state.rejectedCustomerSeqs.size > 1_024) {
+      for (const [rejectedId, rejSeq] of state.rejectedCustomerSeqs) {
+        if (rejSeq > state.rejectedPrunedFloor) {
+          state.rejectedPrunedFloor = rejSeq;
+        }
         state.rejectedCustomerSeqs.delete(rejectedId);
         if (state.rejectedCustomerSeqs.size <= 1_024) break;
       }
@@ -990,10 +999,17 @@ function createAiUsageBridge(
     const next = ++state.seq;
     state.rejectedCustomerSeqs.delete(customerId);
     state.rejectedCustomerSeqs.set(customerId, next);
-    if (state.pendingLookups === 0 && state.rejectedCustomerSeqs.size > 1_024) {
-      const oldest = state.rejectedCustomerSeqs.keys().next().value;
-      if (oldest !== undefined && oldest !== customerId) {
-        state.rejectedCustomerSeqs.delete(oldest);
+    // Bound rejection history continuously even under sustained traffic. When evicting
+    // an older entry, advance `rejectedPrunedFloor` so any paused lookup/change check
+    // started before that rejection still treats unindexed candidates as invalidated.
+    if (state.rejectedCustomerSeqs.size > 1_024) {
+      for (const [oldestId, oldestSeq] of state.rejectedCustomerSeqs) {
+        if (oldestId === customerId) continue;
+        if (oldestSeq > state.rejectedPrunedFloor) {
+          state.rejectedPrunedFloor = oldestSeq;
+        }
+        state.rejectedCustomerSeqs.delete(oldestId);
+        if (state.rejectedCustomerSeqs.size <= 1_024) break;
       }
     }
     return next;
@@ -1005,7 +1021,8 @@ function createAiUsageBridge(
     readSeq: number,
   ): boolean => {
     const rejSeq = state.rejectedCustomerSeqs.get(customerId);
-    return rejSeq !== undefined && rejSeq > readSeq;
+    if (rejSeq !== undefined) return rejSeq > readSeq;
+    return state.rejectedPrunedFloor > readSeq;
   };
 
   const recordSeenChangeCustomer = (
@@ -1099,14 +1116,14 @@ function createAiUsageBridge(
     return next;
   };
 
-  // Invalidates both cache writes and in-flight reads globally (e.g., when a change check
-  // overflows the 500-row window or fails so any owner's customer may have been replaced).
-  const bumpChangeAll = (state: DbBridgeState): number => {
+  // Records a 501-row change-check overflow or check failure separately from per-key
+  // customer replacements so pre-overflow lookups always re-read and never cache stale
+  // ids, while repeated overflows during every attempt never drop an unchanged customer.
+  const bumpOverflowAll = (state: DbBridgeState): number => {
     const next = ++state.seq;
     state.globalWriteEpoch = next;
-    state.globalChangeEpoch = next;
+    state.globalOverflowEpoch = next;
     state.keyEpoch.clear();
-    state.changeEpoch.clear();
     return next;
   };
 
@@ -1299,6 +1316,7 @@ function createAiUsageBridge(
         readSeq: number;
         changeEpoch: number;
         invalidated: boolean;
+        overflowInvalidated: boolean;
         inFlightPromise?: Promise<CoalescedLookupOutcome>;
       }
     | undefined
@@ -1309,6 +1327,7 @@ function createAiUsageBridge(
           readSeq: number;
           changeEpoch: number;
           invalidated: boolean;
+          overflowInvalidated: boolean;
           inFlightPromise?: Promise<CoalescedLookupOutcome>;
         }
       | undefined
@@ -1326,16 +1345,21 @@ function createAiUsageBridge(
       const staleAgainstConfirmed =
         retry.status === 'found' &&
         hasNewerDifferentCustomer(state, cacheKey, retry.customerId, retrySeq);
+      const overflowInvalidated = state.globalOverflowEpoch > retrySeq;
       const writeInvalidated =
-        versionOf(state, cacheKey) > retrySeq || rejectedAfter || staleAgainstConfirmed;
+        versionOf(state, cacheKey) > retrySeq ||
+        overflowInvalidated ||
+        rejectedAfter ||
+        staleAgainstConfirmed;
       const changeInvalidated =
         changeVersionOf(state, cacheKey) > retrySeq || rejectedAfter || staleAgainstConfirmed;
       const canWritePositive =
         retry.status === 'found' &&
         !changeInvalidated &&
+        !overflowInvalidated &&
         retrySeq >= (state.latestCacheWriteReadSeq.get(cacheKey) ?? 0) &&
         state.globalWriteEpoch <= retrySeq;
-      if (retry.status === 'found' && !changeInvalidated) {
+      if (retry.status === 'found' && !changeInvalidated && !overflowInvalidated) {
         recordConfirmedCustomer(state, cacheKey, retry.customerId, retrySeq);
       }
       if (retry.status === 'found') {
@@ -1351,6 +1375,7 @@ function createAiUsageBridge(
         readSeq: retrySeq,
         changeEpoch: changeInvalidated ? retrySeq : changeVersionOf(state, cacheKey),
         invalidated: changeInvalidated,
+        overflowInvalidated,
       };
     };
 
@@ -1379,6 +1404,8 @@ function createAiUsageBridge(
           changeVersionOf(state, cacheKey) > outcome.changeEpoch ||
           hasNewerDifferentCustomer(state, cacheKey, outcome.res.customerId, outcome.readSeq) ||
           isCustomerRejectedAfter(state, outcome.res.customerId, outcome.readSeq),
+        overflowInvalidated:
+          outcome.overflowInvalidated || state.globalOverflowEpoch > outcome.readSeq,
         inFlightPromise: existing.promise,
       };
     }
@@ -1391,16 +1418,21 @@ function createAiUsageBridge(
         const staleAgainstConfirmed =
           res.status === 'found' &&
           hasNewerDifferentCustomer(state, cacheKey, res.customerId, lookupSeq);
+        const overflowInvalidated = state.globalOverflowEpoch > lookupSeq;
         const writeInvalidated =
-          versionOf(state, cacheKey) > lookupSeq || rejectedAfter || staleAgainstConfirmed;
+          versionOf(state, cacheKey) > lookupSeq ||
+          overflowInvalidated ||
+          rejectedAfter ||
+          staleAgainstConfirmed;
         const changeInvalidated =
           changeVersionOf(state, cacheKey) > lookupSeq || rejectedAfter || staleAgainstConfirmed;
         const canWritePositive =
           res.status === 'found' &&
           !changeInvalidated &&
+          !overflowInvalidated &&
           lookupSeq >= (state.latestCacheWriteReadSeq.get(cacheKey) ?? 0) &&
           state.globalWriteEpoch <= lookupSeq;
-        if (res.status === 'found' && !changeInvalidated) {
+        if (res.status === 'found' && !changeInvalidated && !overflowInvalidated) {
           recordConfirmedCustomer(state, cacheKey, res.customerId, lookupSeq);
         }
         if (res.status === 'found') {
@@ -1413,6 +1445,7 @@ function createAiUsageBridge(
         return {
           res,
           invalidated: changeInvalidated,
+          overflowInvalidated,
           readSeq: lookupSeq,
           changeEpoch: changeInvalidated ? lookupSeq : changeVersionOf(state, cacheKey),
         };
@@ -1435,6 +1468,8 @@ function createAiUsageBridge(
         changeVersionOf(state, cacheKey) > outcome.changeEpoch ||
         hasNewerDifferentCustomer(state, cacheKey, outcome.res.customerId, outcome.readSeq) ||
         isCustomerRejectedAfter(state, outcome.res.customerId, outcome.readSeq),
+      overflowInvalidated:
+        outcome.overflowInvalidated || state.globalOverflowEpoch > outcome.readSeq,
       inFlightPromise: promise,
     };
   };
@@ -1454,7 +1489,7 @@ function createAiUsageBridge(
     // and any in-flight lookups started before the overflow so pre-overflow snapshots can
     // never dispatch or restore a replaced customer id.
     const dropAll = () => {
-      bumpChangeAll(state);
+      bumpOverflowAll(state);
       state.positiveCache.clear();
       state.negativeCache.clear();
       state.inFlightLookups.clear();
@@ -1526,12 +1561,15 @@ function createAiUsageBridge(
         const pos = state.positiveCache.get(key);
         const neg = state.negativeCache.get(key);
         // If `onUsageRejected(customerId)` arrived while this change check was in flight,
-        // never confirm or cache the rejected customer id from the pre-rejection snapshot,
-        // and evict any stale negative entry so the next call reads the fresh replacement.
+        // the DB had already moved to the now-rejected customer id, so any older cached
+        // customer (e.g., A before B -> C) or pending lookup for this owner is obsolete:
+        // invalidate this owner's cache and pending reads without confirming or caching B.
         if (isCustomerRejectedAfter(state, row.providerCustomerId, seqBefore)) {
-          if (pos && pos.customerId === row.providerCustomerId) {
-            state.positiveCache.delete(key);
-          }
+          bumpChange(state, key);
+          state.seenChangeCustomerIds.delete(key);
+          state.confirmedByKey.delete(key);
+          state.inFlightLookups.delete(key);
+          state.positiveCache.delete(key);
           state.negativeCache.delete(key);
           continue;
         }
@@ -1682,6 +1720,7 @@ function createAiUsageBridge(
     await revalidate(db, state, Date.now());
     let customerId: string | undefined;
     let forceDbRead = false;
+    let lastOverflowCustomerId: string | undefined;
     for (let attempt = 0; attempt < MAX_INVALIDATION_RESOLVE_ATTEMPTS; attempt++) {
       if (!forceDbRead) {
         const cached = getCachedCustomerId(state, cacheKey, Date.now());
@@ -1700,19 +1739,28 @@ function createAiUsageBridge(
         livemode,
       );
       if (!lookedUp) return;
-      // Validate synchronously against real customer changes, newer confirmed customers,
-      // and webhook rejections immediately before dispatch so neither an in-flight
-      // replacement nor one completing across the async return boundary can meter an
-      // obsolete customer id.
+      const realInvalidated =
+        lookedUp.invalidated ||
+        changeVersionOf(state, cacheKey) > lookedUp.changeEpoch ||
+        hasNewerDifferentCustomer(state, cacheKey, lookedUp.customerId, lookedUp.readSeq) ||
+        isCustomerRejectedAfter(state, lookedUp.customerId, lookedUp.readSeq);
+      const overflowOnly =
+        !realInvalidated &&
+        (lookedUp.overflowInvalidated || state.globalOverflowEpoch > lookedUp.readSeq);
+      // Accept immediately when neither a real change nor an overflow intervened.
+      // If repeated 501-row overflows occur on every attempt with no per-key change or
+      // rejection and the final re-read confirms the exact same customer id, accept it
+      // rather than dropping valid usage for an unchanged owner.
       if (
-        !lookedUp.invalidated &&
-        changeVersionOf(state, cacheKey) <= lookedUp.changeEpoch &&
-        !hasNewerDifferentCustomer(state, cacheKey, lookedUp.customerId, lookedUp.readSeq) &&
-        !isCustomerRejectedAfter(state, lookedUp.customerId, lookedUp.readSeq)
+        !realInvalidated &&
+        (!overflowOnly ||
+          (attempt === MAX_INVALIDATION_RESOLVE_ATTEMPTS - 1 &&
+            lastOverflowCustomerId === lookedUp.customerId))
       ) {
         customerId = lookedUp.customerId;
         break;
       }
+      lastOverflowCustomerId = overflowOnly ? lookedUp.customerId : undefined;
       // On an invalidated attempt, read the DB directly on the next iteration rather than
       // trusting a potentially older conflicting cache entry (Opus R12 #2). Only remove
       // `inFlightLookups` if it still points to the invalidated lookup so concurrent
@@ -1767,6 +1815,7 @@ function createAiUsageBridge(
       let fresh: string | undefined;
       let freshReadSeq = state.seq;
       let retryExhausted = false;
+      let lastRetryOverflowId: string | undefined;
       for (let attempt = 0; attempt < MAX_INVALIDATION_RESOLVE_ATTEMPTS; attempt++) {
         const readSeq = ++state.seq;
         const freshRes = await lookupCustomerId(db, tenantId, ownerId, livemode).catch(
@@ -1776,15 +1825,22 @@ function createAiUsageBridge(
           fresh = undefined;
           break;
         }
+        const realInvalidated =
+          changeVersionOf(state, cacheKey) > readSeq ||
+          hasNewerDifferentCustomer(state, cacheKey, freshRes.customerId, readSeq) ||
+          isCustomerRejectedAfter(state, freshRes.customerId, readSeq);
+        const overflowOnly = !realInvalidated && state.globalOverflowEpoch > readSeq;
         if (
-          changeVersionOf(state, cacheKey) <= readSeq &&
-          !hasNewerDifferentCustomer(state, cacheKey, freshRes.customerId, readSeq) &&
-          !isCustomerRejectedAfter(state, freshRes.customerId, readSeq)
+          !realInvalidated &&
+          (!overflowOnly ||
+            (attempt === MAX_INVALIDATION_RESOLVE_ATTEMPTS - 1 &&
+              lastRetryOverflowId === freshRes.customerId))
         ) {
           fresh = freshRes.customerId;
           freshReadSeq = readSeq;
           break;
         }
+        lastRetryOverflowId = overflowOnly ? freshRes.customerId : undefined;
         if (attempt === MAX_INVALIDATION_RESOLVE_ATTEMPTS - 1) {
           retryExhausted = true;
         }
@@ -1817,6 +1873,7 @@ function createAiUsageBridge(
             canFenceAndCache &&
             versionOf(state, cacheKey) <= retryWriteVersion &&
             changeVersionOf(state, cacheKey) <= freshReadSeq &&
+            state.globalOverflowEpoch <= freshReadSeq &&
             !hasNewerDifferentCustomer(state, cacheKey, fresh, freshReadSeq) &&
             !isCustomerRejectedAfter(state, fresh, freshReadSeq)
           ) {
@@ -1865,19 +1922,27 @@ function createAiUsageBridge(
       let current: string | undefined;
       let currentReadSeq = state.seq;
       let resubmitExhausted = false;
+      let lastResubOverflowId: string | undefined;
       for (let attempt = 0; attempt < MAX_INVALIDATION_RESOLVE_ATTEMPTS; attempt++) {
         const readSeq = ++state.seq;
         const currentRes = await lookupCustomerId(db, tenantId, ownerId, livemode);
         if (currentRes.status !== 'found') return skipped;
+        const realInvalidated =
+          changeVersionOf(state, cacheKey) > readSeq ||
+          hasNewerDifferentCustomer(state, cacheKey, currentRes.customerId, readSeq) ||
+          isCustomerRejectedAfter(state, currentRes.customerId, readSeq);
+        const overflowOnly = !realInvalidated && state.globalOverflowEpoch > readSeq;
         if (
-          changeVersionOf(state, cacheKey) <= readSeq &&
-          !hasNewerDifferentCustomer(state, cacheKey, currentRes.customerId, readSeq) &&
-          !isCustomerRejectedAfter(state, currentRes.customerId, readSeq)
+          !realInvalidated &&
+          (!overflowOnly ||
+            (attempt === MAX_INVALIDATION_RESOLVE_ATTEMPTS - 1 &&
+              lastResubOverflowId === currentRes.customerId))
         ) {
           current = currentRes.customerId;
           currentReadSeq = readSeq;
           break;
         }
+        lastResubOverflowId = overflowOnly ? currentRes.customerId : undefined;
         if (attempt === MAX_INVALIDATION_RESOLVE_ATTEMPTS - 1) {
           resubmitExhausted = true;
         }
@@ -1942,6 +2007,7 @@ function createAiUsageBridge(
         canFenceAndCache &&
         versionOf(state, cacheKey) <= resubmitWriteVersion &&
         changeVersionOf(state, cacheKey) <= currentReadSeq &&
+        state.globalOverflowEpoch <= currentReadSeq &&
         !hasNewerDifferentCustomer(state, cacheKey, current, currentReadSeq) &&
         !isCustomerRejectedAfter(state, current, currentReadSeq)
       ) {

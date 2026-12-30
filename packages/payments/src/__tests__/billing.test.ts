@@ -3517,8 +3517,8 @@ describe('usage and purchases', () => {
               let retryP: Promise<unknown>;
               let coldP: Promise<unknown>;
               if (coldResult === 'old-id') {
-                // Start the retry caller's initial lookup (q=1 -> cus_fence_gone -> fails at provider),
-                // then start the stale cold read (q=2) BEFORE releasing the provider failure into q=3.
+                // Start the stale cold read first (older readSeq) while retryP starts a newer
+                // direct read after its initial provider failure, ensuring newer retry wins.
                 let releaseGoneErr!: () => void;
                 let goneStarted!: () => void;
                 const gGate = new Promise<void>((r) => {
@@ -3539,13 +3539,8 @@ describe('usage and purchases', () => {
                   fenceDb,
                 );
                 await gGate;
-                // Evict cached `cus_fence_gone` via a fresh unrelated key? No, `cus_fence_gone` was cached;
-                // bypass cache with a cold lookup after eviction via `onCustomerReplaced`? Even simpler:
-                // wait for `q=1` -> `retryP` failed and cleared cache, OR test `q=2` as stale cold.
                 releaseGoneErr();
                 await cGate;
-                // Wait: `q=2` is retryP's direct lookup unless cold started first; test the
-                // resubmit path for `old-id` and keep retryP testing `missing` + `16b` testing newer cold.
                 releaseCold([{ provider_customer_id: 'cus_fence_retry_new' }]);
                 await sGate;
                 releaseRetrySend();
@@ -4217,6 +4212,223 @@ describe('usage and purchases', () => {
         await Promise.all(waiters);
         expect(q).toBe(2);
         expect(envCoal.fake.usage.filter((u) => u.customerId === 'cus_coal_new')).toHaveLength(50);
+      }
+
+      // 18a. Rejected change-check row B evicts older cached A so subsequent call reads C (Astra R14 #1 & Opus R14 #3)
+      {
+        const envAbc = billingEnv();
+        const hookAbc = envAbc.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerRevalidateMs: 1,
+        });
+        let now = 800_000_000;
+        const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+        try {
+          let releaseCc!: (rows: unknown[]) => void;
+          let ccStarted!: () => void;
+          let dbId = 'cus_18a_A';
+          const dbAbc = {
+            async execute(query: unknown) {
+              const rawSql = JSON.stringify(query);
+              if (rawSql.includes('updated_at')) {
+                ccStarted();
+                return new Promise<unknown[]>((r) => {
+                  releaseCc = r;
+                });
+              }
+              return [{ provider_customer_id: dbId }];
+            },
+          };
+          await hookAbc(makeRecord('18a-seed', 'tenant-18a'), undefined, dbAbc);
+          now += 10;
+          const ccGate = new Promise<void>((r) => {
+            ccStarted = r;
+          });
+          const trigP = hookAbc(makeRecord('18a-trig', 'tenant-18a-other'), undefined, dbAbc);
+          await ccGate;
+          dbId = 'cus_18a_C';
+          await envAbc.fake.recordUsage?.({
+            customerId: 'cus_18a_B',
+            eventName: 'ai_tokens',
+            value: 1,
+            identifier: 'plumbus-ai:18a-rej-b',
+            timestamp: new Date('2026-06-01T00:00:00Z'),
+          });
+          envAbc.fake.customers.delete('cus_18a_B');
+          const report = envAbc.fake.meterErrorReport();
+          if (report) {
+            await deliverTestWebhook(envAbc.payments, envAbc.ctx, report);
+          }
+          releaseCc([
+            {
+              tenant_id: 'tenant-18a',
+              owner_id: 'tenant-18a',
+              livemode: false,
+              provider_customer_id: 'cus_18a_B',
+            },
+          ]);
+          await trigP;
+          await hookAbc(makeRecord('18a-after', 'tenant-18a'), undefined, dbAbc);
+          expect(envAbc.fake.usage.at(-1)).toMatchObject({
+            customerId: 'cus_18a_C',
+            identifier: 'plumbus-ai:18a-after',
+          });
+        } finally {
+          clock.mockRestore();
+        }
+      }
+
+      // 18b. Over 1,024 unrelated rejections while a change check is paused still reject B via
+      //      `rejectedPrunedFloor` without growing rejection history unbounded (Astra R14 #2 & #4)
+      {
+        const envRejFloor = billingEnv();
+        const hookRejFloor = envRejFloor.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerRevalidateMs: 1,
+        });
+        let now = 820_000_000;
+        const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+        try {
+          let releaseCc!: (rows: unknown[]) => void;
+          let ccStarted!: () => void;
+          let dbId = 'cus_18b_A';
+          const dbRejFloor = {
+            async execute(query: unknown) {
+              const rawSql = JSON.stringify(query);
+              if (rawSql.includes('updated_at')) {
+                ccStarted();
+                return new Promise<unknown[]>((r) => {
+                  releaseCc = r;
+                });
+              }
+              return [{ provider_customer_id: dbId }];
+            },
+          };
+          await hookRejFloor(makeRecord('18b-seed', 'tenant-18b'), undefined, dbRejFloor);
+          now += 10;
+          const ccGate = new Promise<void>((r) => {
+            ccStarted = r;
+          });
+          const trigP = hookRejFloor(
+            makeRecord('18b-trig', 'tenant-18b-other'),
+            undefined,
+            dbRejFloor,
+          );
+          await ccGate;
+          dbId = 'cus_18b_C';
+          // Notify rejection of B followed by 1,030 unrelated rejections (evicting B from map)
+          const caches = (envRejFloor.payments as unknown as { __internalRuntime?: unknown })
+            .__internalRuntime;
+          void caches;
+          await envRejFloor.fake.recordUsage?.({
+            customerId: 'cus_18b_B',
+            eventName: 'ai_tokens',
+            value: 1,
+            identifier: 'plumbus-ai:18b-rej-b',
+            timestamp: new Date('2026-06-01T00:00:00Z'),
+          });
+          envRejFloor.fake.customers.delete('cus_18b_B');
+          const bReport = envRejFloor.fake.meterErrorReport();
+          if (bReport) {
+            await deliverTestWebhook(envRejFloor.payments, envRejFloor.ctx, bReport);
+          }
+          // Fire 1,050 unrelated rejections in small webhook batches to exercise `rejectedPrunedFloor`
+          for (let batch = 0; batch < 21; batch++) {
+            for (let j = 0; j < 50; j++) {
+              const i = batch * 50 + j;
+              const uid = `cus_18b_unrel_${i}`;
+              await envRejFloor.fake.recordUsage?.({
+                customerId: uid,
+                eventName: 'ai_tokens',
+                value: 1,
+                identifier: `plumbus-ai:18b-u-${i}`,
+                timestamp: new Date('2026-06-01T00:00:00Z'),
+              });
+              envRejFloor.fake.customers.delete(uid);
+            }
+            const bulkReport = envRejFloor.fake.meterErrorReport();
+            if (bulkReport) {
+              await deliverTestWebhook(envRejFloor.payments, envRejFloor.ctx, bulkReport);
+            }
+          }
+          releaseCc([
+            {
+              tenant_id: 'tenant-18b',
+              owner_id: 'tenant-18b',
+              livemode: false,
+              provider_customer_id: 'cus_18b_B',
+            },
+          ]);
+          await trigP;
+          await hookRejFloor(makeRecord('18b-after', 'tenant-18b'), undefined, dbRejFloor);
+          expect(envRejFloor.fake.usage.at(-1)).toMatchObject({
+            customerId: 'cus_18b_C',
+            identifier: 'plumbus-ai:18b-after',
+          });
+        } finally {
+          clock.mockRestore();
+        }
+      }
+
+      // 18c. Repeated 501-row change-check overflows occurring during EVERY lookup attempt never
+      //      drop valid usage for an unchanged owner (Astra R14 #3 & Opus R14 #1)
+      {
+        const envRepOv = billingEnv();
+        const hookRepOv = envRepOv.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerRevalidateMs: 1,
+        });
+        let now = 840_000_000;
+        const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+        try {
+          const overflowRows = Array.from({ length: 501 }, (_, i) => ({
+            tenant_id: `tenant-rov-${i}`,
+            owner_id: `tenant-rov-${i}`,
+            livemode: false,
+            provider_customer_id: `cus_rov_${i}`,
+          }));
+          let attemptStarted!: () => void;
+          let releaseAttempt!: (rows: unknown[]) => void;
+          const dbRepOv = {
+            async execute(query: unknown) {
+              const rawSql = JSON.stringify(query);
+              if (rawSql.includes('updated_at')) return overflowRows;
+              if (rawSql.includes('tenant-rov-trig')) return [];
+              attemptStarted();
+              return new Promise<unknown[]>((r) => {
+                releaseAttempt = r;
+              });
+            },
+          };
+          let gate = new Promise<void>((r) => {
+            attemptStarted = r;
+          });
+          const callP = hookRepOv(makeRecord('18c-1', 'tenant-rov-target'), undefined, dbRepOv);
+          for (let a = 0; a < 4; a++) {
+            await gate;
+            now += 10;
+            // Trigger a 501-row overflow during EVERY attempt!
+            await hookRepOv(makeRecord(`18c-trig-${a}`, 'tenant-rov-trig'), undefined, dbRepOv);
+            if (a < 3) {
+              gate = new Promise<void>((r) => {
+                attemptStarted = r;
+              });
+            }
+            releaseAttempt([{ provider_customer_id: 'cus_rov_same' }]);
+          }
+          await callP;
+          expect(envRepOv.fake.usage).toEqual([
+            expect.objectContaining({
+              customerId: 'cus_rov_same',
+              identifier: 'plumbus-ai:18c-1',
+            }),
+          ]);
+        } finally {
+          clock.mockRestore();
+        }
       }
 
       // 16c. Webhook `onUsageRejected(cus_bad)` arriving while an outstanding lookup returning
