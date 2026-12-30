@@ -3147,6 +3147,196 @@ describe('zodToProviderJsonSchema', () => {
           ).schema,
         );
       }
+
+      // 18m. R30 regressions (Astra R30 #1–#4 & Opus R30 #1):
+      // (a) Restored properties after sibling deletion are not deleted on later wrapper
+      // (b) Merged accessors receive Object.prototype `this` (`this.hasOwnProperty`)
+      // (c) Sibling delete + reinsert preserves live key evaluation order
+      // (d) Distinct static `z.object(p)` sharing `p` reflect live sibling mutations
+      for (const phase of ['cold', 'warm'] as const) {
+        // (a1) { a: l, m: delete p.v, b: l.strict() } -> b has v: string
+        {
+          let doMut = phase === 'cold';
+          const p: Record<string, z.ZodTypeAny> = {};
+          const l = z.late.object(() => {
+            p.v = z.string();
+            return p;
+          });
+          const s = z.object({
+            a: l,
+            m: z.late.object(() => {
+              if (doMut) delete p.v;
+              return { ok: z.string() };
+            }),
+            b: l.strict(),
+          });
+          if (phase === 'warm') {
+            zodToProviderJsonSchema(s, { keepConstraints });
+            doMut = true;
+          }
+          const out = zodToProviderJsonSchema(s, { keepConstraints });
+          const props = out.schema.properties as Record<
+            string,
+            { properties?: Record<string, { type?: string }> }
+          >;
+          expect(props.a?.properties?.v?.type).toBe('string');
+          expect(props.b?.properties?.v?.type).toBe('string');
+        }
+
+        // (a2) Alternating getter with sibling delete or overwrite between wrappers
+        {
+          let doMut = phase === 'cold';
+          let altIdx = 0;
+          const p: Record<string, z.ZodTypeAny> = {};
+          const l = z.late.object(() => {
+            p.v = altIdx++ % 2 === 0 ? z.string() : z.number();
+            return p;
+          });
+          const s = z.object({
+            a: l,
+            b: l.describe('d'),
+            m: z.late.object(() => {
+              if (doMut) delete p.v;
+              return { ok: z.string() };
+            }),
+            c: l.strict(),
+          });
+          if (phase === 'warm') {
+            zodToProviderJsonSchema(s, { keepConstraints });
+            altIdx = 0;
+            doMut = true;
+          }
+          const out = zodToProviderJsonSchema(s, { keepConstraints });
+          const props = out.schema.properties as Record<
+            string,
+            { properties?: Record<string, { type?: string }> }
+          >;
+          expect(props.a?.properties?.v?.type).toBe('string');
+          expect(props.b?.properties?.v?.type).toBe('number');
+          expect(props.c?.properties?.v?.type).toBe('string');
+        }
+
+        // (b) Merged accessor receives `this` with `Object.prototype` (`hasOwnProperty`)
+        {
+          let doMut = phase === 'cold';
+          let accCalls = 0;
+          const p: Record<string, z.ZodTypeAny> = {};
+          const a = z.late.object(() => {
+            p.v = z.string();
+            return p;
+          });
+          const s = z.object({
+            a,
+            b: a.describe('b'),
+            m: z.late.object(() => {
+              if (doMut) {
+                Object.defineProperty(p, 'w', {
+                  configurable: true,
+                  enumerable: true,
+                  get() {
+                    accCalls += 1;
+                    return Object.hasOwn(this, 'v') &&
+                      typeof (this as { hasOwnProperty?: unknown }).hasOwnProperty === 'function'
+                      ? z.number()
+                      : z.boolean();
+                  },
+                });
+              }
+              return { ok: z.string() };
+            }),
+            c: a,
+          });
+          if (phase === 'warm') {
+            zodToProviderJsonSchema(s, { keepConstraints });
+            doMut = true;
+            accCalls = 0;
+          }
+          const out = zodToProviderJsonSchema(s, { keepConstraints });
+          const props = out.schema.properties as Record<
+            string,
+            { properties?: Record<string, { type?: string }> }
+          >;
+          expect(props.c?.properties?.w?.type).toBe('number');
+          expect(accCalls).toBe(1);
+        }
+
+        // (c) Sibling delete `w` + reinsert `x`, `w` preserves `x` before `w` order
+        {
+          let doMut = phase === 'cold';
+          const p: Record<string, z.ZodTypeAny> = { v: z.string(), w: z.string() };
+          let seq = 0;
+          const a = z.late.object(() => {
+            p.v = z.string();
+            return p;
+          });
+          const s = z.object({
+            a,
+            b: a.describe('b'),
+            m: z.late.object(() => {
+              if (doMut) {
+                delete p.w;
+                Object.defineProperty(p, 'x', {
+                  configurable: true,
+                  enumerable: true,
+                  get() {
+                    seq += 1;
+                    return z.string();
+                  },
+                });
+                Object.defineProperty(p, 'w', {
+                  configurable: true,
+                  enumerable: true,
+                  get() {
+                    return seq > 0 ? z.number() : z.boolean();
+                  },
+                });
+              }
+              return { ok: z.string() };
+            }),
+            c: a,
+          });
+          if (phase === 'warm') {
+            zodToProviderJsonSchema(s, { keepConstraints });
+            doMut = true;
+            seq = 0;
+          }
+          const out = zodToProviderJsonSchema(s, { keepConstraints });
+          const props = out.schema.properties as Record<
+            string,
+            { properties?: Record<string, { type?: string }> }
+          >;
+          expect(props.c?.properties?.w?.type).toBe('number');
+        }
+
+        // (d) Distinct static `z.object(p)` sharing `p` see live sibling mutations on reuse
+        {
+          let doMut = phase === 'cold';
+          const p: Record<string, z.ZodTypeAny> = { v: z.string() };
+          const a = z.object(p);
+          const b = z.object(p);
+          const s = z.object({
+            a,
+            m: z.late.object(() => {
+              if (doMut) p.v = z.number();
+              return { ok: z.string() };
+            }),
+            b,
+            c: a,
+          });
+          if (phase === 'warm') {
+            zodToProviderJsonSchema(s, { keepConstraints });
+            doMut = true;
+          }
+          const out = zodToProviderJsonSchema(s, { keepConstraints });
+          const props = out.schema.properties as Record<
+            string,
+            { properties?: Record<string, { type?: string }> }
+          >;
+          expect(props.a?.properties?.v?.type).toBe('string');
+          expect(props.b?.properties?.v?.type).toBe('number');
+          expect(props.c?.properties?.v?.type).toBe('number');
+        }
+      }
     }
   });
 });

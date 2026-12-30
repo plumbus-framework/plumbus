@@ -595,39 +595,6 @@ function refreshMutatedSnapshots(
   return mutated;
 }
 
-function collectSharedRawShapes(...maps: readonly ReadonlyMap<unknown, ObjectShapeSnapshot>[]): {
-  owners: Map<Record<string, unknown>, { def: unknown; snap: ObjectShapeSnapshot }>;
-  shared: Set<Record<string, unknown>>;
-} {
-  const owners = new Map<Record<string, unknown>, { def: unknown; snap: ObjectShapeSnapshot }>();
-  const shared = new Set<Record<string, unknown>>();
-  for (let m = 0; m < maps.length; m += 1) {
-    const map = maps[m];
-    if (!map) continue;
-    for (const [def, snap] of map) {
-      if (snap.rawShape === null) continue;
-      const existing = owners.get(snap.rawShape);
-      if (existing === undefined) {
-        owners.set(snap.rawShape, { def, snap });
-      } else if (
-        existing.def !== def &&
-        (!isRecord(existing.def) || !isRecord(def) || existing.def.shape !== def.shape) &&
-        (existing.snap.expectedFields === null ||
-          snap.expectedFields === null ||
-          !doFieldsMatch(existing.snap.expectedFields, snap.expectedFields))
-      ) {
-        // Distinct objects with DIFFERENT `shape` functions returning the SAME mutable rawShape
-        // with differing field contents (e.g., two `z.late.object()` getters reusing a scratchpad
-        // object) must preserve their own snapshots. Distinct wrappers sharing the exact same
-        // `shape` function (e.g., `obj.describe(...)`, `obj.strict()`) keep occurrence-tracked
-        // live hybrid handling even if first seen after a sibling mutated the shared rawShape.
-        shared.add(snap.rawShape);
-      }
-    }
-  }
-  return { owners, shared };
-}
-
 function doFieldsMatch(
   actualFields: ReadonlyArray<readonly [string, unknown]>,
   expectedFields: ReadonlyArray<readonly [string, unknown]>,
@@ -663,11 +630,13 @@ function doesObjectGuardMatchLive(
 }
 
 interface SharedShapeFnTracker {
+  /** All raw shape objects seen across any `shapeFn()` call in this conversion. */
+  allSeenRaws: Set<Record<string, unknown>>;
   /** All raw shape objects previously returned by a given `shapeFn`. */
   rawsByFn: Map<() => unknown, Set<Record<string, unknown>>>;
   /** Descriptor-level field signatures (never invoking getters) right after the last tracked `shapeFn()` returned this raw shape. */
   lastFieldsByRaw: Map<Record<string, unknown>, ReadonlyArray<readonly [string, unknown]> | null>;
-  /** Raw shapes mutated IN-PLACE by a shared `shapeFn` call. */
+  /** Raw shapes mutated IN-PLACE by a `shapeFn()` call (either same or distinct `shapeFn`). */
   mutated: Set<Record<string, unknown>>;
   /** External (sibling-driven) per-key field additions/replacements/deletions observed between tracked calls on a raw shape. */
   externalChangesByRaw: Map<
@@ -764,7 +733,8 @@ function buildScratchpadWithExternalChanges(
   tracker: SharedShapeFnTracker,
 ): unknown {
   if (!isRecord(baseSnapshot)) return baseSnapshot;
-  const merged = Object.create(null) as Record<string, unknown>;
+  const rawProto = Object.getPrototypeOf(rawShape) as object | null;
+  const merged = Object.create(rawProto) as Record<string, unknown>;
   for (const key of Object.keys(baseSnapshot)) {
     const desc = Object.getOwnPropertyDescriptor(baseSnapshot, key);
     if (desc) Object.defineProperty(merged, key, { ...desc, configurable: true });
@@ -796,7 +766,23 @@ function buildScratchpadWithExternalChanges(
       }
     }
   }
-  return merged;
+  // Preserve `rawShape`'s live own-property enumeration order (e.g. when a sibling
+  // deletes `w` and reinserts `x`, `w`) and prototype (so accessors receive the expected `this`).
+  const ordered = Object.create(rawProto) as Record<string, unknown>;
+  const rawKeys = Object.keys(rawShape);
+  for (let i = 0; i < rawKeys.length; i += 1) {
+    const k = rawKeys[i];
+    if (k === undefined) continue;
+    const desc = Object.getOwnPropertyDescriptor(merged, k);
+    if (desc) Object.defineProperty(ordered, k, desc);
+  }
+  for (const k of Object.keys(merged)) {
+    if (!Object.hasOwn(ordered, k)) {
+      const desc = Object.getOwnPropertyDescriptor(merged, k);
+      if (desc) Object.defineProperty(ordered, k, desc);
+    }
+  }
+  return ordered;
 }
 
 function invokeShapeFnTracked(
@@ -808,9 +794,16 @@ function invokeShapeFnTracked(
     Record<string, unknown>,
     ReadonlyArray<readonly [string, unknown]> | null
   >();
-  if (prevRaws) {
-    for (const prevRaw of prevRaws) {
-      beforeByRaw.set(prevRaw, readDescriptorSignatureWithoutGetters(prevRaw));
+  for (const prevRaw of tracker.allSeenRaws) {
+    const sig = readDescriptorSignatureWithoutGetters(prevRaw);
+    beforeByRaw.set(prevRaw, sig);
+    // Record independent external sibling deltas BEFORE calling `shapeFn()` so
+    // descriptors are captured from the sibling's mutation before `shapeFn()` runs.
+    if (prevRaws?.has(prevRaw)) {
+      const prevLast = tracker.lastFieldsByRaw.get(prevRaw);
+      if (prevLast && sig && !doFieldsMatch(sig, prevLast)) {
+        recordExternalDelta(prevRaw, prevLast, sig, tracker);
+      }
     }
   }
   const raw = shapeFn();
@@ -818,13 +811,8 @@ function invokeShapeFnTracked(
   const rawObj = isRecord(raw) && !nodeTypes.isProxy(raw) ? raw : null;
   if (rawObj !== null) {
     const afterSig = readDescriptorSignatureWithoutGetters(rawObj);
-    if (prevRaws?.has(rawObj)) {
+    if (tracker.allSeenRaws.has(rawObj)) {
       const beforeSig = beforeByRaw.get(rawObj);
-      const prevLast = tracker.lastFieldsByRaw.get(rawObj);
-      if (prevLast && beforeSig && !doFieldsMatch(beforeSig, prevLast)) {
-        // An external sibling mutated `rawObj` between the previous tracked call and this one.
-        recordExternalDelta(rawObj, prevLast, beforeSig, tracker);
-      }
       if (
         beforeSig === null ||
         afterSig === null ||
@@ -832,14 +820,33 @@ function invokeShapeFnTracked(
       ) {
         tracker.mutated.add(rawObj);
       }
-    } else {
-      let set = prevRaws;
-      if (!set) {
-        set = new Set();
-        tracker.rawsByFn.set(shapeFn, set);
+      // Expire any recorded external change for keys that THIS `shapeFn()` call itself
+      // rewrote or restored (so an earlier sibling deletion does not erase a later write).
+      const recorded = tracker.externalChangesByRaw.get(rawObj);
+      if (recorded && beforeSig && afterSig) {
+        const beforeMap = new Map<string, unknown>(beforeSig);
+        const afterMap = new Map<string, unknown>(afterSig);
+        for (const k of [...recorded.keys()]) {
+          if (
+            beforeMap.has(k) !== afterMap.has(k) ||
+            !Object.is(beforeMap.get(k), afterMap.get(k))
+          ) {
+            recorded.delete(k);
+          }
+        }
+        if (recorded.size === 0) {
+          tracker.externalChangesByRaw.delete(rawObj);
+        }
       }
-      set.add(rawObj);
+    } else {
+      tracker.allSeenRaws.add(rawObj);
     }
+    let set = prevRaws;
+    if (!set) {
+      set = new Set();
+      tracker.rawsByFn.set(shapeFn, set);
+    }
+    set.add(rawObj);
     tracker.lastFieldsByRaw.set(rawObj, afterSig);
   }
   return snap;
@@ -1744,6 +1751,7 @@ export function zodToProviderJsonSchema(
   const preMutationOccurrences = new Map<unknown, number>();
   const preMutationObjectOccurrences = new Map<unknown, number>();
   const shapeFnTracker: SharedShapeFnTracker = {
+    allSeenRaws: new Set(),
     rawsByFn: new Map(),
     lastFieldsByRaw: new Map(),
     mutated: new Set(),
@@ -1785,7 +1793,7 @@ export function zodToProviderJsonSchema(
     // Any prefetched parent whose live `rawShape` was mutated by a child getter during
     // warm validation must reflect its current live fields (preserving already-visited
     // earlier fields, without re-invoking `shapeFn()`).
-    const warmShared = collectSharedRawShapes(prefetchedShapes).shared;
+    const warmShared = new Set<Record<string, unknown>>();
     for (const m of shapeFnTracker.mutated) {
       if (isActiveScratchpadShape(m, shapeFnTracker)) warmShared.add(m);
     }
@@ -1835,10 +1843,7 @@ export function zodToProviderJsonSchema(
       enumGuardByDef.set(cg.def, cg);
     }
   }
-  const { owners: rawShapeOwners, shared: sharedRawShapes } = collectSharedRawShapes(
-    prefetchedShapes,
-    snapshottedShapes,
-  );
+  const sharedRawShapes = new Set<Record<string, unknown>>();
   for (const m of shapeFnTracker.mutated) {
     if (isActiveScratchpadShape(m, shapeFnTracker)) sharedRawShapes.add(m);
   }
@@ -2322,24 +2327,8 @@ export function zodToProviderJsonSchema(
       } else if (objectShapeFn !== null) {
         snap = snapshotObjectShape(def, objectShapeFn, prefetchedShapes, shapeFnTracker);
         snapshottedShapes.set(def, snap);
-        if (snap.rawShape !== null) {
-          if (isActiveScratchpadShape(snap.rawShape, shapeFnTracker)) {
-            sharedRawShapes.add(snap.rawShape);
-          }
-          const existingOwner = rawShapeOwners.get(snap.rawShape);
-          if (existingOwner === undefined) {
-            rawShapeOwners.set(snap.rawShape, { def, snap });
-          } else if (
-            existingOwner.def !== def &&
-            (!isRecord(existingOwner.def) ||
-              !isRecord(def) ||
-              existingOwner.def.shape !== def.shape) &&
-            (existingOwner.snap.expectedFields === null ||
-              snap.expectedFields === null ||
-              !doFieldsMatch(existingOwner.snap.expectedFields, snap.expectedFields))
-          ) {
-            sharedRawShapes.add(snap.rawShape);
-          }
+        if (snap.rawShape !== null && isActiveScratchpadShape(snap.rawShape, shapeFnTracker)) {
+          sharedRawShapes.add(snap.rawShape);
         }
       }
       // Re-check scratchpad status live in case an external sibling mutator modified
