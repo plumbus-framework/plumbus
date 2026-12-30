@@ -149,16 +149,19 @@ export function parseConfigOverrides(input: unknown): ConfigOverrides {
   return parsed.data as ConfigOverrides;
 }
 
+const plainRecordSchema = z.record(z.unknown());
+
 export function mergeConfig<T extends object>(base: T, override: object): T {
   const result: Record<string, unknown> = { ...base } as Record<string, unknown>;
   for (const [key, value] of Object.entries(override)) {
-    if (['__proto__', 'constructor', 'prototype'].includes(key))
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype')
       throw new DataValidationError('Unsafe configuration key');
     if (value === undefined) continue;
-    const record = z.record(z.unknown()).safeParse(value);
-    const previous = z.record(z.unknown()).safeParse(result[key]);
+    const previous = result[key];
     result[key] =
-      record.success && previous.success ? mergeConfig(previous.data, record.data) : value;
+      plainRecordSchema.safeParse(value).success && plainRecordSchema.safeParse(previous).success
+        ? mergeConfig(previous as Record<string, unknown>, value as Record<string, unknown>)
+        : value;
   }
   return result as T;
 }

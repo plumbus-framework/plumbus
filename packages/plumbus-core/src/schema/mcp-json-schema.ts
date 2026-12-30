@@ -26,7 +26,7 @@ const outputCache = new WeakMap<z.ZodTypeAny, CachedOutputEntry>();
 
 /** @internal Direct uncached input schema conversion used by `buildMcpToolDefinition`. */
 export function convertMcpInputSchemaUncached(schema: z.ZodTypeAny): JsonSchema {
-  return zodToProviderJsonSchema(schema, { keepConstraints: true }).schema;
+  return cloneJsonValue(zodToProviderJsonSchema(schema, { keepConstraints: true }).schema);
 }
 
 /**

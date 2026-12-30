@@ -55,7 +55,7 @@ function buildFlowDescription(flow: FlowDefinition): FlowDescription {
   // schema cannot be represented as a structured-output tool schema.
   let parameters: Record<string, unknown> | undefined;
   try {
-    parameters = zodToProviderJsonSchema(flow.input).schema;
+    parameters = cloneJsonValue(zodToProviderJsonSchema(flow.input).schema);
   } catch (err) {
     if (err instanceof ProviderJsonSchemaError) {
       parameters = undefined;

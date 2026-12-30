@@ -1,13 +1,12 @@
 import type { z } from 'zod';
 import { zodToProviderJsonSchema } from '../ai/zod-to-provider-schema.js';
+import { cloneJsonValue } from './static-schema-cache.js';
 
-const jsonSchemaCache = new WeakMap<z.ZodTypeAny, Record<string, unknown>>();
-
-/** Convert a Zod input schema to JSON Schema for MCP tool manifests. */
+/**
+ * Convert a Zod input schema to JSON Schema for MCP tool manifests and capability
+ * descriptions. Delegates static caching to `zodToProviderJsonSchema` and returns a
+ * fresh mutable clone so callers can mutate the result safely.
+ */
 export function zodInputToJsonSchema(schema: z.ZodTypeAny): Record<string, unknown> {
-  const cached = jsonSchemaCache.get(schema);
-  if (cached) return cached;
-  const converted = zodToProviderJsonSchema(schema).schema;
-  jsonSchemaCache.set(schema, converted);
-  return converted;
+  return cloneJsonValue(zodToProviderJsonSchema(schema).schema);
 }
