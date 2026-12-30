@@ -199,9 +199,10 @@ describe('recordDirectUtteranceCost', () => {
       text: 'מהמ',
       projectId: 'proj-9',
       sessionId: 'session-9',
+      ttsProvider: createMockTTSProvider(),
+      completed: true,
       operationName: 'voice.hearing_repair',
       tts: { provider: 'openai', model: 'tts-1', voiceId: 'v1' },
-      provider: 'openai',
     });
 
     expect(recordProviderCost).toHaveBeenCalledWith(
@@ -228,9 +229,10 @@ describe('recordDirectUtteranceCost', () => {
       text: 'mm-hm',
       projectId: 'proj-9',
       sessionId: 'session-9',
+      ttsProvider: createMockTTSProvider(),
+      completed: true,
       operationName: 'voice.backchannel',
       tts: { provider: 'openai', model: 'tts-1', voiceId: 'v1' },
-      provider: 'openai',
     });
 
     expect(recordProviderCost).toHaveBeenCalledWith(

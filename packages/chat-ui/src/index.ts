@@ -1,6 +1,7 @@
 export { useChat } from './hooks/useChat.js';
 export {
   applyChatEvent,
+  applyChatEvents,
   buildTurnRequestBody,
   initialChatUiState,
   pushUserMessage,

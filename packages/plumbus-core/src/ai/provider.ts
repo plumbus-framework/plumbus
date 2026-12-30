@@ -1381,7 +1381,7 @@ async function completeOpenAIResponses(args: {
   const output = data.output ?? [];
   const extracted = extractOpenAIResponsesContent(output);
   const content = extracted.content || data.output_text || '';
-  const responseModel = data.model ?? model;
+  const responseModel = data.model?.trim() || model;
 
   if (data.status === 'failed' || data.error) {
     throw new ProviderAPIError({
@@ -1501,8 +1501,8 @@ export interface OpenAIAdapterConfig {
 }
 
 export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdapter {
-  const defaultModel = config.model ?? 'gpt-4o';
-  const defaultEmbeddingModel = config.embeddingModel ?? 'text-embedding-3-small';
+  const defaultModel = config.model?.trim() || 'gpt-4o';
+  const defaultEmbeddingModel = config.embeddingModel?.trim() || 'text-embedding-3-small';
   const baseUrl = config.baseUrl ?? 'https://api.openai.com/v1';
   const defaultTimeout = config.requestTimeout ?? 120_000;
 
@@ -1524,7 +1524,7 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
     },
 
     async complete(request: ProviderRequest): Promise<ProviderResponse> {
-      const model = request.model ?? defaultModel;
+      const model = request.model?.trim() || defaultModel;
       if (shouldUseOpenAIResponses(request, model)) {
         return completeOpenAIResponses({
           request,
@@ -1620,11 +1620,12 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
       const choice = data.choices[0];
       if (!choice) throw new Error('OpenAI returned no choices');
       const usage = openAIUsageToTokenUsage(data.usage, model);
+      const responseModel = data.model?.trim() || model;
       const content = extractOpenAIMessageContent(choice.message);
       if (choice.message.refusal) {
         throw new AIRefusalError({
           provider: 'openai',
-          model: data.model,
+          model: responseModel,
           refusalText: choice.message.refusal,
           usage,
         });
@@ -1632,7 +1633,7 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
       if (request.tools && request.tools.length > 0 && choice.finish_reason === 'tool_calls') {
         return {
           content,
-          model: data.model,
+          model: responseModel,
           usage,
           finishReason: 'tool_calls',
           toolCalls: parseOpenAIToolCalls(choice.message.tool_calls),
@@ -1648,7 +1649,7 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
       ) {
         throw new AIIncompleteOutputError({
           provider: 'openai',
-          model: data.model,
+          model: responseModel,
           partialText: content,
           usage,
           finishReason: choice.finish_reason,
@@ -1659,14 +1660,14 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
       }
       return {
         content,
-        model: data.model,
+        model: responseModel,
         usage,
         finishReason: choice.finish_reason,
       };
     },
 
     async *stream(request: ProviderRequest): AsyncIterable<ProviderStreamEvent> {
-      const model = request.model ?? defaultModel;
+      const model = request.model?.trim() || defaultModel;
       const messages: Array<{ role: string; content: string }> = [];
       if (request.system) {
         messages.push({ role: 'system', content: request.system });
@@ -1730,7 +1731,7 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
 
     async embed(request: EmbeddingRequest): Promise<EmbeddingResponse> {
       const body = {
-        model: request.model ?? defaultEmbeddingModel,
+        model: request.model?.trim() || defaultEmbeddingModel,
         input: request.texts,
       };
 
@@ -1758,11 +1759,12 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
       };
 
       const totalTokens = data.usage.total_tokens;
+      const responseModel = data.model?.trim() || body.model;
       return {
         embeddings: data.data.map((d) => d.embedding),
-        model: data.model,
+        model: responseModel,
         usage: { totalTokens },
-        cost: calculateModelCost(totalTokens, 0, data.model),
+        cost: calculateModelCost(totalTokens, 0, responseModel),
       };
     },
 
@@ -1822,7 +1824,7 @@ export interface AnthropicAdapterConfig {
 }
 
 export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProviderAdapter {
-  const defaultModel = config.model ?? 'claude-sonnet-4-20250514';
+  const defaultModel = config.model?.trim() || 'claude-sonnet-4-20250514';
   const baseUrl = config.baseUrl ?? 'https://api.anthropic.com/v1';
   const defaultTimeout = config.requestTimeout ?? 120_000;
 
@@ -1845,7 +1847,7 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
     async complete(request: ProviderRequest): Promise<ProviderResponse> {
       const messages = toAnthropicMessages(request);
       const body: Record<string, unknown> = {
-        model: request.model ?? defaultModel,
+        model: request.model?.trim() || defaultModel,
         messages,
         max_tokens: request.maxTokens ?? 4096,
         temperature: request.temperature ?? 0.7,
@@ -1914,6 +1916,7 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
       };
 
       const usage = anthropicUsageToTokenUsage(data.usage);
+      const responseModel = data.model?.trim() || request.model?.trim() || defaultModel;
       const text = data.content
         .filter((c) => c.type === 'text')
         .map((c) => c.text ?? '')
@@ -1922,7 +1925,7 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
       if (data.stop_reason === 'refusal') {
         throw new AIRefusalError({
           provider: 'anthropic',
-          model: data.model,
+          model: responseModel,
           refusalText: text || 'Request refused by Anthropic',
           usage,
         });
@@ -1930,7 +1933,7 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
       if (request.tools && request.tools.length > 0 && data.stop_reason === 'tool_use') {
         const response: ProviderResponse = {
           content: text,
-          model: data.model,
+          model: responseModel,
           usage,
           finishReason: 'tool_use',
           toolCalls: parseAnthropicToolUse(data.content),
@@ -1953,7 +1956,7 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
       ) {
         throw new AIIncompleteOutputError({
           provider: 'anthropic',
-          model: data.model,
+          model: responseModel,
           partialText: text,
           usage,
           finishReason: data.stop_reason,
@@ -1962,7 +1965,7 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
 
       return {
         content: text,
-        model: data.model,
+        model: responseModel,
         usage,
         finishReason: data.stop_reason,
       };
@@ -1971,7 +1974,7 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
     async *stream(request: ProviderRequest): AsyncIterable<ProviderStreamEvent> {
       const messages = toAnthropicMessages(request);
       const body: Record<string, unknown> = {
-        model: request.model ?? defaultModel,
+        model: request.model?.trim() || defaultModel,
         messages,
         max_tokens: request.maxTokens ?? 4096,
         temperature: request.temperature ?? 0.7,
@@ -2124,7 +2127,7 @@ async function* parseSSEStream(
 
   const reader = resp.body.getReader();
   const decoder = new TextDecoder();
-  let buffer = '';
+  const pendingParts: string[] = [];
   let currentEvent = '';
   let reachedEof = false;
 
@@ -2136,21 +2139,33 @@ async function* parseSSEStream(
         break;
       }
 
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() ?? ''; // Keep incomplete line in buffer
+      const text = decoder.decode(value, { stream: true });
+      if (text.length === 0) continue;
 
-      for (const line of lines) {
+      let start = 0;
+      let nl = text.indexOf('\n', start);
+      if (nl === -1) {
+        pendingParts.push(text);
+        continue;
+      }
+
+      while (nl !== -1) {
+        let line: string;
+        if (pendingParts.length > 0) {
+          if (nl > start) {
+            pendingParts.push(text.slice(start, nl));
+          }
+          line = pendingParts.join('');
+          pendingParts.length = 0;
+        } else {
+          line = text.slice(start, nl);
+        }
+
         if (!line.trim()) {
           currentEvent = '';
-          continue;
-        }
-        if (line.startsWith('event:')) {
+        } else if (line.startsWith('event:')) {
           currentEvent = line.slice(6).trim();
-          continue;
-        }
-
-        if (line.startsWith('data:')) {
+        } else if (line.startsWith('data:')) {
           const data = line.slice(5).trim();
           if (data === '[DONE]') {
             yield { type: 'done' };
@@ -2158,12 +2173,25 @@ async function* parseSSEStream(
           }
 
           const event = parseChunk(currentEvent, data);
-          if (!event) continue;
-          for (const part of Array.isArray(event) ? event : [event]) {
-            yield part;
-            if (part.type === 'error') return;
+          if (event) {
+            if (Array.isArray(event)) {
+              for (const part of event) {
+                yield part;
+                if (part.type === 'error') return;
+              }
+            } else {
+              yield event;
+              if (event.type === 'error') return;
+            }
           }
         }
+
+        start = nl + 1;
+        nl = text.indexOf('\n', start);
+      }
+
+      if (start < text.length) {
+        pendingParts.push(text.slice(start));
       }
     }
   } finally {

@@ -7,6 +7,7 @@ import { z } from 'zod';
 import type { CapabilityContract } from '../../types/capability.js';
 import type { FlowDefinition } from '../../types/flow.js';
 import type { TranslationDefinition } from '../../types/translation.js';
+import { resolveVitest } from '../commands/test.js';
 import {
   enforceLocaleParity,
   generateE2EVitestConfig,
@@ -14,7 +15,6 @@ import {
   generateUiModuleFiles,
   type UiGeneratorModule,
 } from '../commands/ui.js';
-import { resolveVitest } from '../commands/test.js';
 
 function mockCapability(overrides: Partial<CapabilityContract> = {}): CapabilityContract {
   return {
@@ -267,11 +267,23 @@ describe('plumbus ui helpers', () => {
     ).toThrow(/0\.9\.1/);
   });
 
-  it('passes dedupeQueries to the client generator and serverMessages to translations', () => {
-    let clientConfig: { dedupeQueries?: boolean } | undefined;
+  it('refuses --query-cache-ttl with a @plumbus/ui that has split client support but no queryCacheTtlMs marker', () => {
+    const ui091: UiGeneratorModule = {
+      ...mockUiGenerators(),
+      generateSplitClientFiles: () => [],
+      generateSplitHooksFiles: () => [],
+    };
+    expect(() => generateUiModuleFiles([], [], ui091, { queryCacheTtl: 2500 })).toThrow(
+      /queryCacheTtlMs/,
+    );
+  });
+
+  it('passes dedupeQueries, queryCacheTtl, and serverMessages to the generators', () => {
+    let clientConfig: { dedupeQueries?: boolean; queryCacheTtlMs?: number } | undefined;
     let translationOptions: { serverMessages?: boolean } | undefined;
     const generators: UiGeneratorModule = {
       ...mockUiGenerators(),
+      supportsQueryCacheTtl: true,
       generateSplitClientFiles: () => [],
       generateSplitHooksFiles: () => [],
       generateClientModule: (_caps, _flows, config) => {
@@ -295,11 +307,12 @@ describe('plumbus ui helpers', () => {
       [],
       [],
       generators,
-      { dedupeQueries: true, serverMessages: true },
+      { dedupeQueries: true, queryCacheTtl: 2500, serverMessages: true },
       '',
       translations,
     );
     expect(clientConfig?.dedupeQueries).toBe(true);
+    expect(clientConfig?.queryCacheTtlMs).toBe(2500);
     expect(translationOptions?.serverMessages).toBe(true);
   });
 });

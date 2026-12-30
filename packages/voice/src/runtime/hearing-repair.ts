@@ -2,7 +2,6 @@ import type { TTSProvider } from '../providers/base/tts-provider.js';
 import type { TransportProvider } from '../providers/base/transport-provider.js';
 import type { VoiceEvent } from '../types/event.js';
 import type { VoiceHearingRepairReason } from '../types/voice.js';
-import { takeProviderUsage } from './record-provider-usage.js';
 import { createAgentStateEvent } from './events.js';
 
 export type HearingRepairReason = VoiceHearingRepairReason;
@@ -82,6 +81,7 @@ export async function speakDirectUtterance(args: {
     await args.onEvent?.({ type: 'tts.speak', text: args.text });
   }
 
+  if (args.abortSignal?.aborted) return;
   if (!args.ttsProvider.synthesizeStream) {
     if (announcePlaying) {
       await args.onEvent?.(createAgentStateEvent('Playing'));
@@ -90,26 +90,22 @@ export async function speakDirectUtterance(args: {
   }
 
   let playingEmitted = false;
-  try {
-    for await (const audioChunk of args.ttsProvider.synthesizeStream(
-      args.text,
-      args.ttsParams ?? {},
-      args.abortSignal,
-    )) {
-      if (args.abortSignal?.aborted) {
-        return;
-      }
-      if (announcePlaying && !playingEmitted) {
-        await args.onEvent?.(createAgentStateEvent('Playing'));
-        playingEmitted = true;
-      }
-      await args.onAudioChunk?.(audioChunk);
-      await args.transportProvider.publishAudio?.(audioChunk);
+  for await (const audioChunk of args.ttsProvider.synthesizeStream(
+    args.text,
+    args.ttsParams ?? {},
+    args.abortSignal,
+  )) {
+    if (args.abortSignal?.aborted) {
+      return;
     }
-  } finally {
-    // Direct speech is metered separately, including replay. Even interrupted
-    // speech must not contribute to a later brain turn's usage.
-    takeProviderUsage(args.ttsProvider);
+    if (announcePlaying && !playingEmitted) {
+      await args.onEvent?.(createAgentStateEvent('Playing'));
+      playingEmitted = true;
+    }
+    if (args.abortSignal?.aborted) return;
+    await args.onAudioChunk?.(audioChunk);
+    if (args.abortSignal?.aborted) return;
+    await args.transportProvider.publishAudio?.(audioChunk);
   }
 }
 

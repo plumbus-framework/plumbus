@@ -1,20 +1,20 @@
 import type { z } from 'zod';
 import { isProviderAPIError } from '../ai/provider.js';
 import { isPlumbusError, isWorkerAbandonment } from '../errors/index.js';
+import { createDeferredJobDispatchService } from '../jobs/deferred-job-dispatch-service.js';
 import type { CapabilityContract } from '../types/capability.js';
 import type { ExecutionContext, TransactionScope } from '../types/context.js';
 import type { PlumbusErrorLike } from '../types/errors.js';
 import { evaluateAccess } from './authorization.js';
 import { getCanonicalCapabilityName } from './canonical-name.js';
-import { createDeferredFlowService } from './deferred-flow-service.js';
-import { createDeferredJobDispatchService } from '../jobs/deferred-job-dispatch-service.js';
 import {
+  type CapabilityInvocationRuntime,
   createCapabilityInvokeService,
   createUnavailableCapabilityService,
   nestedExecutionContext,
   stripHandlerRuntime,
-  type CapabilityInvocationRuntime,
 } from './capability-invocation.js';
+import { createDeferredFlowService } from './deferred-flow-service.js';
 import {
   CapabilityOutputValidationError,
   isTransactional,
@@ -32,6 +32,37 @@ export interface ExecutionFailure {
 }
 
 export type CapabilityResult<T = unknown> = ExecutionResult<T> | ExecutionFailure;
+
+/** Validated input handed from runIdempotent to executeCapability, with optional boundary verification. */
+interface InputValidation {
+  capability: unknown;
+  input: unknown;
+  verify?: () => void;
+}
+
+const inputValidations = new WeakMap<ExecuteCapabilityOptions, InputValidation>();
+
+/**
+ * @internal Pass a detached value or boundary check from runIdempotent.
+ * Only the intended capability can consume it, once. Authorization always runs for valid input.
+ */
+export function attachInputValidation<T extends ExecuteCapabilityOptions>(
+  options: T,
+  entry: InputValidation,
+): T {
+  inputValidations.set(options, entry);
+  return options;
+}
+
+function consumeInputValidation(
+  options: ExecuteCapabilityOptions | undefined,
+  capability: unknown,
+): InputValidation | undefined {
+  if (options === undefined) return undefined;
+  const entry = inputValidations.get(options);
+  inputValidations.delete(options);
+  return entry?.capability === capability ? entry : undefined;
+}
 
 /** Options of {@link executeCapability}. */
 export interface ExecuteCapabilityOptions {
@@ -214,7 +245,11 @@ export async function executeCapability<TInput extends z.ZodTypeAny, TOutput ext
   rawInput: unknown,
   options?: ExecuteCapabilityOptions,
 ): Promise<CapabilityResult<z.infer<TOutput>>> {
-  return executeParsedCapability(capability, ctx, capability.input.safeParse(rawInput), options);
+  const checked = consumeInputValidation(options, capability);
+  const parsed = checked
+    ? { success: true as const, data: checked.input as z.infer<TInput> }
+    : capability.input.safeParse(rawInput);
+  return executeParsedCapability(capability, ctx, parsed, options, checked?.verify);
 }
 
 /**
@@ -229,6 +264,7 @@ export async function executeParsedCapability<
   sourceCtx: ExecutionContext,
   inputResult: z.SafeParseReturnType<unknown, z.infer<TInput>>,
   options?: ExecuteCapabilityOptions,
+  verify?: () => void,
 ): Promise<CapabilityResult<z.infer<TOutput>>> {
   const anyCap = capability as unknown as CapabilityContract;
   const original = (sourceCtx as ReentrantContext)[reentrySource];
@@ -240,7 +276,12 @@ export async function executeParsedCapability<
   if (!authResult.allowed) return rejectCapabilityCall(anyCap, ctx, authResult);
 
   const canonicalName = getCanonicalCapabilityName(capability);
-  const input = inputResult.data;
+  // Transaction setup may have yielded since the claim. Check live, non-detachable
+  // inputs at the last synchronous boundary before handing them to the handler.
+  const inputAtHandler = () => {
+    verify?.();
+    return inputResult.data;
+  };
 
   // 3. Execute handler with scoped capabilities service (invoker not exposed on __runtime)
   const invoker = ctx.__runtime?.invokeCapability;
@@ -280,12 +321,12 @@ export async function executeParsedCapability<
   try {
     if (useTransactional && existingScope) {
       const handlerCtx = buildHandlerContext(ctx, anyCap, invocationRuntime, existingScope);
-      validatedOutput = await runHandlerWithOutputValidation(anyCap, handlerCtx, input);
+      validatedOutput = await runHandlerWithOutputValidation(anyCap, handlerCtx, inputAtHandler());
     } else if (useTransactional && withTransaction) {
       validatedOutput = await withTransaction(async (scope) => {
         if (lease?.enforce && scope.db === undefined) refuseUnfenced();
         const handlerCtx = buildHandlerContext(ctx, anyCap, invocationRuntime, scope);
-        const output = await runHandlerWithOutputValidation(anyCap, handlerCtx, input);
+        const output = await runHandlerWithOutputValidation(anyCap, handlerCtx, inputAtHandler());
         throwIfAbandoned();
         if (scope.rollbackOnly) throw scope.rollbackOnly.reason;
         await options?.beforeCommit?.(scope, output);
@@ -297,7 +338,7 @@ export async function executeParsedCapability<
     } else {
       if (lease?.enforce && !existingScope && isTransactional(anyCap)) refuseUnfenced();
       const handlerCtx = buildHandlerContext(ctx, anyCap, invocationRuntime);
-      validatedOutput = await runHandlerWithOutputValidation(anyCap, handlerCtx, input);
+      validatedOutput = await runHandlerWithOutputValidation(anyCap, handlerCtx, inputAtHandler());
     }
   } catch (err) {
     if (existingScope) {

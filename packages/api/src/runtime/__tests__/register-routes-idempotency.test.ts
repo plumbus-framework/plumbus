@@ -404,3 +404,211 @@ describe('registerApiRoutes — anonymous callers on public idempotent routes', 
     expect(sideEffects).toHaveLength(0);
   });
 });
+
+describe('registerApiRoutes — single-pass input validation', () => {
+  let app: FastifyInstance;
+
+  afterEach(async () => {
+    await app?.close();
+  });
+
+  it('calls input.safeParse exactly once for idempotent NEW, REPLAY, invalid input, and non-idempotent POSTs', async () => {
+    let parseCount = 0;
+    const baseSchema = z.object({ amount: z.number().positive(), note: z.string() });
+    const origSafeParse = baseSchema.safeParse.bind(baseSchema);
+    const trackedSchema = Object.create(baseSchema) as typeof baseSchema;
+    trackedSchema.safeParse = ((...args: Parameters<typeof origSafeParse>) => {
+      parseCount += 1;
+      return origSafeParse(...args);
+    }) as typeof baseSchema.safeParse;
+
+    const cap = defineCapability({
+      name: 'payOnce',
+      kind: 'action',
+      domain: 'billing',
+      input: trackedSchema,
+      output: z.object({ ok: z.boolean(), amount: z.number() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'optional', ttl: '1h' },
+      exposeAs: ['api'],
+      api: {
+        operationId: 'payOnce',
+        method: 'POST',
+        path: '/pay-once',
+        test: { enabled: true, modes: ['validate-only'], defaultMode: 'validate-only' },
+      },
+      handler: async (_ctx, input) => ({ ok: true, amount: input.amount }),
+    });
+
+    app = Fastify();
+    registerApiRoutes(app, routeConfig(), [cap], {
+      idempotencyStore: createInMemoryIdempotencyStore(),
+    });
+    await app.ready();
+
+    // Test intent validates locally, without reaching the core execution pipeline.
+    parseCount = 0;
+    const validation = await app.inject({
+      method: 'POST',
+      url: '/api/v1/pay-once',
+      headers: { authorization: 'Bearer ada', 'x-plumbus-intent': 'test' },
+      payload: { amount: 25, note: 'check' },
+    });
+    expect(validation.statusCode).toBe(200);
+    expect(validation.json()).toMatchObject({ intent: 'test', data: { valid: true } });
+    expect(parseCount).toBe(1);
+
+    // Idempotent NEW: 1 parse
+    parseCount = 0;
+    const resNew = await app.inject({
+      method: 'POST',
+      url: '/api/v1/pay-once',
+      headers: { authorization: 'Bearer ada', 'idempotency-key': 'k-1' },
+      payload: { amount: 25, note: 'first' },
+    });
+    expect(resNew.statusCode).toBe(200);
+    expect(parseCount).toBe(1);
+
+    // Idempotent REPLAY: 1 parse
+    parseCount = 0;
+    const resReplay = await app.inject({
+      method: 'POST',
+      url: '/api/v1/pay-once',
+      headers: { authorization: 'Bearer ada', 'idempotency-key': 'k-1' },
+      payload: { amount: 25, note: 'first' },
+    });
+    expect(resReplay.statusCode).toBe(200);
+    expect(parseCount).toBe(1);
+
+    // Non-idempotent POST: 1 parse
+    parseCount = 0;
+    const resPlain = await app.inject({
+      method: 'POST',
+      url: '/api/v1/pay-once',
+      headers: { authorization: 'Bearer ada' },
+      payload: { amount: 30, note: 'plain' },
+    });
+    expect(resPlain.statusCode).toBe(200);
+    expect(parseCount).toBe(1);
+
+    // Invalid input: 1 parse and exact Zod validation details
+    parseCount = 0;
+    const resBad = await app.inject({
+      method: 'POST',
+      url: '/api/v1/pay-once',
+      headers: { authorization: 'Bearer ada', 'idempotency-key': 'k-bad' },
+      payload: { amount: -1, note: 123 },
+    });
+    expect(resBad.statusCode).toBe(400);
+    expect(resBad.json().error.code).toBe('validation_failed');
+    expect(resBad.json().error.details).toHaveLength(2);
+    expect(parseCount).toBe(1);
+  });
+
+  it('runs transforming input schemas exactly once on both idempotent and non-idempotent routes', async () => {
+    let transformRuns = 0;
+    const cap = defineCapability({
+      name: 'chargeDollars',
+      kind: 'action',
+      domain: 'billing',
+      input: z.object({
+        amount: z.number().transform((n) => {
+          transformRuns += 1;
+          return n * 100;
+        }),
+      }),
+      output: z.object({ cents: z.number() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'optional', ttl: '1h' },
+      exposeAs: ['api'],
+      api: { operationId: 'chargeDollars', method: 'POST', path: '/charge-dollars' },
+      handler: async (_ctx, input) => ({ cents: input.amount }),
+    });
+
+    app = Fastify();
+    registerApiRoutes(app, routeConfig(), [cap], {
+      idempotencyStore: createInMemoryIdempotencyStore(),
+    });
+    await app.ready();
+
+    // Non-idempotent POST: transform runs once (5 -> 500, not 50000).
+    transformRuns = 0;
+    const plain = await app.inject({
+      method: 'POST',
+      url: '/api/v1/charge-dollars',
+      headers: { authorization: 'Bearer ada' },
+      payload: { amount: 5 },
+    });
+    expect(plain.statusCode).toBe(200);
+    expect(plain.json().data).toEqual({ cents: 500 });
+    expect(transformRuns).toBe(1);
+
+    // Idempotent NEW: transform runs once (7 -> 700, not 70000).
+    transformRuns = 0;
+    const first = await app.inject({
+      method: 'POST',
+      url: '/api/v1/charge-dollars',
+      headers: { authorization: 'Bearer ada', 'idempotency-key': 'tx-1' },
+      payload: { amount: 7 },
+    });
+    expect(first.statusCode).toBe(200);
+    expect(first.json().data).toEqual({ cents: 700 });
+    expect(transformRuns).toBe(1);
+
+    // Idempotent REPLAY: transform runs once to hash and replays 700.
+    transformRuns = 0;
+    const replay = await app.inject({
+      method: 'POST',
+      url: '/api/v1/charge-dollars',
+      headers: { authorization: 'Bearer ada', 'idempotency-key': 'tx-1' },
+      payload: { amount: 7 },
+    });
+    expect(replay.statusCode).toBe(200);
+    expect(replay.json().data).toEqual({ cents: 700 });
+    expect(transformRuns).toBe(1);
+  });
+
+  it('records a capability failure audit row on malformed live partner API requests (matching MCP/in-process)', async () => {
+    const audit = mockAudit();
+    const store = createInMemoryIdempotencyStore();
+    const sideEffects: string[] = [];
+    app = Fastify();
+    registerApiRoutes(app, routeConfig(audit), [chargeCapability('optional', sideEffects)], {
+      idempotencyStore: store,
+    });
+    await app.ready();
+
+    // Non-idempotent malformed live request
+    const plainBad = await app.inject({
+      method: 'POST',
+      url: '/api/v1/charges',
+      headers: { authorization: 'Bearer ada' },
+      payload: { amount: 'not-a-number' },
+    });
+    expect(plainBad.statusCode).toBe(400);
+    expect(plainBad.json().error.code).toBe('validation_failed');
+
+    // Idempotent malformed live request
+    const idemBad = await app.inject({
+      method: 'POST',
+      url: '/api/v1/charges',
+      headers: { authorization: 'Bearer ada', 'idempotency-key': 'bad-payload-key' },
+      payload: { amount: 'still-not-a-number' },
+    });
+    expect(idemBad.statusCode).toBe(400);
+    expect(idemBad.json().error.code).toBe('validation_failed');
+
+    expect(sideEffects).toEqual([]);
+    const failureAudits = audit.records.filter(
+      (r) => r.eventType === 'capability.billing.charge' && r.metadata?.outcome === 'failure',
+    );
+    expect(failureAudits).toHaveLength(2);
+    expect(
+      failureAudits.every(
+        (r) => (r.metadata?.error as { code?: string } | undefined)?.code === 'validation',
+      ),
+    ).toBe(true);
+  });
+});

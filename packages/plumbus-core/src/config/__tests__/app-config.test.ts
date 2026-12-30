@@ -1,8 +1,8 @@
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { loadConfig, loadAppConfig } from '../index.js';
+import { loadAppConfig, loadConfig } from '../index.js';
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -75,6 +75,16 @@ describe('configuration resolution', () => {
     expect((await loadAppConfig({ env: {} }, root)).queue.prefix).toBe('default-export');
     const bad = await fixture(`export default { queue: { unknown: true } };`);
     await expect(loadAppConfig({ env: {} }, bad)).rejects.toThrow('Invalid configuration');
+  });
+  it('accepts workers.flowConcurrency override and rejects non-positive values', () => {
+    const config = loadConfig({ env: {}, workers: { flowConcurrency: 8 } });
+    expect(config.workers?.flowConcurrency).toBe(8);
+    expect(() => loadConfig({ env: {}, workers: { flowConcurrency: 0 } })).toThrow(
+      'Invalid configuration',
+    );
+    expect(() => loadConfig({ env: {}, workers: { flowConcurrency: 1.5 } })).toThrow(
+      'Invalid configuration',
+    );
   });
 });
 

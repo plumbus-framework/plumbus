@@ -6,7 +6,7 @@ Voice spend belongs in the same AI ledger as text prompts. `@plumbus/voice` does
 
 Ledger rows are written only when `costContext.projectId` is present. Thread it from the voice brain input (for example `brainInput.projectId` on LiveKit participant metadata) through:
 
-- **`recordProviderUsage()`** (runtime-internal) — per-turn STT and TTS after `runVoiceTurn()`
+- **`recordProviderUsage()`** (runtime-internal) — STT and TTS usage during `runVoiceTurn()`
 - **`recordLiveKitTransportCost()`** (exported by `@plumbus/voice-livekit`) — on LiveKit agent shutdown; computes USD via add-on pricing and passes it into `recordVoiceCost`
 - **`recordDirectUtteranceCost()`** (runtime-internal) — auxiliary TTS (backchannels, hearing repair, `tts.speak` replay)
 
@@ -20,7 +20,7 @@ Use stable `costContext.operationName` values (not turn UUIDs):
 
 | Operation | When |
 |-----------|------|
-| `voice.transcribe` | STT usage after a turn |
+| `voice.transcribe` | Server STT usage before the brain runs or when recognition fails |
 | `voice.synthesize` | Main reply TTS after a turn |
 | `voice.transport` | LiveKit session on agent shutdown |
 | `voice.backchannel` | Continuer TTS during a pause |
@@ -32,12 +32,23 @@ App-owned LLM adjuncts (for example `interview.classify_tone`) should pass the s
 ## Per-turn usage
 
 Use a separate STT and TTS provider instance for each session. The runtime
-records server STT usage after finalization, before the brain runs. It records TTS usage when synthesis ends, including on interruption or failure. An empty reply still counts billable transcription. Client-supplied transcripts do not create an STT charge. The shipped cloud adapters report lifetime totals. The runtime
-tracks each provider instance, model, operation and unit separately and
-records only the increase since the preceding reading. An unchanged counter
-adds no row. A lower value starts a new counter. Direct speech advances the
-same counters so a replay, repair or backchannel is not charged again as
-part of the next reply.
+records server STT usage before the brain runs, including when a transcript
+is empty or exceeds `transcript.maxChars`. A failed connection or finalization
+can also incur charges if the provider reports usage. Client STT remains
+non-billable, including when the provider returns a finalized client transcript.
+
+When synthesis ends, the runtime records the provider's measured usage even
+if playback was interrupted or the stream threw. Backchannels, hearing repairs
+and replays each use their own operation name. A barge-in signals cancellation
+to an active repair or replay as well as to a main reply. If the provider supplies no
+usage records, only a successfully completed direct utterance can fall back
+to an estimate based on the trimmed text.
+
+The shipped cloud adapters report lifetime totals. The runtime tracks each
+provider instance, model, operation and unit separately and records only
+the increase since the preceding reading. An unchanged counter adds no row
+and does not trigger an estimate. A lower value starts a new counter. Direct
+speech advances the same counters so the next reply excludes that usage.
 
 Custom adapters return increments by default. Set `capabilities.usageMode`
 to `'cumulative'` for lifetime counters, or explicitly to `'incremental'`
@@ -57,7 +68,7 @@ Provider `usage()` may report vendor model IDs (`stt-rt-v5`, `dd-etts-3.2`). `re
 Use these `operation` values:
 
 - `transcribe` — STT
-- `synthesize` — TTS. Deepdub (0.1.4+) meters seconds of generated audio (`audio_output_seconds` in the ledger) — the vendor bills per minute of generated audio; direct-utterance paths (repair/replay) estimate seconds from characters at ~1,000 chars/min. Other TTS providers meter characters of input text.
+- `synthesize` — TTS. Deepdub (0.1.4+) meters seconds of generated audio (`audio_output_seconds` in the ledger) — the vendor bills per minute of generated audio; the fallback estimate for unmetered direct speech uses ~1,000 characters per minute. Other TTS providers meter characters of input text.
 - `transport` — realtime session infrastructure
 - `clone` — persisted voice create/delete (`VoiceUsageKind: 'clone'`, typically `unit: 'events'`, quantity 1). Clone usage is recorded via usage helpers / observability even when no USD pricing row exists.
 
@@ -127,9 +138,10 @@ ctx.ai.checkProviderCostBudget({
 ```
 
 The runtime uses the providers' `knownModels` to resolve pricing keys, including
-the default model when none is pinned. Client `tts.speak` replay also checks
-the shared budget before interrupting an active turn or sending text to TTS.
-The estimate covers only the trimmed replay text. A denial emits
+the default model when none is pinned. The estimate excludes STT for client
+transcripts. Backchannels, hearing repairs and `tts.speak` replays check the
+shared budget for the requested speech before synthesis. Replay checks the
+trimmed text before interrupting an active turn. A denial emits
 `voice.session_budget_exceeded` and skips synthesis and cost recording.
 Estimates depend on registered pricing and do not reserve funds.
 

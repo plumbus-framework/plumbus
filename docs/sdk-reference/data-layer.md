@@ -94,7 +94,7 @@ const userRepo = createRepository<User>({
 
 ### Field encryption
 
-String fields with `encrypted: true` are encrypted with AES-256-GCM before insert/update when `PLUMBUS_ENCRYPTION_KEY` is set. Reads decrypt values prefixed with `plumbus:enc:v1:`; legacy plaintext rows pass through unchanged. When the key is set, repositories also reject `findMany`/`aggregate` filters and aggregate functions (`sum`, `avg`, `min`, `max`, `countDistinct`, `groupBy`) on encrypted string columns — see [aggregate → encrypted fields](#aggregatequery-options).
+String fields with `encrypted: true` are encrypted with AES-256-GCM before insert/update when `PLUMBUS_ENCRYPTION_KEY` is set. Reads decrypt values prefixed with `plumbus:enc:v1:`; legacy plaintext rows pass through unchanged. On write mutations (`create`, `createMany`, `update`, `updateWhere`), when the returned `RETURNING` ciphertext matches the ciphertext just produced, the repository overlays the pre-encryption plaintext snapshot directly rather than running redundant AES-256-GCM decryption (columns untouched by the write or modified by the database are still decrypted normally). When the key is set, repositories also reject `findMany`/`aggregate` filters and aggregate functions (`sum`, `avg`, `min`, `max`, `countDistinct`, `groupBy`) on encrypted string columns — see [aggregate → encrypted fields](#aggregatequery-options).
 
 ```typescript
 import { getEncryptedFields, resolveEncryptionKey } from "@plumbus/core";
@@ -128,7 +128,7 @@ interface Repository<
   // Create a new record
   create(data: TCreate): Promise<T>;
 
-  // Bulk-create N records in a single DB round-trip plus one summary audit row.
+  // Bulk-create N records atomically and record one summary audit row.
   // Empty arrays short-circuit to []. Use for hot paths that would otherwise
   // call create() in a loop (typically > ~10 records).
   createMany(records: TCreate[]): Promise<T[]>;
@@ -168,6 +168,12 @@ After running `plumbus generate`, the `TCreate` and `TUpdate` type parameters ar
 The PostgreSQL repository requires an `id` column for `findById`, `update`, `updateWhere` and `delete`. A tenant filter or a conditional predicate alone cannot identify a row. Scoped updates reject a different or null `tenantId` and leave the existing tenant unchanged when given the caller’s own ID. The test repository applies the same tenant rule with `enforceTenantScope` enabled.
 
 A literal `null` in the equality query for `findMany`, `findManyFields`, `count` or `aggregate` matches SQL `IS NULL`. Omit the field to leave it unconstrained.
+
+### `createMany(records)` bulk execution
+
+When a batch needs multiple SQL statements, `createMany` runs them all in one transaction. This applies to both the JSON bulk path and the `INSERT ... VALUES` fallback, which splits batches to stay within PostgreSQL's parameter limit. Database test doubles must implement `transaction(callback)` and pass a transaction client to the callback for these batches. Without transaction support, the repository raises a data error before writing the first chunk.
+
+For batches of 25 or more records on PostgreSQL, `createMany` automatically uses `INSERT INTO ... SELECT ... FROM jsonb_to_recordset($1::jsonb) ... RETURNING ...` executed through Drizzle's prepared query in positional array mode (preserving transaction support, Drizzle query-cache invalidation, and `postgres.js` column/row/value transforms), chunked by both row count (≤ 10,000 rows) and UTF-8 JSON payload size (≤ 4 MiB per statement). Table metadata is extracted lazily on first bulk call and cached per Drizzle table instance. Batches automatically fall back to Drizzle's multi-row `INSERT ... VALUES` whenever any record contains client-side `$defaultFn` / `$onUpdateFn` / generated columns, Drizzle implicit `keyAsName` columns (so `casing` transforms stay exact), property names exceeding PostgreSQL's 63-byte identifier limit, heterogeneous omissions on columns with Drizzle-declared DB `DEFAULT`s (note: database-only defaults not declared on the Drizzle column receive `NULL` when omitted in heterogeneous batches, and `jsonb_to_recordset` casts to the Drizzle-declared column types so drifted schemas should be migrated first), `json` or unsupported column types, lone Unicode surrogates, custom `toJSON()` / `toISOString()` / `valueOf()` / `getTime()` / invalid `Date` or boxed primitives (including cross-realm) on `jsonb` or date/timestamp columns, single rows exceeding 4 MiB, or JS-type mismatches. All non-identity `RETURNING` columns run Drizzle's `mapFromDriverValue` decoder, and well-formed encrypted fields overlay their pre-encryption plaintext snapshots when returned ciphertexts match.
 
 ### `updateWhere(id, predicate, updates)`
 

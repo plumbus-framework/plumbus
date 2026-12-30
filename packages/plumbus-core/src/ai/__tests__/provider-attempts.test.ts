@@ -12,7 +12,9 @@ import {
   createOpenAIAdapter,
 } from '../provider.js';
 import { AIIncompleteOutputError, AIRefusalError } from '../refusal.js';
+import { withSpendLimits } from '../spend/guard.js';
 import type { AISpendLimiter } from '../spend/types.js';
+import { generateWithValidation } from '../validation.js';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -118,6 +120,227 @@ describe('AI provider dispatch and validation accounting', () => {
       status: 'refused',
       cost: result.cost,
     });
+  });
+
+  it.each([
+    ['stop', 'AIValidationError'],
+    ['length', 'AIIncompleteOutputError'],
+  ])('uses the priced adapter default on %s when request and response names are blank', async (finishReason, name) => {
+    const { ai, costTracker, complete } = setup({ defaultModel: ' gpt-4o-mini ' });
+    complete.mockResolvedValueOnce({ ...response, content: 'bad', model: '  ', finishReason });
+    await expect(
+      ai.generateWithUsage({ ...request, model: '\t', validation: { maxRetries: 0 } }),
+    ).rejects.toMatchObject({
+      name,
+      model: 'gpt-4o-mini',
+      usage,
+    });
+    expect(complete).toHaveBeenCalledWith(expect.objectContaining({ model: 'gpt-4o-mini' }));
+    expect(costTracker.getRecords()).toMatchObject([
+      {
+        model: 'gpt-4o-mini',
+        cost: estimateModelCost(100, 10, 'gpt-4o-mini'),
+      },
+    ]);
+  });
+
+  it('normalizes a typed incomplete error raised directly by a custom provider', async () => {
+    const { ai, complete } = setup({ defaultModel: 'gpt-4o' });
+    complete.mockRejectedValueOnce(
+      new AIIncompleteOutputError({
+        model: ' ',
+        provider: 'custom',
+        usage,
+        finishReason: 'length',
+        partialText: '{',
+      }),
+    );
+    await expect(
+      ai.generateWithUsage({ ...request, model: ' gpt-4o-mini ' }),
+    ).rejects.toMatchObject({
+      name: 'AIIncompleteOutputError',
+      model: 'gpt-4o-mini',
+      usage,
+      partialText: '{',
+    });
+  });
+
+  it('uses the response for billing when only the adapter supplied a dispatch default', async () => {
+    const { ai, complete } = setup({ defaultModel: 'gpt-4o' });
+    complete.mockResolvedValueOnce({ ...response, model: ' gpt-4o-mini ' });
+    await expect(ai.generateWithUsage({ ...request, model: ' ' })).resolves.toMatchObject({
+      model: 'gpt-4o-mini',
+      cost: estimateModelCost(100, 10, 'gpt-4o-mini'),
+    });
+    expect(complete).toHaveBeenCalledWith(expect.objectContaining({ model: 'gpt-4o' }));
+  });
+
+  it('uses a nonblank service default for text classification when its override is blank', async () => {
+    const complete = vi
+      .fn<AIProviderAdapter['complete']>()
+      .mockResolvedValue({ ...response, content: '["ok"]', model: '' });
+    const ai = createAIService(
+      singleProviderConfig(
+        {
+          name: 'custom',
+          defaultModel: 'gpt-4o',
+          complete,
+          stream: vi.fn(),
+          embed: vi.fn(),
+        },
+        { defaultModel: ' gpt-4o-mini ' },
+      ),
+    );
+    await expect(ai.classify({ text: 'x', labels: ['ok'], model: ' ' })).resolves.toEqual(['ok']);
+    expect(complete).toHaveBeenCalledWith(expect.objectContaining({ model: 'gpt-4o-mini' }));
+  });
+
+  it('falls back to the adapter name for an unpriced validation failure', async () => {
+    const { ai, costTracker, complete } = setup({ defaultModel: ' ' });
+    complete.mockResolvedValueOnce({ ...response, model: '', content: 'bad' });
+    await expect(
+      ai.generateWithUsage({ ...request, validation: { maxRetries: 0 } }),
+    ).rejects.toMatchObject({
+      name: 'AIValidationError',
+      model: 'custom',
+    });
+    expect(costTracker.getRecords()).toMatchObject([{ model: 'custom', cost: null }]);
+  });
+
+  it('resolves standalone validation metadata without overriding an explicit request', async () => {
+    const complete = vi
+      .fn<AIProviderAdapter['complete']>()
+      .mockResolvedValue({ ...response, model: '  ', content: 'bad' });
+    const provider = {
+      name: 'custom',
+      complete,
+      stream: vi.fn(),
+      embed: vi.fn(),
+      defaultModel: 'gpt-4o-mini',
+    };
+    for (const model of [' ', ' gpt-4o ']) {
+      const expected = model.trim() || provider.defaultModel;
+      await expect(
+        generateWithValidation(provider, { prompt: 'json', model }, z.object({}), {
+          provider: provider.name,
+          model: ' ',
+          maxRetries: 0,
+        }),
+      ).rejects.toMatchObject({
+        name: 'AIValidationError',
+        model: expected,
+        cost: estimateModelCost(100, 10, expected),
+      });
+    }
+  });
+
+  it.each([
+    [' gpt-4o-mini ', 'gpt-4o', 'gpt-4o', 'gpt-4o', 'gpt-4o-mini'],
+    [' ', ' gpt-4o-mini ', 'gpt-4o', 'gpt-4o', 'gpt-4o-mini'],
+    [' ', '', ' gpt-4o-mini ', 'gpt-4o', 'gpt-4o-mini'],
+    [' ', '', '\t', ' gpt-4o-mini ', 'gpt-4o-mini'],
+    [' ', '', '\t', ' ', 'gpt-4o'],
+  ])('reserves and sends the same model for request %j, override %j, prompt %j and service %j', async (model, override, promptModel, defaultModel, expected) => {
+    const spendLimiter = limiter();
+    const promptRegistry = new PromptRegistry();
+    promptRegistry.register(
+      definePrompt({
+        name: request.prompt,
+        input: z.object({}),
+        output: z.object({ ok: z.boolean() }),
+        model: { name: promptModel },
+      }),
+    );
+    const complete = vi
+      .fn<AIProviderAdapter['complete']>()
+      .mockResolvedValue({ ...response, model: ' ' });
+    const ai = createAIService(
+      singleProviderConfig(
+        {
+          name: 'custom',
+          defaultModel: ' gpt-4o ',
+          reportsRetries: true,
+          complete,
+          stream: vi.fn(),
+          embed: vi.fn(),
+        },
+        {
+          promptRegistry,
+          defaultModel,
+          promptOverrides: { structured: { model: override } },
+          spendLimiter,
+        },
+      ),
+    );
+    const cost = estimateModelCost(100, 10, expected);
+    await expect(ai.generateWithUsage({ ...request, model })).resolves.toMatchObject({
+      model: expected,
+      cost,
+    });
+    expect(spendLimiter.reserve).toHaveBeenCalledWith(
+      expect.objectContaining({ model: expected }),
+      expect.any(Number),
+    );
+    expect(complete).toHaveBeenCalledWith(expect.objectContaining({ model: expected }));
+    expect(spendLimiter.settle).toHaveBeenCalledWith('id', cost);
+  });
+
+  it.each([
+    [' ', ' '],
+    ['unpriced', 'gpt-4o'],
+  ])('refuses a missing or unpriced model %j before dispatch', async (model, defaultModel) => {
+    const spend = limiter();
+    const { ai, complete, hook } = setup({ defaultModel }, spend);
+    await expect(ai.generateWithUsage({ ...request, model })).rejects.toBeInstanceOf(
+      AIBudgetExceededError,
+    );
+    expect(spend.reserve).not.toHaveBeenCalled();
+    expect(complete).not.toHaveBeenCalled();
+    expect(hook).not.toHaveBeenCalled();
+  });
+
+  it('normalizes model defaults for guarded streams and separate embedding requests', async () => {
+    const spend = limiter();
+    const adapter = createOpenAIAdapter({ apiKey: 'test', model: '  ', embeddingModel: '\t' });
+    const guarded = withSpendLimits(adapter, spend, { operation: 'generate', defaultModel: ' ' });
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response('data:[DONE]\r\n\r\n'))
+      .mockResolvedValueOnce(
+        Response.json({ model: ' ', data: [{ embedding: [1] }], usage: { total_tokens: 10 } }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+    await collect(guarded.stream({ prompt: 'test', model: '  ' }));
+    await expect(guarded.embed({ texts: ['test'], model: '' })).resolves.toMatchObject({
+      model: 'text-embedding-3-small',
+    });
+    const expected = ['gpt-4o', 'text-embedding-3-small'];
+    expect(vi.mocked(spend.reserve).mock.calls.map(([call]) => call.model)).toEqual(expected);
+    expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).model)).toEqual(
+      expected,
+    );
+  });
+
+  it('uses the wire model for a truncated Anthropic answer with blank metadata', async () => {
+    const adapter = createAnthropicAdapter({ apiKey: 'test', model: ' ' });
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      Response.json({
+        model: ' ',
+        content: [{ type: 'text', text: '{' }],
+        stop_reason: 'max_tokens',
+        usage: { input_tokens: 10, output_tokens: 5 },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(
+      adapter.complete({ prompt: 'json', model: ' ', responseFormat: 'json' }),
+    ).rejects.toMatchObject({
+      name: 'AIIncompleteOutputError',
+      model: 'claude-sonnet-4-20250514',
+    });
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)).model).toBe(
+      'claude-sonnet-4-20250514',
+    );
   });
 
   it('skips a refused reservation but records an opaque error after dispatch', async () => {

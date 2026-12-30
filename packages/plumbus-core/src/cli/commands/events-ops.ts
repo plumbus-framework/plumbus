@@ -3,14 +3,143 @@
 
 import type { Command } from 'commander';
 import { and, desc, eq, gte, sql } from 'drizzle-orm';
+import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import { loadAppConfig } from '../../config/index.js';
 import { closeDatabaseConnection, resolveDatabaseConnection } from '../../data/connection.js';
 import { DataValidationError } from '../../errors/index.js';
 import { deadLetterTable, idempotencyTable, outboxTable } from '../../events/outbox.js';
-import { TrustedReplayActor } from '../../types/event.js';
-import { resolveRuntimeQueues, type RuntimeQueues } from '../../runtime/index.js';
+import type { EventQueue } from '../../events/index.js';
+import { resolveRuntimeQueues, type RuntimeQueues } from '../../runtime/queue-factory.js';
+import { type EventEnvelope, TrustedReplayActor } from '../../types/event.js';
 import type { PlumbusConfig } from '../../types/index.js';
 import { info, error as logError } from '../utils.js';
+
+const FALLBACK_PUBLISH_CONCURRENCY = 10;
+
+async function publishEnvelopesBatched(
+  queue: Pick<EventQueue, 'publish' | 'publishMany'>,
+  envelopes: EventEnvelope[],
+): Promise<void> {
+  if (envelopes.length === 0) return;
+
+  if (typeof queue.publishMany === 'function') {
+    await queue.publishMany(envelopes);
+    return;
+  }
+
+  let nextIndex = 0;
+  let failed = false;
+  let firstError: unknown;
+  const workerCount = Math.min(FALLBACK_PUBLISH_CONCURRENCY, envelopes.length);
+
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (!failed) {
+      const idx = nextIndex;
+      nextIndex += 1;
+      if (idx >= envelopes.length) return;
+      try {
+        await queue.publish(envelopes[idx] as EventEnvelope);
+      } catch (err) {
+        if (!failed) {
+          failed = true;
+          firstError = err;
+        }
+        return;
+      }
+    }
+  });
+
+  await Promise.all(workers);
+  if (failed) {
+    throw firstError;
+  }
+}
+
+export interface ReplayOutboxOptions {
+  eventId?: string;
+  consumer?: string;
+  from?: string;
+}
+
+/**
+ * Re-dispatch one outbox event by ID or a bulk range of dispatched events (`from`).
+ * Batches queue publishes via `publishMany` when `--consumer` is not set; when
+ * `--consumer` is set, clears idempotency and publishes sequentially per event so
+ * a mid-batch publish failure never deletes idempotency records for unattempted events.
+ */
+export async function replayOutboxEvents(
+  db: PostgresJsDatabase,
+  queue: Pick<EventQueue, 'publish' | 'publishMany'>,
+  opts: ReplayOutboxOptions,
+): Promise<number> {
+  if (opts.from) {
+    const rows = await db
+      .select()
+      .from(outboxTable)
+      .where(
+        and(eq(outboxTable.status, 'dispatched'), gte(outboxTable.occurredAt, new Date(opts.from))),
+      )
+      .limit(100);
+
+    if (rows.length === 0) {
+      return 0;
+    }
+
+    const envelopes: EventEnvelope[] = rows.map((row) => ({
+      id: row.id,
+      eventType: row.eventType,
+      version: row.version,
+      occurredAt: row.occurredAt,
+      actor: TrustedReplayActor.OutboxReplay,
+      tenantId: row.tenantId ?? undefined,
+      correlationId: row.correlationId,
+      payload: row.payload as Record<string, unknown>,
+    }));
+
+    if (opts.consumer) {
+      for (const envelope of envelopes) {
+        await db
+          .delete(idempotencyTable)
+          .where(
+            and(
+              eq(idempotencyTable.eventId, envelope.id),
+              eq(idempotencyTable.consumerId, opts.consumer),
+            ),
+          );
+        await queue.publish(envelope);
+      }
+      return rows.length;
+    }
+
+    await publishEnvelopesBatched(queue, envelopes);
+    return rows.length;
+  }
+
+  const eventId = opts.eventId ?? '';
+  const rows = await db.select().from(outboxTable).where(eq(outboxTable.id, eventId)).limit(1);
+  const row = rows[0];
+  if (!row) {
+    throw new DataValidationError(`Outbox event "${eventId}" not found`);
+  }
+  if (opts.consumer) {
+    await db
+      .delete(idempotencyTable)
+      .where(
+        and(eq(idempotencyTable.eventId, eventId), eq(idempotencyTable.consumerId, opts.consumer)),
+      );
+  }
+  await queue.publish({
+    id: row.id,
+    eventType: row.eventType,
+    version: row.version,
+    occurredAt: row.occurredAt,
+    actor: TrustedReplayActor.OutboxReplay,
+    tenantId: row.tenantId ?? undefined,
+    correlationId: row.correlationId,
+    payload: row.payload as Record<string, unknown>,
+  });
+  return 1;
+}
 
 type Db = Awaited<ReturnType<typeof resolveDatabaseConnection>>['db'];
 
@@ -138,7 +267,7 @@ export function registerEventsOpsCommands(eventsCmd: Command): void {
             .limit(1);
           const row = rows[0];
           if (!row) {
-            throw new Error(`Dead-letter row "${id}" not found`);
+            throw new DataValidationError(`Dead-letter row "${id}" not found`);
           }
           const dlqMeta = row.metadata as { tenantId?: string | null } | null;
           await events.publish({
@@ -168,72 +297,14 @@ export function registerEventsOpsCommands(eventsCmd: Command): void {
     .action(async (eventId: string, opts: { consumer?: string; from?: string }) => {
       try {
         await withEventPublisher(async (db, events) => {
-          if (opts.from) {
-            const rows = await db
-              .select()
-              .from(outboxTable)
-              .where(
-                and(
-                  eq(outboxTable.status, 'dispatched'),
-                  gte(outboxTable.occurredAt, new Date(opts.from)),
-                ),
-              )
-              .limit(100);
-            for (const row of rows) {
-              if (opts.consumer) {
-                await db
-                  .delete(idempotencyTable)
-                  .where(
-                    and(
-                      eq(idempotencyTable.eventId, row.id),
-                      eq(idempotencyTable.consumerId, opts.consumer),
-                    ),
-                  );
-              }
-              await events.publish({
-                id: row.id,
-                eventType: row.eventType,
-                version: row.version,
-                occurredAt: row.occurredAt,
-                actor: TrustedReplayActor.OutboxReplay,
-                tenantId: row.tenantId ?? undefined,
-                correlationId: row.correlationId,
-                payload: row.payload as Record<string, unknown>,
-              });
-            }
-            info(`Replayed ${rows.length} outbox event(s)`);
-          } else {
-            const rows = await db
-              .select()
-              .from(outboxTable)
-              .where(eq(outboxTable.id, eventId))
-              .limit(1);
-            const row = rows[0];
-            if (!row) {
-              throw new Error(`Outbox event "${eventId}" not found`);
-            }
-            if (opts.consumer) {
-              await db
-                .delete(idempotencyTable)
-                .where(
-                  and(
-                    eq(idempotencyTable.eventId, eventId),
-                    eq(idempotencyTable.consumerId, opts.consumer),
-                  ),
-                );
-            }
-            await events.publish({
-              id: row.id,
-              eventType: row.eventType,
-              version: row.version,
-              occurredAt: row.occurredAt,
-              actor: TrustedReplayActor.OutboxReplay,
-              tenantId: row.tenantId ?? undefined,
-              correlationId: row.correlationId,
-              payload: row.payload as Record<string, unknown>,
-            });
-            info(`Replayed outbox event ${eventId}`);
-          }
+          const replayed = await replayOutboxEvents(db, events, {
+            eventId,
+            consumer: opts.consumer,
+            from: opts.from,
+          });
+          info(
+            opts.from ? `Replayed ${replayed} outbox event(s)` : `Replayed outbox event ${eventId}`,
+          );
         });
       } catch (err) {
         logError(err instanceof Error ? err.message : String(err));

@@ -1,6 +1,6 @@
+import { PgDialect } from 'drizzle-orm/pg-core';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { PgDialect } from 'drizzle-orm/pg-core';
 import { defineFlow } from '../../define/defineFlow.js';
 import { simulateFlow } from '../../testing/index.js';
 import { evaluateFlowCondition } from '../evaluate-condition.js';
@@ -1460,5 +1460,944 @@ describe('FlowEngine — worker shutdown (abandonActiveSteps)', () => {
     const { engine } = setup(async () => ({ success: true, data: {} }));
     expect(engine.abandonActiveSteps()).toEqual([]);
     engine.resumeClaims();
+  });
+});
+
+describe('FlowEngine — step drain caching, JSONB append, and step indexing', () => {
+  it('drains multi-step flow without redundant per-step SELECT * while preserving pre-step ownership fencing', async () => {
+    const registry = new FlowRegistry();
+    registry.register(makeTestFlow());
+    const db = mockDb();
+    const stepOutputs = [{ a: 1 }, { b: 2 }, { c: 3 }];
+    let i = 0;
+    const engine = createFlowEngine({
+      db,
+      registry,
+      stepDeps: {
+        executeCapability: vi.fn(async () => ({ success: true, data: stepOutputs[i++] })),
+        evaluateCondition: vi.fn(() => true),
+      },
+    });
+
+    const exec = await engine.start('order-processing', { orderId: 'ord-1' }, makeAuth());
+    const [claimed] = await engine.claimNext(1);
+    const token = claimed?.leaseToken ?? undefined;
+    db.select.mockClear();
+    db._updates.length = 0;
+
+    let res = await engine.runNext(exec.id, makeCtx(), token);
+    expect(res.status).toBe(FlowStatus.Running);
+    res = await engine.runNext(exec.id, makeCtx(), token);
+    expect(res.status).toBe(FlowStatus.Running);
+    res = await engine.runNext(exec.id, makeCtx(), token);
+    expect(res.status).toBe(FlowStatus.Completed);
+
+    // Zero per-step SELECT * reads; each step runs a pre-step ownership fence UPDATE
+    // followed by the step commit UPDATE (3 * 2 = 6 updates).
+    expect(db.select).not.toHaveBeenCalled();
+    expect(db._updates).toHaveLength(6);
+
+    const finalRow = db._rows.get(exec.id);
+    expect(finalRow.state).toEqual({ a: 1, b: 2, c: 3 });
+    expect(finalRow.stepHistory).toHaveLength(3);
+    expect(finalRow.stepHistory.map((h: any) => h.step)).toEqual(['validate', 'process', 'notify']);
+  });
+
+  it('stops before running step code when another process cancels or expires the lease after claim', async () => {
+    const registry = new FlowRegistry();
+    registry.register(makeTestFlow());
+
+    // Case 1: Cross-engine cancellation immediately after claim (within < 5s)
+    const dbCancel = mockDb();
+    const ranCancel: string[] = [];
+    const engineCancel = createFlowEngine({
+      db: dbCancel,
+      registry,
+      stepDeps: {
+        executeCapability: vi.fn(async (name: string) => {
+          ranCancel.push(name);
+          return { success: true, data: {} };
+        }),
+        evaluateCondition: vi.fn(() => true),
+      },
+    });
+    const exec1 = await engineCancel.start('order-processing', { orderId: 'x-cancel' }, makeAuth());
+    const [claimed1] = await engineCancel.claimNext(1);
+    const tok1 = claimed1?.leaseToken ?? undefined;
+    // Simulate external process cancelling the row directly in DB (without calling engineCancel.cancel)
+    dbCancel._rows.get(exec1.id).status = FlowStatus.Cancelled;
+    const origUpdateCancel = dbCancel.update;
+    dbCancel.update = vi.fn().mockReturnValueOnce({
+      set: vi.fn().mockReturnValue({
+        where: vi.fn().mockResolvedValue({ rowCount: 0 }),
+      }),
+    });
+    const cancelResult = await engineCancel.runNext(exec1.id, makeCtx(), tok1);
+    expect(cancelResult.status).toBe(FlowStatus.Cancelled);
+    expect(ranCancel).toEqual([]);
+    dbCancel.update = origUpdateCancel;
+
+    // Case 2: Lease expired / stolen by peer worker while queued in memory
+    const dbLease = mockDb();
+    const ranLease: string[] = [];
+    const engineLease = createFlowEngine({
+      db: dbLease,
+      registry,
+      stepDeps: {
+        executeCapability: vi.fn(async (name: string) => {
+          ranLease.push(name);
+          return { success: true, data: {} };
+        }),
+        evaluateCondition: vi.fn(() => true),
+      },
+    });
+    const exec2 = await engineLease.start('order-processing', { orderId: 'x-lease' }, makeAuth());
+    const [claimed2] = await engineLease.claimNext(1);
+    const tok2 = claimed2?.leaseToken ?? undefined;
+    // Row is still 'running', but pre-step fence sees 0 rows because lease expired / owner changed
+    dbLease.update = vi.fn().mockReturnValueOnce({
+      set: vi.fn().mockReturnValue({
+        where: vi.fn().mockResolvedValue({ rowCount: 0 }),
+      }),
+    });
+    await expect(engineLease.runNext(exec2.id, makeCtx(), tok2)).rejects.toThrow(LeaseLostError);
+    expect(ranLease).toEqual([]);
+  });
+
+  it('normalizes Date values to ISO strings across cached steps and saves in-place ctx.state mutations on PgDatabase', async () => {
+    const { is, SQL } = await import('drizzle-orm');
+    const dialect = new PgDialect();
+    const registry = new FlowRegistry();
+    registry.register(makeTestFlow());
+    const db = mockDb();
+    db.dialect = dialect;
+    db.session = {};
+
+    const stepStateSnapshots: unknown[] = [];
+    const recordedStateWrites: unknown[] = [];
+    const origUpdate = db.update;
+    db.update = vi.fn().mockImplementation((...args: unknown[]) => {
+      const chain = origUpdate(...args);
+      return {
+        set: (values: Record<string, unknown>) => {
+          if ('state' in values) {
+            recordedStateWrites.push(is(values.state, SQL) ? 'SQL_JSONB_PATCH' : values.state);
+          }
+          return chain.set(values);
+        },
+      };
+    });
+
+    const fixedDate = new Date('2026-01-15T12:34:56.789Z');
+    const engine = createFlowEngine({
+      db,
+      registry,
+      stepDeps: {
+        executeCapability: vi.fn(async (name: string, stepCtx: any) => {
+          if (name === 'validate') {
+            return { success: true, data: { createdAt: fixedDate, items: ['a'] } };
+          }
+          if (name === 'process') {
+            stepStateSnapshots.push({
+              createdAtType: typeof stepCtx.state?.createdAt,
+              createdAt: stepCtx.state?.createdAt,
+            });
+            // Mutate ctx.state in place (both top-level and nested array) without returning data
+            stepCtx.state.inPlaceFlag = 'saved';
+            stepCtx.state.items.push('b');
+            return { success: true };
+          }
+          stepStateSnapshots.push({
+            inPlaceFlag: stepCtx.state?.inPlaceFlag,
+            items: [...(stepCtx.state?.items ?? [])],
+          });
+          return { success: true, data: { final: true } };
+        }),
+        evaluateCondition: vi.fn(() => true),
+      },
+    });
+
+    const exec = await engine.start('order-processing', { orderId: 'jsonb-parity' }, makeAuth());
+    const [claimed] = await engine.claimNext(1);
+    const token = claimed?.leaseToken ?? undefined;
+
+    await engine.runNext(exec.id, makeCtx(), token);
+    await engine.runNext(exec.id, makeCtx(), token);
+    await engine.runNext(exec.id, makeCtx(), token);
+
+    // Step 2 saw Date normalized to ISO string (matching Postgres JSONB round-trip)
+    expect(stepStateSnapshots[0]).toEqual({
+      createdAtType: 'string',
+      createdAt: '2026-01-15T12:34:56.789Z',
+    });
+    // Step 3 saw in-place mutations from step 2
+    expect(stepStateSnapshots[1]).toEqual({
+      inPlaceFlag: 'saved',
+      items: ['a', 'b'],
+    });
+    // Step 2 fell back to full state write (saving in-place mutations); step 3 used O(delta) JSONB patch
+    expect(recordedStateWrites[1]).toEqual({
+      createdAt: '2026-01-15T12:34:56.789Z',
+      items: ['a', 'b'],
+      inPlaceFlag: 'saved',
+    });
+    expect(recordedStateWrites[2]).toBe('SQL_JSONB_PATCH');
+  });
+
+  it('keeps ctx.state plain (structuredClone/Date/Set), aligns non-plain return values with JSONB, and isolates nested input mutations across cached steps', async () => {
+    const dialect = new PgDialect();
+    const registry = new FlowRegistry();
+    registry.register(
+      defineFlow({
+        name: 'plain-state-flow',
+        domain: 'orders',
+        input: z.object({ orderId: z.string(), doc: z.unknown() }),
+        steps: [
+          { name: 'validate', type: FlowStepType.Capability },
+          { name: 'process', type: FlowStepType.Capability },
+          { name: 'notify', type: FlowStepType.Capability },
+        ],
+      }),
+    );
+    const db = mockDb();
+    db.dialect = dialect;
+    db.session = {};
+
+    const observed: Record<string, unknown> = {};
+    const engine = createFlowEngine({
+      db,
+      registry,
+      stepDeps: {
+        executeCapability: vi.fn(async (name: string, stepCtx: any, capInput: any) => {
+          if (name === 'validate') {
+            // Mutate nested trigger input in step 1 — must NOT leak to step 2
+            capInput.doc.total = 99;
+            return { success: true, data: { items: [1], order: { id: 1 } } };
+          }
+          if (name === 'process') {
+            // Step 2 must see original persisted input value (1, not 99)
+            observed.step2DocTotal = capInput.doc.total;
+            // structuredClone(ctx.state) and native Date/Set values assigned on ctx.state must work
+            observed.clonedState = structuredClone(stepCtx.state);
+            stepCtx.state.when = new Date(0);
+            observed.whenIso = stepCtx.state.when.toISOString();
+            stepCtx.state.seen = new Set([1]);
+            observed.hasOne = stepCtx.state.seen.has(1);
+            delete stepCtx.state.when;
+            delete stepCtx.state.seen;
+            // Return top-level non-plain Date(0) — must match persisted JSONB merge (not diverge)
+            return { success: true, data: new Date(0) };
+          }
+          observed.step3State = structuredClone(stepCtx.state);
+          return { success: true, data: { done: true } };
+        }),
+        evaluateCondition: vi.fn(() => true),
+      },
+    });
+
+    const exec = await engine.start(
+      'plain-state-flow',
+      { orderId: 'plain-state', doc: { total: 1 } },
+      makeAuth(),
+    );
+    const [claimed] = await engine.claimNext(1);
+    const token = claimed?.leaseToken ?? undefined;
+
+    await engine.runNext(exec.id, makeCtx(), token);
+    await engine.runNext(exec.id, makeCtx(), token);
+    await engine.runNext(exec.id, makeCtx(), token);
+
+    expect(observed.step2DocTotal).toBe(1);
+    expect(observed.clonedState).toEqual({ items: [1], order: { id: 1 } });
+    expect(observed.whenIso).toBe('1970-01-01T00:00:00.000Z');
+    expect(observed.hasOne).toBe(true);
+    // Cached state seen by step 3 matches persisted JSONB merge ({ items: [1], order: { id: 1 } })
+    expect(observed.step3State).toEqual({ items: [1], order: { id: 1 } });
+  });
+
+  it('uses O(1) SQL JSONB concat for stepHistory and O(delta) merge for state on Drizzle PgDatabase', async () => {
+    const { is, SQL } = await import('drizzle-orm');
+    const dialect = new PgDialect();
+
+    const registry = new FlowRegistry();
+    registry.register(makeTestFlow());
+    const db = mockDb();
+    // Simulate a Drizzle PostgreSQL instance (carries dialect + session).
+    db.dialect = dialect;
+    db.session = {};
+
+    const observedHistoryParams: string[] = [];
+    const observedStateSql: string[] = [];
+    const origUpdate = db.update;
+    db.update = vi.fn().mockImplementation((...args: unknown[]) => {
+      const chain = origUpdate(...args);
+      return {
+        set: (values: Record<string, unknown>) => {
+          if (is(values.stepHistory, SQL)) {
+            const rendered = dialect.sqlToQuery(values.stepHistory);
+            expect(rendered.sql).toContain('COALESCE("flow_executions"."step_history"');
+            expect(rendered.sql).toContain('|| $1::jsonb');
+            observedHistoryParams.push(String(rendered.params[0]));
+          }
+          if (is(values.state, SQL)) {
+            const rendered = dialect.sqlToQuery(values.state);
+            expect(rendered.sql).toContain('jsonb_typeof("flow_executions"."state")');
+            expect(rendered.params).toHaveLength(1);
+            observedStateSql.push(String(rendered.params[0]));
+          }
+          return chain.set(values);
+        },
+      };
+    });
+
+    let idx = 0;
+    const engine = createFlowEngine({
+      db,
+      registry,
+      stepDeps: {
+        executeCapability: vi.fn(async (name: string) => ({
+          success: true,
+          data: { [`k_${idx++}`]: name },
+        })),
+        evaluateCondition: vi.fn(() => true),
+      },
+    });
+
+    const exec = await engine.start('order-processing', { orderId: 'pg-1' }, makeAuth());
+    const [claimed] = await engine.claimNext(1);
+    const token = claimed?.leaseToken ?? undefined;
+
+    for (let s = 0; s < 3; s++) {
+      await engine.runNext(exec.id, makeCtx(), token);
+    }
+
+    // Each step appended ONLY its single new history entry (1 entry per step, not 1+2+3).
+    expect(observedHistoryParams).toHaveLength(3);
+    for (const raw of observedHistoryParams) {
+      const parsed = JSON.parse(raw);
+      expect(Array.isArray(parsed)).toBe(true);
+      expect(parsed).toHaveLength(1);
+    }
+    expect(observedHistoryParams.map((p) => JSON.parse(p)[0].step)).toEqual([
+      'validate',
+      'process',
+      'notify',
+    ]);
+    // Step 1 had initial state=null -> writes plain object; steps 2 & 3 use SQL JSONB delta merge.
+    expect(observedStateSql).toEqual([
+      JSON.stringify({ k_1: 'process' }),
+      JSON.stringify({ k_2: 'notify' }),
+    ]);
+  });
+
+  it('normalizes PostgreSQL snake_case RETURNING rows from claimNext into cached rows', async () => {
+    const registry = new FlowRegistry();
+    registry.register(makeTestFlow());
+    const db = mockDb();
+    const auth = makeAuth();
+    const execId = '00000000-0000-4000-8000-000000000099';
+    const token = '00000000-0000-4000-8000-0000000000aa';
+
+    db._rows.set(execId, { id: execId, status: FlowStatus.Running });
+    db._state.executeResult = [
+      {
+        id: execId,
+        flowName: 'order-processing',
+        flow_name: 'order-processing',
+        domain: 'orders',
+        status: FlowStatus.Running,
+        input: { orderId: 'snake-1' },
+        state: { seed: true },
+        currentStep: 'validate',
+        current_step: 'validate',
+        step_history: [],
+        retry_count: 0,
+        last_error: null,
+        waiting_for_event: null,
+        wake_at: null,
+        actor: auth.userId,
+        tenant_id: auth.tenantId,
+        auth_snapshot_json: auth,
+        correlation_id: 'corr-snake',
+        trigger_event_id: null,
+        schedule_tick_id: null,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+        completed_at: null,
+        leaseOwner: 'worker-snake',
+        lease_owner: 'worker-snake',
+        leaseToken: token,
+        lease_token: token,
+        wait_kind: null,
+        lease_expires_at: new Date(Date.now() + 60_000).toISOString(),
+      },
+    ];
+
+    let capturedAuth: unknown;
+    let capturedState: unknown;
+    const engine = createFlowEngine({
+      db,
+      registry,
+      workerId: 'worker-snake',
+      stepDeps: {
+        executeCapability: vi.fn(async (_name: string, stepCtx: any) => {
+          capturedAuth = stepCtx.auth;
+          capturedState = stepCtx.state;
+          return { success: true, data: { done: 1 } };
+        }),
+        evaluateCondition: vi.fn(() => true),
+      },
+    });
+
+    const claimed = await engine.claimNext(1);
+    expect(claimed).toHaveLength(1);
+    db.select.mockClear();
+
+    const res = await engine.runNext(execId, makeCtx(), token);
+    expect(res.status).toBe(FlowStatus.Running);
+    expect(db.select).not.toHaveBeenCalled();
+    expect(capturedAuth).toEqual(auth);
+    expect(capturedState).toEqual({ seed: true });
+  });
+
+  it('invalidates cached row on cancel() between steps so the next step never runs', async () => {
+    const registry = new FlowRegistry();
+    registry.register(makeTestFlow());
+    const db = mockDb();
+    const ranSteps: string[] = [];
+    const engine = createFlowEngine({
+      db,
+      registry,
+      stepDeps: {
+        executeCapability: vi.fn(async (name: string) => {
+          ranSteps.push(name);
+          return { success: true, data: {} };
+        }),
+        evaluateCondition: vi.fn(() => true),
+      },
+    });
+
+    const exec = await engine.start('order-processing', { orderId: 'cancel-mid' }, makeAuth());
+    const [claimed] = await engine.claimNext(1);
+    const token = claimed?.leaseToken ?? undefined;
+
+    const first = await engine.runNext(exec.id, makeCtx(), token);
+    expect(first.status).toBe(FlowStatus.Running);
+    expect(ranSteps).toEqual(['validate']);
+
+    // Cancel externally before step 2 runs.
+    await engine.cancel(exec.id);
+
+    const second = await engine.runNext(exec.id, makeCtx(), token);
+    expect(second.status).toBe(FlowStatus.Cancelled);
+    expect(ranSteps).toEqual(['validate']);
+  });
+
+  it('skips parallel branch steps cleanly with pre-indexed FlowStepIndex', async () => {
+    const registry = new FlowRegistry();
+    registry.register(
+      defineFlow({
+        name: 'parallel-flow',
+        domain: 'orders',
+        input: z.object({}),
+        steps: [
+          { name: 'fanout', type: FlowStepType.Parallel, branches: ['branchA', 'branchB'] },
+          { name: 'branchA', type: FlowStepType.Capability },
+          { name: 'branchB', type: FlowStepType.Capability },
+          { name: 'after', type: FlowStepType.Capability },
+        ],
+      }),
+    );
+
+    const db = mockDb();
+    const executed: string[] = [];
+    const engine = createFlowEngine({
+      db,
+      registry,
+      stepDeps: {
+        executeCapability: vi.fn(async (name: string) => {
+          executed.push(name);
+          return { success: true, data: { [name]: true } };
+        }),
+        evaluateCondition: vi.fn(() => true),
+      },
+    });
+
+    const exec = await engine.start('parallel-flow', {}, makeAuth());
+    const [claimed] = await engine.claimNext(1);
+    const token = claimed?.leaseToken ?? undefined;
+
+    const r1 = await engine.runNext(exec.id, makeCtx(), token);
+    expect(r1.status).toBe(FlowStatus.Running);
+    const r2 = await engine.runNext(exec.id, makeCtx(), token);
+    expect(r2.status).toBe(FlowStatus.Completed);
+
+    expect(executed.sort()).toEqual(['after', 'branchA', 'branchB']);
+    const finalRow = db._rows.get(exec.id);
+    expect(finalRow.state).toEqual({ branchA: true, branchB: true, after: true });
+    expect(finalRow.stepHistory).toHaveLength(4);
+  });
+
+  it('evicts cached row when commit fails with a dropped DB connection', async () => {
+    const registry = new FlowRegistry();
+    registry.register(makeTestFlow());
+    const db = mockDb();
+    const engine = createFlowEngine({
+      db,
+      registry,
+      stepDeps: makeStepDeps(),
+    });
+
+    const exec = await engine.start('order-processing', { orderId: 'drop-1' }, makeAuth());
+    const [claimed] = await engine.claimNext(1);
+    const token = claimed?.leaseToken ?? undefined;
+
+    const origUpdate = db.update;
+    let updateCalls = 0;
+    db.update = vi.fn().mockImplementation((...args: unknown[]) => {
+      updateCalls += 1;
+      if (updateCalls === 2) {
+        return {
+          set: vi.fn().mockReturnValue({
+            where: vi.fn().mockRejectedValue(new Error('ECONNRESET')),
+          }),
+        };
+      }
+      return origUpdate(...args);
+    });
+
+    await expect(engine.runNext(exec.id, makeCtx(), token)).rejects.toThrow('ECONNRESET');
+
+    // Restore DB: next runNext must re-read from DB (not use stale cache) and succeed.
+    db.update = origUpdate;
+    db.select.mockClear();
+    const next = await engine.runNext(exec.id, makeCtx(), token);
+    expect(next.status).toBe(FlowStatus.Running);
+    expect(db.select).toHaveBeenCalledTimes(1);
+  });
+
+  it('clones cached scheduledFor per step and discards JSON-equivalent in-place ctx.state mutations when state is not rewritten', async () => {
+    const dialect = new PgDialect();
+    const registry = new FlowRegistry();
+    registry.register(makeTestFlow());
+    const db = mockDb();
+    db.dialect = dialect;
+    db.session = {};
+
+    const origScheduled = new Date('2026-05-01T15:30:00.000Z');
+    const tickId = '00000000-0000-4000-8000-000000000055';
+    const origSelect = db.select;
+    db.select = vi.fn().mockImplementation((fields?: unknown) => {
+      if (fields && typeof fields === 'object' && 'scheduledFor' in fields) {
+        return {
+          from: vi.fn().mockReturnValue({
+            where: vi.fn().mockReturnValue({
+              limit: vi.fn().mockResolvedValue([{ scheduledFor: origScheduled }]),
+            }),
+          }),
+        };
+      }
+      return origSelect(fields);
+    });
+
+    const observed: Record<string, unknown> = {};
+    const engine = createFlowEngine({
+      db,
+      registry,
+      stepDeps: {
+        executeCapability: vi.fn(async (name: string, stepCtx: any) => {
+          if (name === 'validate') {
+            // Mutate scheduledFor Date in place during step 1 — must NOT leak to step 2
+            stepCtx.schedule?.scheduledFor?.setUTCHours(0, 0, 0, 0);
+            return { success: true, data: { at: '2026-01-01T00:00:00.000Z' } };
+          }
+          if (name === 'process') {
+            observed.step2ScheduledIso = stepCtx.schedule?.scheduledFor?.toISOString();
+            // Mutate ctx.state in place in ways that preserve JSON.stringify output
+            // (ISO string -> equivalent Date, and adding an `undefined` own property).
+            stepCtx.state.at = new Date('2026-01-01T00:00:00.000Z');
+            stepCtx.state.extra = undefined;
+            return { success: true };
+          }
+          observed.step3AtType = typeof stepCtx.state?.at;
+          observed.step3At = stepCtx.state?.at;
+          observed.step3HasExtra = Object.hasOwn(stepCtx.state ?? {}, 'extra');
+          return { success: true, data: { done: true } };
+        }),
+        evaluateCondition: vi.fn(() => true),
+      },
+    });
+
+    const exec = await engine.start('order-processing', { orderId: 'r3-cache' }, makeAuth(), {
+      scheduleTickId: tickId,
+    });
+    const [claimed] = await engine.claimNext(1);
+    const token = claimed?.leaseToken ?? undefined;
+
+    await engine.runNext(exec.id, makeCtx(), token);
+    await engine.runNext(exec.id, makeCtx(), token);
+    await engine.runNext(exec.id, makeCtx(), token);
+
+    expect(observed.step2ScheduledIso).toBe('2026-05-01T15:30:00.000Z');
+    expect(observed.step3AtType).toBe('string');
+    expect(observed.step3At).toBe('2026-01-01T00:00:00.000Z');
+    expect(observed.step3HasExtra).toBe(false);
+  });
+
+  it('does not retain local claims when audit.record throws in claimNext or claimExecution', async () => {
+    const registry = new FlowRegistry();
+    registry.register(makeTestFlow());
+    const db = mockDb();
+
+    let auditCalls = 0;
+    const audit = {
+      record: vi.fn(async () => {
+        auditCalls += 1;
+        if (auditCalls === 2) {
+          throw new Error('audit sink down');
+        }
+      }),
+    };
+
+    const engine = createFlowEngine({
+      db,
+      registry,
+      audit: audit as never,
+      stepDeps: makeStepDeps(),
+    });
+
+    db._state.executeResult = [
+      {
+        id: 'row-a',
+        flowName: 'order-processing',
+        status: FlowStatus.Created,
+        leaseToken: 'tok-a',
+      },
+      {
+        id: 'row-b',
+        flowName: 'order-processing',
+        status: FlowStatus.Created,
+        leaseToken: 'tok-b',
+      },
+      {
+        id: 'row-c',
+        flowName: 'order-processing',
+        status: FlowStatus.Created,
+        leaseToken: 'tok-c',
+      },
+    ];
+    await expect(engine.claimNext(3)).rejects.toThrow('audit sink down');
+    expect(await engine.releaseUnstartedClaims()).toEqual([]);
+
+    // Also verify claimExecution leaves no leaked local claim when audit rejects
+    audit.record.mockRejectedValueOnce(new Error('claimExecution audit fail'));
+    db._state.executeResult = [
+      {
+        id: 'row-q',
+        flowName: 'order-processing',
+        status: FlowStatus.Created,
+        leaseToken: 'tok-q',
+      },
+    ];
+    await expect(engine.claimExecution('row-q')).rejects.toThrow('claimExecution audit fail');
+    expect(await engine.releaseUnstartedClaims()).toEqual([]);
+
+    // Verify shutdown (pauseClaims + releaseUnstartedClaims + abandon + resumeClaims) while
+    // audit.record is awaiting sees the acquired lease immediately and fences the claim across generations.
+    let releaseAudit!: () => void;
+    let auditEntered!: () => void;
+    const auditEnteredPromise = new Promise<void>((r) => {
+      auditEntered = r;
+    });
+    audit.record.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseAudit = resolve;
+          auditEntered();
+        }),
+    );
+    db._state.executeResult = [
+      {
+        id: 'row-shut',
+        flowName: 'order-processing',
+        status: FlowStatus.Created,
+        leaseToken: 'tok-shut',
+      },
+    ];
+    const pendingClaim = engine.claimExecution('row-shut');
+    await auditEnteredPromise;
+    engine.pauseClaims();
+    const released = await engine.releaseUnstartedClaims();
+    expect(released).toEqual(['row-shut']);
+    engine.abandonActiveSteps();
+    engine.resumeClaims();
+    releaseAudit();
+    expect(await pendingClaim).toBeUndefined();
+
+    // Multi-row claimNext shutdown-during-audit check
+    let releaseBatchAudit!: () => void;
+    let batchAuditEntered!: () => void;
+    const batchAuditEnteredPromise = new Promise<void>((r) => {
+      batchAuditEntered = r;
+    });
+    audit.record.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseBatchAudit = resolve;
+          batchAuditEntered();
+        }),
+    );
+    db._state.executeResult = [
+      {
+        id: 'row-b1',
+        flowName: 'order-processing',
+        status: FlowStatus.Created,
+        leaseToken: 'tok-b1',
+      },
+      {
+        id: 'row-b2',
+        flowName: 'order-processing',
+        status: FlowStatus.Created,
+        leaseToken: 'tok-b2',
+      },
+    ];
+    const pendingBatch = engine.claimNext(2);
+    await batchAuditEnteredPromise;
+    engine.pauseClaims();
+    const releasedBatch = await engine.releaseUnstartedClaims();
+    expect(releasedBatch.sort()).toEqual(['row-b1', 'row-b2']);
+    engine.abandonActiveSteps();
+    engine.resumeClaims();
+    releaseBatchAudit();
+    expect(await pendingBatch).toEqual([]);
+  });
+
+  it('prevents tokenless runNext() from consuming a lease while its claim audit is pending or after audit rejects', async () => {
+    const registry = new FlowRegistry();
+    registry.register(makeTestFlow());
+    const db = mockDb();
+
+    let rejectAudit!: (err: Error) => void;
+    let auditEntered!: () => void;
+    const auditEnteredPromise = new Promise<void>((r) => {
+      auditEntered = r;
+    });
+    const audit = {
+      record: vi.fn(async () => {}),
+    };
+
+    const executeCapability = vi.fn(async () => ({ success: true, data: {} }));
+    const engine = createFlowEngine({
+      db,
+      registry,
+      audit: audit as never,
+      stepDeps: {
+        executeCapability,
+        evaluateCondition: vi.fn(() => true),
+      },
+    });
+
+    const exec = await engine.start('order-processing', { orderId: 'audit-race' }, makeAuth());
+    audit.record.mockImplementationOnce(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectAudit = reject;
+          auditEntered();
+        }),
+    );
+
+    const claimPromise = engine.claimNext(1);
+    await auditEnteredPromise;
+
+    // While claimNext's audit is still pending, DB row is already running (cannot be claimed again).
+    // A concurrent tokenless runNext() must NOT see the pending lease and must throw LeaseLostError.
+    db._state.executeResult = [];
+    await expect(engine.runNext(exec.id, makeCtx())).rejects.toThrow(/claimed/i);
+    expect(executeCapability).not.toHaveBeenCalled();
+
+    rejectAudit(new Error('audit rejected'));
+    await expect(claimPromise).rejects.toThrow('audit rejected');
+    expect(executeCapability).not.toHaveBeenCalled();
+
+    // After audit rejection, tokenless runNext() still must not find any stale claim.
+    await expect(engine.runNext(exec.id, makeCtx())).rejects.toThrow(/claimed/i);
+    expect(executeCapability).not.toHaveBeenCalled();
+
+    // Cancel while a claim audit is pending (claimNext and claimExecution) must clear
+    // pendingClaims so resolving the audit never promotes a stale token or cached row.
+    for (const mode of ['claimNext', 'claimExecution'] as const) {
+      const execCancel = await engine.start(
+        'order-processing',
+        { orderId: `cancel-${mode}` },
+        makeAuth(),
+      );
+      let resolvePendingAudit!: () => void;
+      let enteredPendingAudit!: () => void;
+      const enteredPendingPromise = new Promise<void>((r) => {
+        enteredPendingAudit = r;
+      });
+      audit.record.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            resolvePendingAudit = resolve;
+            enteredPendingAudit();
+          }),
+      );
+
+      if (mode === 'claimNext') {
+        db._state.executeResult = [
+          {
+            id: execCancel.id,
+            flowName: 'order-processing',
+            status: 'running',
+            currentStep: 'validate',
+            state: {},
+            retryCount: 0,
+            tenantId: 'tenant-1',
+            leaseToken: `tok-cancel-${mode}`,
+          },
+        ];
+      } else {
+        db._state.executeResult = undefined;
+      }
+
+      const pendingClaim =
+        mode === 'claimNext' ? engine.claimNext(1) : engine.claimExecution(execCancel.id);
+      await enteredPendingPromise;
+
+      await engine.cancel(execCancel.id);
+      resolvePendingAudit();
+      const claimedIds = await pendingClaim;
+      expect(claimedIds).toEqual(mode === 'claimNext' ? [] : undefined);
+      expect(engine.activeClaimCount).toBe(0);
+    }
+  });
+
+  it('restores JSON-normalized pre-step state after parallel steps and preserves retries when a failing sequential or parallel step mutates ctx.state with BigInt', async () => {
+    const dialect = new PgDialect();
+    const registry = new FlowRegistry();
+    registry.register(
+      defineFlow({
+        name: 'parallel-restore-flow',
+        domain: 'orders',
+        input: z.object({}),
+        steps: [
+          { name: 'seed', type: FlowStepType.Capability },
+          { name: 'fanout', type: FlowStepType.Parallel, branches: ['branchA', 'branchB'] },
+          { name: 'branchA', type: FlowStepType.Capability },
+          { name: 'branchB', type: FlowStepType.Capability },
+          { name: 'after', type: FlowStepType.Capability },
+        ],
+      }),
+    );
+    registry.register(
+      defineFlow({
+        name: 'retry-bigint-flow',
+        domain: 'orders',
+        input: z.object({}),
+        retry: { attempts: 2, backoff: 'fixed' },
+        steps: [
+          { name: 'init', type: FlowStepType.Capability },
+          { name: 'flaky', type: FlowStepType.Capability },
+        ],
+      }),
+    );
+    registry.register(
+      defineFlow({
+        name: 'parallel-retry-bigint-flow',
+        domain: 'orders',
+        input: z.object({}),
+        retry: { attempts: 2, backoff: 'fixed' },
+        steps: [
+          { name: 'init', type: FlowStepType.Capability },
+          {
+            name: 'fanoutFail',
+            type: FlowStepType.Parallel,
+            branches: ['bigBranch', 'failBranch'],
+          },
+          { name: 'bigBranch', type: FlowStepType.Capability },
+          { name: 'failBranch', type: FlowStepType.Capability },
+        ],
+      }),
+    );
+
+    const db = mockDb();
+    db.dialect = dialect;
+    db.session = {};
+
+    const observed: Record<string, unknown> = {};
+    const engine = createFlowEngine({
+      db,
+      registry,
+      stepDeps: {
+        executeCapability: vi.fn(async (name: string, stepCtx: any) => {
+          if (name === 'seed') {
+            return { success: true, data: { at: '2026-01-01T00:00:00.000Z' } };
+          }
+          if (name === 'init') {
+            return { success: true, data: { ready: true } };
+          }
+          if (name === 'branchA') {
+            // Mutate ctx.state in a JSON-equivalent way inside a parallel branch
+            stepCtx.state.at = new Date('2026-01-01T00:00:00.000Z');
+            return { success: true, data: { a: 1 } };
+          }
+          if (name === 'branchB') {
+            return { success: true, data: { b: 2 } };
+          }
+          if (name === 'after') {
+            observed.afterAtType = typeof stepCtx.state?.at;
+            observed.afterAt = stepCtx.state?.at;
+            return { success: true, data: { done: true } };
+          }
+          if (name === 'flaky') {
+            // Mutate existing object state IN PLACE (so row.state itself holds BigInt)
+            stepCtx.state.big = 123n;
+            return { success: false, error: 'transient' };
+          }
+          if (name === 'bigBranch') {
+            stepCtx.state.big = 123n;
+            return { success: true, data: { big: 123n } };
+          }
+          if (name === 'failBranch') {
+            return { success: false, error: 'branch-transient' };
+          }
+          return { success: true };
+        }),
+        evaluateCondition: vi.fn(() => true),
+      },
+    });
+
+    const pExec = await engine.start('parallel-restore-flow', {}, makeAuth());
+    const [pClaim] = await engine.claimNext(1);
+    const pToken = pClaim?.leaseToken ?? undefined;
+    await engine.runNext(pExec.id, makeCtx(), pToken);
+    await engine.runNext(pExec.id, makeCtx(), pToken);
+    await engine.runNext(pExec.id, makeCtx(), pToken);
+    expect(observed.afterAtType).toBe('string');
+    expect(observed.afterAt).toBe('2026-01-01T00:00:00.000Z');
+
+    // Sequential failing step with in-place BigInt mutation on row.state
+    const rExec = await engine.start('retry-bigint-flow', {}, makeAuth());
+    const [rClaim] = await engine.claimNext(1);
+    const rToken = rClaim?.leaseToken ?? undefined;
+    await engine.runNext(rExec.id, makeCtx(), rToken); // init -> row.state = { ready: true }
+    db._state.executeResult = [{ now: new Date() }];
+    const retryRes = await engine.runNext(rExec.id, makeCtx(), rToken);
+    expect(retryRes.status).toBe(FlowStatus.Waiting);
+    expect(db._rows.get(rExec.id)?.retryCount).toBe(1);
+    expect(db._rows.get(rExec.id)?.lastError).toBe('transient');
+
+    // Parallel failing step where sibling branch mutates/returns BigInt
+    db._state.executeResult = undefined;
+    const prExec = await engine.start('parallel-retry-bigint-flow', {}, makeAuth());
+    const [prClaim] = await engine.claimNext(1);
+    const prToken = prClaim?.leaseToken ?? undefined;
+    await engine.runNext(prExec.id, makeCtx(), prToken); // init -> row.state = { ready: true }
+    db._state.executeResult = [{ now: new Date() }];
+    const parRetryRes = await engine.runNext(prExec.id, makeCtx(), prToken);
+    expect(parRetryRes.status).toBe(FlowStatus.Waiting);
+    expect(db._rows.get(prExec.id)?.retryCount).toBe(1);
+    expect(db._rows.get(prExec.id)?.lastError).toBe('One or more parallel branches failed');
   });
 });

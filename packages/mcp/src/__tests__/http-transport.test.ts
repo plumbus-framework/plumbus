@@ -1174,6 +1174,35 @@ describe('task session binding (default: in process memory, no migration)', () =
   });
 
   it.each([
+    true,
+    false,
+  ])('reuses the cancellation claim when a row is returned (%s)', async (returnsRow) => {
+    const url = await startServer({ stateless: false });
+    const { client } = await connect(url, 'Bearer a1');
+    try {
+      const taskId = await startGatedTask(client);
+      const repo = taskRepo();
+      const read = vi.spyOn(repo, 'findById');
+      const updateWhere = repo.updateWhere.bind(repo);
+      const claim = vi.spyOn(repo, 'updateWhere').mockImplementation(async (...args: any[]) => {
+        const result = await updateWhere(...args);
+        return returnsRow ? result : { matched: result.matched };
+      });
+      const cancel = () =>
+        client.request({ method: 'tasks/cancel', params: { taskId } }, CancelTaskResultSchema);
+      expect((await cancel()).status).toBe('cancelled');
+      expect(read).toHaveBeenCalledTimes(returnsRow ? 1 : 2);
+      read.mockClear();
+      expect((await cancel()).status).toBe('cancelled');
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(claim).toHaveBeenCalledTimes(1);
+    } finally {
+      openGates();
+      await client.close();
+    }
+  });
+
+  it.each([
     'completed',
     'cancelled',
   ])('preserves the first terminal write when %s loses a race', async (loser) => {

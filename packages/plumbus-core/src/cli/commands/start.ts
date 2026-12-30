@@ -135,6 +135,7 @@ export async function startProductionServer(
       port,
       onRoutesRegistered: extensions.onRoutesRegistered,
       resolveAiOverrides: extensions.resolveAiOverrides,
+      aiOverridesCacheTtlMs: extensions.aiOverridesCacheTtlMs,
       onCapabilityError: extensions.onCapabilityError,
       onProcessError: extensions.onProcessError,
       onAICostRecorded: extensions.onAICostRecorded,

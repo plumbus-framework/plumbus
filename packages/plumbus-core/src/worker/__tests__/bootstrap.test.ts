@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { z } from 'zod';
 import type { EventQueue } from '../../events/queue.js';
 import type { StepExecutorDeps } from '../../flows/step-executor.js';
@@ -22,6 +22,7 @@ const mockFlowEngine = {
   start: vi.fn(async () => ({})),
   runNext: vi.fn(async () => ({ status: 'completed' })),
   claimNext: vi.fn(async () => []),
+  claimExecution: vi.fn(async () => undefined),
   releaseClaim: vi.fn(),
   abandonActiveSteps: vi.fn((): string[] => []),
   pauseClaims: vi.fn(),
@@ -176,12 +177,14 @@ describe('Worker Bootstrap', () => {
   describe('start()', () => {
     it('sets isRunning to true', async () => {
       const pool = createWorkerPool(makePoolConfig());
+      onTestFinished(() => pool.stop());
       await pool.start();
       expect(pool.isRunning).toBe(true);
     });
 
     it('syncs schedules before starting scheduler', async () => {
       const pool = createWorkerPool(makePoolConfig());
+      onTestFinished(() => pool.stop());
       await pool.start();
       expect(mockScheduler.syncSchedules).toHaveBeenCalled();
       expect(mockScheduler.start).toHaveBeenCalled();
@@ -189,18 +192,21 @@ describe('Worker Bootstrap', () => {
 
     it('starts dispatcher', async () => {
       const pool = createWorkerPool(makePoolConfig());
+      onTestFinished(() => pool.stop());
       await pool.start();
       expect(mockDispatcher.start).toHaveBeenCalled();
     });
 
     it('starts event worker', async () => {
       const pool = createWorkerPool(makePoolConfig());
+      onTestFinished(() => pool.stop());
       await pool.start();
       expect(mockEventWorker.start).toHaveBeenCalled();
     });
 
     it('is idempotent — calling start twice does not double-start', async () => {
       const pool = createWorkerPool(makePoolConfig());
+      onTestFinished(() => pool.stop());
       await pool.start();
       await pool.start();
       expect(mockDispatcher.start).toHaveBeenCalledTimes(1);
@@ -244,18 +250,21 @@ describe('Worker Bootstrap', () => {
   describe('enable flags', () => {
     it('does not start dispatcher when enableDispatcher is false', async () => {
       const pool = createWorkerPool(makePoolConfig({ enableDispatcher: false }));
+      onTestFinished(() => pool.stop());
       await pool.start();
       expect(mockDispatcher.start).not.toHaveBeenCalled();
     });
 
     it('does not start event worker when enableEventWorker is false', async () => {
       const pool = createWorkerPool(makePoolConfig({ enableEventWorker: false }));
+      onTestFinished(() => pool.stop());
       await pool.start();
       expect(mockEventWorker.start).not.toHaveBeenCalled();
     });
 
     it('does not start scheduler when enableScheduler is false', async () => {
       const pool = createWorkerPool(makePoolConfig({ enableScheduler: false }));
+      onTestFinished(() => pool.stop());
       await pool.start();
       expect(mockScheduler.syncSchedules).not.toHaveBeenCalled();
       expect(mockScheduler.start).not.toHaveBeenCalled();
@@ -286,6 +295,7 @@ describe('Worker Bootstrap', () => {
         error: vi.fn(),
       };
       const pool = createWorkerPool(makePoolConfig({ logger }));
+      onTestFinished(() => pool.stop());
       await pool.start();
       expect(logger.info).toHaveBeenCalledWith(expect.stringContaining('Worker pool started'));
     });
@@ -889,6 +899,7 @@ describe('Worker Bootstrap', () => {
           enableFlowRunner: true,
           flowPollIntervalMs: 10,
           flowStopTimeoutMs: 2_000,
+          flowConcurrency: 1,
         }),
       );
       await pool.start();
@@ -902,6 +913,433 @@ describe('Worker Bootstrap', () => {
       expect(mockFlowEngine.releaseUnstartedClaim).toHaveBeenCalledWith('queued-2', 'tok-2');
       expect(mockFlowEngine.runNext).toHaveBeenCalledTimes(1);
       expect(mockFlowEngine.abandonActiveSteps).not.toHaveBeenCalled();
+    });
+
+    it('executes claimed flows with bounded concurrency and honors flowConcurrency limit', async () => {
+      let claimed = false;
+      mockFlowEngine.claimNext.mockImplementation(async () => {
+        if (claimed) return [];
+        claimed = true;
+        return Array.from({ length: 6 }, (_, i) => ({
+          id: `flow-${i}`,
+          leaseToken: `tok-${i}`,
+        }));
+      });
+
+      let inFlight = 0;
+      let peakConcurrency = 0;
+      const completed: string[] = [];
+      let allDoneResolve!: () => void;
+      const allDone = new Promise<void>((resolve) => {
+        allDoneResolve = resolve;
+      });
+
+      mockFlowEngine.runNext.mockImplementation(async (id: string) => {
+        inFlight += 1;
+        peakConcurrency = Math.max(peakConcurrency, inFlight);
+        await new Promise((r) => setTimeout(r, 20));
+        inFlight -= 1;
+        completed.push(id);
+        if (completed.length === 6) allDoneResolve();
+        return { status: 'completed' };
+      });
+
+      const pool = createWorkerPool(
+        makePoolConfig({
+          db: flowDb() as any,
+          enableFlowRunner: true,
+          flowPollIntervalMs: 60_000,
+          flowConcurrency: 3,
+        }),
+      );
+      await pool.start();
+      await allDone;
+      await pool.stop();
+
+      expect(completed).toHaveLength(6);
+      expect(peakConcurrency).toBe(3);
+      expect(mockFlowEngine.releaseClaim).toHaveBeenCalledTimes(6);
+    });
+
+    it('reads flowConcurrency from config.workers when not set directly on poolConfig', async () => {
+      let claimed = false;
+      mockFlowEngine.claimNext.mockImplementation(async () => {
+        if (claimed) return [];
+        claimed = true;
+        return Array.from({ length: 4 }, (_, i) => ({
+          id: `cfg-flow-${i}`,
+          leaseToken: `tok-${i}`,
+        }));
+      });
+
+      let inFlight = 0;
+      let peakConcurrency = 0;
+      let completed = 0;
+      let allDoneResolve!: () => void;
+      const allDone = new Promise<void>((resolve) => {
+        allDoneResolve = resolve;
+      });
+
+      mockFlowEngine.runNext.mockImplementation(async () => {
+        inFlight += 1;
+        peakConcurrency = Math.max(peakConcurrency, inFlight);
+        await new Promise((r) => setTimeout(r, 20));
+        inFlight -= 1;
+        completed += 1;
+        if (completed === 4) allDoneResolve();
+        return { status: 'completed' };
+      });
+
+      const config = makeConfig();
+      config.workers = { flowConcurrency: 2 };
+      const pool = createWorkerPool(
+        makePoolConfig({
+          config,
+          db: flowDb() as any,
+          enableFlowRunner: true,
+          flowPollIntervalMs: 60_000,
+        }),
+      );
+      await pool.start();
+      await allDone;
+      await pool.stop();
+
+      expect(completed).toBe(4);
+      expect(peakConcurrency).toBe(2);
+    });
+
+    it('enforces flowConcurrency across overlapping poll cycles and caps claim batch sizes to free slots', async () => {
+      const backlog = Array.from({ length: 5 }, (_, i) => ({
+        id: `cross-cycle-${i}`,
+        leaseToken: `tok-${i}`,
+      }));
+      const observedBatchLimits: number[] = [];
+      mockFlowEngine.claimNext.mockImplementation(async (batchSize?: number) => {
+        if (batchSize !== undefined) observedBatchLimits.push(batchSize);
+        const take = batchSize ?? backlog.length;
+        return backlog.splice(0, take);
+      });
+
+      let inFlight = 0;
+      let peakConcurrency = 0;
+      const completed: string[] = [];
+      const releases: Array<() => void> = [];
+      let allDoneResolve!: () => void;
+      const allDone = new Promise<void>((resolve) => {
+        allDoneResolve = resolve;
+      });
+
+      mockFlowEngine.runNext.mockImplementation(async (id: string) => {
+        inFlight += 1;
+        peakConcurrency = Math.max(peakConcurrency, inFlight);
+        await new Promise<void>((resolve) => {
+          releases.push(resolve);
+        });
+        inFlight -= 1;
+        completed.push(id);
+        if (completed.length === 5) allDoneResolve();
+        return { status: 'completed' };
+      });
+
+      const pool = createWorkerPool(
+        makePoolConfig({
+          db: flowDb() as any,
+          enableFlowRunner: true,
+          flowPollIntervalMs: 10,
+          flowClaimBatchSize: 50,
+          flowConcurrency: 2,
+        }),
+      );
+      await pool.start();
+
+      // Wait for first 2 flows to start, then let multiple poll intervals elapse while saturated
+      await vi.waitFor(() => expect(releases).toHaveLength(2));
+      await new Promise((r) => setTimeout(r, 40));
+      // Saturated: no second claim should have happened yet
+      expect(observedBatchLimits).toEqual([2]);
+      expect(peakConcurrency).toBe(2);
+
+      // Release 1 flow: next poll must claim at most 1 (the 1 freed slot)
+      releases.shift()?.();
+      await vi.waitFor(() => expect(observedBatchLimits).toEqual([2, 1]));
+      expect(peakConcurrency).toBe(2);
+
+      // Release remaining flows as they arrive until all 5 complete
+      while (completed.length < 5) {
+        const next = releases.shift();
+        if (next) next();
+        else await new Promise((r) => setTimeout(r, 5));
+      }
+      await allDone;
+      await pool.stop();
+
+      expect(completed).toHaveLength(5);
+      expect(peakConcurrency).toBe(2);
+      expect(Math.max(...observedBatchLimits)).toBeLessThanOrEqual(2);
+    });
+
+    it('shares flowConcurrency across polled flows and queue wakes, and uses slots freed during sweepFailedFlows', async () => {
+      // Part 1: queue wake waits when polled flow occupies the only slot (flowConcurrency: 1)
+      let pollClaimed = false;
+      mockFlowEngine.claimNext.mockImplementation(async () => {
+        if (pollClaimed) return [];
+        pollClaimed = true;
+        return [{ id: 'polled-1', leaseToken: 'tok-p1' }];
+      });
+      const claimExecMock = vi.fn(async (id: string) => ({
+        id,
+        leaseToken: `tok-${id}`,
+      }));
+      (mockFlowEngine as Record<string, unknown>).claimExecution = claimExecMock;
+
+      let inFlight = 0;
+      let peakConcurrency = 0;
+      let finishPolled!: () => void;
+      let polledStarted!: () => void;
+      const polledStartedPromise = new Promise<void>((resolve) => {
+        polledStarted = resolve;
+      });
+      let wakeFinished!: () => void;
+      const wakeFinishedPromise = new Promise<void>((resolve) => {
+        wakeFinished = resolve;
+      });
+
+      mockFlowEngine.runNext.mockImplementation(async (id: string) => {
+        inFlight += 1;
+        peakConcurrency = Math.max(peakConcurrency, inFlight);
+        if (id === 'polled-1') {
+          polledStarted();
+          await new Promise<void>((resolve) => {
+            finishPolled = resolve;
+          });
+        } else {
+          await new Promise((r) => setTimeout(r, 10));
+          wakeFinished();
+        }
+        inFlight -= 1;
+        return { status: 'completed' };
+      });
+
+      let flowQueueHandler: ((env: { eventType: string }) => Promise<void>) | undefined;
+      const flowsQueue: EventQueue = {
+        publish: vi.fn(async () => {}),
+        subscribe: vi.fn((fn) => {
+          flowQueueHandler = fn as (env: { eventType: string }) => Promise<void>;
+          return () => {
+            flowQueueHandler = undefined;
+          };
+        }),
+        close: vi.fn(async () => {}),
+      };
+
+      const pool = createWorkerPool(
+        makePoolConfig({
+          db: flowDb() as any,
+          flowsQueue,
+          enableFlowRunner: true,
+          flowPollIntervalMs: 60_000,
+          flowConcurrency: 1,
+        }),
+      );
+      await pool.start();
+      await polledStartedPromise;
+
+      // Deliver a queue wake while polled-1 is still occupying the single slot
+      const wakePromise = flowQueueHandler?.({ eventType: 'flow.step.woken-1' });
+      await new Promise((r) => setTimeout(r, 25));
+      expect(claimExecMock).not.toHaveBeenCalled();
+      expect(peakConcurrency).toBe(1);
+
+      // Releasing polled-1 immediately grants the slot to the waiting queue wake
+      finishPolled();
+      await wakeFinishedPromise;
+      await wakePromise;
+      await pool.stop();
+
+      expect(claimExecMock).toHaveBeenCalledWith('woken-1');
+      expect(peakConcurrency).toBe(1);
+
+      // Part 2: slots freed during sweepFailedFlows start all newly claimed rows immediately
+      mockFlowEngine.claimNext.mockReset();
+      mockFlowEngine.runNext.mockReset();
+      const firstBatchFinishers: Array<() => void> = [];
+      let secondBatchStarted = 0;
+      let secondBatchDone!: () => void;
+      const secondBatchDonePromise = new Promise<void>((resolve) => {
+        secondBatchDone = resolve;
+      });
+      let sweepCount = 0;
+      const sweepDb = {
+        ...flowDb(),
+        select: vi.fn(() => ({
+          from: vi.fn(() => ({
+            where: vi.fn(() => ({
+              limit: vi.fn(async () => {
+                sweepCount += 1;
+                if (sweepCount === 2) {
+                  // Free the remaining 2 first-batch flows while sweepFailedFlows is awaiting
+                  while (firstBatchFinishers.length > 0) {
+                    firstBatchFinishers.shift()?.();
+                  }
+                  await new Promise((r) => setTimeout(r, 5));
+                }
+                return [];
+              }),
+            })),
+          })),
+        })),
+      };
+      let cycleNum = 0;
+      mockFlowEngine.claimNext.mockImplementation(async (batchSize?: number) => {
+        cycleNum += 1;
+        if (cycleNum === 1) {
+          return [
+            { id: 's1-0', leaseToken: 't0' },
+            { id: 's1-1', leaseToken: 't1' },
+            { id: 's1-2', leaseToken: 't2' },
+          ];
+        }
+        if (cycleNum === 2) {
+          return Array.from({ length: batchSize ?? 0 }, (_, i) => ({
+            id: `s2-${i}`,
+            leaseToken: `t2-${i}`,
+          }));
+        }
+        return [];
+      });
+      mockFlowEngine.runNext.mockImplementation(async (id: string) => {
+        if (id.startsWith('s1-')) {
+          await new Promise<void>((resolve) => {
+            firstBatchFinishers.push(resolve);
+          });
+          return { status: 'completed' };
+        }
+        secondBatchStarted += 1;
+        if (secondBatchStarted === 3) secondBatchDone();
+        await new Promise((r) => setTimeout(r, 10));
+        return { status: 'completed' };
+      });
+
+      const pool2 = createWorkerPool(
+        makePoolConfig({
+          db: sweepDb as any,
+          enableFlowRunner: true,
+          flowPollIntervalMs: 15,
+          deadLetterSweepIntervalMs: 0,
+          flowConcurrency: 3,
+        }),
+      );
+      await pool2.start();
+      await vi.waitFor(() => expect(firstBatchFinishers).toHaveLength(3));
+      // Finish 1 of the 3 so the next poll enters sweepFailedFlows (which frees the other 2)
+      firstBatchFinishers.shift()?.();
+      await secondBatchDonePromise;
+      await pool2.stop();
+      expect(secondBatchStarted).toBe(3);
+    });
+
+    it('hands back queued flows past flowConcurrency on graceful stop while active ones finish', async () => {
+      let activeStartedCount = 0;
+      let twoStartedResolve!: () => void;
+      const twoStarted = new Promise<void>((resolve) => {
+        twoStartedResolve = resolve;
+      });
+      const finishers: Array<() => void> = [];
+      let claimed = false;
+      mockFlowEngine.claimNext.mockImplementation(async () => {
+        if (claimed) return [];
+        claimed = true;
+        return [
+          { id: 'active-1', leaseToken: 'tok-1' },
+          { id: 'active-2', leaseToken: 'tok-2' },
+          { id: 'queued-3', leaseToken: 'tok-3' },
+          { id: 'queued-4', leaseToken: 'tok-4' },
+        ];
+      });
+      mockFlowEngine.runNext.mockImplementation(async () => {
+        activeStartedCount += 1;
+        if (activeStartedCount === 2) twoStartedResolve();
+        await new Promise<void>((resolve) => {
+          finishers.push(resolve);
+        });
+        return { status: 'completed' };
+      });
+
+      const pool = createWorkerPool(
+        makePoolConfig({
+          db: flowDb() as any,
+          enableFlowRunner: true,
+          flowPollIntervalMs: 60_000,
+          flowStopTimeoutMs: 2_000,
+          flowConcurrency: 2,
+        }),
+      );
+      await pool.start();
+      await twoStarted;
+      const stopping = pool.stop();
+      await vi.waitFor(() => expect(mockFlowEngine.pauseClaims).toHaveBeenCalled());
+      for (const finish of finishers) finish();
+      await stopping;
+
+      expect(mockFlowEngine.runNext).toHaveBeenCalledTimes(2);
+      expect(mockFlowEngine.releaseUnstartedClaim).toHaveBeenCalledWith('queued-3', 'tok-3');
+      expect(mockFlowEngine.releaseUnstartedClaim).toHaveBeenCalledWith('queued-4', 'tok-4');
+      expect(mockFlowEngine.abandonActiveSteps).not.toHaveBeenCalled();
+    });
+
+    it('isolates errors in concurrent flows without failing siblings or leaking claims', async () => {
+      let claimed = false;
+      mockFlowEngine.claimNext.mockImplementation(async () => {
+        if (claimed) return [];
+        claimed = true;
+        return [
+          { id: 'ok-1', leaseToken: 'tok-1' },
+          { id: 'boom-2', leaseToken: 'tok-2' },
+          { id: 'ok-3', leaseToken: 'tok-3' },
+        ];
+      });
+      const completed: string[] = [];
+      let doneCount = 0;
+      let allSettledResolve!: () => void;
+      const allSettled = new Promise<void>((resolve) => {
+        allSettledResolve = resolve;
+      });
+      mockFlowEngine.runNext.mockImplementation(async (id: string) => {
+        await new Promise((r) => setTimeout(r, 10));
+        if (id === 'boom-2') {
+          doneCount += 1;
+          if (doneCount === 3) allSettledResolve();
+          throw new Error('DB connection dropped');
+        }
+        completed.push(id);
+        doneCount += 1;
+        if (doneCount === 3) allSettledResolve();
+        return { status: 'completed' };
+      });
+
+      const logger = makeLogger();
+      const pool = createWorkerPool(
+        makePoolConfig({
+          db: flowDb() as any,
+          logger,
+          enableFlowRunner: true,
+          flowPollIntervalMs: 60_000,
+          flowConcurrency: 3,
+        }),
+      );
+      await pool.start();
+      await allSettled;
+      await pool.stop();
+
+      expect(completed.sort()).toEqual(['ok-1', 'ok-3']);
+      expect(mockFlowEngine.markFailedFromRunner).toHaveBeenCalledWith(
+        'boom-2',
+        expect.any(Error),
+        'tok-2',
+      );
+      expect(mockFlowEngine.releaseClaim).toHaveBeenCalledWith('ok-1', 'tok-1');
+      expect(mockFlowEngine.releaseClaim).toHaveBeenCalledWith('boom-2', 'tok-2');
+      expect(mockFlowEngine.releaseClaim).toHaveBeenCalledWith('ok-3', 'tok-3');
     });
 
     it('does not hang when closing the queue never settles', async () => {
@@ -1060,6 +1498,276 @@ describe('Worker Bootstrap', () => {
 
       // Only 1 recovery call ran on startup (no back-to-back immediate drain on non-durable queue).
       expect(execute).toHaveBeenCalledTimes(1);
+    });
+
+    it('reserves flowConcurrency slots before awaiting claimNext so concurrent queue wakes cannot oversubscribe', async () => {
+      let resolveClaim!: (rows: Array<{ id: string; leaseToken: string }>) => void;
+      const claimStarted = new Promise<void>((resolve) => {
+        mockFlowEngine.claimNext.mockImplementationOnce(
+          () =>
+            new Promise((res) => {
+              resolveClaim = res;
+              resolve();
+            }),
+        );
+      });
+      mockFlowEngine.claimNext.mockResolvedValue([]);
+
+      let active = 0;
+      let peakActive = 0;
+      let releaseFirst!: () => void;
+      const firstStarted = new Promise<void>((resolve) => {
+        mockFlowEngine.runNext.mockImplementation(async (id: string) => {
+          active += 1;
+          peakActive = Math.max(peakActive, active);
+          try {
+            if (id === 'poll-1') {
+              resolve();
+              await new Promise<void>((r) => {
+                releaseFirst = r;
+              });
+            } else {
+              await new Promise((r) => setTimeout(r, 15));
+            }
+            return { status: 'completed' };
+          } finally {
+            active -= 1;
+          }
+        });
+      });
+
+      mockFlowEngine.claimExecution.mockImplementation(async (id: string) => ({
+        id,
+        leaseToken: `tok-${id}`,
+      }));
+
+      let wakeHandler: ((envelope: { eventType: string }) => Promise<void>) | undefined;
+      const flowsQueue: EventQueue = {
+        publish: vi.fn(async () => {}),
+        subscribe: vi.fn((h: any) => {
+          wakeHandler = h;
+          return () => {};
+        }),
+        close: vi.fn(async () => {}),
+      };
+      const db = {
+        execute: vi.fn(async () => undefined),
+        select: vi.fn(() => emptyQuery()),
+      };
+
+      const pool = createWorkerPool(
+        makePoolConfig({
+          db: db as any,
+          flowsQueue,
+          enableFlowRunner: true,
+          flowConcurrency: 1,
+          flowPollIntervalMs: 5_000,
+          flowStopTimeoutMs: 500,
+        }),
+      );
+
+      await pool.start();
+      await claimStarted;
+
+      // Deliver a queue wake WHILE claimNext() is still awaiting the database.
+      // Because poll reserved the single slot before awaiting claimNext(), the
+      // queue wake must NOT claim or run until poll-1 completes and releases it.
+      const wakePromise = wakeHandler?.({ eventType: 'flow.step.wake-2' });
+      await new Promise((r) => setTimeout(r, 15));
+      expect(mockFlowEngine.claimExecution).not.toHaveBeenCalled();
+
+      resolveClaim([{ id: 'poll-1', leaseToken: 'tok-poll-1' }]);
+      await firstStarted;
+      await new Promise((r) => setTimeout(r, 15));
+      expect(mockFlowEngine.claimExecution).not.toHaveBeenCalled();
+      expect(peakActive).toBe(1);
+
+      releaseFirst();
+      await wakePromise;
+      expect(mockFlowEngine.claimExecution).toHaveBeenCalledWith('wake-2');
+      expect(peakActive).toBe(1);
+
+      await pool.stop();
+    });
+  });
+
+  describe('dead-letter sweep throttling', () => {
+    it('sweeps on the first flow poll tick and throttles subsequent ticks by default (60s)', async () => {
+      const db = makeDb();
+      const pool = createWorkerPool(
+        makePoolConfig({
+          db,
+          enableDispatcher: false,
+          enableEventWorker: false,
+          enableScheduler: false,
+          enableFlowRunner: true,
+          flowPollIntervalMs: 10,
+        }),
+      );
+
+      await pool.start();
+      await vi.waitFor(() =>
+        expect(mockFlowEngine.claimNext.mock.calls.length).toBeGreaterThanOrEqual(5),
+      );
+      await pool.stop();
+
+      // claimNext ran multiple times, while sweepFailedFlows (db.select) ran only once on tick #1
+      expect(mockFlowEngine.claimNext.mock.calls.length).toBeGreaterThanOrEqual(5);
+      expect(db.select).toHaveBeenCalledTimes(1);
+    });
+
+    it('sweeps again after deadLetterSweepIntervalMs elapses and supports 0 for every-tick sweeping', async () => {
+      const db = makeDb();
+      const pool = createWorkerPool(
+        makePoolConfig({
+          db,
+          enableDispatcher: false,
+          enableEventWorker: false,
+          enableScheduler: false,
+          enableFlowRunner: true,
+          flowPollIntervalMs: 10,
+          deadLetterSweepIntervalMs: 35,
+        }),
+      );
+
+      await pool.start();
+      await vi.waitFor(() => expect(db.select.mock.calls.length).toBeGreaterThanOrEqual(2));
+      await pool.stop();
+
+      const claims = mockFlowEngine.claimNext.mock.calls.length;
+      const sweeps = db.select.mock.calls.length;
+      expect(sweeps).toBeGreaterThanOrEqual(2);
+      expect(sweeps).toBeLessThan(claims);
+
+      // Restarting resets the throttle so tick #1 of the new run sweeps immediately
+      db.select.mockClear();
+      await pool.start();
+      await vi.waitFor(() => expect(db.select).toHaveBeenCalledTimes(1));
+      await pool.stop();
+
+      // deadLetterSweepIntervalMs: 0 sweeps on every cycle
+      mockFlowEngine.claimNext.mockClear();
+      const everyTickDb = makeDb();
+      const everyTickPool = createWorkerPool(
+        makePoolConfig({
+          db: everyTickDb,
+          enableDispatcher: false,
+          enableEventWorker: false,
+          enableScheduler: false,
+          enableFlowRunner: true,
+          flowPollIntervalMs: 10,
+          deadLetterSweepIntervalMs: 0,
+        }),
+      );
+      await everyTickPool.start();
+      await vi.waitFor(() =>
+        expect(everyTickDb.select.mock.calls.length).toBeGreaterThanOrEqual(3),
+      );
+      await everyTickPool.stop();
+      expect(everyTickDb.select.mock.calls.length).toBeGreaterThanOrEqual(3);
+    });
+
+    it('retries sweep on the next tick when a transient sweep error occurs', async () => {
+      let attempt = 0;
+      const db = {
+        execute: vi.fn(async () => undefined),
+        select: vi.fn(() => {
+          attempt++;
+          if (attempt === 1) {
+            throw new Error('transient db glitch');
+          }
+          return emptyQuery();
+        }),
+      };
+      const logger: LoggerService = {
+        debug: vi.fn(),
+        info: vi.fn(),
+        warn: vi.fn(),
+        error: vi.fn(),
+      };
+      const pool = createWorkerPool(
+        makePoolConfig({
+          db: db as any,
+          logger,
+          enableDispatcher: false,
+          enableEventWorker: false,
+          enableScheduler: false,
+          enableFlowRunner: true,
+          flowPollIntervalMs: 10,
+          deadLetterSweepIntervalMs: 60_000,
+        }),
+      );
+
+      await pool.start();
+      await vi.waitFor(() => expect(db.select.mock.calls.length).toBeGreaterThanOrEqual(2));
+      await vi.waitFor(() =>
+        expect(mockFlowEngine.claimNext.mock.calls.length).toBeGreaterThanOrEqual(3),
+      );
+      await pool.stop();
+
+      // Attempt 1 failed, attempt 2 succeeded and then throttled subsequent ticks
+      expect(db.select).toHaveBeenCalledTimes(2);
+    });
+
+    it('continues draining on consecutive cycles when a sweep returns a full 100-row batch, then throttles once drained', async () => {
+      let sweepNum = 0;
+      const makeRow = (i: number) => ({
+        id: `exec-${i}`,
+        flowName: 'f',
+        input: {},
+        state: {},
+        stepHistory: [],
+        lastError: 'err',
+        retryCount: 3,
+        actor: 'u',
+        tenantId: 't',
+        correlationId: 'c',
+        triggerEventId: null,
+        createdAt: new Date(),
+        completedAt: new Date(),
+      });
+      const db = {
+        execute: vi.fn(async () => undefined),
+        select: vi.fn(() => ({
+          from: () => ({
+            where: () => ({
+              limit: async () => {
+                sweepNum += 1;
+                // Cycle 1 returns a full batch of 100 -> must NOT throttle cycle 2.
+                // Cycle 2 returns 2 (< 100) -> backlog drained, must throttle cycle 3+.
+                if (sweepNum === 1) return Array.from({ length: 100 }, (_, i) => makeRow(i));
+                if (sweepNum === 2) return [makeRow(100), makeRow(101)];
+                return [];
+              },
+            }),
+          }),
+        })),
+        insert: vi.fn(() => ({
+          values: () => ({
+            onConflictDoNothing: async () => undefined,
+          }),
+        })),
+      };
+      const pool = createWorkerPool(
+        makePoolConfig({
+          db: db as any,
+          enableDispatcher: false,
+          enableEventWorker: false,
+          enableScheduler: false,
+          enableFlowRunner: true,
+          flowPollIntervalMs: 10,
+          deadLetterSweepIntervalMs: 60_000,
+        }),
+      );
+
+      await pool.start();
+      await vi.waitFor(() =>
+        expect(mockFlowEngine.claimNext.mock.calls.length).toBeGreaterThanOrEqual(5),
+      );
+      await pool.stop();
+
+      // Full batch on cycle 1 immediately swept cycle 2; partial batch on cycle 2 engaged the 60s throttle
+      expect(db.select).toHaveBeenCalledTimes(2);
     });
   });
 });

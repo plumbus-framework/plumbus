@@ -198,3 +198,37 @@ export async function findOne<T>(target: TypedRepo<T>, query: Partial<T>): Promi
   const rows = await target.findMany(query, { limit: 1 });
   return rows[0] ?? null;
 }
+
+/** Page size matching `@plumbus/core`'s 100-row repository `findMany` limit cap. */
+export const ENTITLEMENT_PAGE_SIZE = 100;
+
+/**
+ * Read every entitlement row for a billing customer in pages matching core's
+ * 100-row repository limit cap, ordered by the `(billingCustomerId, feature)` index.
+ */
+export async function listAllEntitlements(
+  repo: TypedRepo<PaymentEntitlementRow>,
+  query: { tenantId?: string | undefined; billingCustomerId: string },
+): Promise<PaymentEntitlementRow[]> {
+  const all: PaymentEntitlementRow[] = [];
+  const seenIds = new Set<string>();
+  for (let offset = 0; ; ) {
+    const page = await repo.findMany(query, {
+      orderBy: 'feature',
+      orderDir: 'asc',
+      limit: ENTITLEMENT_PAGE_SIZE,
+      offset,
+    });
+    let added = 0;
+    for (const row of page) {
+      if (!seenIds.has(row.id)) {
+        seenIds.add(row.id);
+        all.push(row);
+        added += 1;
+      }
+    }
+    if (page.length < ENTITLEMENT_PAGE_SIZE || added === 0) break;
+    offset += page.length;
+  }
+  return all;
+}

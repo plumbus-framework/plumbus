@@ -33,8 +33,10 @@ const cumulativeProviders = new Set([
 // directly. A session's providers and their cursors can be collected together.
 const usageCursors = new WeakMap<UsageProvider, Map<string, number>>();
 
-export function takeProviderUsage(provider: UsageProvider): VoiceUsageRecord[] {
-  const records = provider.usage?.() ?? [];
+export function takeProviderUsage(
+  provider: UsageProvider,
+  records = provider.usage?.() ?? [],
+): VoiceUsageRecord[] {
   const mode = provider.capabilities.usageMode;
   if (mode === 'incremental') return records;
 
@@ -65,7 +67,8 @@ export async function recordProviderUsage(
   billable: boolean,
   args: {
     sessionId: string;
-    turnId: string;
+    turnId?: string;
+    operationName?: DirectUtteranceCostOperation;
     records?: VoiceUsageRecord[];
     text?: string;
     projectId?: string;
@@ -92,7 +95,7 @@ export async function recordProviderUsage(
       costContext: {
         projectId: args.projectId,
         serviceArea: 'voice',
-        operationName: resolveOperationName(operation),
+        operationName: args.operationName ?? resolveOperationName(operation),
         relatedEntityType: 'InterviewSession',
         relatedEntityId: args.sessionId,
       },
@@ -108,23 +111,34 @@ export async function recordDirectUtteranceCost(
     sessionId: string;
     operationName: DirectUtteranceCostOperation;
     tts: VoiceTtsConfig;
-    provider: string;
-    knownModels?: readonly VoiceModelOption[];
+    ttsProvider: TTSProvider;
+    completed: boolean;
   },
 ): Promise<void> {
+  const records = args.ttsProvider.usage?.() ?? [];
+  if (records.length > 0) {
+    // An unchanged lifetime counter is a real reading of zero additional usage.
+    await recordProviderUsage(ctx, args.ttsProvider, true, {
+      ...args,
+      records: takeProviderUsage(args.ttsProvider, records),
+    });
+    return;
+  }
+  if (!args.completed) return;
   const characters = args.text.trim().length;
   if (characters === 0) {
     return;
   }
 
-  const model = resolveTtsCostModelKey(args.tts, args.knownModels) ?? args.tts.model;
+  const model =
+    resolveTtsCostModelKey(args.tts, args.ttsProvider.capabilities.knownModels) ?? args.tts.model;
   if (!model) {
     return;
   }
 
   await recordVoiceCost(ctx, {
     operation: 'synthesize',
-    provider: args.provider,
+    provider: args.tts.provider,
     model,
     mediaUsage: { characters },
     latencyMs: 0,

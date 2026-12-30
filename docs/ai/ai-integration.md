@@ -172,7 +172,7 @@ When structured-output validation still fails, Plumbus throws an `AIValidationEr
 
 ### streamGenerate (streaming completions)
 
-`ctx.ai.streamGenerate({ prompt, input, ... })` yields `AIStreamEvent` values (`delta` with partial text, then `done` with validated `data` and usage, or `error`). Token accounting and optional `onAICostRecorded` behave like non-streaming calls. Streaming uses the same prompt registry, substitution, validation, and structured-output paths as `generate()`.
+`ctx.ai.streamGenerate({ prompt, input, ... })` yields `AIStreamEvent` values (`delta` with partial text, then `done` with validated `data` and usage, or `error`). Token accounting and optional `onAICostRecorded` behave like non-streaming calls. Streaming uses the same prompt registry, substitution, validation, and structured-output paths as `generate()`, and frames incoming SSE lines incrementally across decoded chunks to avoid quadratic buffer reallocation on fragmented or large streams.
 
 A provider must emit `done` to complete a stream. Its finish reason is optional. The service also collects usage sent after a finish reason. If the stream ends without `done`, iteration throws `AIIncompleteOutputError` with the partial text and records an incomplete call. An OpenAI or Anthropic error inside an HTTP 200 stream yields an `error` event and records a failed call. Neither case triggers a validation retry.
 
@@ -255,6 +255,16 @@ round exhaustion the final request **omits both `tools` and `toolChoice`** (neve
 `tool_arguments_invalid` observation. A `cache` option is forwarded to every request, so
 an agent loop can reuse the cached system prompt and tools across rounds (see
 [Prompt caching](#prompt-caching-anthropic--bedrock)).
+
+**Tool observation serialization & truncation cap.** The default observation formatter wraps
+tool results in a `{ type: 'untrusted_tool_result', ... }` JSON envelope bounded by
+`maxObservationBytes` (default `8192` bytes, minimum floor `512` bytes). `safeJsonStringify`
+serializes values in a single pass (replacing circular references with `"[Circular]"` and
+`BigInt` values with decimal strings without re-evaluating property getters). When a
+successful result exceeds `maxObservationBytes`, it is downgraded to a valid JSON
+`{ ok: true, truncated: true, resultPreview }` envelope; binary search selects the largest
+UTF-8 prefix that fits within the byte cap without splitting UTF-16 surrogate pairs. Failure
+observations include only a generic error `code` and never serialize raw error details.
 
 > `@plumbus/chat`'s Path B tool calling is a **separate** loop (default `maxToolRounds`
 > 5); chat does **not** call `runToolLoop`. See [chat policies →
@@ -469,7 +479,9 @@ When an adapter returns `cost` on `ProviderResponse` / stream `done` (Bedrock), 
 
 In multi-provider mode the API and workers call `resolveAiOverrides(db)` from
 `app/server.ts` before each `generate`, `generateWithUsage` and `streamGenerate`.
-For pricing and usage records, a blank response model falls back to the adapter’s default model, then the adapter name. A nonempty requested model takes precedence.
+Plumbus trims model names and skips empty or whitespace-only values. Generation and streaming use the first nonblank name from the call, the configured prompt override, the prompt definition, the service default, and the adapter default, in that order. Hard spending limits reserve against the model sent to the provider and refuse a missing or unpriced model before dispatch. Embeddings use their own model and adapter default.
+
+For validation errors, incomplete output, and cost records, an explicit request, prompt, or service model takes precedence. Otherwise Plumbus uses the response model for that attempt, falling back to the adapter default and then the adapter name when the response model is blank.
 
 Explicit call parameters win, followed by per-prompt overrides, the prompt's
 `model` fields and finally the default model and provider. The hook can replace
@@ -763,6 +775,8 @@ const { schema, warnings } = zodToProviderJsonSchema(myZodSchema, {
 ```
 
 Returns a `ProviderJsonSchemaResult` with the converted JSON Schema and any constraint warnings. Throws `ProviderJsonSchemaError` if the input schema cannot be safely converted (e.g. unsupported union shapes, Anthropic complexity limits exceeded).
+
+For static Zod schemas (including eager combinators such as `.partial()`, `.required()`, `.pick()`, `.omit()`, `.strict()`, `.passthrough()`, and `.describe()`), `zodToProviderJsonSchema` caches results by schema identity and `keepConstraints` mode, validates `ZodObject` shapes (including `_def.shape` replacement) and the backing collections of enums, native enums, unions (including all-enum union members), and tuples (including in-place edits and `_def.values`/`_def.options`/`_def.items` replacement) on cache hits so mutated shapes or collections recompute cleanly, and returns deeply frozen read-only schema objects; callers must clone before mutating (e.g. `structuredClone(result.schema)`). Other in-place `_def` mutations (such as `checks.push(...)`, `description`, `unknownKeys`, or inner wrapper targets) are not tracked and require constructing a new schema. Schemas containing `z.late.object()`, `.extend()`, `.merge()`, `ZodDefault`, `ZodLazy`, `ZodEffects`, `ZodCatch`, Proxy-backed shapes or collections, or accessor-backed object shapes or collections bypass caching and freezing (with object/array/class-instance default values cloned) so dynamic getters, defaults, effects, catches, and lazy definitions are evaluated fresh on each call without freezing or aliasing application-owned default values.
 
 The converter enforces provider-safe schema rules before a request is sent: every object gets `additionalProperties: false`, unsupported numeric and string constraints are moved into field descriptions, `minItems` is clamped to `0` or `1`, and Anthropic's complexity counters are checked locally. If a model refuses a structured request, Plumbus throws `AIRefusalError`.
 
@@ -1094,6 +1108,7 @@ const rag = createRAGPipeline({
   vectorStore,
   chunkConfig: { maxChunkSize: 1000, overlap: 200 },
   embeddingBatchSize: 100, // max chunks embedded per provider call (default: 100)
+  embedConcurrency: 1,     // opt-in concurrent embedding batches during ingest (default: 1)
   insertPerBatch: false,   // 0.8.9+: set true to write each batch immediately instead of one atomic insert
 });
 
@@ -1104,6 +1119,8 @@ await rag.ingest({
   metadata: { category: "help" },
 });
 ```
+
+> **Tuning `embedConcurrency`:** Defaults to `1` (sequential batches) to preserve predictable provider rate-limit and spend behavior — especially with providers that already fan out internally (such as Bedrock's default concurrency of 4, where `embedConcurrency: 8` can reach 32 in-flight requests). Setting `embedConcurrency > 1` runs up to N `provider.embed()` batches concurrently while preserving deterministic chunk order, serializing `onEmbeddingCost` callbacks, and aborting the shared `AbortSignal` on the first error or caller abort (in-flight sibling cancellation depends on the provider adapter honoring `request.signal`; adapters that ignore `signal`, such as Bedrock's `embed()`, still complete already-dispatched batches). When combined with `insertPerBatch: true`, scheduling is bounded to a sliding window of `embedConcurrency` batches ahead of the next uninserted batch so slow early batches cannot cause unbounded memory growth.
 
 ### Chunking
 
@@ -1127,6 +1144,8 @@ Documents are split into overlapping **character**-sized chunks:
 ### Retrieval
 
 `createExecutionContext` binds framework AI services to the executing `auth.tenantId` and `auth.userId` for retrieval, budgets, and ledger attribution, using a fresh service rather than mutating shared state. Custom AI service wrappers must preserve `withContext` if they wrap a framework service. Caller-supplied metadata filters cannot override the tenant namespace. The shipped vector store and pipeline both enforce exact tenant matching; a missing tenant retrieves only documents ingested without a tenant, never all tenants. Tag tenant-owned documents at ingest (`tenantId` or CLI `--tenant-id`). No production pgvector search adapter is shipped; custom stores must apply the same predicate before ranking/limiting results, and the pipeline rechecks returned chunks.
+
+The shipped `createInMemoryVectorStore()` precomputes `Float64Array` vectors and norms on insert (snapshotting embeddings on insert and cloning returned embeddings so caller mutations cannot corrupt stored vectors), drops non-finite/`NaN` scores, truncates positive fractional limits (returning `[]` for `<= 0` or `NaN`), and ranks matches with bounded insertion for small top-K (`<= 64`) or a min-heap for larger limits.
 
 ```typescript
 const results = await ctx.ai.retrieve({
@@ -1161,6 +1180,8 @@ Each AI invocation records:
 - Token usage and cost
 - Which capability triggered it
 - Timestamp and caller identity
+
+`createExplainabilityTracker()` deep-snapshots recorded invocations (cycle-safe and tolerant of non-cloneable values) so mutating caller-owned objects after an AI call — including untouched subtrees shared by copy-on-write redaction — cannot alter recorded explainability entries.
 
 ## Security Controls
 

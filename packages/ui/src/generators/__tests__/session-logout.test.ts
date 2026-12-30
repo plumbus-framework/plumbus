@@ -38,7 +38,7 @@ function sessionClient(options?: Partial<AuthHelperConfig>) {
   return { auth, assign, fetch };
 }
 
-async function mountSession(initial?: Promise<Response>) {
+async function mountSession(initial?: Promise<Response>, independent = false) {
   const { auth, assign, fetch } = sessionClient();
   if (initial) fetch.mockReset().mockReturnValueOnce(initial);
   const scaffold: Record<string, any> = {};
@@ -49,6 +49,11 @@ async function mountSession(initial?: Promise<Response>) {
     await act(() => root.unmount());
     vi.unstubAllGlobals();
   });
+  let other: any;
+  function IndependentConsumer() {
+    other = auth.useAuth();
+    return null;
+  }
   let actions: any;
   let context: any;
   function Consumer() {
@@ -57,9 +62,24 @@ async function mountSession(initial?: Promise<Response>) {
     return null;
   }
   await act(async () => {
-    root.render(createElement(scaffold.AuthProvider, null, createElement(Consumer)));
+    root.render(
+      createElement(
+        React.Fragment,
+        null,
+        createElement(scaffold.AuthProvider, null, createElement(Consumer)),
+        independent ? createElement(IndependentConsumer) : null,
+      ),
+    );
   });
-  return { actions, auth, fetch, assign, state: () => context, current: () => actions };
+  return {
+    actions,
+    auth,
+    fetch,
+    assign,
+    other: () => other,
+    state: () => context,
+    current: () => actions,
+  };
 }
 
 describe('generated session logout', () => {
@@ -69,6 +89,144 @@ describe('generated session logout', () => {
     fetch.mockResolvedValueOnce(new Response(null, { status: 403 }));
     await expect(auth.logout()).rejects.toThrow(/403/);
     expect(auth.getCsrfToken()).toBe('initial');
+  });
+
+  it('shares one logout POST and restores the original CSRF token for a retry', async () => {
+    const { auth, fetch, assign } = sessionClient();
+    await auth.loadSession();
+    const pending = Promise.withResolvers<Response>();
+    fetch.mockReturnValueOnce(pending.promise);
+    const first = auth.logout();
+    const second = auth.logout();
+    expect(fetch).toHaveBeenCalledTimes(2);
+    pending.resolve(new Response(null, { status: 403 }));
+    await Promise.all([
+      expect(first).rejects.toThrow(/403/),
+      expect(second).rejects.toThrow(/403/),
+    ]);
+    expect(auth.getCsrfToken()).toBe('initial');
+
+    fetch.mockResolvedValueOnce(Response.json({ loggedOut: true, providerLogoutUrl: '/done' }));
+    await Promise.all([auth.logout(), auth.logout()]);
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(fetch).toHaveBeenLastCalledWith(
+      '/auth/logout',
+      expect.objectContaining({
+        headers: { 'X-CSRF-Token': 'initial' },
+      }),
+    );
+    expect(assign).toHaveBeenCalledTimes(1);
+    expect(auth.getCsrfToken()).toBeNull();
+  });
+
+  it('retries a mounting session only after an exported logout fails', async () => {
+    const initial = Promise.withResolvers<Response>();
+    const post = Promise.withResolvers<Response>();
+    const { auth, fetch, state } = await mountSession(initial.promise);
+    fetch
+      .mockReturnValueOnce(post.promise)
+      .mockResolvedValueOnce(
+        Response.json({ authenticated: true, user: { userId: 'bob' }, csrfToken: 'fresh' }),
+      );
+    const logout = auth.logout();
+    await act(async () => {
+      initial.resolve(Response.json({ authenticated: false }));
+    });
+    expect(state().isLoading).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      post.resolve(new Response(null, { status: 503 }));
+      await expect(logout).rejects.toThrow(/503/);
+    });
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(state()).toMatchObject({
+      user: { userId: 'bob' },
+      isAuthenticated: true,
+      isLoading: false,
+    });
+    expect(auth.getCsrfToken()).toBe('fresh');
+  });
+
+  it('shares the session probe across independent hooks after a failed logout', async () => {
+    const { actions, other, auth, fetch, state } = await mountSession(undefined, true);
+    const stale = Promise.withResolvers<Response>();
+    const post = Promise.withResolvers<Response>();
+    fetch
+      .mockReturnValueOnce(stale.promise)
+      .mockReturnValueOnce(post.promise)
+      .mockResolvedValueOnce(
+        Response.json({ authenticated: true, user: { userId: 'bob' }, csrfToken: 'fresh' }),
+      );
+    const refresh = actions.refreshSession();
+    const logout = other().logout();
+    await act(async () => {
+      post.resolve(new Response(null, { status: 403 }));
+      await Promise.all([expect(logout).rejects.toThrow(/403/), refresh]);
+    });
+    await act(async () => {
+      stale.resolve(
+        Response.json({ authenticated: true, user: { userId: 'alice' }, csrfToken: 'stale' }),
+      );
+    });
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+      '/auth/session',
+      '/auth/session',
+      '/auth/logout',
+      '/auth/session',
+    ]);
+    for (const consumer of [other(), state()]) {
+      expect(consumer).toMatchObject({
+        user: { userId: 'bob' },
+        isAuthenticated: true,
+        isLoading: false,
+      });
+    }
+    expect(other().error).toBeInstanceOf(Error);
+    expect(auth.getCsrfToken()).toBe('fresh');
+  });
+
+  it.each([
+    true,
+    false,
+  ])('waits on an active exported logout before refreshing (confirmed = %s)', async (confirmed) => {
+    const { actions, auth, fetch, state } = await mountSession();
+    const post = Promise.withResolvers<Response>();
+    fetch
+      .mockReturnValueOnce(post.promise)
+      .mockResolvedValueOnce(new Response(null, { status: 503 }));
+    const logout = auth.logout();
+    const refresh = actions.refreshSession();
+    await act(async () => {});
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(state()).toMatchObject({ user: { userId: 'alice' }, isAuthenticated: true });
+    await act(async () => {
+      post.resolve(Response.json({ loggedOut: confirmed }));
+      if (confirmed) await logout;
+      else await expect(logout).rejects.toThrow(/Logout failed/);
+      await refresh;
+    });
+    expect(fetch).toHaveBeenCalledTimes(confirmed ? 2 : 3);
+    expect(state()).toMatchObject({
+      user: confirmed ? null : { userId: 'alice' },
+      isAuthenticated: !confirmed,
+      isLoading: false,
+    });
+    expect(auth.getCsrfToken()).toBe(confirmed ? null : 'initial');
+  });
+
+  it('keeps a confirmed logout when the provider redirect throws', async () => {
+    const { actions, auth, fetch, assign, state } = await mountSession();
+    const blocked = new TypeError('navigation blocked');
+    assign.mockImplementationOnce(() => {
+      throw blocked;
+    });
+    fetch.mockResolvedValueOnce(Response.json({ loggedOut: true, providerLogoutUrl: '/done' }));
+    await act(async () => {
+      await expect(actions.logout()).rejects.toBe(blocked);
+    });
+    expect(state()).toMatchObject({ user: null, isAuthenticated: false, error: blocked });
+    expect(auth.getCsrfToken()).toBeNull();
+    expect(fetch).toHaveBeenCalledTimes(2);
   });
 
   it('honors an explicit failure and still supports a no-content logout endpoint', async () => {

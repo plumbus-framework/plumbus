@@ -4,6 +4,7 @@
 import { type ParseError, parse as parseJsonc } from 'jsonc-parser';
 import { z } from 'zod';
 import type { AIValidationOptions } from '../types/context.js';
+import { firstModel } from './model-name.js';
 import { estimateModelCost } from './model-pricing.js';
 import type {
   AIProviderAdapter,
@@ -100,48 +101,52 @@ function extractJsonCandidate(content: string): string {
 }
 
 function escapeControlCharactersInsideStrings(content: string): string {
-  let result = '';
+  let parts: string[] | null = null;
+  let lastFlush = 0;
   let inString = false;
   let escaped = false;
+  const len = content.length;
 
-  for (const character of content) {
+  for (let i = 0; i < len; i++) {
+    const code = content.charCodeAt(i);
+
     if (escaped) {
-      result += character;
       escaped = false;
       continue;
     }
 
-    if (character === '\\') {
-      result += character;
+    if (code === 92 /* \ */) {
       escaped = true;
       continue;
     }
 
-    if (character === '"') {
-      result += character;
+    if (code === 34 /* " */) {
       inString = !inString;
       continue;
     }
 
     if (inString) {
-      if (character === '\n') {
-        result += '\\n';
-        continue;
-      }
-      if (character === '\r') {
-        result += '\\r';
-        continue;
-      }
-      if (character === '\t') {
-        result += '\\t';
-        continue;
+      if (code === 10 /* \n */) {
+        if (!parts) parts = [];
+        parts.push(content.slice(lastFlush, i), '\\n');
+        lastFlush = i + 1;
+      } else if (code === 13 /* \r */) {
+        if (!parts) parts = [];
+        parts.push(content.slice(lastFlush, i), '\\r');
+        lastFlush = i + 1;
+      } else if (code === 9 /* \t */) {
+        if (!parts) parts = [];
+        parts.push(content.slice(lastFlush, i), '\\t');
+        lastFlush = i + 1;
       }
     }
-
-    result += character;
   }
 
-  return result;
+  if (!parts) return content;
+  if (lastFlush < len) {
+    parts.push(content.slice(lastFlush));
+  }
+  return parts.join('');
 }
 
 function parseJsonCandidate(candidate: string): unknown {
@@ -263,13 +268,7 @@ export async function generateWithValidation<T>(
   request: ProviderRequest,
   schema: z.ZodType<T>,
   config?: ValidationRetryConfig & {
-    /**
-     * Optional resolved model + provider metadata attached to any
-     * `AIValidationError` thrown from this call. Used by the AI service
-     * failure-path cost recorder so it can bill the sunk spend against the
-     * right model. Omitted = error is thrown with empty strings (still
-     * compiles and still carries `usage`).
-     */
+    /** Fallback when the request omits a model. */
     model?: string;
     provider?: string;
   },
@@ -286,7 +285,8 @@ export async function generateWithValidation<T>(
   let totalCost: number | undefined = 0;
   let lastError: Error | null = null;
   let lastRawOutput: string | null = null;
-  let lastModel = config?.model ?? request.model;
+  const requestedModel = firstModel(request.model, config?.model);
+  let lastModel = requestedModel ?? firstModel(provider.defaultModel) ?? provider.name;
   let currentPrompt = request.prompt;
 
   for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
@@ -302,12 +302,13 @@ export async function generateWithValidation<T>(
 
     const response: ProviderResponse = await provider.complete({
       ...request,
+      model: requestedModel,
       prompt: promptForRequest,
       responseFormat: textOutput ? 'text' : 'json',
     });
     lastRawOutput = response.content;
 
-    lastModel = config?.model ?? request.model ?? response.model;
+    lastModel = firstModel(requestedModel, response.model, provider.defaultModel) ?? provider.name;
     totalUsage = sumUsage(totalUsage, response.usage);
     if (
       !textOutput &&
@@ -359,8 +360,14 @@ export async function generateWithValidation<T>(
     rawOutput: lastRawOutput,
     lastError,
     usage: totalUsage,
-    // Standalone calls without metadata historically leave the model blank.
-    model: config?.provider == null ? (config?.model ?? '') : lastModel,
+    // Keep the legacy standalone contract when no model or provider metadata was supplied.
+    model:
+      config?.provider == null &&
+      config?.model == null &&
+      request.model == null &&
+      !provider.defaultModel
+        ? ''
+        : lastModel,
     provider: config?.provider ?? provider.name,
     cost: totalCost,
   });

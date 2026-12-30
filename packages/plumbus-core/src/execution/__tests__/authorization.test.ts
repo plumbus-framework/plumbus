@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { AccessPolicy, AuthContext } from '../../types/security.js';
-import { evaluateAccess } from '../authorization.js';
+import { evaluateAccess, isAccessAllowedWithRoles } from '../authorization.js';
 
 function makeAuth(overrides: Partial<AuthContext> = {}): AuthContext {
   return {
@@ -344,5 +344,44 @@ describe('evaluateAccess', () => {
     dynamicServiceAccount = 'svc-b';
     expect(evaluateAccess(policy, svcAAuth).allowed).toBe(false);
     expect(evaluateAccess(policy, svcBAuth).allowed).toBe(true);
+  });
+
+  it('isAccessAllowedWithRoles matches evaluateAccess().allowed across policies and caller shapes', () => {
+    const policies: (AccessPolicy | undefined)[] = [
+      undefined,
+      {},
+      { public: true },
+      { roles: ['admin'] },
+      { roles: ['system'] },
+      { roles: ['admin', 'ops'], tenantScoped: true },
+      { scopes: ['orders:read', 'orders:write'] },
+      { serviceAccounts: ['svc-bot'], roles: ['admin'] },
+      { serviceAccounts: ['svc-bot'], tenantScoped: true },
+    ];
+    const callers: AuthContext[] = [
+      { userId: undefined, roles: [], scopes: [], provider: 'anonymous' },
+      makeAuth({ userId: 'u-1', roles: [], scopes: [], tenantId: undefined }),
+      makeAuth({ userId: 'u-1', roles: ['admin'], scopes: ['orders:read'] }),
+      makeAuth({
+        userId: 'u-1',
+        roles: ['ops'],
+        scopes: ['orders:read', 'orders:write'],
+        tenantId: 't-1',
+      }),
+      makeAuth({ userId: 'u-int', roles: [], scopes: [], internal: true }),
+      makeAuth({ userId: 'svc-bot', roles: [], scopes: [], tenantId: undefined }),
+    ];
+
+    for (const policy of policies) {
+      for (const caller of callers) {
+        const resolvedRoles =
+          caller.internal === true && !caller.roles.includes('system')
+            ? [...caller.roles, 'system']
+            : [...caller.roles];
+        expect(isAccessAllowedWithRoles(policy, caller, resolvedRoles)).toBe(
+          evaluateAccess(policy, caller).allowed,
+        );
+      }
+    }
   });
 });

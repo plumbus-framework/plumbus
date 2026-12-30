@@ -4,7 +4,8 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import type { Command } from 'commander';
+import { type Command, InvalidArgumentError } from 'commander';
+import { z } from 'zod';
 import {
   type E2EActionDescriptor,
   type E2EPageDescriptor,
@@ -28,6 +29,16 @@ import {
 } from '../utils.js';
 
 // ── Helpers ──
+
+const QueryCacheTtl = z.string().regex(/^\d+$/).pipe(z.coerce.number().int().safe().min(0));
+
+function parseQueryCacheTtl(value: string): number {
+  const result = QueryCacheTtl.safeParse(value);
+  if (!result.success) {
+    throw new InvalidArgumentError('Expected a non-negative integer in milliseconds.');
+  }
+  return result.data;
+}
 
 export function resolveAuthTransport(value: string | undefined): 'session' | 'bearer' | undefined {
   if (value === undefined) {
@@ -53,6 +64,7 @@ interface ClientGeneratorConfig {
   authTransport?: 'session' | 'bearer';
   /** @plumbus/ui 0.9.1+; older versions ignore it. */
   dedupeQueries?: boolean;
+  queryCacheTtlMs?: number;
 }
 
 interface AuthHelperConfig {
@@ -88,6 +100,7 @@ interface UiGenerateOptions {
   serverMessages?: boolean;
   splitClient?: boolean;
   dedupeQueries?: boolean;
+  queryCacheTtl?: number;
   skipLocaleParity?: boolean;
   json?: boolean;
 }
@@ -100,6 +113,8 @@ interface UiNextjsOptions extends UiGenerateOptions {
 }
 
 export interface UiGeneratorModule {
+  /** Marker exported by `@plumbus/ui` versions that support `queryCacheTtlMs`. */
+  supportsQueryCacheTtl?: boolean;
   generateClientModule(
     capabilities: CapabilityContract[],
     flows: FlowTriggerInput[],
@@ -270,6 +285,7 @@ export function generateUiModuleFiles(
     includeJsDoc: options.includeJsDoc,
     authTransport,
     ...(options.dedupeQueries ? { dedupeQueries: true } : {}),
+    ...(options.queryCacheTtl ? { queryCacheTtlMs: options.queryCacheTtl } : {}),
   } satisfies ClientGeneratorConfig;
   const authConfig = {
     provider: options.authProvider ?? 'jwt',
@@ -282,6 +298,11 @@ export function generateUiModuleFiles(
   const files: GeneratedFile[] = [];
   if ((options.splitClient || options.dedupeQueries) && !generators.generateSplitClientFiles) {
     throw new Error('--split-client and --dedupe-queries need @plumbus/ui 0.9.1 or later');
+  }
+  if (options.queryCacheTtl && generators.supportsQueryCacheTtl !== true) {
+    throw new Error(
+      '--query-cache-ttl needs a newer @plumbus/ui version with queryCacheTtlMs support',
+    );
   }
   if (options.splitClient) {
     if (!generators.generateSplitClientFiles || !generators.generateSplitHooksFiles) {
@@ -490,6 +511,12 @@ export function registerUiCommand(program: Command): void {
     .option(
       '--dedupe-queries',
       'Share concurrent identical GET calls in the generated client (each caller gets its own copy)',
+    )
+    .option(
+      '--query-cache-ttl <ms>',
+      'Cache successful browser GETs for this many milliseconds and share concurrent requests',
+      parseQueryCacheTtl,
+      0,
     )
     .option(
       '--skip-locale-parity',

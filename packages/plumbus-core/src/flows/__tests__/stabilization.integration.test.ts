@@ -403,6 +403,49 @@ describe('durable scheduler', () => {
     ]);
     expect(wake).toHaveBeenCalledExactlyOnceWith(executions[0]?.id);
   });
+  it('defers failed and backlogged schedules across batches without waking rolled-back runs', async () => {
+    const schedule = { cron: 'every:1h' };
+    const { engine, registry } = setup({
+      schedule,
+      input: z.object({ required: z.string() }),
+    });
+    for (let i = 0; i < 51; i++) {
+      registry.register(
+        defineFlow({
+          name: `ready-${i}`,
+          domain: 'test',
+          input: z.object({}),
+          steps: [{ name: 'work', type: 'capability' }],
+          schedule:
+            i === 0 ? { ...schedule, catchUpPolicy: 'catch-up', preserveBacklog: true } : schedule,
+        }),
+      );
+    }
+    const wake = vi.fn(async (_id: string) => {});
+    const error = vi.fn();
+    const scheduler = createFlowScheduler({
+      db: pg.db,
+      registry,
+      engine: { ...engine, wake },
+      logger: { ...logger, error },
+      maxCatchUp: 2,
+    });
+    await scheduler.syncSchedules();
+    // The first batch must roll back, and both of these cursors will still be due after it.
+    await pg.sql`UPDATE flow_schedules SET next_run_at = now() - interval '12 hours'
+      WHERE flow_name IN ('test', 'ready-0')`;
+    expect(await scheduler.poll()).toBe(52);
+    expect(error).toHaveBeenCalledExactlyOnceWith(
+      'Schedule failed; its ticks remain due',
+      expect.objectContaining({ flowName: 'test' }),
+    );
+    const executions = await pg.db.select().from(flowExecutionsTable);
+    expect(executions.filter((row) => row.flowName === 'ready-0')).toHaveLength(2);
+    expect(executions.some((row) => row.flowName === 'test')).toBe(false);
+    expect(wake.mock.calls.map(([id]) => id).sort()).toEqual(
+      executions.map((row) => row.id).sort(),
+    );
+  });
   it('reconciles changed/removed definitions with revision checks and preserves disabled state', async () => {
     const original = setup({ schedule: { cron: 'every:1h' } });
     const oldScheduler = createFlowScheduler({ db: pg.db, ...original, logger });

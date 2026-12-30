@@ -253,7 +253,12 @@ export const paymentDisputeEntity = defineEntity({
     evidenceSubmitted: field.boolean({ required: true, default: false }),
     syncedAt: field.timestamp({ optional: true }),
   },
-  indexes: [{ columns: ['provider', 'providerDisputeId'], unique: true }, ['chargeId']],
+  indexes: [
+    { columns: ['provider', 'providerDisputeId'], unique: true },
+    ['chargeId'],
+    ['merchantAccountId', 'createdAt'],
+    ['merchantAccountId', 'status', 'createdAt'],
+  ],
 });
 
 export const paymentMethodEntity = defineEntity({
@@ -366,7 +371,10 @@ export const paymentInvoiceEntity = defineEntity({
     livemode: field.boolean({ required: true }),
     syncedAt: field.timestamp({ optional: true }),
   },
-  indexes: [{ columns: ['provider', 'providerInvoiceId'], unique: true }, ['subscriptionId']],
+  indexes: [
+    { columns: ['provider', 'providerInvoiceId'], unique: true },
+    ['subscriptionId', 'createdAt'],
+  ],
 });
 
 export const paymentLinkEntity = defineEntity({
@@ -425,6 +433,7 @@ export const paymentTransferEntity = defineEntity({
     { columns: ['provider', 'providerTransferId'], unique: true },
     { columns: ['merchantAccountId', 'requestId'], unique: true },
     ['chargeId'],
+    ['merchantAccountId', 'createdAt'],
   ],
 });
 
@@ -453,6 +462,7 @@ export const paymentPayoutEntity = defineEntity({
   indexes: [
     { columns: ['provider', 'providerPayoutId'], unique: true },
     ['merchantAccountId', 'status'],
+    ['merchantAccountId', 'createdAt'],
   ],
 });
 

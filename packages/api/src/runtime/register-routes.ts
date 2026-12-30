@@ -329,13 +329,17 @@ export function registerApiRoutes(
   }
 
   for (const { cap, resolved, idempotency, fullPath } of routes) {
+    const isPublic = cap.access?.public === true;
+    const bypassTenantScope = cap.access?.tenantScoped === false;
+    const apiScopes = requiredApiScopes(resolved.auth?.scopes, cap.access?.scopes);
+    const idemHeaderName = idempotency?.header.toLowerCase();
+
     const handler = async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
       const requestId = crypto.randomUUID();
 
       try {
         const headers = request.headers as Record<string, string | string[] | undefined>;
         const query = (request.query ?? {}) as Record<string, unknown>;
-        const isPublic = cap.access?.public === true;
 
         const authResolved = await resolvePartnerAuth(
           request,
@@ -350,7 +354,6 @@ export function registerApiRoutes(
         }
         const authContext = authResolved.auth;
 
-        const bypassTenantScope = cap.access?.tenantScoped === false;
         const deps = routeConfig.createDependencies(authContext, { bypassTenantScope });
         deps.request = {
           sourceIp: request.ip,
@@ -368,7 +371,6 @@ export function registerApiRoutes(
           return reply.status(mapped.status).send(mapped.body);
         }
 
-        const apiScopes = requiredApiScopes(resolved.auth?.scopes, cap.access?.scopes);
         if (apiScopes.length > 0) {
           const missing = apiScopes.filter((s) => !ctx.auth.scopes.includes(s));
           if (missing.length > 0) {
@@ -401,7 +403,7 @@ export function registerApiRoutes(
         const testRequested = isTestIntent(headers, query, allowQueryIntent);
 
         const idemHeaderValue =
-          idempotency !== undefined ? request.headers[idempotency.header.toLowerCase()] : undefined;
+          idemHeaderName !== undefined ? request.headers[idemHeaderName] : undefined;
         const idemKey =
           typeof idemHeaderValue === 'string' && idemHeaderValue.length > 0
             ? idemHeaderValue
