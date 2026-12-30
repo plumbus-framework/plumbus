@@ -2763,12 +2763,51 @@ describe('zodToProviderJsonSchema', () => {
           expect(sdProps.b?.properties?.v?.type).toBe('number');
         }
 
+        // 18j-post. Wrapper first seen AFTER the mutation (`{ a: obj, l, x: obj.describe('x'), b: obj }`)
+        // must not classify `obj`'s rawShape as a scratchpad, so `b` still reads live `number` (R26 Astra #1 & Opus #1)
+        {
+          let doMutPostDesc = phase === 'cold';
+          const postShape: Record<string, z.ZodTypeAny> = { v: z.string() };
+          const postObj = z.object(postShape);
+          const sPostDesc = z.object({
+            a: postObj,
+            l: z.late.object(() => {
+              if (doMutPostDesc) postShape.v = z.number();
+              return { ok: z.string() };
+            }),
+            x: postObj.describe('post'),
+            b: postObj,
+          });
+          if (phase === 'warm') {
+            zodToProviderJsonSchema(sPostDesc, { keepConstraints });
+            doMutPostDesc = true;
+          }
+          const resPostDesc = zodToProviderJsonSchema(sPostDesc, { keepConstraints });
+          const pdProps = resPostDesc.schema.properties as Record<
+            string,
+            { properties?: Record<string, { type?: string }> }
+          >;
+          expect(pdProps.a?.properties?.v?.type).toBe('string');
+          expect(pdProps.x?.properties?.v?.type).toBe('number');
+          expect(pdProps.b?.properties?.v?.type).toBe('number');
+        }
+
         // 18k. All-enum `z.union([e, z.enum(['c'])])` consumes the pre-mutation enum snapshot so
-        // `u` preserves `['a','b','c']` and later `f: e` sees `['q','b']` (Astra R25 #3 & Opus R25 #2/#3)
+        // `u` preserves `['a','b','c']` and later `f: e` sees `['q','b']`, without invoking
+        // unrelated enumerable getters on `e` (R25 Astra #3 / Opus #2/#3, R26 Astra #2)
         {
           let doMutUnionEnum = phase === 'cold';
+          let metadataGetterCalls = 0;
           const vals: [string, ...string[]] = ['a', 'b'];
           const e = z.enum(vals);
+          Object.defineProperty(e, 'metadata', {
+            configurable: true,
+            enumerable: true,
+            get() {
+              metadataGetterCalls += 1;
+              throw new Error('unrelated enum metadata getter must not run');
+            },
+          });
           const sAllEnumUnion = z.object({
             u: z.union([e, z.enum(['c'])]),
             l: z.late.object(() => {
@@ -2787,6 +2826,7 @@ describe('zodToProviderJsonSchema', () => {
           expect(aeProps.f?.enum).toEqual(['q', 'b']);
           expect(resAllEnum.schema.required).toEqual(['u', 'l', 'f']);
           expect(resAllEnum.optionalParameterCount).toBe(0);
+          expect(metadataGetterCalls).toBe(0);
         }
 
         // 18l. All-enum union whose enum element is replaced with a throwing getter succeeds and stays required

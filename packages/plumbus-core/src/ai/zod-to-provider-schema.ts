@@ -611,15 +611,16 @@ function collectSharedRawShapes(...maps: readonly ReadonlyMap<unknown, ObjectSha
         owners.set(snap.rawShape, { def, snap });
       } else if (
         existing.def !== def &&
+        (!isRecord(existing.def) || !isRecord(def) || existing.def.shape !== def.shape) &&
         (existing.snap.expectedFields === null ||
           snap.expectedFields === null ||
           !doFieldsMatch(existing.snap.expectedFields, snap.expectedFields))
       ) {
-        // Distinct objects returning the SAME mutable rawShape with DIFFERENT field contents
-        // (e.g., two `z.late.object()` getters reusing a scratchpad object) must preserve
-        // their own snapshots rather than reading live scratchpad state. Distinct wrappers
-        // over the exact same unmodified backing shape (e.g., `obj.describe(...)`) keep
-        // occurrence-tracked live hybrid handling so post-mutation reuses see live fields.
+        // Distinct objects with DIFFERENT `shape` functions returning the SAME mutable rawShape
+        // with differing field contents (e.g., two `z.late.object()` getters reusing a scratchpad
+        // object) must preserve their own snapshots. Distinct wrappers sharing the exact same
+        // `shape` function (e.g., `obj.describe(...)`, `obj.strict()`) keep occurrence-tracked
+        // live hybrid handling even if first seen after a sibling mutated the shared rawShape.
         shared.add(snap.rawShape);
       }
     }
@@ -1975,8 +1976,9 @@ export function zodToProviderJsonSchema(
       } else {
         remainingEnumUses.set(optDef, left);
       }
+      // Only expose `_def` (the sole property `parseUnionDef`'s all-enum fast path reads)
+      // without spreading `optRec`, so unrelated enumerable getters on the enum instance never run.
       return {
-        ...optRec,
         _def: { ...optDef, values: [...eg.expected] },
       };
     });
@@ -2128,6 +2130,9 @@ export function zodToProviderJsonSchema(
             rawShapeOwners.set(snap.rawShape, { def, snap });
           } else if (
             existingOwner.def !== def &&
+            (!isRecord(existingOwner.def) ||
+              !isRecord(def) ||
+              existingOwner.def.shape !== def.shape) &&
             (existingOwner.snap.expectedFields === null ||
               snap.expectedFields === null ||
               !doFieldsMatch(existingOwner.snap.expectedFields, snap.expectedFields))
