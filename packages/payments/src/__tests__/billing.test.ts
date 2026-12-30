@@ -5503,24 +5503,38 @@ describe('usage and purchases', () => {
       }
 
       // 18p. Per-owner pending protection stays active across the entire hook resolution
-      //      loop so 1,024+ concurrent unrelated pending resubmits cannot prune newer
-      //      confirmation of B before an older lookup of A finishes validating (Astra R21).
+      //      loop so 1,025 concurrent unrelated pending resubmits cannot prune newer
+      //      confirmation of B before an older lookup of A finishes validating (Astra R21/R22).
       for (const maxEntries of [0, 1]) {
         const envPrune = billingEnv();
-        envPrune.fake.customers.set('cus_prn_A', {
-          id: 'cus_prn_A',
-          accountId: null,
-          email: null,
-          name: null,
-          metadata: {},
+        const rawPruneRecord = envPrune.fake.recordUsage;
+        if (!rawPruneRecord) throw new Error('fake provider does not meter usage');
+        const origPruneRecord = rawPruneRecord.bind(envPrune.fake);
+        const unrelatedSendReleases: Array<() => void> = [];
+        let unrelatedHeld = 0;
+        let allUnrelatedHeld!: () => void;
+        const allUnrelatedHeldGate = new Promise<void>((r) => {
+          allUnrelatedHeld = r;
         });
-        envPrune.fake.customers.set('cus_prn_B', {
-          id: 'cus_prn_B',
-          accountId: null,
-          email: null,
-          name: null,
-          metadata: {},
+        vi.spyOn(envPrune.fake, 'recordUsage').mockImplementation(async (input) => {
+          if (input.customerId.startsWith('cus_prn_u_')) {
+            unrelatedHeld++;
+            if (unrelatedHeld === 1_025) allUnrelatedHeld();
+            await new Promise<void>((r) => {
+              unrelatedSendReleases.push(r);
+            });
+          }
+          return origPruneRecord(input);
         });
+        for (const cid of ['cus_prn_A', 'cus_prn_B', 'cus_prn_C']) {
+          envPrune.fake.customers.set(cid, {
+            id: cid,
+            accountId: null,
+            email: null,
+            name: null,
+            metadata: {},
+          });
+        }
         for (let i = 0; i < 1_025; i++) {
           envPrune.fake.customers.set(`cus_prn_u_${i}`, {
             id: `cus_prn_u_${i}`,
@@ -5538,18 +5552,15 @@ describe('usage and purchases', () => {
         });
         let releaseHookA!: (rows: unknown[]) => void;
         let hookAStarted!: () => void;
+        let releaseResubB!: (rows: unknown[]) => void;
+        let resubBStarted!: () => void;
         let targetQ = 0;
-        const unrelatedReleases: Array<() => void> = [];
         const dbPrune = {
-          async execute(query: unknown) {
+          execute(query: unknown): Promise<unknown[]> {
             const rawSql = JSON.stringify(query);
             const match = rawSql.match(/tenant-prn-u-(\d+)/);
             if (match) {
-              const idx = match[1];
-              await new Promise<void>((r) => {
-                unrelatedReleases.push(r);
-              });
-              return [{ provider_customer_id: `cus_prn_u_${idx}` }];
+              return Promise.resolve([{ provider_customer_id: `cus_prn_u_${match[1]}` }]);
             }
             targetQ++;
             if (targetQ === 1) {
@@ -5558,30 +5569,47 @@ describe('usage and purchases', () => {
                 releaseHookA = r;
               });
             }
-            return [{ provider_customer_id: 'cus_prn_B' }];
+            if (targetQ === 2) {
+              resubBStarted();
+              return new Promise<unknown[]>((r) => {
+                releaseResubB = r;
+              });
+            }
+            return Promise.resolve([{ provider_customer_id: 'cus_prn_C' }]);
           },
         };
+        // 1. Hold 1,025 unrelated resubmits inside provider dispatch so their confirmations
+        //    fill confirmedByKey (> 1,024) and remain protected by pendingLookupKeys.
+        const unrelatedPs = Array.from({ length: 1_025 }, (_, i) =>
+          hookPrune.resubmit(makeRecord(`18p-u-${i}`, `tenant-prn-u-${i}`), dbPrune),
+        );
+        await allUnrelatedHeldGate;
+        // 2. Start hook A, then resubmit B with rejectedCustomerId: 'cus_prn_B'.
         const hookAGate = new Promise<void>((r) => {
           hookAStarted = r;
         });
         const hookAP = hookPrune(makeRecord('18p-hookA', 'tenant-prn-target'), undefined, dbPrune);
         await hookAGate;
-        // Confirm newer customer B via resubmit
-        await hookPrune.resubmit(makeRecord('18p-resubB', 'tenant-prn-target'), dbPrune);
-        // Launch 1,025 unrelated resubmits to push confirmedByKey past its 1,024 limit
-        const unrelatedPs = Array.from({ length: 1_025 }, (_, i) =>
-          hookPrune.resubmit(makeRecord(`18p-u-${i}`, `tenant-prn-u-${i}`), dbPrune),
-        );
-        // Wait for all 1,025 unrelated resubmits to enter DB execute, then release older hook A
-        // followed immediately by the 1,025 unrelated resubmits so pruning runs in the window
-        // between coalescedLookupCustomerId's `.finally()` and the hook loop's validation.
-        await Promise.resolve();
-        await Promise.resolve();
+        const resubBGate = new Promise<void>((r) => {
+          resubBStarted = r;
+        });
+        const resubBP = hookPrune
+          .resubmit(makeRecord('18p-resubB', 'tenant-prn-target'), dbPrune, {
+            rejectedCustomerId: 'cus_prn_B',
+          })
+          .catch(() => {});
+        await resubBGate;
+        // 3. Resolve direct DB promises A then B in the same synchronous turn.
         releaseHookA([{ provider_customer_id: 'cus_prn_A' }]);
-        for (const rel of unrelatedReleases) rel();
-        await Promise.all([hookAP, ...unrelatedPs]);
-        expect(envPrune.fake.usage.some((u) => u.customerId === 'cus_prn_A')).toBe(false);
-        expect(envPrune.fake.usage.some((u) => u.customerId === 'cus_prn_B')).toBe(true);
+        releaseResubB([{ provider_customer_id: 'cus_prn_B' }]);
+        await Promise.all([hookAP, resubBP]);
+        for (const rel of unrelatedSendReleases) rel();
+        await Promise.all(unrelatedPs);
+        // 4. Hook must never meter stale A; it must re-read and meter only C.
+        const targetUsage = envPrune.fake.usage
+          .filter((u) => u.identifier.includes('18p-hookA'))
+          .map((u) => u.customerId);
+        expect(targetUsage).toEqual(['cus_prn_C']);
       }
 
       // 16c. Webhook `onUsageRejected(cus_bad)` arriving while an outstanding lookup returning
