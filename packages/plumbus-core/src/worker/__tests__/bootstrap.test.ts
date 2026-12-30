@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import type { EventQueue } from '../../events/queue.js';
 import type { StepExecutorDeps } from '../../flows/step-executor.js';
@@ -83,7 +83,7 @@ import { registerCapabilityConsumers } from '../../runtime/register-consumers.js
 import { createTestContext } from '../../testing/context.js';
 import type { CapabilityContract } from '../../types/capability.js';
 import type { WorkerPoolConfig } from '../bootstrap.js';
-import { assertFlowLeaseColumns, createWorkerPool } from '../bootstrap.js';
+import { assertFlowLeaseColumns, createWorkerPool as createPool } from '../bootstrap.js';
 
 // ── Helpers ──
 
@@ -93,6 +93,14 @@ function makeConfig(): PlumbusConfig {
     database: {
       host: 'localhost',
       port: 5432,
+/** Pools a test left running would keep polling the shared engine mock in later tests. */
+const createdPools: ReturnType<typeof createPool>[] = [];
+function createWorkerPool(config: WorkerPoolConfig): ReturnType<typeof createPool> {
+  const pool = createPool(config);
+  createdPools.push(pool);
+  return pool;
+}
+
       database: 'plumbus_dev',
       user: 'postgres',
       password: 'postgres',
@@ -162,6 +170,9 @@ describe('Worker Bootstrap', () => {
       const pool = createWorkerPool(makePoolConfig());
       expect(pool).toHaveProperty('start');
       expect(pool).toHaveProperty('stop');
+  afterEach(async () => {
+    await Promise.all(createdPools.splice(0).map((pool) => pool.stop()));
+  });
       expect(pool).toHaveProperty('isRunning');
       expect(typeof pool.start).toBe('function');
       expect(typeof pool.stop).toBe('function');
@@ -928,6 +939,94 @@ describe('Worker Bootstrap', () => {
           enableFlowRunner: true,
           flowPollIntervalMs: 60_000,
         }),
+    describe('without flowConcurrency', () => {
+      it('drains each cycle one at a time, claims a full batch, and lets cycles overlap', async () => {
+        const batches = [
+          ['a1', 'a2'],
+          ['b1', 'b2'],
+        ];
+        const claimSizes: Array<number | undefined> = [];
+        mockFlowEngine.claimNext.mockImplementation(async (size?: number) => {
+          claimSizes.push(size);
+          return (batches.shift() ?? []).map((id) => ({ id, leaseToken: `tok-${id}` }));
+        });
+        const running = new Map<string, () => void>();
+        const order: string[] = [];
+        mockFlowEngine.runNext.mockImplementation(async (id: string) => {
+          order.push(id);
+          await new Promise<void>((resolve) => running.set(id, resolve));
+          running.delete(id);
+          return { status: 'completed' };
+        });
+        const pool = createWorkerPool(
+          makePoolConfig({ db: flowDb() as any, enableFlowRunner: true, flowPollIntervalMs: 10 }),
+        );
+        await pool.start();
+        await vi.waitFor(() => expect([...running.keys()]).toEqual(['a1', 'b1']));
+        await new Promise((r) => setTimeout(r, 30));
+        // One per cycle, and a busy cycle does not hold back the next one.
+        expect(order).toEqual(['a1', 'b1']);
+        expect(claimSizes.every((size) => size === 50)).toBe(true);
+        running.get('a1')?.();
+        await vi.waitFor(() => expect(order).toEqual(['a1', 'b1', 'a2']));
+        running.get('a2')?.();
+        running.get('b1')?.();
+        await vi.waitFor(() => expect(order).toHaveLength(4));
+        running.get('b2')?.();
+        await pool.stop();
+      });
+    });
+
+    it('lowers flowConcurrency to half the PostgreSQL pool and warns', async () => {
+      let claimed = false;
+      mockFlowEngine.claimNext.mockImplementation(async (size?: number) => {
+        if (claimed) return [];
+        claimed = true;
+        expect(size).toBe(5);
+        return Array.from({ length: 5 }, (_, i) => ({ id: `p-${i}`, leaseToken: `tok-${i}` }));
+      });
+      mockFlowEngine.runNext.mockResolvedValue({ status: 'completed' });
+      const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+      const db = Object.assign(flowDb() as object, { $client: { options: { max: 10 } } });
+      const pool = createWorkerPool(
+        makePoolConfig({
+          db: db as any,
+          enableFlowRunner: true,
+          flowPollIntervalMs: 60_000,
+          flowConcurrency: 16,
+          logger,
+        }),
+      );
+      await pool.start();
+      await vi.waitFor(() => expect(mockFlowEngine.runNext).toHaveBeenCalledTimes(5));
+      await pool.stop();
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('flowConcurrency'), {
+        requested: 16,
+        using: 5,
+        poolMax: 10,
+      });
+      expect(logger.error).not.toHaveBeenCalled();
+    });
+
+    it('refills freed slots without waiting for the next poll', async () => {
+      const backlog = Array.from({ length: 6 }, (_, i) => ({ id: `r-${i}`, leaseToken: `t-${i}` }));
+      mockFlowEngine.claimNext.mockImplementation(async (size?: number) =>
+        backlog.splice(0, size ?? 50),
+      );
+      mockFlowEngine.runNext.mockResolvedValue({ status: 'completed' });
+      const pool = createWorkerPool(
+        makePoolConfig({
+          db: flowDb() as any,
+          enableFlowRunner: true,
+          flowPollIntervalMs: 60_000,
+          flowConcurrency: 2,
+        }),
+      );
+      await pool.start();
+      await vi.waitFor(() => expect(mockFlowEngine.runNext).toHaveBeenCalledTimes(6));
+      await pool.stop();
+    });
+
       );
       await pool.start();
       await allDone;
