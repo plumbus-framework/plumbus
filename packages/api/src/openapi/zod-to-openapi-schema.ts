@@ -8,7 +8,7 @@ interface ObjectShapeGuard {
   expectedFields: readonly [string, unknown][];
 }
 
-/** Live collection guard checked on cache hits to catch mutated enum/union/tuple backing values. */
+/** Live collection/def guard checked on cache hits to catch mutated backing values or leaf defs. */
 type CollectionGuard =
   | {
       kind: 'array';
@@ -19,7 +19,27 @@ type CollectionGuard =
       kind: 'record';
       ref: Record<string, unknown>;
       expected: readonly [string, unknown][];
+    }
+  | {
+      kind: 'schemaDef';
+      schema: object;
+      def: Record<string, unknown>;
+    }
+  | {
+      kind: 'regexp';
+      ref: RegExp;
+      source: string;
+      flags: string;
     };
+
+function hasProxyInProtoChain(value: object): boolean {
+  let cur: object | null = value;
+  while (cur !== null) {
+    if (nodeTypes.isProxy(cur)) return true;
+    cur = Object.getPrototypeOf(cur);
+  }
+  return false;
+}
 
 /** Per conversion, reuse every shape read by a live guard, including on invalidation. */
 type ShapeSnapshots = Map<z.ZodTypeDef, z.ZodRawShape>;
@@ -129,7 +149,7 @@ function areCollectionGuardsValid(guards: readonly CollectionGuard[] | undefined
           return false;
         }
       }
-    } else {
+    } else if (guard.kind === 'record') {
       const obj = guard.ref;
       if (nodeTypes.isProxy(obj)) return false;
       const proto = Object.getPrototypeOf(obj);
@@ -151,6 +171,107 @@ function areCollectionGuardsValid(guards: readonly CollectionGuard[] | undefined
           return false;
         }
       }
+    } else if (guard.kind === 'schemaDef') {
+      if (hasProxyInProtoChain(guard.schema)) return false;
+      const defDesc = Object.getOwnPropertyDescriptor(guard.schema, '_def');
+      if (
+        !defDesc ||
+        defDesc.get !== undefined ||
+        defDesc.set !== undefined ||
+        defDesc.value !== guard.def
+      ) {
+        return false;
+      }
+    } else {
+      const re = guard.ref;
+      if (hasProxyInProtoChain(re) || Object.getPrototypeOf(re) !== RegExp.prototype) {
+        return false;
+      }
+      if (
+        Object.getOwnPropertyDescriptor(re, 'source') !== undefined ||
+        Object.getOwnPropertyDescriptor(re, 'flags') !== undefined
+      ) {
+        return false;
+      }
+      if (re.source !== guard.source || re.flags !== guard.flags) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+const CONSTRAINT_RECORD_KEYS = [
+  'minLength',
+  'maxLength',
+  'exactLength',
+  'minSize',
+  'maxSize',
+] as const;
+
+function snapshotDefConstraints(
+  def: Record<string, unknown>,
+  collectionGuards: CollectionGuard[],
+): boolean {
+  if (def.checks !== undefined) {
+    const checksExpected = snapshotPlainArray(def.checks);
+    if (checksExpected === null) return false;
+    collectionGuards.push({
+      kind: 'array',
+      ref: def.checks as unknown[],
+      expected: checksExpected,
+    });
+    for (let i = 0; i < checksExpected.length; i++) {
+      const check = checksExpected[i];
+      const checkProps = snapshotPlainRecord(check);
+      if (checkProps === null) return false;
+      collectionGuards.push({
+        kind: 'record',
+        ref: check as Record<string, unknown>,
+        expected: checkProps,
+      });
+      for (let j = 0; j < checkProps.length; j++) {
+        const val = checkProps[j]?.[1];
+        if (val !== null && typeof val === 'object') {
+          if (nodeTypes.isRegExp(val)) {
+            if (
+              hasProxyInProtoChain(val) ||
+              Object.getPrototypeOf(val) !== RegExp.prototype ||
+              Object.getOwnPropertyDescriptor(val, 'source') !== undefined ||
+              Object.getOwnPropertyDescriptor(val, 'flags') !== undefined
+            ) {
+              return false;
+            }
+            collectionGuards.push({
+              kind: 'regexp',
+              ref: val,
+              source: val.source,
+              flags: val.flags,
+            });
+          } else {
+            const nestedProps = snapshotPlainRecord(val);
+            if (nestedProps === null) return false;
+            collectionGuards.push({
+              kind: 'record',
+              ref: val as Record<string, unknown>,
+              expected: nestedProps,
+            });
+          }
+        }
+      }
+    }
+  }
+  for (let i = 0; i < CONSTRAINT_RECORD_KEYS.length; i++) {
+    const key = CONSTRAINT_RECORD_KEYS[i] as string;
+    const val = def[key];
+    if (val != null) {
+      const props = snapshotPlainRecord(val);
+      if (props === null) return false;
+      collectionGuards.push({
+        kind: 'record',
+        ref: val as Record<string, unknown>,
+        expected: props,
+      });
     }
   }
   return true;
@@ -171,7 +292,7 @@ function isCacheableZodSchema(
   collectionGuards: CollectionGuard[],
   snapshots: ShapeSnapshots,
 ): boolean {
-  if (schema === null || typeof schema !== 'object' || nodeTypes.isProxy(schema)) {
+  if (schema === null || typeof schema !== 'object' || hasProxyInProtoChain(schema)) {
     return false;
   }
   if (ancestors.has(schema)) {
@@ -181,15 +302,32 @@ function isCacheableZodSchema(
     return true;
   }
 
-  const def = (schema as { _def?: Record<string, unknown> })._def;
-  if (def === null || typeof def !== 'object' || nodeTypes.isProxy(def)) {
+  const defDesc = Object.getOwnPropertyDescriptor(schema, '_def');
+  if (!defDesc || defDesc.get !== undefined || defDesc.set !== undefined) {
     return false;
   }
+  const def = defDesc.value as Record<string, unknown> | null | undefined;
+  if (def === null || typeof def !== 'object' || hasProxyInProtoChain(def)) {
+    return false;
+  }
+  const defProps = snapshotPlainRecord(def);
+  if (defProps === null) {
+    return false;
+  }
+  collectionGuards.push({ kind: 'schemaDef', schema, def });
+  collectionGuards.push({ kind: 'record', ref: def, expected: defProps });
+
   const typeName = def.typeName;
   if (typeof typeName !== 'string') {
     return false;
   }
+  if (!snapshotDefConstraints(def, collectionGuards)) {
+    return false;
+  }
   if (STATIC_LEAF_TYPE_NAMES.has(typeName)) {
+    if (typeName === 'ZodLiteral' && def.value !== null && typeof def.value === 'object') {
+      return false;
+    }
     verified.add(schema);
     return true;
   }

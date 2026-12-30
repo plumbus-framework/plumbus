@@ -640,5 +640,46 @@ describe('zodToOpenApiSchema', () => {
     dynamicField = z.number();
     const dp2 = zodToOpenApiSchema(dynamicProxySchema);
     expect((dp2.properties as Record<string, { type?: string }>).val?.type).toBe('number');
+
+    // R29 #4 (Astra & Opus): Accessor-backed `_def`, Proxy in schema prototype chain, and
+    // mutated leaf constraints (recompiled RegExp, mutated checks, mutated description) never
+    // serve stale OpenAPI schemas.
+    let curDef: unknown = z.string()._def;
+    const accessorDefField = Object.create(Object.getPrototypeOf(z.string()));
+    Object.defineProperty(accessorDefField, '_def', {
+      configurable: true,
+      enumerable: true,
+      get: () => curDef,
+    });
+    const accessorDefSchema = z.object({ val: accessorDefField });
+    expect(
+      (zodToOpenApiSchema(accessorDefSchema).properties as Record<string, { type?: string }>).val
+        ?.type,
+    ).toBe('string');
+    curDef = z.number()._def;
+    expect(
+      (zodToOpenApiSchema(accessorDefSchema).properties as Record<string, { type?: string }>).val
+        ?.type,
+    ).toBe('number');
+
+    const mutableRe = /^foo$/;
+    const reSchema = z.object({ code: z.string().regex(mutableRe).describe('first') });
+    const reOut1 = zodToOpenApiSchema(reSchema);
+    expect(
+      (reOut1.properties as Record<string, { pattern?: string; description?: string }>).code,
+    ).toMatchObject({ pattern: '^foo$', description: 'first' });
+    // Recompile the regex in-place and update description on `_def`.
+    (mutableRe as unknown as { compile: (p: string, f?: string) => void }).compile('^bar$');
+    const reOut2 = zodToOpenApiSchema(reSchema);
+    expect(
+      (reOut2.properties as Record<string, { pattern?: string; description?: string }>).code
+        ?.pattern,
+    ).toBe('^bar$');
+    (reSchema.shape.code._def as { description?: string }).description = 'second';
+    const reOut3 = zodToOpenApiSchema(reSchema);
+    expect(
+      (reOut3.properties as Record<string, { pattern?: string; description?: string }>).code
+        ?.description,
+    ).toBe('second');
   });
 });

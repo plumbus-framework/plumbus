@@ -361,6 +361,7 @@ function isSafeForAlternateHash(root: unknown): boolean {
       );
     }
     const isSafeBackingBuffer = (buf: ArrayBufferLike): boolean => {
+      if (hasProxyInProtoChain(buf)) return false;
       if (nodeTypes.isArrayBuffer(buf)) {
         return (
           buf instanceof ArrayBuffer &&
@@ -530,6 +531,7 @@ function isSafeForAlternateHash(root: unknown): boolean {
       const ctorProp = getDataMethod(obj, 'constructor', Object.prototype);
       if (!ctorProp.ok) return false;
       if (ctorProp.fn && (typeof ctorProp.fn === 'function' || typeof ctorProp.fn === 'object')) {
+        if (hasProxyInProtoChain(ctorProp.fn as object)) return false;
         const nameProp = getDataMethod(ctorProp.fn as object, 'name', Function.prototype);
         if (!nameProp.ok) return false;
       }
@@ -546,6 +548,7 @@ function isSafeForAlternateHash(root: unknown): boolean {
 
 function isPlainFixedArrayBuffer(buf: ArrayBufferLike): buf is ArrayBuffer {
   return (
+    !hasProxyInProtoChain(buf) &&
     buf instanceof ArrayBuffer &&
     Object.getPrototypeOf(buf) === ArrayBuffer.prototype &&
     hasOnlyStandardOwnProps(buf) &&
@@ -615,9 +618,13 @@ function isolateValidatedValue(
   }
   if (proto === RegExp.prototype && obj instanceof RegExp) {
     if (!hasOnlyStandardOwnProps(obj, ['lastIndex'])) return { ok: false };
+    if (!isFrozen) {
+      const lastIndexDesc = Object.getOwnPropertyDescriptor(obj, 'lastIndex');
+      if (!lastIndexDesc || !lastIndexDesc.writable) return { ok: false };
+    }
     const copy = new RegExp(obj.source, obj.flags);
     copy.lastIndex = obj.lastIndex;
-    const result = Object.isFrozen(obj) ? Object.freeze(copy) : copy;
+    const result = isFrozen ? Object.freeze(copy) : copy;
     seen.set(obj, result);
     return { ok: true, value: result };
   }
@@ -644,8 +651,9 @@ function isolateValidatedValue(
     }
     const clonedBuf = cloneArrayBuffer(obj.buffer);
     const copy = Buffer.from(clonedBuf, obj.byteOffset, obj.byteLength);
-    seen.set(obj, copy);
-    return { ok: true, value: copy };
+    const result = isFrozen ? Object.freeze(copy) : copy;
+    seen.set(obj, result);
+    return { ok: true, value: result };
   }
   if (proto === DataView.prototype && obj instanceof DataView) {
     if (!hasOnlyStandardOwnProps(obj)) return { ok: false };
@@ -678,8 +686,9 @@ function isolateValidatedValue(
     }
     const clonedBuf = cloneArrayBuffer(typed.buffer as ArrayBuffer);
     const copy = new TypedCtor(clonedBuf, typed.byteOffset, typed.length);
-    seen.set(obj, copy);
-    return { ok: true, value: copy };
+    const result = isFrozen ? Object.freeze(copy) : copy;
+    seen.set(obj, result);
+    return { ok: true, value: result };
   }
   if (proto === ArrayBuffer.prototype && obj instanceof ArrayBuffer) {
     if (!isPlainFixedArrayBuffer(obj)) return { ok: false };
@@ -696,6 +705,10 @@ function isolateValidatedValue(
   try {
     if (Array.isArray(obj)) {
       if (proto !== Array.prototype) return { ok: false };
+      if (!isFrozen) {
+        const lenDesc = Object.getOwnPropertyDescriptor(obj, 'length');
+        if (!lenDesc || !lenDesc.writable) return { ok: false };
+      }
       if (Object.getOwnPropertySymbols(obj).length > 0) return { ok: false };
       const keys = Object.keys(obj);
       // Standard arrays have only `'length'` as a non-enumerable own property.

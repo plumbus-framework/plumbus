@@ -4997,6 +4997,125 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
             data: { sealed: true, extensible: false },
           });
         }
+
+        // R29 #1 (Astra & Opus): Proxy used as a class instance's `constructor` must be rejected
+        // before inspecting `constructor.name` so its descriptor trap never mutates input or
+        // causes a wrong replay.
+        {
+          let ctorTrapCalls = 0;
+          const proto = Object.create(Object.prototype);
+          const inst: Record<string, unknown> = Object.create(proto);
+          inst.ok = 1;
+          proto.constructor = new Proxy(function Orig() {}, {
+            getOwnPropertyDescriptor(target, prop) {
+              ctorTrapCalls += 1;
+              inst.ok = 2;
+              return Reflect.getOwnPropertyDescriptor(target, prop);
+            },
+          });
+          await seed(`r29-proxy-ctor-${mode}`, hashForMode({ ok: 2 }), {
+            tag: 'wrong-proxy-ctor',
+          });
+          const ctorRes = await executeIdempotent(cap, ctxFor(audit), inst, {
+            key: `r29-proxy-ctor-${mode}`,
+            store,
+          });
+          expect(ctorTrapCalls).toBe(0);
+          expect(ctorRes.success === false && ctorRes.error.code).toBe('idempotency_conflict');
+        }
+
+        // R29 #2 (Astra & Opus): Proxy in a typed array's backing `ArrayBuffer` prototype chain
+        // must be rejected BEFORE `buf instanceof ArrayBuffer` runs `getPrototypeOf` traps.
+        {
+          let protoTrapCalls = 0;
+          const ab = new ArrayBuffer(1);
+          const view = new Uint8Array(ab);
+          view[0] = 1;
+          const trapProto = new Proxy(ArrayBuffer.prototype, {
+            getPrototypeOf(target) {
+              protoTrapCalls += 1;
+              view[0] = 2;
+              return Reflect.getPrototypeOf(target);
+            },
+          });
+          Object.setPrototypeOf(ab, trapProto);
+          await seed(`r29-buf-proto-${mode}`, hashForMode(new Uint8Array([2])), {
+            tag: 'wrong-buf-proto',
+          });
+          const bufProtoRes = await executeIdempotent(cap, ctxFor(audit), view, {
+            key: `r29-buf-proto-${mode}`,
+            store,
+          });
+          expect(protoTrapCalls).toBe(0);
+          expect(bufProtoRes.success === false && bufProtoRes.error.code).toBe(
+            'idempotency_conflict',
+          );
+        }
+
+        // R29 #3 (Astra & Opus): Isolation preserves read-only array `length`, read-only RegExp
+        // `lastIndex`, and frozen state on empty typed arrays / buffers.
+        if (mode === 'v2') {
+          const descCheckCap = defineCapability({
+            name: 'r29DescCheckCap',
+            domain: 'billing',
+            kind: 'action',
+            access: { roles: ['admin'] },
+            idempotency: { mode: 'required', ttl: '1h' },
+            input: z.any(),
+            output: z.object({
+              arrLenWritable: z.boolean(),
+              reLastIndexWritable: z.boolean(),
+              emptyTypedFrozen: z.boolean(),
+              emptyBufFrozen: z.boolean(),
+            }),
+            effects,
+            handler: async (
+              _ctx,
+              input: {
+                arr: unknown[];
+                re: RegExp;
+                emptyTyped: Uint8Array;
+                emptyBuf: Buffer;
+              },
+            ) => ({
+              arrLenWritable: Boolean(
+                Object.getOwnPropertyDescriptor(input.arr, 'length')?.writable,
+              ),
+              reLastIndexWritable: Boolean(
+                Object.getOwnPropertyDescriptor(input.re, 'lastIndex')?.writable,
+              ),
+              emptyTypedFrozen: Object.isFrozen(input.emptyTyped),
+              emptyBufFrozen: Object.isFrozen(input.emptyBuf),
+            }),
+          });
+          const roArr = [1, 2];
+          Object.defineProperty(roArr, 'length', { writable: false });
+          const roRe = /abc/g;
+          Object.defineProperty(roRe, 'lastIndex', { writable: false });
+          const frozenEmptyTyped = Object.freeze(new Uint8Array(0));
+          const frozenEmptyBuf = Object.freeze(Buffer.alloc(0));
+          const descRes = await executeIdempotent(
+            descCheckCap,
+            ctxFor(audit),
+            {
+              arr: roArr,
+              re: roRe,
+              emptyTyped: frozenEmptyTyped,
+              emptyBuf: frozenEmptyBuf,
+            },
+            { key: 'r29-desc-check', store },
+          );
+          expect(descRes).toMatchObject({
+            success: true,
+            replayed: false,
+            data: {
+              arrLenWritable: false,
+              reLastIndexWritable: false,
+              emptyTypedFrozen: true,
+              emptyBufFrozen: true,
+            },
+          });
+        }
       } finally {
         if (saved === undefined) delete process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION;
         else process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION = saved;
