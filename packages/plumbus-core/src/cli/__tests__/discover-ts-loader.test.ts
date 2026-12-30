@@ -1,11 +1,12 @@
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { hasTsconfigPaths, shouldFallbackToTsx } from '../../runtime/ts-loader.js';
 
+const packageRoot = fileURLToPath(new URL('../../..', import.meta.url));
 const builtDiscover = fileURLToPath(new URL('../../../dist/cli/discover.js', import.meta.url));
 const builtLoadExt = fileURLToPath(
   new URL('../../../dist/runtime/load-extensions.js', import.meta.url),
@@ -467,6 +468,72 @@ export const hello = {
     expect(result).toEqual({
       prefix: 'typeless-prefix',
       caps: [{ name: 'hello', domain: 'typeless' }],
+    });
+  });
+
+  it('loads typeless apps importing @plumbus/core with .js->.ts helpers and deduplicates typeless .js barrels once', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'plumbus-ts-loader-typeless-sdk-'));
+    directories.push(root);
+    await mkdir(join(root, 'node_modules/@plumbus'), { recursive: true });
+    await mkdir(join(root, 'app/helpers'), { recursive: true });
+    await mkdir(join(root, 'app/capabilities'), { recursive: true });
+    await symlink(packageRoot, join(root, 'node_modules/@plumbus/core'));
+    await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'typeless-sdk-app' }));
+    await writeFile(
+      join(root, 'app/helpers/leaf.ts'),
+      `globalThis.__typelessLeafEvals = (globalThis.__typelessLeafEvals ?? 0) + 1;
+export enum Mode { Fast = 'fast' }
+export const DOMAIN: string = 'typelessSdk';`,
+    );
+    await writeFile(
+      join(root, 'app/helpers/bridge.js'),
+      `export { DOMAIN, Mode } from './leaf.js';`,
+    );
+    await writeFile(
+      join(root, 'app/capabilities/a.ts'),
+      `import { defineCapability } from '@plumbus/core';
+import { z } from '@plumbus/core/zod';
+import { DOMAIN, Mode } from '../helpers/leaf.js';
+export const capA = defineCapability({
+  name: \`sdk_\${Mode.Fast}\`,
+  kind: 'query',
+  domain: DOMAIN,
+  input: z.object({}),
+  output: z.object({ ok: z.boolean() }),
+  effects: { data: [], events: [], external: [], ai: false },
+  access: { public: true },
+  handler: async () => ({ ok: true }),
+});`,
+    );
+    await writeFile(
+      join(root, 'app/capabilities/b.js'),
+      `import { DOMAIN } from '../helpers/bridge.js';
+globalThis.__typelessJsCapEvals = (globalThis.__typelessJsCapEvals ?? 0) + 1;
+export const capB = { name: 'mixed_js', kind: 'query', domain: DOMAIN, handler: async () => ({}), effects: { data: [], events: [], external: [], ai: false } };`,
+    );
+    await writeFile(join(root, 'app/capabilities/index.js'), `export { capB } from './b.js';`);
+
+    const result = runSubprocess<{
+      caps: Array<{ name: string; domain: string }>;
+      leafEvals: number;
+      jsCapEvals: number;
+    }>(`
+      const { discoverResources } = await import(${JSON.stringify(pathToFileURL(builtDiscover).href)});
+      const res = await discoverResources(${JSON.stringify(root)});
+      process.stdout.write(JSON.stringify({
+        caps: res.capabilities.map((c) => ({ name: c.name, domain: c.domain })),
+        leafEvals: globalThis.__typelessLeafEvals ?? 0,
+        jsCapEvals: globalThis.__typelessJsCapEvals ?? 0,
+      }));
+    `);
+
+    expect(result).toEqual({
+      caps: [
+        { name: 'sdk_fast', domain: 'typelessSdk' },
+        { name: 'mixed_js', domain: 'typelessSdk' },
+      ],
+      leafEvals: 1,
+      jsCapEvals: 1,
     });
   });
 });

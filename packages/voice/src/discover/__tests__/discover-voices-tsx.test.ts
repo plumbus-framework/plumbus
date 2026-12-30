@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -198,5 +198,57 @@ process.stdout.write(JSON.stringify({
       `const name: string = 'typeless-voice';\nexport const voice = { kind: 'voice', name };`,
     );
     expect(discoveredNames(root)).toEqual(['typeless-voice']);
+  });
+
+  it('loads typeless voices importing @plumbus/voice with .js->.ts helpers and evaluates typeless .js barrels once', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'plumbus-voices-typeless-sdk-'));
+    directories.push(root);
+    await mkdir(join(root, 'node_modules/@plumbus'), { recursive: true });
+    await mkdir(join(root, 'app/helpers'), { recursive: true });
+    await mkdir(join(root, 'app/voices'), { recursive: true });
+    const voicePkgRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
+    await symlink(voicePkgRoot, join(root, 'node_modules/@plumbus/voice'));
+    await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'typeless-voice-app' }));
+    await writeFile(
+      join(root, 'app/helpers/leaf.ts'),
+      `globalThis.__typelessVoiceLeaf = (globalThis.__typelessVoiceLeaf ?? 0) + 1;\nexport const LABEL: string = 'typeless_sdk';`,
+    );
+    await writeFile(join(root, 'app/helpers/bridge.js'), `export { LABEL } from './leaf.js';`);
+    await writeFile(
+      join(root, 'app/voices/a.ts'),
+      `import { defineVoice } from '@plumbus/voice';
+import { LABEL } from '../helpers/leaf.js';
+export const voiceA = defineVoice({
+  name: \`voice_\${LABEL}\`,
+  access: { public: true },
+  transport: { provider: 'websocket' },
+  stt: { provider: 'web-speech' },
+  tts: { provider: 'browser-tts' },
+  brain: { run: async () => ({ text: 'hi' }) },
+});`,
+    );
+    await writeFile(
+      join(root, 'app/voices/b.js'),
+      `import { LABEL } from '../helpers/bridge.js';
+globalThis.__typelessVoiceJsEvals = (globalThis.__typelessVoiceJsEvals ?? 0) + 1;
+export const voiceB = { kind: 'voice', name: \`js_\${LABEL}\` };`,
+    );
+    await writeFile(join(root, 'app/voices/index.js'), `export { voiceB } from './b.js';`);
+
+    const script = `const { discoverVoices } = await import(${JSON.stringify(pathToFileURL(built).href)});
+const voices = await discoverVoices({ appRoot: ${JSON.stringify(root)} });
+process.stdout.write(JSON.stringify({
+  names: voices.map((v) => v.name),
+  leafEvals: globalThis.__typelessVoiceLeaf ?? 0,
+  jsEvals: globalThis.__typelessVoiceJsEvals ?? 0,
+}));`;
+    const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+      encoding: 'utf8',
+    });
+    expect(JSON.parse(out)).toEqual({
+      names: ['voice_typeless_sdk', 'js_typeless_sdk'],
+      leafEvals: 1,
+      jsEvals: 1,
+    });
   });
 });
