@@ -3250,6 +3250,251 @@ describe('usage and purchases', () => {
           });
           expect(envMulti.fake.usage.some((u) => u.customerId === 'cus_always_stale')).toBe(false);
         }
+
+        // 14c. 50 concurrent calls with stale cached ID and staggered provider-missing errors
+        //      never invalidate each other — all 50/50 are metered to the replacement (Opus R10 #1)
+        {
+          const envBurst = billingEnv();
+          const hookBurst = envBurst.payments.billing.aiUsageBridge({
+            meter: 'aiTokens',
+            value: 'tokens',
+            customerRevalidateMs: 0,
+          });
+          const rawRec = envBurst.fake.recordUsage;
+          if (!rawRec) throw new Error('fake provider missing recordUsage');
+          const origRec = rawRec.bind(envBurst.fake);
+          let failStale = false;
+          const spy = vi.spyOn(envBurst.fake, 'recordUsage').mockImplementation(async (input) => {
+            if (failStale && input.customerId === 'cus_stale_burst') {
+              await new Promise((r) => setTimeout(r, Math.floor(Math.random() * 6)));
+              throw new PlumbusError(ErrorCode.Conflict, 'No such customer', {
+                reason: 'payments_provider_customer_missing',
+              });
+            }
+            return origRec(input);
+          });
+          try {
+            let dbId = 'cus_stale_burst';
+            const db = {
+              async execute() {
+                await new Promise((r) => setTimeout(r, 2));
+                return [{ provider_customer_id: dbId }];
+              },
+            };
+            await hookBurst(makeRecord('burst-warm', 'tenant-b50'), undefined, db);
+            dbId = 'cus_new_burst';
+            failStale = true;
+            await Promise.all(
+              Array.from({ length: 50 }, (_, i) =>
+                hookBurst(makeRecord(`burst-call-${i}`, 'tenant-b50'), undefined, db),
+              ),
+            );
+            expect(
+              envBurst.fake.usage.filter((u) => u.customerId === 'cus_new_burst'),
+            ).toHaveLength(50);
+          } finally {
+            spy.mockRestore();
+          }
+        }
+
+        // 14d. Delayed cold lookup returning old id or miss while retry/resubmit is awaiting
+        //      provider dispatch is fenced so cus_new is cached for the next ordinary call (Astra R10 #1)
+        for (const coldResult of ['old-id', 'miss'] as const) {
+          // Resubmit path
+          {
+            const envFence = billingEnv();
+            const hookFence = envFence.payments.billing.aiUsageBridge({
+              meter: 'aiTokens',
+              value: 'tokens',
+              customerRevalidateMs: 0,
+            });
+            const rawRec = envFence.fake.recordUsage;
+            if (!rawRec) throw new Error('fake provider missing recordUsage');
+            const origRec = rawRec.bind(envFence.fake);
+            let releaseSend!: () => void;
+            let sendStarted!: () => void;
+            let gateSend = true;
+            const spy = vi.spyOn(envFence.fake, 'recordUsage').mockImplementation(async (input) => {
+              if (gateSend && input.customerId === 'cus_fence_new') {
+                gateSend = false;
+                sendStarted();
+                await new Promise<void>((r) => {
+                  releaseSend = r;
+                });
+              }
+              return origRec(input);
+            });
+            try {
+              let releaseCold!: (rows: unknown[]) => void;
+              let coldStarted!: () => void;
+              let releaseDirect!: (rows: unknown[]) => void;
+              let directStarted!: () => void;
+              let q = 0;
+              const fenceDb = {
+                async execute() {
+                  q++;
+                  if (q === 1) {
+                    directStarted();
+                    return new Promise<unknown[]>((r) => {
+                      releaseDirect = r;
+                    });
+                  }
+                  if (q === 2) {
+                    coldStarted();
+                    return new Promise<unknown[]>((r) => {
+                      releaseCold = r;
+                    });
+                  }
+                  return [{ provider_customer_id: 'cus_fence_new' }];
+                },
+              };
+              const dGate = new Promise<void>((r) => {
+                directStarted = r;
+              });
+              const cGate = new Promise<void>((r) => {
+                coldStarted = r;
+              });
+              const sGate = new Promise<void>((r) => {
+                sendStarted = r;
+              });
+              const resubP = hookFence.resubmit(
+                makeRecord(`fence-resub-${coldResult}`, 'tenant-fence'),
+                fenceDb,
+              );
+              await dGate;
+              const coldP = hookFence(
+                makeRecord(`fence-cold-${coldResult}`, 'tenant-fence'),
+                undefined,
+                fenceDb,
+              );
+              await cGate;
+              releaseDirect([{ provider_customer_id: 'cus_fence_new' }]);
+              await sGate;
+              releaseCold(
+                coldResult === 'old-id' ? [{ provider_customer_id: 'cus_fence_old' }] : [],
+              );
+              await coldP;
+              releaseSend();
+              await resubP;
+
+              const queriesBefore = q;
+              await hookFence(
+                makeRecord(`fence-next-${coldResult}`, 'tenant-fence'),
+                undefined,
+                fenceDb,
+              );
+              expect(q).toBe(queriesBefore);
+              expect(envFence.fake.usage.at(-1)).toMatchObject({
+                customerId: 'cus_fence_new',
+                identifier: `plumbus-ai:fence-next-${coldResult}`,
+              });
+            } finally {
+              spy.mockRestore();
+            }
+          }
+
+          // Provider-error retry path
+          {
+            const envFenceErr = billingEnv();
+            const hookFenceErr = envFenceErr.payments.billing.aiUsageBridge({
+              meter: 'aiTokens',
+              value: 'tokens',
+              customerRevalidateMs: 0,
+            });
+            const rawRec = envFenceErr.fake.recordUsage;
+            if (!rawRec) throw new Error('fake provider missing recordUsage');
+            const origRec = rawRec.bind(envFenceErr.fake);
+            let releaseRetrySend!: () => void;
+            let retrySendStarted!: () => void;
+            let gateRetrySend = true;
+            const spy = vi
+              .spyOn(envFenceErr.fake, 'recordUsage')
+              .mockImplementation(async (input) => {
+                if (input.customerId === 'cus_fence_gone') {
+                  throw new PlumbusError(ErrorCode.Conflict, 'No such customer', {
+                    reason: 'payments_provider_customer_missing',
+                  });
+                }
+                if (gateRetrySend && input.customerId === 'cus_fence_retry_new') {
+                  gateRetrySend = false;
+                  retrySendStarted();
+                  await new Promise<void>((r) => {
+                    releaseRetrySend = r;
+                  });
+                }
+                return origRec(input);
+              });
+            try {
+              let releaseDirect!: (rows: unknown[]) => void;
+              let directStarted!: () => void;
+              let releaseCold!: (rows: unknown[]) => void;
+              let coldStarted!: () => void;
+              let q = 0;
+              const fenceDb = {
+                async execute() {
+                  q++;
+                  if (q === 1) return [{ provider_customer_id: 'cus_fence_gone' }];
+                  if (q === 2) {
+                    directStarted();
+                    return new Promise<unknown[]>((r) => {
+                      releaseDirect = r;
+                    });
+                  }
+                  if (q === 3) {
+                    coldStarted();
+                    return new Promise<unknown[]>((r) => {
+                      releaseCold = r;
+                    });
+                  }
+                  return [{ provider_customer_id: 'cus_fence_retry_new' }];
+                },
+              };
+              const dGate = new Promise<void>((r) => {
+                directStarted = r;
+              });
+              const cGate = new Promise<void>((r) => {
+                coldStarted = r;
+              });
+              const sGate = new Promise<void>((r) => {
+                retrySendStarted = r;
+              });
+              const retryP = hookFenceErr(
+                makeRecord(`fence-err-${coldResult}`, 'tenant-fence-e'),
+                undefined,
+                fenceDb,
+              );
+              await dGate;
+              const coldP = hookFenceErr(
+                makeRecord(`fence-err-cold-${coldResult}`, 'tenant-fence-e'),
+                undefined,
+                fenceDb,
+              );
+              await cGate;
+              releaseDirect([{ provider_customer_id: 'cus_fence_retry_new' }]);
+              await sGate;
+              releaseCold(
+                coldResult === 'old-id' ? [{ provider_customer_id: 'cus_fence_old' }] : [],
+              );
+              await coldP;
+              releaseRetrySend();
+              await retryP;
+
+              const queriesBefore = q;
+              await hookFenceErr(
+                makeRecord(`fence-err-next-${coldResult}`, 'tenant-fence-e'),
+                undefined,
+                fenceDb,
+              );
+              expect(q).toBe(queriesBefore);
+              expect(envFenceErr.fake.usage.at(-1)).toMatchObject({
+                customerId: 'cus_fence_retry_new',
+                identifier: `plumbus-ai:fence-err-next-${coldResult}`,
+              });
+            } finally {
+              spy.mockRestore();
+            }
+          }
+        }
       }
     });
   });
