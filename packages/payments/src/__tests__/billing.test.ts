@@ -4816,6 +4816,210 @@ describe('usage and purchases', () => {
         }
       }
 
+      // 18h. Webhook rejection of B during a newer resubmit of B fences an older delayed
+      //      cold lookup of A so A can never be cached or metered (Astra R18 #1 & Opus R18 #1).
+      {
+        const envWhFence = billingEnv();
+        envWhFence.fake.customers.set('cus_whf_A', {
+          id: 'cus_whf_A',
+          accountId: null,
+          email: null,
+          name: null,
+          metadata: {},
+        });
+        envWhFence.fake.customers.set('cus_whf_C', {
+          id: 'cus_whf_C',
+          accountId: null,
+          email: null,
+          name: null,
+          metadata: {},
+        });
+        const hookWhFence = envWhFence.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+        });
+        let releaseColdA!: (rows: unknown[]) => void;
+        let coldAStarted!: () => void;
+        let releaseResub1!: (rows: unknown[]) => void;
+        let resub1Started!: () => void;
+        let releaseResub2!: (rows: unknown[]) => void;
+        let resub2Started!: () => void;
+        let phase: 'coldA' | 'resub' | 'C' = 'coldA';
+        let resubCalls = 0;
+        const dbWhFence = {
+          async execute(query: unknown) {
+            const rawSql = JSON.stringify(query);
+            if (rawSql.includes('updated_at')) return [];
+            if (phase === 'coldA') {
+              phase = 'resub';
+              coldAStarted();
+              return new Promise<unknown[]>((r) => {
+                releaseColdA = r;
+              });
+            }
+            if (phase === 'resub') {
+              resubCalls++;
+              if (resubCalls === 1) {
+                resub1Started();
+                return new Promise<unknown[]>((r) => {
+                  releaseResub1 = r;
+                });
+              }
+              phase = 'C';
+              resub2Started();
+              return new Promise<unknown[]>((r) => {
+                releaseResub2 = r;
+              });
+            }
+            return [{ provider_customer_id: 'cus_whf_C' }];
+          },
+        };
+        const coldAGate = new Promise<void>((r) => {
+          coldAStarted = r;
+        });
+        const coldP = hookWhFence(makeRecord('18h-cold', 'tenant-whf'), undefined, dbWhFence);
+        await coldAGate;
+        const resub1Gate = new Promise<void>((r) => {
+          resub1Started = r;
+        });
+        const resub2Gate = new Promise<void>((r) => {
+          resub2Started = r;
+        });
+        const resubP = hookWhFence.resubmit(makeRecord('18h-resub', 'tenant-whf'), dbWhFence);
+        await resub1Gate;
+        // Trigger a real webhook rejecting `cus_whf_B` (not registered in fake.customers -> missing)
+        await hookWhFence(makeRecord('18h-trig-b', 'tenant-whf-other'), undefined, {
+          async execute() {
+            return [{ provider_customer_id: 'cus_whf_B' }];
+          },
+        }).catch(() => {});
+        const rejEvent = envWhFence.fake.meterErrorReport();
+        if (rejEvent) {
+          await deliverTestWebhook(envWhFence.payments, envWhFence.ctx, rejEvent);
+        }
+        // Resubmit attempt 1 sees rejected B and pauses on retry attempt 2
+        releaseResub1([{ provider_customer_id: 'cus_whf_B' }]);
+        await resub2Gate;
+        // Now release delayed older cold lookup A — must NOT meter or cache A!
+        releaseColdA([{ provider_customer_id: 'cus_whf_A' }]);
+        await coldP;
+        releaseResub2([{ provider_customer_id: 'cus_whf_C' }]);
+        await resubP;
+        await hookWhFence(makeRecord('18h-after', 'tenant-whf'), undefined, dbWhFence);
+        expect(envWhFence.fake.usage.some((u) => u.customerId === 'cus_whf_A')).toBe(false);
+        expect(envWhFence.fake.usage.some((u) => u.customerId === 'cus_whf_C')).toBe(true);
+      }
+
+      // 18i. Identifier-too-long rejection on `resubmit()` still fences an older delayed
+      //      cold lookup of A (Astra R18 #2).
+      {
+        const envIdLen = billingEnv();
+        const longB = `cus_${'b'.repeat(60)}`;
+        envIdLen.fake.customers.set('cus_idl_A', {
+          id: 'cus_idl_A',
+          accountId: null,
+          email: null,
+          name: null,
+          metadata: {},
+        });
+        envIdLen.fake.customers.set('cus_idl_C', {
+          id: 'cus_idl_C',
+          accountId: null,
+          email: null,
+          name: null,
+          metadata: {},
+        });
+        const hookIdLen = envIdLen.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+        });
+        let releaseColdA!: (rows: unknown[]) => void;
+        let coldAStarted!: () => void;
+        let step = 0;
+        const dbIdLen = {
+          async execute(query: unknown) {
+            const rawSql = JSON.stringify(query);
+            if (rawSql.includes('updated_at')) return [];
+            step++;
+            if (step === 1) {
+              coldAStarted();
+              return new Promise<unknown[]>((r) => {
+                releaseColdA = r;
+              });
+            }
+            if (step === 2) return [{ provider_customer_id: longB }];
+            return [{ provider_customer_id: 'cus_idl_C' }];
+          },
+        };
+        const coldAGate = new Promise<void>((r) => {
+          coldAStarted = r;
+        });
+        const coldP = hookIdLen(makeRecord('18i-cold', 'tenant-idl'), undefined, dbIdLen);
+        await coldAGate;
+        const uuidId = '00000000-0000-4000-8000-000000000001';
+        await expect(hookIdLen.resubmit(makeRecord(uuidId, 'tenant-idl'), dbIdLen)).rejects.toThrow(
+          /identifier would exceed/,
+        );
+        releaseColdA([{ provider_customer_id: 'cus_idl_A' }]);
+        await coldP;
+        expect(envIdLen.fake.usage.some((u) => u.customerId === 'cus_idl_A')).toBe(false);
+        expect(envIdLen.fake.usage.some((u) => u.customerId === 'cus_idl_C')).toBe(true);
+      }
+
+      // 18j. Concurrent rejected resubmits for an unchanged customer never invalidate each
+      //      other or sibling resubmits with a different `rejectedCustomerId` (Astra R18 #3 & Opus R18).
+      {
+        const envParRej = billingEnv();
+        envParRej.fake.customers.set('cus_pr_B', {
+          id: 'cus_pr_B',
+          accountId: null,
+          email: null,
+          name: null,
+          metadata: {},
+        });
+        const hookParRej = envParRej.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+        });
+        let queries = 0;
+        const dbParRej = {
+          async execute(query: unknown) {
+            const rawSql = JSON.stringify(query);
+            if (rawSql.includes('updated_at')) return [];
+            queries++;
+            await new Promise((r) => setTimeout(r, 1));
+            return [{ provider_customer_id: 'cus_pr_B' }];
+          },
+        };
+        const rejBPromises = Array.from({ length: 20 }, (_, i) =>
+          hookParRej
+            .resubmit(makeRecord(`18j-b-${i}`, 'tenant-pr'), dbParRej, {
+              rejectedCustomerId: 'cus_pr_B',
+            })
+            .then(
+              () => 'ok',
+              (e: unknown) => (e as { metadata?: { reason?: string } })?.metadata?.reason ?? 'err',
+            ),
+        );
+        const rejAPromises = Array.from({ length: 10 }, (_, i) =>
+          hookParRej
+            .resubmit(makeRecord(`18j-a-${i}`, 'tenant-pr'), dbParRej, {
+              rejectedCustomerId: 'cus_pr_A',
+            })
+            .then(
+              (r) => (r.status === 'resubmitted' ? 'metered' : 'skipped'),
+              () => 'err',
+            ),
+        );
+        const [rejBResults, rejAResults] = await Promise.all([
+          Promise.all(rejBPromises),
+          Promise.all(rejAPromises),
+        ]);
+        expect(rejBResults.every((r) => r === 'payments_provider_customer_missing')).toBe(true);
+        expect(rejAResults.every((r) => r === 'metered')).toBe(true);
+        expect(queries).toBe(30);
+      }
+
       // 16c. Webhook `onUsageRejected(cus_bad)` arriving while an outstanding lookup returning
       //      `cus_bad` is in flight invalidates `cus_bad` and re-resolves the replacement (Astra R12 #3).
       {
