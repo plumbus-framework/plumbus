@@ -23,6 +23,19 @@ const TSX_FALLBACK_ERROR_CODES = new Set([
   'ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE',
 ]);
 
+const SKIP_SCAN_DIRS = new Set([
+  'node_modules',
+  '.git',
+  'dist',
+  '.next',
+  'build',
+  'coverage',
+  '.turbo',
+]);
+
+const MAX_TS_SCAN_ENTRIES = 2000;
+const MAX_TS_SCAN_DEPTH = 6;
+
 interface VoiceTsxState {
   tsconfigPath: string | undefined;
   unregister: () => void | Promise<void>;
@@ -33,6 +46,73 @@ let pendingVoiceTsx: {
   tsconfigPath: string | undefined;
   promise: Promise<boolean>;
 } | null = null;
+
+function isNearestPackageEsm(targetPath: string): boolean {
+  let dir: string;
+  try {
+    const resolved = path.resolve(targetPath);
+    dir =
+      fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()
+        ? resolved
+        : path.dirname(resolved);
+  } catch {
+    dir = path.dirname(path.resolve(targetPath));
+  }
+
+  while (true) {
+    const pkgPath = path.join(dir, 'package.json');
+    if (fs.existsSync(pkgPath)) {
+      try {
+        const raw = fs.readFileSync(pkgPath, 'utf-8');
+        const pkg = JSON.parse(raw) as { type?: unknown };
+        return pkg.type === 'module';
+      } catch {
+        return false;
+      }
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) return false;
+    dir = parent;
+  }
+}
+
+function isNonTestTypeScriptFile(name: string): boolean {
+  if (name.endsWith('.d.ts') || name.endsWith('.d.mts') || name.endsWith('.d.cts')) return false;
+  if (name.endsWith('.test.ts') || name.endsWith('.spec.ts')) return false;
+  return (
+    name.endsWith('.ts') || name.endsWith('.mts') || name.endsWith('.cts') || name.endsWith('.tsx')
+  );
+}
+
+function hasTypeScriptSourceFiles(rootDir: string): boolean {
+  const start = path.resolve(rootDir);
+  if (!fs.existsSync(start)) return false;
+
+  let visited = 0;
+  const stack: Array<{ dir: string; depth: number }> = [{ dir: start, depth: 0 }];
+  while (stack.length > 0 && visited < MAX_TS_SCAN_ENTRIES) {
+    const current = stack.pop();
+    if (!current) break;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(current.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      visited++;
+      if (visited > MAX_TS_SCAN_ENTRIES) return false;
+      if (entry.isDirectory()) {
+        if (current.depth < MAX_TS_SCAN_DEPTH && !SKIP_SCAN_DIRS.has(entry.name)) {
+          stack.push({ dir: path.join(current.dir, entry.name), depth: current.depth + 1 });
+        }
+      } else if (entry.isFile() && isNonTestTypeScriptFile(entry.name)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 function findTsconfigPath(appRoot: string): string | undefined {
   const envTsconfig = process.env.TSX_TSCONFIG_PATH?.trim();
@@ -53,6 +133,17 @@ function shouldFallbackToTsx(error: unknown): boolean {
 function isVoiceTsxActiveFor(tsconfigPath: string | undefined): boolean {
   if (!activeVoiceTsx) return false;
   return tsconfigPath === undefined || activeVoiceTsx.tsconfigPath === tsconfigPath;
+}
+
+async function resetVoiceTsxLoader(): Promise<void> {
+  if (pendingVoiceTsx) {
+    await pendingVoiceTsx.promise;
+  }
+  if (activeVoiceTsx) {
+    const prev = activeVoiceTsx;
+    activeVoiceTsx = null;
+    await prev.unregister();
+  }
 }
 
 async function ensureVoiceTsxRegistered(tsconfigPath: string | undefined): Promise<boolean> {
@@ -93,6 +184,35 @@ async function ensureVoiceTsxRegistered(tsconfigPath: string | undefined): Promi
   return pending.promise;
 }
 
+function normalizeImportedModule(mod: Record<string, unknown>): Record<string, unknown> {
+  const def = mod.default;
+  if (
+    typeof def === 'object' &&
+    def !== null &&
+    (def as { __esModule?: unknown }).__esModule === true
+  ) {
+    return def as Record<string, unknown>;
+  }
+  return mod;
+}
+
+async function importVoiceWithTsImport(
+  fileUrl: string,
+  tsconfigPath: string | undefined,
+): Promise<Record<string, unknown>> {
+  const tsx = (await import('tsx/esm/api')) as {
+    tsImport: (
+      specifier: string,
+      options: { parentURL: string; tsconfig?: string },
+    ) => Promise<Record<string, unknown>>;
+  };
+  const mod = await tsx.tsImport(fileUrl, {
+    parentURL: import.meta.url,
+    ...(tsconfigPath ? { tsconfig: tsconfigPath } : {}),
+  });
+  return normalizeImportedModule(mod);
+}
+
 function isVoiceDefinition(value: unknown): value is VoiceDefinition {
   return (
     typeof value === 'object' &&
@@ -124,10 +244,17 @@ async function scanVoicesDir(
   if (files.length === 0) return [];
 
   const tsconfigPath = javascriptOnly ? undefined : findTsconfigPath(appRoot);
+  const isEsm = !javascriptOnly && isNearestPackageEsm(appRoot);
+
   if (!javascriptOnly) {
-    const hasTsFiles = files.some((file) => file.endsWith('.ts'));
-    if (hasTsFiles) {
-      await ensureVoiceTsxRegistered(tsconfigPath);
+    if (isEsm) {
+      const hasTsFiles =
+        files.some((file) => file.endsWith('.ts')) || hasTypeScriptSourceFiles(appRoot);
+      if (hasTsFiles) {
+        await ensureVoiceTsxRegistered(tsconfigPath);
+      }
+    } else if (activeVoiceTsx) {
+      await resetVoiceTsxLoader();
     }
   }
 
@@ -144,22 +271,19 @@ async function scanVoicesDir(
         if (!file) continue;
         const filePath = path.join(dir, file);
         const fileUrl = pathToFileURL(filePath).href;
-        const isTsFile = file.endsWith('.ts');
-        const hadTsxBefore = !javascriptOnly && isVoiceTsxActiveFor(tsconfigPath);
         try {
           let mod: Record<string, unknown>;
-          try {
+          if (javascriptOnly || isEsm) {
             mod = (await import(fileUrl)) as Record<string, unknown>;
-          } catch (error) {
-            if (!javascriptOnly && !isTsFile && !hadTsxBefore && shouldFallbackToTsx(error)) {
-              const registered = await ensureVoiceTsxRegistered(tsconfigPath);
-              if (registered) {
-                mod = (await import(`${fileUrl}?plumbus_tsx_retry=1`)) as Record<string, unknown>;
+          } else {
+            try {
+              mod = (await import(fileUrl)) as Record<string, unknown>;
+            } catch (error) {
+              if (shouldFallbackToTsx(error)) {
+                mod = await importVoiceWithTsImport(fileUrl, tsconfigPath);
               } else {
                 throw error;
               }
-            } else {
-              throw error;
             }
           }
           const collected: VoiceDefinition[] = [];

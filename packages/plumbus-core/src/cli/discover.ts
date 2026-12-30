@@ -13,14 +13,14 @@ import {
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { is } from 'drizzle-orm';
+import { PgTable } from 'drizzle-orm/pg-core';
 import type { CapabilityContract } from '../types/capability.js';
 import type { EntityDefinition } from '../types/entity.js';
 import type { EventDefinition } from '../types/event.js';
 import type { FlowDefinition } from '../types/flow.js';
 import type { PromptDefinition } from '../types/prompt.js';
 import type { TranslationDefinition } from '../types/translation.js';
-import { is } from 'drizzle-orm';
-import { PgTable } from 'drizzle-orm/pg-core';
 
 export interface DiscoveredResources {
   capabilities: CapabilityContract[];
@@ -349,8 +349,8 @@ export async function discoverResources(
   ];
   const hasTypeScriptFiles = allFileLists.some((list) => list.some((file) => file.endsWith('.ts')));
 
-  // Skip tsx entirely for .js-only apps and for native-TS Node runtimes without tsconfig paths.
-  // Non-erasable TS syntax or extensionless/.js-to-.ts imports trigger lazy tsx fallback once.
+  // Skip tsx for plain .js-only apps; register tsx upfront once for ESM TypeScript apps
+  // (and keep tsx unregistered for typeless packages so Node's native loader handles ESM .ts).
   await prepareTsLoader(appRoot, hasTypeScriptFiles);
 
   const [

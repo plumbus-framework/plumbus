@@ -152,4 +152,51 @@ process.stdout.write(JSON.stringify({
     });
     expect(JSON.parse(out)).toEqual({ names: ['support'], helperEvals: 1, fileEvals: 1 });
   });
+
+  it('loads mixed .js -> .js -> .ts chains and deduplicates .js barrel exports once', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'plumbus-voices-mixed-'));
+    directories.push(root);
+    await mkdir(join(root, 'app/voices'), { recursive: true });
+    await mkdir(join(root, 'app/helpers'), { recursive: true });
+    await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'app', type: 'module' }));
+    await writeFile(
+      join(root, 'app/helpers/leaf.ts'),
+      `globalThis.__mixedVoiceLeaf = (globalThis.__mixedVoiceLeaf ?? 0) + 1;\nexport const NAME: string = 'mixed-voice';`,
+    );
+    await writeFile(join(root, 'app/helpers/bridge.js'), `export { NAME } from './leaf.js';`);
+    await writeFile(
+      join(root, 'app/voices/concierge.js'),
+      `import { NAME } from '../helpers/bridge.js';
+globalThis.__mixedVoiceFile = (globalThis.__mixedVoiceFile ?? 0) + 1;
+export const concierge = { kind: 'voice', name: NAME };`,
+    );
+    await writeFile(
+      join(root, 'app/voices/index.js'),
+      `export { concierge } from './concierge.js';`,
+    );
+
+    const script = `const { discoverVoices } = await import(${JSON.stringify(pathToFileURL(built).href)});
+const voices = await discoverVoices({ appRoot: ${JSON.stringify(root)} });
+process.stdout.write(JSON.stringify({
+  names: voices.map((v) => v.name),
+  leafEvals: globalThis.__mixedVoiceLeaf ?? 0,
+  fileEvals: globalThis.__mixedVoiceFile ?? 0,
+}));`;
+    const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+      encoding: 'utf8',
+    });
+    expect(JSON.parse(out)).toEqual({ names: ['mixed-voice'], leafEvals: 1, fileEvals: 1 });
+  });
+
+  it('discovers TypeScript voices in apps without package.json type=module', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'plumbus-voices-typeless-'));
+    directories.push(root);
+    await mkdir(join(root, 'app/voices'), { recursive: true });
+    await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'typeless-app' }));
+    await writeFile(
+      join(root, 'app/voices/typeless.ts'),
+      `const name: string = 'typeless-voice';\nexport const voice = { kind: 'voice', name };`,
+    );
+    expect(discoveredNames(root)).toEqual(['typeless-voice']);
+  });
 });

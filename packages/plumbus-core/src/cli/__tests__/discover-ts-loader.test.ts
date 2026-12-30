@@ -371,4 +371,102 @@ throw new Error('runtime boom');`,
 
     expect(result).toEqual({ count: 1, failures: 1 });
   });
+
+  it('loads mixed .js -> .js -> .ts chains and deduplicates .js barrel exports without split identity', async () => {
+    const root = await createAppRoot();
+    await mkdir(join(root, 'app/helpers'), { recursive: true });
+    await writeFile(join(root, 'config/leaf.ts'), `export const PREFIX: string = 'mixed-js-ts';`);
+    await writeFile(join(root, 'config/bridge.js'), `export { PREFIX } from './leaf.js';`);
+    await writeFile(
+      join(root, 'config/app.config.js'),
+      `import { PREFIX } from './bridge.js';\nexport const config = { queue: { prefix: PREFIX } };`,
+    );
+
+    await writeFile(
+      join(root, 'app/helpers/leaf.ts'),
+      `globalThis.__leafEvals = (globalThis.__leafEvals ?? 0) + 1;\nexport const DOMAIN: string = 'mixed';`,
+    );
+    await writeFile(join(root, 'app/helpers/bridge.js'), `export { DOMAIN } from './leaf.js';`);
+    await writeFile(
+      join(root, 'app/capabilities/orders.js'),
+      `import { DOMAIN } from '../helpers/bridge.js';
+globalThis.__ordersJsEvals = (globalThis.__ordersJsEvals ?? 0) + 1;
+export const listOrders = { name: 'orders.list', kind: 'query', domain: DOMAIN, handler: async () => ({}), effects: { data: [], events: [], external: [], ai: false } };`,
+    );
+    await writeFile(
+      join(root, 'app/capabilities/index.js'),
+      `export { listOrders } from './orders.js';`,
+    );
+
+    const result = runSubprocess<{
+      prefix: string;
+      caps: Array<{ name: string; domain: string }>;
+      leafEvals: number;
+      ordersEvals: number;
+    }>(`
+      const { loadAppConfig } = await import(${JSON.stringify(pathToFileURL(builtAppConfig).href)});
+      const { discoverResources } = await import(${JSON.stringify(pathToFileURL(builtDiscover).href)});
+      const cfg = await loadAppConfig({ env: {} }, ${JSON.stringify(root)});
+      const res = await discoverResources(${JSON.stringify(root)});
+      process.stdout.write(JSON.stringify({
+        prefix: cfg.queue.prefix,
+        caps: res.capabilities.map((c) => ({ name: c.name, domain: c.domain })),
+        leafEvals: globalThis.__leafEvals ?? 0,
+        ordersEvals: globalThis.__ordersJsEvals ?? 0,
+      }));
+    `);
+
+    expect(result).toEqual({
+      prefix: 'mixed-js-ts',
+      caps: [{ name: 'orders.list', domain: 'mixed' }],
+      leafEvals: 1,
+      ordersEvals: 1,
+    });
+  });
+
+  it('loads config/app.config.ts and TypeScript capabilities in apps without package.json type=module', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'plumbus-ts-loader-typeless-'));
+    directories.push(root);
+    await mkdir(join(root, 'config'), { recursive: true });
+    await mkdir(join(root, 'app/capabilities'), { recursive: true });
+    await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'typeless-app' }));
+    await writeFile(
+      join(root, 'config/helper.ts'),
+      `export const PREFIX: string = 'typeless-prefix';`,
+    );
+    await writeFile(
+      join(root, 'config/app.config.ts'),
+      `import { PREFIX } from './helper.js';\nexport default { queue: { prefix: PREFIX } };`,
+    );
+    await writeFile(
+      join(root, 'app/capabilities/hello.ts'),
+      `const domain: string = 'typeless';
+export const hello = {
+  name: 'hello',
+  kind: 'query',
+  domain,
+  handler: async () => ({ ok: true }),
+  effects: { data: [], events: [], external: [], ai: false },
+};`,
+    );
+
+    const result = runSubprocess<{
+      prefix: string;
+      caps: Array<{ name: string; domain: string }>;
+    }>(`
+      const { loadAppConfig } = await import(${JSON.stringify(pathToFileURL(builtAppConfig).href)});
+      const { discoverResources } = await import(${JSON.stringify(pathToFileURL(builtDiscover).href)});
+      const cfg = await loadAppConfig({ env: {} }, ${JSON.stringify(root)});
+      const res = await discoverResources(${JSON.stringify(root)});
+      process.stdout.write(JSON.stringify({
+        prefix: cfg.queue.prefix,
+        caps: res.capabilities.map((c) => ({ name: c.name, domain: c.domain })),
+      }));
+    `);
+
+    expect(result).toEqual({
+      prefix: 'typeless-prefix',
+      caps: [{ name: 'hello', domain: 'typeless' }],
+    });
+  });
 });
