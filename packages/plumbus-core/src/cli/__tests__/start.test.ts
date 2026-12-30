@@ -164,4 +164,11 @@ describe('CLI start command', () => {
 
     expect(closeQueues).toHaveBeenCalledTimes(1);
   });
+
+  it('closes queues if loadServerExtensions rejects during parallel startup', async () => {
+    vi.mocked(loadServerExtensions).mockRejectedValueOnce(new Error('server hook failed'));
+
+    await expect(startProductionServer({ db: {} as never })).rejects.toThrow('server hook failed');
+    expect(closeQueues).toHaveBeenCalledTimes(1);
+  });
 });

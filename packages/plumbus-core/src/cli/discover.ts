@@ -1,6 +1,7 @@
 import type { DecisionDefinition, DecisionRuntimeModule } from '@plumbus/ai-decision/types';
 import { z } from 'zod';
 import { PlumbusError } from '../errors/index.js';
+import { importModuleWithTsxFallback, prepareTsLoader } from '../runtime/ts-loader.js';
 import {
   type DiscoveryFailure,
   describeDiscoveryFailure,
@@ -11,17 +12,15 @@ import {
 // defineEvent, definePrompt exports and returns them.
 
 import * as fs from 'node:fs';
-import { createRequire } from 'node:module';
 import * as path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { is } from 'drizzle-orm';
+import { PgTable } from 'drizzle-orm/pg-core';
 import type { CapabilityContract } from '../types/capability.js';
 import type { EntityDefinition } from '../types/entity.js';
 import type { EventDefinition } from '../types/event.js';
 import type { FlowDefinition } from '../types/flow.js';
 import type { PromptDefinition } from '../types/prompt.js';
 import type { TranslationDefinition } from '../types/translation.js';
-import { is } from 'drizzle-orm';
-import { PgTable } from 'drizzle-orm/pg-core';
 
 export interface DiscoveredResources {
   capabilities: CapabilityContract[];
@@ -85,22 +84,10 @@ function exportedValues(value: unknown): unknown[] {
 
 const DISCOVERY_IMPORT_CONCURRENCY = 12;
 
-/**
- * Scan a directory for .ts/.js files and dynamically import all exports.
- * Test files (`*.test.*`, `*.spec.*`, anything under `__tests__/`) and `.d.ts` are skipped:
- * they cannot be imported outside the test runner.
- * Imports run with bounded concurrency and results are assembled in deterministic
- * sorted path order (collections expanded, each value once).
- */
-async function scanDir(
-  dir: string,
-  kind: string,
-  strict: boolean,
-  onLoadError: (failure: DiscoveryFailure) => void,
-): Promise<unknown[]> {
+function listResourceFiles(dir: string): string[] {
   if (!fs.existsSync(dir)) return [];
 
-  const files = fs
+  return fs
     .readdirSync(dir, { recursive: true })
     .map((f) => String(f))
     .filter(
@@ -114,6 +101,37 @@ async function scanDir(
         !f.split(path.sep).includes('__tests__'),
     )
     .sort();
+}
+
+function listSchemaFiles(dir: string): string[] {
+  if (!fs.existsSync(dir)) return [];
+
+  return fs
+    .readdirSync(dir)
+    .filter(
+      (f) =>
+        (f.endsWith('.ts') || f.endsWith('.js')) &&
+        !f.endsWith('.d.ts') &&
+        !f.endsWith('.test.ts') &&
+        !f.endsWith('.test.js'),
+    )
+    .sort();
+}
+
+/**
+ * Import a pre-listed sorted set of .ts/.js files from `dir` with bounded concurrency.
+ * Results and errors are assembled in deterministic sorted path order (collections expanded,
+ * each value once).
+ */
+async function scanDirFiles(
+  dir: string,
+  files: string[],
+  appRoot: string,
+  kind: string,
+  strict: boolean,
+  onLoadError: (failure: DiscoveryFailure) => void,
+): Promise<unknown[]> {
+  if (files.length === 0) return [];
 
   const perFileValues: Array<unknown[] | undefined> = new Array(files.length);
   const perFileErrors: Array<DiscoveryFailure | undefined> = new Array(files.length);
@@ -127,9 +145,8 @@ async function scanDir(
         const file = files[idx];
         if (!file) continue;
         const filePath = path.join(dir, file);
-        const fileUrl = pathToFileURL(filePath).href;
         try {
-          const mod = (await import(fileUrl)) as Record<string, unknown>;
+          const mod = await importModuleWithTsxFallback(filePath, appRoot, { prechecked: true });
           const collected: unknown[] = [];
           for (const value of Object.values(mod)) {
             collected.push(...exportedValues(value));
@@ -226,42 +243,59 @@ function isTranslation(v: unknown): v is TranslationDefinition {
   );
 }
 
-async function scanSchemaDir(
+async function scanSchemaDirFiles(
   dir: string,
+  files: string[],
+  appRoot: string,
   strict: boolean,
   onLoadError: (failure: DiscoveryFailure) => void,
 ): Promise<Record<string, unknown>> {
-  if (!fs.existsSync(dir)) {
+  if (files.length === 0) {
     return {};
   }
 
-  const files = fs
-    .readdirSync(dir)
-    .filter(
-      (f) =>
-        (f.endsWith('.ts') || f.endsWith('.js')) &&
-        !f.endsWith('.d.ts') &&
-        !f.endsWith('.test.ts') &&
-        !f.endsWith('.test.js'),
-    );
+  const perFileEntries: Array<[string, unknown][] | undefined> = new Array(files.length);
+  const perFileErrors: Array<DiscoveryFailure | undefined> = new Array(files.length);
 
-  const schemas: Record<string, unknown> = {};
-
-  for (const file of files) {
-    const filePath = path.join(dir, file);
-    const fileUrl = pathToFileURL(filePath).href;
-    const fileBase = path.basename(file, path.extname(file));
-    try {
-      const mod = (await import(fileUrl)) as Record<string, unknown>;
-      for (const [exportName, value] of Object.entries(mod)) {
-        if (is(value, PgTable)) {
-          schemas[`${fileBase}.${exportName}`] = value;
+  let nextIndex = 0;
+  const workerCount = Math.min(DISCOVERY_IMPORT_CONCURRENCY, files.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < files.length) {
+        const idx = nextIndex++;
+        const file = files[idx];
+        if (!file) continue;
+        const filePath = path.join(dir, file);
+        const fileBase = path.basename(file, path.extname(file));
+        try {
+          const mod = await importModuleWithTsxFallback(filePath, appRoot, { prechecked: true });
+          const entries: [string, unknown][] = [];
+          for (const [exportName, value] of Object.entries(mod)) {
+            if (is(value, PgTable)) {
+              entries.push([`${fileBase}.${exportName}`, value]);
+            }
+          }
+          perFileEntries[idx] = entries;
+        } catch (err) {
+          perFileErrors[idx] = describeDiscoveryFailure('schema', file, err);
         }
       }
-    } catch (err) {
-      const failed = describeDiscoveryFailure('schema', file, err);
+    }),
+  );
+
+  const schemas: Record<string, unknown> = {};
+  for (let i = 0; i < files.length; i++) {
+    const failed = perFileErrors[i];
+    if (failed) {
       if (strict) throw unableToLoad(failed);
       onLoadError(failed);
+      continue;
+    }
+    const entries = perFileEntries[i];
+    if (entries) {
+      for (const [key, value] of entries) {
+        schemas[key] = value;
+      }
     }
   }
 
@@ -284,68 +318,90 @@ export async function discoverResources(
   const appDir = path.join(appRoot, 'app');
   const strict = new Set(options.strict ?? []);
   const onLoadError = options.onLoadError ?? reportOnStderr;
-  const scan = (dir: StrictDiscoveryDirectory, kind: string) =>
-    scanDir(path.join(appDir, dir), kind, strict.has(dir), onLoadError);
 
-  // Register tsx to allow importing TypeScript files from consumer projects.
-  // Use createRequire to resolve tsx from the framework's own node_modules,
-  // since it may not be installed in the consumer project.
-  let unregister: (() => void) | undefined;
-  try {
-    const require = createRequire(import.meta.url);
-    const tsxPath = require.resolve('tsx/esm/api');
-    const tsx = await import(pathToFileURL(tsxPath).href);
-    unregister = tsx.register();
-  } catch {
-    // tsx not available; only .js files will be importable
-  }
+  const capDir = path.join(appDir, 'capabilities');
+  const entityDir = path.join(appDir, 'entities');
+  const flowDir = path.join(appDir, 'flows');
+  const eventDir = path.join(appDir, 'events');
+  const promptDir = path.join(appDir, 'prompts');
+  const decisionDir = path.join(appDir, 'decisions');
+  const translationDir = path.join(appDir, 'translations');
+  const schemaDir = path.join(appDir, 'schemas');
 
-  try {
-    const [
-      capExports,
-      entityExports,
-      flowExports,
-      eventExports,
-      promptExports,
-      decisionExports,
-      translationExports,
-      schemaExports,
-    ] = await Promise.all([
-      scan('capabilities', 'capability'),
-      scan('entities', 'entity'),
-      scan('flows', 'flow'),
-      scan('events', 'event'),
-      scan('prompts', 'prompt'),
-      scanDir(path.join(appDir, 'decisions'), 'decision', true, onLoadError),
-      scan('translations', 'translation'),
-      scanSchemaDir(path.join(appDir, 'schemas'), strict.has('schemas'), onLoadError),
-    ]);
+  const capFiles = listResourceFiles(capDir);
+  const entityFiles = listResourceFiles(entityDir);
+  const flowFiles = listResourceFiles(flowDir);
+  const eventFiles = listResourceFiles(eventDir);
+  const promptFiles = listResourceFiles(promptDir);
+  const decisionFiles = listResourceFiles(decisionDir);
+  const translationFiles = listResourceFiles(translationDir);
+  const schemaFiles = listSchemaFiles(schemaDir);
 
-    const decisions: DecisionDefinition[] = [];
-    if (decisionExports.length > 0) {
-      const packageName = '@plumbus/ai-decision';
-      const runtime = (await import(packageName)) as DecisionRuntimeModule;
-      const markerSchema = z.object({ kind: z.literal('decision') });
-      for (const value of new Set(decisionExports)) {
-        if (markerSchema.safeParse(value).success) {
-          decisions.push(runtime.defineDecision(value as DecisionDefinition));
-        }
+  const allFileLists = [
+    capFiles,
+    entityFiles,
+    flowFiles,
+    eventFiles,
+    promptFiles,
+    decisionFiles,
+    translationFiles,
+    schemaFiles,
+  ];
+  const hasTypeScriptFiles = allFileLists.some((list) => list.some((file) => file.endsWith('.ts')));
+
+  // Skip tsx for plain .js-only apps; register tsx upfront once for ESM TypeScript apps
+  // (and keep tsx unregistered for typeless packages so Node's native loader handles ESM .ts).
+  await prepareTsLoader(appRoot, hasTypeScriptFiles);
+
+  const [
+    capExports,
+    entityExports,
+    flowExports,
+    eventExports,
+    promptExports,
+    decisionExports,
+    translationExports,
+    schemaExports,
+  ] = await Promise.all([
+    scanDirFiles(capDir, capFiles, appRoot, 'capability', strict.has('capabilities'), onLoadError),
+    scanDirFiles(entityDir, entityFiles, appRoot, 'entity', strict.has('entities'), onLoadError),
+    scanDirFiles(flowDir, flowFiles, appRoot, 'flow', strict.has('flows'), onLoadError),
+    scanDirFiles(eventDir, eventFiles, appRoot, 'event', strict.has('events'), onLoadError),
+    scanDirFiles(promptDir, promptFiles, appRoot, 'prompt', strict.has('prompts'), onLoadError),
+    scanDirFiles(decisionDir, decisionFiles, appRoot, 'decision', true, onLoadError),
+    scanDirFiles(
+      translationDir,
+      translationFiles,
+      appRoot,
+      'translation',
+      strict.has('translations'),
+      onLoadError,
+    ),
+    scanSchemaDirFiles(schemaDir, schemaFiles, appRoot, strict.has('schemas'), onLoadError),
+  ]);
+
+  const decisions: DecisionDefinition[] = [];
+  if (decisionExports.length > 0) {
+    const packageName = '@plumbus/ai-decision';
+    const runtime = (await import(packageName)) as DecisionRuntimeModule;
+    const markerSchema = z.object({ kind: z.literal('decision') });
+    for (const value of new Set(decisionExports)) {
+      if (markerSchema.safeParse(value).success) {
+        decisions.push(runtime.defineDecision(value as DecisionDefinition));
       }
     }
-
-    return {
-      capabilities: capExports.filter(isCapability),
-      entities: entityExports.filter(isEntity),
-      flows: flowExports.filter(isFlow),
-      events: eventExports.filter(isEvent),
-      prompts: promptExports.filter(isPrompt),
-      decisions,
-      translations: translationExports.filter(isTranslation),
-      schemas: schemaExports,
-    };
-  } finally {
-    unregister?.();
   }
+
+  return {
+    capabilities: capExports.filter(isCapability),
+    entities: entityExports.filter(isEntity),
+    flows: flowExports.filter(isFlow),
+    events: eventExports.filter(isEvent),
+    prompts: promptExports.filter(isPrompt),
+    decisions,
+    translations: translationExports.filter(isTranslation),
+    schemas: schemaExports,
+  };
 }
 
 /**

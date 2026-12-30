@@ -1,17 +1,14 @@
 import * as path from 'node:path';
-import { z } from 'zod';
 import { createErrorService } from '../errors/index.js';
 import { assertNoSymlinkPath } from './symlink-guard.js';
 
 export { assertNoSymlinkPath };
 
+const SCAFFOLD_NAME_REGEX = /^[A-Za-z][A-Za-z0-9]*(?:[ _-][A-Za-z0-9]+)*$/;
+const PATH_SEGMENT_REGEX = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+
 export function assertScaffoldName(name: string): void {
-  if (
-    !z
-      .string()
-      .regex(/^[A-Za-z][A-Za-z0-9]*(?:[ _-][A-Za-z0-9]+)*$/)
-      .safeParse(name).success
-  ) {
+  if (typeof name !== 'string' || !SCAFFOLD_NAME_REGEX.test(name)) {
     throw createErrorService().validation(
       'Invalid scaffold name: use letters, numbers, spaces, hyphens, or underscores',
     );
@@ -19,18 +16,16 @@ export function assertScaffoldName(name: string): void {
 }
 
 export function assertPathSegment(value: string): void {
-  if (
-    !z
-      .string()
-      .regex(/^[A-Za-z0-9][A-Za-z0-9_.-]*$/)
-      .refine((part) => !part.includes('..'))
-      .safeParse(value).success
-  ) {
+  if (typeof value !== 'string' || !PATH_SEGMENT_REGEX.test(value) || value.includes('..')) {
     throw createErrorService().validation('Invalid generated path segment');
   }
 }
 
-export function resolveGeneratedPath(outputRoot: string, filePath: string): string {
+export function resolveGeneratedPath(
+  outputRoot: string,
+  filePath: string,
+  verifiedDirs?: Set<string>,
+): string {
   const components = filePath.replaceAll('\\', '/').split('/');
   if (
     path.isAbsolute(filePath) ||
@@ -49,6 +44,6 @@ export function resolveGeneratedPath(outputRoot: string, filePath: string): stri
     path.isAbsolute(relative)
   )
     throw createErrorService().validation('Generated path must stay within its output directory');
-  assertNoSymlinkPath(resolved);
+  assertNoSymlinkPath(resolved, verifiedDirs);
   return resolved;
 }
