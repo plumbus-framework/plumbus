@@ -1099,7 +1099,7 @@ function createAiUsageBridge(
     return next;
   };
 
-  // Fences cache writes globally without raising `globalChangeEpoch` (for unspecified rejections).
+  // Fences cache writes globally without bumping per-key change epochs (for unspecified rejections).
   const bumpWriteAll = (state: DbBridgeState): number => {
     const next = ++state.seq;
     state.globalWriteEpoch = next;
@@ -1535,7 +1535,12 @@ function createAiUsageBridge(
             state.confirmedByKey.delete(key);
             continue;
           }
-          if (versionOf(state, key) <= overflowSeq) {
+          if (hasNewerDifferentCustomer(state, key, r.provider_customer_id, seqBefore)) {
+            bumpChange(state, key);
+            continue;
+          }
+          const prior = state.confirmedByKey.get(key);
+          if (changeVersionOf(state, key) <= seqBefore && (!prior || prior.readSeq <= seqBefore)) {
             recordConfirmedCustomer(state, key, r.provider_customer_id, overflowSeq);
           }
         }

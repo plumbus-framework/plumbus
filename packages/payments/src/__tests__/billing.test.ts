@@ -3809,7 +3809,7 @@ describe('usage and purchases', () => {
         const aPromise = hookRej(makeRecord('15d-a', 'tenant-a'), undefined, dbRej);
         await aGate;
         // Fire 6 meter-error-report webhooks for unrelated `cus_unrelated` while tenant-a
-        // lookup is in flight: none should raise `globalChangeEpoch` or invalidate tenant-a.
+        // lookup is in flight: none should raise `globalEpoch` or invalidate tenant-a.
         for (let i = 0; i < 6; i++) {
           await hookRej(makeRecord(`15d-b-${i}`, 'tenant-b'), undefined, dbRej);
           const report = envRej.fake.meterErrorReport();
@@ -4514,6 +4514,113 @@ describe('usage and purchases', () => {
           }
           await expect(callP).rejects.toThrow(/changed repeatedly/);
           expect(envOvReplace.fake.usage.some((u) => u.customerId === 'cus_ovr_A')).toBe(false);
+        } finally {
+          clock.mockRestore();
+        }
+      }
+
+      // 18e. Delayed 4th overflow batch returning old A started BEFORE a concurrent `resubmit()`
+      //      confirmed new B must NOT overwrite B's confirmation or allow the 4th lookup to meter A (R16 Astra & Opus)
+      {
+        const envOvDelay = billingEnv();
+        const hookOvDelay = envOvDelay.payments.billing.aiUsageBridge({
+          meter: 'aiTokens',
+          value: 'tokens',
+          customerRevalidateMs: 1,
+        });
+        let now = 880_000_000;
+        const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+        try {
+          const baseOverflow = Array.from({ length: 500 }, (_, i) => ({
+            tenant_id: `tenant-ovd-${i}`,
+            owner_id: `tenant-ovd-${i}`,
+            livemode: false,
+            provider_customer_id: `cus_ovd_${i}`,
+          }));
+          let ovCount = 0;
+          let attemptStarted!: () => void;
+          let releaseAttempt!: (rows: unknown[]) => void;
+          let fourthOvStarted!: () => void;
+          let releaseFourthOv!: (rows: unknown[]) => void;
+          const dbOvDelay = {
+            async execute(query: unknown) {
+              const rawSql = JSON.stringify(query);
+              if (rawSql.includes('updated_at')) {
+                ovCount++;
+                if (ovCount === 4) {
+                  fourthOvStarted();
+                  return new Promise<unknown[]>((r) => {
+                    releaseFourthOv = r;
+                  });
+                }
+                return [
+                  {
+                    tenant_id: 'tenant-ovd-target',
+                    owner_id: 'tenant-ovd-target',
+                    livemode: false,
+                    provider_customer_id: 'cus_ovd_A',
+                  },
+                  ...baseOverflow,
+                ];
+              }
+              if (rawSql.includes('tenant-ovd-trig')) return [];
+              if (rawSql.includes('tenant-ovd-target')) {
+                if (ovCount === 4) {
+                  // Concurrent resubmit reads fresh B
+                  return [{ provider_customer_id: 'cus_ovd_B' }];
+                }
+                attemptStarted();
+                return new Promise<unknown[]>((r) => {
+                  releaseAttempt = r;
+                });
+              }
+              return [];
+            },
+          };
+          let gate = new Promise<void>((r) => {
+            attemptStarted = r;
+          });
+          const callP = hookOvDelay(makeRecord('18e-1', 'tenant-ovd-target'), undefined, dbOvDelay);
+          for (let a = 0; a < 3; a++) {
+            await gate;
+            now += 10;
+            await hookOvDelay(makeRecord(`18e-trig-${a}`, 'tenant-ovd-trig'), undefined, dbOvDelay);
+            gate = new Promise<void>((r) => {
+              attemptStarted = r;
+            });
+            releaseAttempt([{ provider_customer_id: 'cus_ovd_A' }]);
+          }
+          // 4th attempt starts against A
+          await gate;
+          // 4th overflow check starts and pauses (having captured pre-replacement A)
+          const ov4Gate = new Promise<void>((r) => {
+            fourthOvStarted = r;
+          });
+          now += 10;
+          const trig4P = hookOvDelay(
+            makeRecord('18e-trig-3', 'tenant-ovd-trig'),
+            undefined,
+            dbOvDelay,
+          );
+          await ov4Gate;
+          // Concurrent resubmit confirms and meters B while 4th overflow is paused
+          await hookOvDelay.resubmit(makeRecord('18e-resub', 'tenant-ovd-target'), dbOvDelay);
+          // Delayed 4th overflow returns stale A
+          releaseFourthOv([
+            {
+              tenant_id: 'tenant-ovd-target',
+              owner_id: 'tenant-ovd-target',
+              livemode: false,
+              provider_customer_id: 'cus_ovd_A',
+            },
+            ...baseOverflow,
+          ]);
+          await trig4P;
+          // Release 4th lookup returning A — must NOT meter A!
+          releaseAttempt([{ provider_customer_id: 'cus_ovd_A' }]);
+          await expect(callP).rejects.toThrow(/changed repeatedly/);
+          expect(envOvDelay.fake.usage.some((u) => u.customerId === 'cus_ovd_A')).toBe(false);
+          expect(envOvDelay.fake.usage.some((u) => u.customerId === 'cus_ovd_B')).toBe(true);
         } finally {
           clock.mockRestore();
         }
