@@ -3411,8 +3411,9 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       handler: async () => ({ ok: true }),
     });
 
-    const store = createInMemoryIdempotencyStore();
     for (const depth of [3_000, 8_000]) {
+      const store = createInMemoryIdempotencyStore();
+      const claim = vi.spyOn(store, 'claim');
       const deep = buildNested(depth);
 
       // Denied caller: must NEVER throw RangeError; must return forbidden + denied audit row.
@@ -3427,13 +3428,20 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
 
       // Anonymous caller (optional mode): runs handler cleanly with zero RangeError.
       const anonCtx = createTestContext({
-        auth: { userId: undefined, roles: [], scopes: [], provider: 'anonymous' },
+        auth: {
+          userId: undefined,
+          tenantId: undefined,
+          roles: [],
+          scopes: [],
+          provider: 'anonymous',
+        },
       });
       const anon = await executeIdempotent(publicDeepCap, anonCtx, deep, {
         key: `deep-anon-${depth}`,
         store,
       });
       expect(anon).toMatchObject({ success: true, replayed: false, data: { ok: true } });
+      expect(claim).not.toHaveBeenCalled();
 
       // Allowed authenticated caller: never throws RangeError (either succeeds cleanly or fails
       // closed with structured validation error if hashing exceeds JS stack limit).
