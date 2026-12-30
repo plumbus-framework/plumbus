@@ -1,6 +1,6 @@
-import { createErrorService } from '@plumbus/core';
-import { isApiExposed, type CapabilityContract } from '@plumbus/core';
+import { type CapabilityContract, createErrorService, isApiExposed } from '@plumbus/core';
 import { apiVersionFromManifest } from '../manifest/api-version.js';
+import { extractPathParamNames } from '../manifest/path-params.js';
 import { resolveExposure } from '../manifest/resolve.js';
 import { requiredApiScopes } from '../manifest/scopes.js';
 import type { ApiManifest, ApiManifestEntry, SecurityScheme } from '../manifest/types.js';
@@ -9,19 +9,21 @@ import {
   buildPathParameters,
   buildRequestBodySchema,
 } from './schema-params.js';
-import { zodToOpenApiSchema } from './zod-to-openapi-schema.js';
 import type { OpenApiDocument } from './types.js';
+import { zodToOpenApiSchema } from './zod-to-openapi-schema.js';
 
 function methodToOpenApi(method: string): string {
   return method.toLowerCase();
 }
 
-function findManifestEntry(
-  manifest: ApiManifest,
-  cap: CapabilityContract,
-): ApiManifestEntry | undefined {
-  const key = `${cap.domain}.${cap.name}`;
-  return manifest.expose.find((e) => e.capability === key);
+function indexManifestEntries(manifest: ApiManifest): Map<string, ApiManifestEntry> {
+  const byCapability = new Map<string, ApiManifestEntry>();
+  for (const entry of manifest.expose) {
+    if (!byCapability.has(entry.capability)) {
+      byCapability.set(entry.capability, entry);
+    }
+  }
+  return byCapability;
 }
 
 function errorResponseRef(): Record<string, unknown> {
@@ -160,13 +162,14 @@ export function generateOpenApi(
   const paths: Record<string, Record<string, unknown>> = {};
   const apiVersion = apiVersionFromManifest(manifest);
   const registeredMethodPaths = new Set<string>();
+  const manifestEntries = indexManifestEntries(manifest);
 
   for (const cap of caps) {
     if (!isApiExposed(cap)) {
       continue;
     }
 
-    const entry = findManifestEntry(manifest, cap);
+    const entry = manifestEntries.get(`${cap.domain}.${cap.name}`);
     const resolved = resolveExposure(cap, entry);
     const routePath = resolved.path;
     const oaMethod = methodToOpenApi(resolved.method);
@@ -237,10 +240,24 @@ export function generateOpenApi(
       operation['x-plumbus-test'] = resolved.test;
     }
 
-    const pathParameters = buildPathParameters(cap.input, routePath);
+    const pathParamNames = extractPathParamNames(routePath);
+    const convertedInput = zodToOpenApiSchema(cap.input);
+    const pathParameters = buildPathParameters(
+      cap.input,
+      routePath,
+      pathParamNames,
+      convertedInput,
+    );
     const queryParameters =
-      resolved.method === 'GET' ? buildGetQueryParameters(cap.input, routePath) : [];
-    const allParameters = [...pathParameters, ...queryParameters];
+      resolved.method === 'GET'
+        ? buildGetQueryParameters(cap.input, routePath, pathParamNames, convertedInput)
+        : [];
+    const allParameters =
+      queryParameters.length === 0
+        ? pathParameters
+        : pathParameters.length === 0
+          ? queryParameters
+          : [...pathParameters, ...queryParameters];
     if (allParameters.length > 0) {
       operation.parameters = allParameters;
     }
@@ -250,7 +267,7 @@ export function generateOpenApi(
         required: true,
         content: {
           'application/json': {
-            schema: buildRequestBodySchema(cap.input, routePath),
+            schema: buildRequestBodySchema(cap.input, routePath, pathParamNames, convertedInput),
           },
         },
       };

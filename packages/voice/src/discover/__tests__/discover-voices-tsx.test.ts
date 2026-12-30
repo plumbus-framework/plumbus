@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -119,5 +119,37 @@ describe('discoverVoices outside compiled mode', () => {
       `import { LABEL } from '@voice-shared/label';\nexport const v = { kind: 'voice', name: LABEL };`,
     );
     expect(discoveredNames(root)).toEqual(['aliased-voice']);
+  });
+
+  it('evaluates barrel-re-exported voice modules and shared helpers exactly once', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'plumbus-voices-barrel-'));
+    directories.push(root);
+    await mkdir(join(root, 'app/voices'), { recursive: true });
+    await mkdir(join(root, 'app/shared'), { recursive: true });
+    await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'app', type: 'module' }));
+    await writeFile(
+      join(root, 'app/shared/counter.ts'),
+      `globalThis.__voiceHelperEvals = (globalThis.__voiceHelperEvals ?? 0) + 1;
+export enum VoiceNames { Support = 'support' }`,
+    );
+    await writeFile(
+      join(root, 'app/voices/support.ts'),
+      `import { VoiceNames } from '../shared/counter.js';
+globalThis.__voiceFileEvals = (globalThis.__voiceFileEvals ?? 0) + 1;
+export const support = { kind: 'voice', name: VoiceNames.Support };`,
+    );
+    await writeFile(join(root, 'app/voices/index.ts'), `export { support } from './support.js';`);
+
+    const script = `const { discoverVoices } = await import(${JSON.stringify(pathToFileURL(built).href)});
+const voices = await discoverVoices({ appRoot: ${JSON.stringify(root)} });
+process.stdout.write(JSON.stringify({
+  names: voices.map((v) => v.name),
+  helperEvals: globalThis.__voiceHelperEvals ?? 0,
+  fileEvals: globalThis.__voiceFileEvals ?? 0,
+}));`;
+    const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+      encoding: 'utf8',
+    });
+    expect(JSON.parse(out)).toEqual({ names: ['support'], helperEvals: 1, fileEvals: 1 });
   });
 });

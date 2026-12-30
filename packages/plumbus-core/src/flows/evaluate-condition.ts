@@ -27,17 +27,37 @@ export function normalizeFlowConditionExpression(expression: string): string {
   return expression.trim().replace(/\bctx\.state\b/g, 'state');
 }
 
-/**
- * Evaluate a boolean flow condition against flow state.
- * Returns false on empty expression. Throws FlowConditionError on invalid syntax.
- */
-export function evaluateFlowCondition(expression: string, state: unknown): boolean {
-  const trimmed = expression.trim();
-  if (trimmed.length === 0) {
-    return false;
-  }
+type CompareOp = '===' | '!==' | '==' | '!=' | '>=' | '<=' | '>' | '<';
 
-  const normalized = normalizeFlowConditionExpression(trimmed);
+type ConditionNode =
+  | { readonly kind: 'or'; readonly operands: readonly ConditionNode[] }
+  | { readonly kind: 'and'; readonly operands: readonly ConditionNode[] }
+  | { readonly kind: 'not'; readonly arg: ConditionNode }
+  | {
+      readonly kind: 'cmp';
+      readonly op: CompareOp;
+      readonly left: ConditionNode;
+      readonly right: ConditionNode;
+    }
+  | { readonly kind: 'lit'; readonly value: string | number | boolean }
+  | { readonly kind: 'path'; readonly parts: readonly string[] };
+
+const CONDITION_AST_CACHE_MAX = 1024;
+const CONDITION_AST_CACHE_MAX_EXPR_LENGTH = 4096;
+const conditionAstCache = new Map<string, ConditionNode>();
+
+/** @internal Exposed for bounded-cache regression tests. */
+export function getFlowConditionCacheSize(): number {
+  return conditionAstCache.size;
+}
+
+/** @internal Exposed for isolated cache tests. */
+export function clearFlowConditionCache(): void {
+  conditionAstCache.clear();
+}
+
+function compileFlowCondition(expression: string): ConditionNode {
+  const normalized = normalizeFlowConditionExpression(expression);
   if (/\bfunction\b|\bnew\b|\beval\b|\bimport\b|\brequire\b|[;{}]/.test(normalized)) {
     throw new FlowConditionError(
       `Flow condition contains disallowed syntax. ${FLOW_CONDITION_SYNTAX_HINT}`,
@@ -45,14 +65,11 @@ export function evaluateFlowCondition(expression: string, state: unknown): boole
     );
   }
 
-  const stateRoot =
-    state !== null && typeof state === 'object' ? (state as Record<string, unknown>) : {};
-
   try {
-    const parser = new ConditionParser(normalized, stateRoot);
-    const value = parser.parseExpression();
+    const parser = new ConditionParser(normalized);
+    const ast = parser.parseExpression();
     parser.assertConsumed();
-    return Boolean(value);
+    return ast;
   } catch (err) {
     if (err instanceof FlowConditionError) {
       throw err;
@@ -63,6 +80,53 @@ export function evaluateFlowCondition(expression: string, state: unknown): boole
       expression,
     );
   }
+}
+
+function evalCompiledCondition(ast: ConditionNode, state: unknown, expression: string): boolean {
+  const stateRoot =
+    state !== null && typeof state === 'object' ? (state as Record<string, unknown>) : {};
+  try {
+    return Boolean(evalNode(ast, stateRoot));
+  } catch (err) {
+    if (err instanceof FlowConditionError) {
+      throw err;
+    }
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new FlowConditionError(
+      `Invalid flow condition: ${detail}. ${FLOW_CONDITION_SYNTAX_HINT}`,
+      expression,
+    );
+  }
+}
+
+/**
+ * Evaluate a boolean flow condition against flow state.
+ * Returns false on empty expression. Throws FlowConditionError on invalid syntax.
+ */
+export function evaluateFlowCondition(expression: string, state: unknown): boolean {
+  const cached = conditionAstCache.get(expression);
+  if (cached !== undefined) {
+    return evalCompiledCondition(cached, state, expression);
+  }
+
+  const trimmed = expression.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+
+  const ast = compileFlowCondition(expression);
+
+  if (expression.length <= CONDITION_AST_CACHE_MAX_EXPR_LENGTH) {
+    if (conditionAstCache.size >= CONDITION_AST_CACHE_MAX) {
+      const oldest = conditionAstCache.keys().next().value;
+      if (oldest !== undefined) {
+        conditionAstCache.delete(oldest);
+      }
+    }
+    conditionAstCache.set(expression, ast);
+  }
+
+  return evalCompiledCondition(ast, state, expression);
 }
 
 type Token =
@@ -78,14 +142,11 @@ class ConditionParser {
   private pos = 0;
   private readonly tokens: Token[];
 
-  constructor(
-    private readonly source: string,
-    private readonly state: Record<string, unknown>,
-  ) {
+  constructor(private readonly source: string) {
     this.tokens = tokenize(source);
   }
 
-  parseExpression(): unknown {
+  parseExpression(): ConditionNode {
     return this.parseOr();
   }
 
@@ -99,32 +160,38 @@ class ConditionParser {
     }
   }
 
-  private parseOr(): unknown {
-    let left = this.parseAnd();
+  private parseOr(): ConditionNode {
+    const first = this.parseAnd();
+    if (!this.matchOp('||')) {
+      return first;
+    }
+    const operands: ConditionNode[] = [first, this.parseAnd()];
     while (this.matchOp('||')) {
-      const right = this.parseAnd();
-      left = Boolean(left) || Boolean(right);
+      operands.push(this.parseAnd());
     }
-    return left;
+    return { kind: 'or', operands };
   }
 
-  private parseAnd(): unknown {
-    let left = this.parseNot();
+  private parseAnd(): ConditionNode {
+    const first = this.parseNot();
+    if (!this.matchOp('&&')) {
+      return first;
+    }
+    const operands: ConditionNode[] = [first, this.parseNot()];
     while (this.matchOp('&&')) {
-      const right = this.parseNot();
-      left = Boolean(left) && Boolean(right);
+      operands.push(this.parseNot());
     }
-    return left;
+    return { kind: 'and', operands };
   }
 
-  private parseNot(): unknown {
+  private parseNot(): ConditionNode {
     if (this.matchOp('!')) {
-      return !this.parseNot();
+      return { kind: 'not', arg: this.parseNot() };
     }
     return this.parseComparison();
   }
 
-  private parseComparison(): unknown {
+  private parseComparison(): ConditionNode {
     const left = this.parsePrimary();
     const op = this.peekOp();
     if (
@@ -139,12 +206,12 @@ class ConditionParser {
     ) {
       this.pos += 1;
       const right = this.parsePrimary();
-      return compareValues(left, right, op);
+      return { kind: 'cmp', op, left, right };
     }
     return left;
   }
 
-  private parsePrimary(): unknown {
+  private parsePrimary(): ConditionNode {
     const tok = this.tokens[this.pos];
     if (!tok) {
       throw new FlowConditionError('Unexpected end of expression', this.source);
@@ -159,13 +226,14 @@ class ConditionParser {
 
     if (tok.type === 'number' || tok.type === 'string' || tok.type === 'bool') {
       this.pos += 1;
-      return tok.value;
+      return { kind: 'lit', value: tok.value };
     }
 
     if (tok.type === 'ident') {
       this.pos += 1;
       const path = this.readMemberPath(tok.value);
-      return resolveStatePath(this.state, path);
+      const normalizedParts = path[0] === 'state' ? path.slice(1) : path;
+      return { kind: 'path', parts: normalizedParts };
     }
 
     throw new FlowConditionError(`Unexpected token in condition`, this.source);
@@ -174,6 +242,7 @@ class ConditionParser {
   private readMemberPath(first: string): string[] {
     const parts = first.split('.');
     while (this.peekDotIdent()) {
+      this.pos += 1;
       const next = this.tokens[this.pos];
       if (next?.type === 'ident') {
         parts.push(...next.value.split('.'));
@@ -291,21 +360,48 @@ function tokenize(source: string): Token[] {
   return tokens;
 }
 
-function resolveStatePath(state: Record<string, unknown>, parts: string[]): unknown {
-  if (parts[0] === 'state') {
-    parts = parts.slice(1);
-  }
-  let current: unknown = state;
-  for (const part of parts) {
-    if (current === null || typeof current !== 'object') {
-      return undefined;
+function evalNode(node: ConditionNode, state: Record<string, unknown>): unknown {
+  switch (node.kind) {
+    case 'or': {
+      // Evaluate iteratively (avoiding deep recursion on long chains) and eagerly
+      // across all operands so evaluation errors match the original recursive-descent
+      // evaluator semantics.
+      let result = false;
+      for (let i = 0; i < node.operands.length; i += 1) {
+        const rhs = evalNode(node.operands[i] as ConditionNode, state);
+        result = result || Boolean(rhs);
+      }
+      return result;
     }
-    current = (current as Record<string, unknown>)[part];
+    case 'and': {
+      let result = true;
+      for (let i = 0; i < node.operands.length; i += 1) {
+        const rhs = evalNode(node.operands[i] as ConditionNode, state);
+        result = result && Boolean(rhs);
+      }
+      return result;
+    }
+    case 'not':
+      return !evalNode(node.arg, state);
+    case 'cmp':
+      return compareValues(evalNode(node.left, state), evalNode(node.right, state), node.op);
+    case 'lit':
+      return node.value;
+    case 'path': {
+      let current: unknown = state;
+      const parts = node.parts;
+      for (let i = 0; i < parts.length; i += 1) {
+        if (current === null || typeof current !== 'object') {
+          return undefined;
+        }
+        current = (current as Record<string, unknown>)[parts[i] as string];
+      }
+      return current;
+    }
   }
-  return current;
 }
 
-function compareValues(left: unknown, right: unknown, op: string): boolean {
+function compareValues(left: unknown, right: unknown, op: CompareOp): boolean {
   switch (op) {
     case '===':
       return left === right;

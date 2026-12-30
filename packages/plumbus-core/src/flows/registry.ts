@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { isFrozenDataObject } from '../schema/static-schema-cache.js';
 import type { FlowDefinition } from '../types/flow.js';
 
 /**
@@ -9,6 +10,8 @@ import type { FlowDefinition } from '../types/flow.js';
  */
 export class FlowRegistry {
   private flows = new Map<string, FlowDefinition>();
+  private flowsByTriggerEvent = new Map<string, FlowDefinition[]>();
+  private hasUnfrozenFlows = false;
 
   /**
    * Register a flow definition. Throws on duplicate names.
@@ -18,6 +21,21 @@ export class FlowRegistry {
       throw new Error(`Flow "${flow.name}" is already registered`);
     }
     this.flows.set(flow.name, flow);
+    if (!this.hasUnfrozenFlows) {
+      if (!isFrozenDataObject(flow) || !isFrozenDataObject(flow.trigger)) {
+        this.hasUnfrozenFlows = true;
+      } else {
+        const triggerEvent = flow.trigger?.event;
+        if (triggerEvent !== undefined) {
+          const existing = this.flowsByTriggerEvent.get(triggerEvent);
+          if (existing) {
+            existing.push(flow);
+          } else {
+            this.flowsByTriggerEvent.set(triggerEvent, [flow]);
+          }
+        }
+      }
+    }
   }
 
   /**
@@ -61,7 +79,11 @@ export class FlowRegistry {
    * Return all flows that have an event trigger matching the given event type.
    */
   getByTriggerEvent(eventType: string): FlowDefinition[] {
-    return this.getAll().filter((f) => f.trigger?.event === eventType);
+    if (this.hasUnfrozenFlows) {
+      return this.getAll().filter((f) => f.trigger?.event === eventType);
+    }
+    const indexed = this.flowsByTriggerEvent.get(eventType);
+    return indexed ? indexed.slice() : [];
   }
 
   /**

@@ -1,9 +1,24 @@
 'use client';
 
+import { memo, useCallback } from 'react';
 import { useChat } from '../hooks/useChat.js';
+import type { ChatUiNotice } from '../hooks/useChat-helpers.js';
 import { ChatInput } from './ChatInput.js';
 import { ChatMessages } from './ChatMessages.js';
 import { ConfirmationDialog } from './ConfirmationDialog.js';
+
+const ChatNotices = memo(function ChatNotices({ notices }: { notices: ChatUiNotice[] }) {
+  if (notices.length === 0) return null;
+  return (
+    <>
+      {notices.map((n) => (
+        <div key={n.code} role="status">
+          {n.message}
+        </div>
+      ))}
+    </>
+  );
+});
 
 export function ChatPanel({
   chatName,
@@ -26,21 +41,34 @@ export function ChatPanel({
 }) {
   const chat = useChat({ chatName, sessionId, audience, locale, persistence, turnUrl, confirmUrl });
 
+  const handleConfirm = useCallback(() => {
+    void chat.confirm();
+  }, [chat.confirm]);
+
+  const handleReject = useCallback(() => {
+    void chat.decline();
+  }, [chat.decline]);
+
+  const handleSend = useCallback(
+    (text: string) => {
+      void chat.send(text);
+    },
+    [chat.send],
+  );
+
+  const isStreaming = chat.status === 'streaming';
+
   return (
     <div className={className}>
-      {chat.notices.map((n) => (
-        <div key={n.code} role="status">
-          {n.message}
-        </div>
-      ))}
-      <ChatMessages messages={chat.messages} />
+      <ChatNotices notices={chat.notices} />
+      <ChatMessages messages={chat.committedMessages} streamingMessage={chat.streamingMessage} />
       <ConfirmationDialog
         pendingConfirmation={chat.pendingConfirmation}
-        onConfirm={() => void chat.confirm(chat.pendingConfirmation?.actionId ?? '')}
-        onReject={() => void chat.decline(chat.pendingConfirmation?.actionId ?? '')}
-        busy={chat.status === 'streaming'}
+        onConfirm={handleConfirm}
+        onReject={handleReject}
+        busy={isStreaming}
       />
-      <ChatInput pending={chat.status === 'streaming'} onSend={(t) => void chat.send(t)} />
+      <ChatInput pending={isStreaming} onSend={handleSend} />
     </div>
   );
 }

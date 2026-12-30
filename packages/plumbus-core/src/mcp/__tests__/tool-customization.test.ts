@@ -207,6 +207,41 @@ describe('toMcpValidationIssues', () => {
 
   it('returns undefined for anything that is not a list of Zod issues', () => {
     expect(toMcpValidationIssues(undefined)).toBeUndefined();
+    expect(toMcpValidationIssues(null)).toBeUndefined();
+    expect(toMcpValidationIssues('invalid')).toBeUndefined();
+    expect(toMcpValidationIssues({ path: ['a'], code: 'x' })).toBeUndefined();
     expect(toMcpValidationIssues([{ path: 'a', code: 'x' }])).toBeUndefined();
+    expect(toMcpValidationIssues([{ path: ['a'], code: 123 }])).toBeUndefined();
+    expect(toMcpValidationIssues([{ path: [Number.NaN], code: 'x' }])).toBeUndefined();
+    expect(toMcpValidationIssues([{ path: ['a', null], code: 'x' }])).toBeUndefined();
+    expect(toMcpValidationIssues([{ path: ['a', true], code: 'x' }])).toBeUndefined();
+    expect(toMcpValidationIssues([null])).toBeUndefined();
+    expect(toMcpValidationIssues([Object.assign([], { path: ['a'], code: 'x' })])).toBeUndefined();
+    expect(
+      toMcpValidationIssues([Object.assign(new Date(), { path: ['a'], code: 'x' })]),
+    ).toBeUndefined();
+    expect(
+      toMcpValidationIssues([{ then() {}, catch() {}, path: ['a'], code: 'x', message: 'secret' }]),
+    ).toBeUndefined();
+    // Mixed valid + invalid elements fail the entire list (all-or-nothing parity with z.array)
+    expect(
+      toMcpValidationIssues([
+        { path: ['ok'], code: 'invalid_type' },
+        { path: ['bad', {}], code: 'custom' },
+      ]),
+    ).toBeUndefined();
+    // Sparse array
+    const sparse = new Array(1);
+    expect(toMcpValidationIssues(sparse)).toBeUndefined();
+  });
+
+  it('handles empty lists, mixed string/number paths, and clones path arrays', () => {
+    expect(toMcpValidationIssues([])).toEqual([]);
+    const rawPath: (string | number)[] = ['items', 0, 'qty'];
+    const rawIssues = [{ path: rawPath, code: 'too_small', message: 'secret detail' }];
+    const result = toMcpValidationIssues(rawIssues);
+    expect(result).toEqual([{ path: ['items', 0, 'qty'], code: 'too_small' }]);
+    result?.[0]?.path.push('mutated');
+    expect(rawPath).toEqual(['items', 0, 'qty']);
   });
 });

@@ -74,19 +74,31 @@ Messages support ICU MessageFormat syntax for interpolation:
 "greeting": "Hello {name}"
 ```
 
+Only own properties of `params` are substituted — missing keys (and inherited prototype names such as `toString` or `constructor` when not passed as own properties) leave the original `{key}` placeholder intact.
+
 ### Plurals
 
 ```
-"items": "{count, plural, zero {No items} one {# item} two {# items} other {# items}}"
+"items": "{count, plural, =0 {No items} one {# item} two {# items} other {# items}}"
 ```
 
-Plural branches: `zero`, `one`, `two`, `few`, `many`, `other`. The `#` symbol is replaced with the numeric value.
+Exact numeric selectors (`=0`, `=1`, `=-1`, etc.) are checked before keyword branches (`zero`, `one`, `two`, `other`), falling back to `other`. The `#` symbol inside a plural branch is replaced with the numeric value.
 
 ### Select
 
 ```
-"welcome": "{gender, select, male {Welcome, Mr. {name}} female {Welcome, Ms. {name}} other {Welcome, {name}}}"
+"role": "{gender, select, male {He is an admin} female {She is an admin} other {They are an admin}}"
 ```
+
+### Server-Side ICU Subset
+
+The server-side resolver (`TranslationRegistry` / `createTranslationService`) supports a fast, flat ICU subset:
+
+- Simple `{param}` placeholders
+- Flat `{param, plural, ...}` blocks with exact `=N` selectors, `zero` / `one` / `two` / `other` categories, and `#` substitution
+- Flat `{param, select, ...}` blocks with exact branch matching and `other` fallback
+
+Nested ICU expressions (such as `{name}` inside a `plural`/`select` branch, or nested `plural`/`select` blocks) and full CLDR plural categories (`few`, `many`) are evaluated on the frontend by `next-intl`; keep server-side capability messages within the flat subset above.
 
 ## Server-Side Usage
 
@@ -130,6 +142,14 @@ const msg2 = resolver.t("he", "common.nav.overview");
 // → "סקירה"
 ```
 
+### Compiled Templates & Cache Invalidation
+
+`TranslationRegistry` and locale-bound services returned by `createTranslationService()` lazily compile ICU templates on first parameterized lookup and cache resolved entries per locale and key (static templates without `{` bypass runtime parsing altogether).
+
+Calling `registry.register()` or `registry.registerAll()` automatically invalidates cached entries across both the registry and any existing `createTranslationService()` instances bound to it.
+
+> **Immutability assumption:** `defineTranslation()` returns a deeply frozen definition. If you construct a `TranslationDefinition` object manually without `defineTranslation()`, treat its `messages` as immutable — mutating `messages` in place will not invalidate compiled cache entries; re-register a new definition via `registry.register()` instead.
+
 ### Locale Fallback
 
 When a key is not found in the requested locale, the resolver falls back to the `defaultLocale` of that namespace. If the key is not found in any locale, the raw key string is returned.
@@ -154,9 +174,9 @@ When translation definitions exist, `plumbus ui generate` produces:
 | `generated/i18n/provider.tsx` | `<TranslationProvider>` (optional `initialLocale`; cookie + localStorage persistence; missing-key fallback) |
 | `generated/i18n/index.ts` | Catalog-typed `useTranslations` (`t` / `markup` → `TranslatedText`), plus `useFormatter`, `useLocale`, key types, `TranslatedText` type |
 
-By default, all locales are merged into a single `i18n/messages.ts`. For large catalogs, pass `--split-locale-bundles` to `plumbus ui generate` to emit one bundle per locale under `i18n/locales/` plus a thin aggregator — the runtime API is unchanged.
+By default, all locales are merged into a single `i18n/messages.ts` and imported statically by the client provider. For large catalogs, pass `--split-locale-bundles` to `plumbus ui generate` to emit one bundle per locale under `i18n/locales/` plus a thin `i18n/messages.ts` aggregator: the client provider bundles only `defaultLocale` synchronously and dynamically imports non-default locale chunks on demand. To render a non-default locale on the server first paint without flashing `defaultLocale`, pass `initialMessages={messages[locale]}` alongside `initialLocale={locale}` (see "Server-Rendered Locale (No Flash)" below).
 
-Either way, the generated client provider imports every catalog, so every page ships every language. To keep catalogs out of the browser bundle, generate with `--server-messages` (core 0.8.5+, `@plumbus/ui` 0.9.1+) and pass the active locale's catalog from the root layout, which is a Server Component:
+To keep even the default locale catalog out of the browser bundle, generate with `--server-messages` (core 0.8.5+, `@plumbus/ui` 0.9.1+) and pass the active locale's catalog from the root layout, which is a Server Component:
 
 ```tsx
 import { defaultLocale } from "@/i18n/config";
@@ -211,7 +231,7 @@ The `<TranslationProvider>` sets `dir="rtl"` and the `lang` attribute on `<html>
 
 ### Server-Rendered Locale (No Flash)
 
-`<TranslationProvider>` accepts an optional `initialLocale`. When omitted it falls back to `defaultLocale` and adopts a stored client preference after hydration, which briefly flashes the default locale. To render the correct locale and direction on the first paint, persist the locale in the `plumbus-ui-locale` cookie (done automatically by `setLocale`) and read it in your root layout (a Server Component).
+`<TranslationProvider>` accepts an optional `initialLocale` (and, when generated with `--split-locale-bundles` or `--server-messages`, `initialMessages`). When omitted it falls back to `defaultLocale` and adopts a stored client preference after hydration, which briefly flashes the default locale. To render the correct locale and direction on the first paint, persist the locale in the `plumbus-ui-locale` cookie (done automatically by `setLocale`) and read it in your root layout (a Server Component). With `--split-locale-bundles`, pass `initialMessages={messages[locale]}` alongside `initialLocale={locale}` so SSR renders the non-default locale immediately instead of falling back to `defaultLocale` until the client chunk loads.
 
 To also resolve the same locale in Server Components that call `getTranslations()`, generate with `--server-locale-cookie`. That makes `generated/i18n/request.ts` read the `plumbus-ui-locale` cookie as a fallback after `requestLocale`. Reading the cookie uses a Next.js Dynamic API, so it opts affected routes into dynamic rendering (required to read a per-request cookie) and is **not** compatible with `output: 'export'`. Without the flag, the request config resolves locale from `requestLocale` only (statically renderable) — the root-layout example below still works because it reads the cookie directly in your own Server Component.
 
@@ -239,6 +259,16 @@ export default async function RootLayout({ children }: { children: React.ReactNo
     </html>
   );
 }
+```
+
+When generated with `--split-locale-bundles` or `--server-messages`, also pass `initialMessages` from `../i18n/messages` so non-default locales render localized text on SSR first paint (default generation's `TranslationProvider` does not take `initialMessages`):
+
+```tsx
+import { messages } from "../i18n/messages";
+
+<TranslationProvider initialLocale={locale} initialMessages={messages[locale]}>
+  {children}
+</TranslationProvider>
 ```
 
 `isLocale` wraps `localeSchema.safeParse` (type guard). `localeDir(locale)` returns `"rtl" | "ltr"` via `rtlLocaleSchema` when the app has RTL locales. Prefer `localeSchema.safeParse` / `.parse` when you want Zod's result object directly.

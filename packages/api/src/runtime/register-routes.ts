@@ -329,13 +329,17 @@ export function registerApiRoutes(
   }
 
   for (const { cap, resolved, idempotency, fullPath } of routes) {
+    const isPublic = cap.access?.public === true;
+    const bypassTenantScope = cap.access?.tenantScoped === false;
+    const apiScopes = requiredApiScopes(resolved.auth?.scopes, cap.access?.scopes);
+    const idemHeaderName = idempotency?.header.toLowerCase();
+
     const handler = async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
       const requestId = crypto.randomUUID();
 
       try {
         const headers = request.headers as Record<string, string | string[] | undefined>;
         const query = (request.query ?? {}) as Record<string, unknown>;
-        const isPublic = cap.access?.public === true;
 
         const authResolved = await resolvePartnerAuth(
           request,
@@ -350,7 +354,6 @@ export function registerApiRoutes(
         }
         const authContext = authResolved.auth;
 
-        const bypassTenantScope = cap.access?.tenantScoped === false;
         const deps = routeConfig.createDependencies(authContext, { bypassTenantScope });
         deps.request = {
           sourceIp: request.ip,
@@ -368,7 +371,6 @@ export function registerApiRoutes(
           return reply.status(mapped.status).send(mapped.body);
         }
 
-        const apiScopes = requiredApiScopes(resolved.auth?.scopes, cap.access?.scopes);
         if (apiScopes.length > 0) {
           const missing = apiScopes.filter((s) => !ctx.auth.scopes.includes(s));
           if (missing.length > 0) {
@@ -398,19 +400,18 @@ export function registerApiRoutes(
           throw err;
         }
 
-        const parsed = cap.input.safeParse(rawInput);
-        if (!parsed.success) {
-          const validationErr = ctx.errors.validation('Invalid input', {
-            capability: cap.name,
-            issues: parsed.error.issues,
-          });
-          const mapped = mapCoreError(validationErr, requestId, apiVersion);
-          return reply.status(mapped.status).send(mapped.body);
-        }
-
         const testRequested = isTestIntent(headers, query, allowQueryIntent);
 
         if (testRequested) {
+          const parsed = cap.input.safeParse(rawInput);
+          if (!parsed.success) {
+            const validationErr = ctx.errors.validation('Invalid input', {
+              capability: cap.name,
+              issues: parsed.error.issues,
+            });
+            const mapped = mapCoreError(validationErr, requestId, apiVersion);
+            return reply.status(mapped.status).send(mapped.body);
+          }
           if (isPublic && resolved.test?.enabled === true) {
             return reply.status(400).send({
               ok: false,
@@ -488,7 +489,7 @@ export function registerApiRoutes(
         }
 
         const idemHeaderValue =
-          idempotency !== undefined ? request.headers[idempotency.header.toLowerCase()] : undefined;
+          idemHeaderName !== undefined ? request.headers[idemHeaderName] : undefined;
         const idemKey =
           typeof idemHeaderValue === 'string' && idemHeaderValue.length > 0
             ? idemHeaderValue
@@ -519,14 +520,11 @@ export function registerApiRoutes(
         }
 
         if (idempotency !== undefined && idemKey !== undefined && !anonymousCaller) {
-          // The capability gets `parsed.data`, exactly as on the non-idempotent path below (and
-          // as in 0.3.1). The payload hash is computed from one parse of `rawInput`, the input
-          // the route received, as MCP and in-process callers do, so a key retried across
-          // transports hashes the same value even when the schema transforms it.
-          const idemResult = await executeIdempotent(cap, ctx, parsed.data, {
+          // Pass the merged raw input directly so `executeIdempotent` parses it once
+          // (including transforming schemas) for both payload hashing and handler execution.
+          const idemResult = await executeIdempotent(cap, ctx, rawInput, {
             key: idemKey,
             store: idempotencyStore,
-            hashInput: rawInput,
             ...(idempotency.ttlMs !== undefined ? { ttlMs: idempotency.ttlMs } : {}),
           });
           if (!idemResult.success) {
@@ -541,7 +539,7 @@ export function registerApiRoutes(
             .send(buildSuccessEnvelope(idemResult.data, requestId, apiVersion));
         }
 
-        const result = await executeCapability(cap, ctx, parsed.data);
+        const result = await executeCapability(cap, ctx, rawInput);
         if (result.success) {
           await ctx.audit.record(`api.${resolved.operationId}`, { requestId, live: true });
           return reply.status(200).send(buildSuccessEnvelope(result.data, requestId, apiVersion));

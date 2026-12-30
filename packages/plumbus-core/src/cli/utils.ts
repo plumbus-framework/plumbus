@@ -1,7 +1,7 @@
 // ── CLI Utilities ──
 // Shared helpers for CLI commands
 
-import { assertNoSymlinkPath } from './scaffold-validation.js';
+import { assertNoSymlinkPath } from './symlink-guard.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 

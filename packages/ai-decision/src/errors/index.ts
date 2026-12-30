@@ -1,5 +1,5 @@
 /** Structured decision-provider errors with safe, bounded metadata. */
-import { PlumbusError } from '@plumbus/core';
+import { PlumbusError } from '@plumbus/core/errors';
 import type { DecisionUsage } from '../types.js';
 
 export type DecisionErrorKind =

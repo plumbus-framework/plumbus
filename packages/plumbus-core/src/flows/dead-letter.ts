@@ -7,13 +7,32 @@ import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import { flowDeadLetterTable, flowExecutionsTable } from './schema.js';
 import { FlowStatus } from './state-machine.js';
 
+const DEAD_LETTER_SWEEP_COLUMNS = {
+  id: flowExecutionsTable.id,
+  flowName: flowExecutionsTable.flowName,
+  input: flowExecutionsTable.input,
+  state: flowExecutionsTable.state,
+  stepHistory: flowExecutionsTable.stepHistory,
+  lastError: flowExecutionsTable.lastError,
+  retryCount: flowExecutionsTable.retryCount,
+  actor: flowExecutionsTable.actor,
+  tenantId: flowExecutionsTable.tenantId,
+  correlationId: flowExecutionsTable.correlationId,
+  triggerEventId: flowExecutionsTable.triggerEventId,
+  createdAt: flowExecutionsTable.createdAt,
+  completedAt: flowExecutionsTable.completedAt,
+} as const;
+
 /**
  * Moves failed flow executions to the dead-letter table.
  * Call this after a flow has exhausted retries and entered Failed status.
  */
 export async function deadLetterFlow(db: PostgresJsDatabase, executionId: string): Promise<void> {
   const rows = await db
-    .select()
+    .select({
+      ...DEAD_LETTER_SWEEP_COLUMNS,
+      status: flowExecutionsTable.status,
+    })
     .from(flowExecutionsTable)
     .where(eq(flowExecutionsTable.id, executionId))
     .limit(1);
@@ -55,7 +74,7 @@ export async function deadLetterFlow(db: PostgresJsDatabase, executionId: string
  */
 export async function sweepFailedFlows(db: PostgresJsDatabase, limit = 100): Promise<number> {
   const failedRows = await db
-    .select()
+    .select(DEAD_LETTER_SWEEP_COLUMNS)
     .from(flowExecutionsTable)
     .where(
       and(

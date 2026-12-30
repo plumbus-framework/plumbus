@@ -1,14 +1,12 @@
-// ── Lazy TypeScript / tsx ESM Loader ──
-// Uses Node's native ESM (and built-in type-stripping on Node 22.18+/24+/26+) by default,
-// and registers tsx/esm/api at most once per process (or per distinct tsconfig.json) only when
-// required by older Node versions, tsconfig compilerOptions.paths, or non-erasable TS /
-// extensionless / .js-to-.ts imports.
+// ── TypeScript / tsx ESM Loader ──
+// Skips tsx entirely for .js-only / compiled apps, and registers tsx/esm/api via its ESM
+// entry at most once per process (or per distinct tsconfig.json) before importing .ts files
+// so Node 22/24/26 never split module identity or replay cached pre-tsx failures.
 
-import * as JSONC from 'jsonc-parser';
 import * as fs from 'node:fs';
-import { createRequire } from 'node:module';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import * as JSONC from 'jsonc-parser';
 
 const TSX_FALLBACK_ERROR_CODES = new Set([
   'ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING',
@@ -101,7 +99,6 @@ export function hasTsconfigPaths(appRoot: string = process.cwd()): boolean {
  */
 export function shouldFallbackToTsx(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
-  if (error instanceof SyntaxError) return true;
   const code = (error as { code?: unknown }).code;
   return typeof code === 'string' && TSX_FALLBACK_ERROR_CODES.has(code);
 }
@@ -143,9 +140,9 @@ export async function ensureTsxRegistered(appRoot: string = process.cwd()): Prom
         await activeTsx.unregister();
         activeTsx = null;
       }
-      const req = createRequire(import.meta.url);
-      const tsxPath = req.resolve('tsx/esm/api');
-      const tsx = (await import(pathToFileURL(tsxPath).href)) as {
+      // Import tsx/esm/api directly through ESM package exports (never createRequire().resolve,
+      // which resolves the CJS entry and fails on Node 22.12–22.22.2 and 24.0–24.11.0).
+      const tsx = (await import('tsx/esm/api')) as {
         register: (opts?: { tsconfig?: string }) => () => void | Promise<void>;
       };
       const unregister = tsx.register(tsconfigPath ? { tsconfig: tsconfigPath } : undefined);
@@ -168,10 +165,8 @@ export async function ensureTsxRegistered(appRoot: string = process.cwd()): Prom
 /**
  * Upfront loader preparation for a batch of discovered files.
  * - Never registers `tsx` when no `.ts` files are being imported.
- * - On Node 22.18+/24+/26+ with native type-stripping, skips upfront `tsx` registration
- *   unless `tsconfig.json` configures `compilerOptions.paths`.
- * - On older Node (22.12–22.17) without native type-stripping, registers `tsx` upfront
- *   when `.ts` files are present.
+ * - Registers `tsx` once upfront before the first `.ts` import so Node's ESM module
+ *   cache never splits module identity across retry URLs or caches pre-tsx failures.
  */
 export async function prepareTsLoader(
   appRoot: string,
@@ -180,10 +175,7 @@ export async function prepareTsLoader(
   if (!hasTypeScriptFiles) {
     return false;
   }
-  if (!hasNativeTypeStripping() || hasTsconfigPaths(appRoot)) {
-    return ensureTsxRegistered(appRoot);
-  }
-  return false;
+  return ensureTsxRegistered(appRoot);
 }
 
 export interface ImportModuleOptions {
@@ -194,8 +186,12 @@ export interface ImportModuleOptions {
 }
 
 /**
- * Dynamically import an ESM `.js` or `.ts` module using Node's native loader first,
- * lazily registering `tsx` and retrying once only if a recoverable TS/resolution error occurs.
+ * Dynamically import an ESM `.js` or `.ts` module.
+ * - Compiled (`javascriptOnly`) imports always use Node's native loader without `tsx`.
+ * - `.ts`/`.mts` modules register `tsx` upfront once per tsconfig before importing.
+ * - `.js` modules in non-compiled apps try native import first (skipping `tsx` for plain
+ *   `.js` apps), falling back to `tsx` only if static resolution fails (e.g. a `.js` file
+ *   importing a `.ts` sibling).
  */
 export async function importModuleWithTsxFallback(
   filePath: string,
@@ -209,7 +205,7 @@ export async function importModuleWithTsxFallback(
 
   const isTypeScript = filePath.endsWith('.ts') || filePath.endsWith('.mts');
   if (!options.prechecked && isTypeScript) {
-    await prepareTsLoader(appRoot, true);
+    await ensureTsxRegistered(appRoot);
   }
 
   const tsconfigPath = findTsconfigPath(appRoot);
@@ -218,11 +214,9 @@ export async function importModuleWithTsxFallback(
   try {
     return (await import(fileUrl)) as Record<string, unknown>;
   } catch (err) {
-    if (!hadTsxBefore && shouldFallbackToTsx(err)) {
+    if (!isTypeScript && !hadTsxBefore && shouldFallbackToTsx(err)) {
       const registered = await ensureTsxRegistered(appRoot);
       if (registered) {
-        // Append a query param so Node 22/24's ESM module cache does not
-        // replay the pre-tsx failed ModuleJob for the same URL.
         return (await import(`${fileUrl}?plumbus_tsx_retry=1`)) as Record<string, unknown>;
       }
     }

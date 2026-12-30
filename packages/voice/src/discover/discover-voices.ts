@@ -1,8 +1,7 @@
 import * as fs from 'node:fs';
-import { ErrorCode, PlumbusError } from '@plumbus/core/errors';
-import { createRequire } from 'node:module';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { ErrorCode, PlumbusError } from '@plumbus/core/errors';
 import type { VoiceDefinition } from '../types/voice.js';
 
 export interface DiscoverVoicesOptions {
@@ -35,11 +34,6 @@ let pendingVoiceTsx: {
   promise: Promise<boolean>;
 } | null = null;
 
-function hasNativeTypeStripping(): boolean {
-  const features = process.features as { typescript?: string | boolean } | undefined;
-  return Boolean(features?.typescript);
-}
-
 function findTsconfigPath(appRoot: string): string | undefined {
   const envTsconfig = process.env.TSX_TSCONFIG_PATH?.trim();
   if (envTsconfig) {
@@ -50,86 +44,8 @@ function findTsconfigPath(appRoot: string): string | undefined {
   return fs.existsSync(candidate) ? candidate : undefined;
 }
 
-function stripJsoncCommentsAndTrailingCommas(raw: string): string {
-  let out = '';
-  let inString = false;
-  let escaped = false;
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i];
-    const next = raw[i + 1];
-    if (inString) {
-      out += ch;
-      if (escaped) {
-        escaped = false;
-      } else if (ch === '\\') {
-        escaped = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-      out += ch;
-      continue;
-    }
-    if (ch === '/' && next === '/') {
-      i += 2;
-      while (i < raw.length && raw[i] !== '\n') i++;
-      if (i < raw.length) out += '\n';
-      continue;
-    }
-    if (ch === '/' && next === '*') {
-      i += 2;
-      while (i < raw.length && !(raw[i] === '*' && raw[i + 1] === '/')) i++;
-      i++;
-      continue;
-    }
-    out += ch;
-  }
-  return out.replace(/,\s*([}\]])/g, '$1');
-}
-
-function tsconfigFileHasPaths(tsconfigPath: string, depth = 0): boolean {
-  if (depth > 5) return false;
-  let parsed:
-    | { compilerOptions?: { paths?: Record<string, unknown> }; extends?: string | string[] }
-    | undefined;
-  try {
-    const raw = fs.readFileSync(tsconfigPath, 'utf-8');
-    parsed = JSON.parse(stripJsoncCommentsAndTrailingCommas(raw)) as typeof parsed;
-  } catch {
-    return false;
-  }
-  if (!parsed || typeof parsed !== 'object') return false;
-  const paths = parsed.compilerOptions?.paths;
-  if (paths && typeof paths === 'object' && Object.keys(paths).length > 0) {
-    return true;
-  }
-  const extendsList = Array.isArray(parsed.extends)
-    ? parsed.extends
-    : typeof parsed.extends === 'string'
-      ? [parsed.extends]
-      : [];
-  const dir = path.dirname(tsconfigPath);
-  for (const ext of extendsList) {
-    if (!ext.startsWith('.')) continue;
-    const resolved = path.resolve(dir, ext);
-    const target = fs.existsSync(resolved)
-      ? resolved
-      : fs.existsSync(`${resolved}.json`)
-        ? `${resolved}.json`
-        : undefined;
-    if (target && tsconfigFileHasPaths(target, depth + 1)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function shouldFallbackToTsx(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
-  if (error instanceof SyntaxError) return true;
   const code = (error as { code?: unknown }).code;
   return typeof code === 'string' && TSX_FALLBACK_ERROR_CODES.has(code);
 }
@@ -155,9 +71,9 @@ async function ensureVoiceTsxRegistered(tsconfigPath: string | undefined): Promi
         await activeVoiceTsx.unregister();
         activeVoiceTsx = null;
       }
-      const require = createRequire(import.meta.url);
-      const tsxPath = require.resolve('tsx/esm/api');
-      const tsx = (await import(pathToFileURL(tsxPath).href)) as {
+      // Import tsx/esm/api via ESM exports (never createRequire().resolve, which picks
+      // the CJS entry and fails on Node 22.12–22.22.2 and 24.0–24.11.0).
+      const tsx = (await import('tsx/esm/api')) as {
         register: (opts?: { tsconfig?: string }) => () => void | Promise<void>;
       };
       const unregister = tsx.register(tsconfigPath ? { tsconfig: tsconfigPath } : undefined);
@@ -210,11 +126,7 @@ async function scanVoicesDir(
   const tsconfigPath = javascriptOnly ? undefined : findTsconfigPath(appRoot);
   if (!javascriptOnly) {
     const hasTsFiles = files.some((file) => file.endsWith('.ts'));
-    if (
-      hasTsFiles &&
-      (!hasNativeTypeStripping() ||
-        (tsconfigPath !== undefined && tsconfigFileHasPaths(tsconfigPath)))
-    ) {
+    if (hasTsFiles) {
       await ensureVoiceTsxRegistered(tsconfigPath);
     }
   }
@@ -232,17 +144,16 @@ async function scanVoicesDir(
         if (!file) continue;
         const filePath = path.join(dir, file);
         const fileUrl = pathToFileURL(filePath).href;
+        const isTsFile = file.endsWith('.ts');
         const hadTsxBefore = !javascriptOnly && isVoiceTsxActiveFor(tsconfigPath);
         try {
           let mod: Record<string, unknown>;
           try {
             mod = (await import(fileUrl)) as Record<string, unknown>;
           } catch (error) {
-            if (!javascriptOnly && !hadTsxBefore && shouldFallbackToTsx(error)) {
+            if (!javascriptOnly && !isTsFile && !hadTsxBefore && shouldFallbackToTsx(error)) {
               const registered = await ensureVoiceTsxRegistered(tsconfigPath);
               if (registered) {
-                // Append a query param so Node 22/24's ESM module cache does not
-                // replay the pre-tsx failed ModuleJob for the same URL.
                 mod = (await import(`${fileUrl}?plumbus_tsx_retry=1`)) as Record<string, unknown>;
               } else {
                 throw error;

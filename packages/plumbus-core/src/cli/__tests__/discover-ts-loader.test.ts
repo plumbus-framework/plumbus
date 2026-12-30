@@ -1,14 +1,10 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import {
-  hasNativeTypeStripping,
-  hasTsconfigPaths,
-  shouldFallbackToTsx,
-} from '../../runtime/ts-loader.js';
+import { hasTsconfigPaths, shouldFallbackToTsx } from '../../runtime/ts-loader.js';
 
 const builtDiscover = fileURLToPath(new URL('../../../dist/cli/discover.js', import.meta.url));
 const builtLoadExt = fileURLToPath(
@@ -43,7 +39,7 @@ function runSubprocess<T>(script: string): T {
 
 describe('lazy tsx loader & discovery compatibility', () => {
   it('classifies recoverable TS/resolution errors vs runtime errors', () => {
-    expect(shouldFallbackToTsx(new SyntaxError('Unexpected token'))).toBe(true);
+    expect(shouldFallbackToTsx(new SyntaxError('Unexpected token'))).toBe(false);
     const modNotFound = Object.assign(new Error('not found'), { code: 'ERR_MODULE_NOT_FOUND' });
     expect(shouldFallbackToTsx(modNotFound)).toBe(true);
     const stripping = Object.assign(new Error('strip'), {
@@ -119,12 +115,16 @@ describe('lazy tsx loader & discovery compatibility', () => {
     });
   });
 
-  it('uses native TypeScript loading without tsx on erasable .ts apps when Node supports type-stripping', async () => {
-    if (!hasNativeTypeStripping()) return;
+  it('registers tsx once upfront for .ts apps across loadAppConfig, discoverResources, and loadServerExtensions', async () => {
     const root = await createAppRoot();
+    await mkdir(join(root, 'app/shared'), { recursive: true });
+    await writeFile(
+      join(root, 'app/shared/cfg-helper.ts'),
+      `export const CFG_PREFIX: string = 'upfront-ts';`,
+    );
     await writeFile(
       join(root, 'config/app.config.ts'),
-      `const prefix: string = 'native-ts';\nexport const config = { queue: { prefix } };`,
+      `import { CFG_PREFIX } from '../app/shared/cfg-helper.js';\nexport const config = { queue: { prefix: CFG_PREFIX } };`,
     );
     await writeFile(
       join(root, 'app/server.ts'),
@@ -158,10 +158,64 @@ describe('lazy tsx loader & discovery compatibility', () => {
     `);
 
     expect(result).toEqual({
-      prefix: 'native-ts',
+      prefix: 'upfront-ts',
       caps: ['pingTs'],
       strict: true,
-      tsxRegistered: false,
+      tsxRegistered: true,
+    });
+  });
+
+  it('deduplicates barrel-exported capabilities and shares singleton/enum modules across capabilities and app/server.ts', async () => {
+    const root = await createAppRoot();
+    await mkdir(join(root, 'app/shared'), { recursive: true });
+    await writeFile(
+      join(root, 'app/shared/state.ts'),
+      `globalThis.__plumbusSharedEvals = (globalThis.__plumbusSharedEvals ?? 0) + 1;
+export enum OrderDomain { Orders = 'orders' }
+export const SHARED_TOKEN = { id: 'singleton' };`,
+    );
+    await writeFile(
+      join(root, 'app/capabilities/list.ts'),
+      `import { OrderDomain, SHARED_TOKEN } from '../shared/state.js';
+export const listOrders = {
+  name: 'list',
+  kind: 'query',
+  domain: OrderDomain.Orders,
+  handler: async () => ({ token: SHARED_TOKEN }),
+  effects: { data: [], events: [], external: [], ai: false },
+};`,
+    );
+    await writeFile(
+      join(root, 'app/capabilities/index.ts'),
+      `export { listOrders } from './list.js';`,
+    );
+    await writeFile(
+      join(root, 'app/server.ts'),
+      `import { SHARED_TOKEN } from './shared/state.js';
+export const mcpServer = { name: SHARED_TOKEN.id, tokenRef: SHARED_TOKEN };`,
+    );
+
+    const result = runSubprocess<{
+      caps: string[];
+      sameToken: boolean;
+      evals: number;
+    }>(`
+      const { discoverResources } = await import(${JSON.stringify(pathToFileURL(builtDiscover).href)});
+      const { loadServerExtensions } = await import(${JSON.stringify(pathToFileURL(builtLoadExt).href)});
+      const res = await discoverResources(${JSON.stringify(root)}, { strict: ['capabilities'] });
+      const ext = await loadServerExtensions(${JSON.stringify(root)}, res.decisions);
+      const out = await res.capabilities[0].handler();
+      process.stdout.write(JSON.stringify({
+        caps: res.capabilities.map((c) => c.domain + '.' + c.name),
+        sameToken: out.token === ext.mcpServer?.tokenRef,
+        evals: globalThis.__plumbusSharedEvals ?? 0,
+      }));
+    `);
+
+    expect(result).toEqual({
+      caps: ['orders.list'],
+      sameToken: true,
+      evals: 1,
     });
   });
 
@@ -297,8 +351,7 @@ export const cap = { name: 'aliasedOp', kind: 'query', domain: DOMAIN, handler: 
     expect(result.strictError).toContain('Unable to load capability module: a-broken.ts');
   });
 
-  it('does not trigger tsx fallback or re-execute side effects on ordinary runtime errors', async () => {
-    if (!hasNativeTypeStripping()) return;
+  it('does not re-execute side effects on ordinary runtime errors', async () => {
     const root = await createAppRoot();
     await writeFile(
       join(root, 'app/capabilities/boom.ts'),
@@ -306,18 +359,16 @@ export const cap = { name: 'aliasedOp', kind: 'query', domain: DOMAIN, handler: 
 throw new Error('runtime boom');`,
     );
 
-    const result = runSubprocess<{ count: number; tsxRegistered: boolean; failures: number }>(`
+    const result = runSubprocess<{ count: number; failures: number }>(`
       const { discoverResources } = await import(${JSON.stringify(pathToFileURL(builtDiscover).href)});
-      const { isTsxRegistered } = await import(${JSON.stringify(pathToFileURL(builtTsLoader).href)});
       const failures = [];
       await discoverResources(${JSON.stringify(root)}, { onLoadError: (f) => failures.push(f) });
       process.stdout.write(JSON.stringify({
         count: globalThis.__plumbusSideEffectCount ?? 0,
-        tsxRegistered: isTsxRegistered(),
         failures: failures.length,
       }));
     `);
 
-    expect(result).toEqual({ count: 1, tsxRegistered: false, failures: 1 });
+    expect(result).toEqual({ count: 1, failures: 1 });
   });
 });
