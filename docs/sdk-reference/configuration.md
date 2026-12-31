@@ -580,7 +580,7 @@ interface ServerConfig {
   onProcessError?: (info: ProcessErrorInfo) => void | Promise<void>; // start/dev/worker keep running after it
   classifyProcessError?: (error: unknown) => string | undefined; // names a known-harmless error
   resolveAiOverrides?: (db) => Promise<{ defaultModel?; defaultProvider?; promptOverrides? }>;
-  aiOverridesCacheTtlMs?: number; // Default: 0 (every generation runs the resolver itself)
+  aiOverridesCacheTtlMs?: number; // Default: 0 (every generation runs the resolver itself and keeps its own result)
   onAICostRecorded?: (record, costContext, db) => void | Promise<void>;
   // Told when an audit record of work already done could not be written (final: false while
   // it is retried, true when lost); default an error-level log line. Also `export const

@@ -1,9 +1,11 @@
 // ── TypeScript / tsx ESM Loader ──
 // - Skips tsx entirely for compiled (`javascriptOnly`) imports.
-// - Registers `tsx/esm/api` upfront once per process (or per distinct `tsconfig.json`), so
-//   Node 22/24/26 never split module identity or cache pre-tsx resolution failures.
+// - Registers `tsx/esm/api` before the first app file is imported, once for everything that loads
+//   at the same time, so Node 22/24/26 never cache pre-tsx resolution failures.
+// - Unregisters it when loading is done: an `import()` in a handler is resolved by Node itself.
 // - Callers with only JavaScript files to load skip it (`discoverResources`,
 //   `loadServerExtensions`), so compiled deployments do not pay for tsx.
+// - Where 0.9.0-beta.35 never got tsx registered (see `usesNodeLoaderOnly`), Node loads app files.
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -22,18 +24,11 @@ const TSX_FALLBACK_ERROR_CODES = new Set([
   'ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE',
 ]);
 
-interface TsxRegistrationState {
-  tsconfigPath: string | undefined;
-  unregister: () => void | Promise<void>;
-}
-
 interface TsxLoaderState {
-  active: TsxRegistrationState | null;
-  pending: { tsconfigPath: string | undefined; promise: Promise<boolean> } | null;
-  /** Imports in progress that need tsx only while they run. */
+  active: { unregister: () => void | Promise<void> } | null;
+  pending: Promise<boolean> | null;
+  /** Loads in progress; tsx is unregistered when the last one ends. */
   users: number;
-  /** TypeScript files of an app with `"type": "module"` were loaded: tsx stays registered. */
-  kept?: boolean;
 }
 
 /**
@@ -94,15 +89,37 @@ export function isNearestPackageEsm(targetPath: string): boolean {
   }
 }
 
-/** Locate the tsconfig.json that applies to `appRoot`, honoring `TSX_TSCONFIG_PATH`. */
-export function findTsconfigPath(appRoot: string = process.cwd()): string | undefined {
-  const envTsconfig = process.env.TSX_TSCONFIG_PATH?.trim();
-  if (envTsconfig) {
-    const resolved = path.resolve(envTsconfig);
-    if (fs.existsSync(resolved)) return resolved;
-  }
-  const candidate = path.join(path.resolve(appRoot), 'tsconfig.json');
-  return fs.existsSync(candidate) ? candidate : undefined;
+/** First Node releases, per major, on which 0.9.0-beta.35 got tsx registered. */
+const TSX_REGISTERED_SINCE = [
+  [22, 22, 3],
+  [24, 11, 1],
+  [25, 1, 0],
+] as const;
+
+/** True on Node before 22.22.3, 24.0–24.11.0 and 25.0, where 0.9.0-beta.35 never got tsx registered. */
+export function isNodeWithoutReleasedTsx(version: string = process.versions.node): boolean {
+  const [major = 0, minor = 0, patch = 0] = version
+    .split('.')
+    .map((part) => Number.parseInt(part, 10));
+  const since = TSX_REGISTERED_SINCE.find(([sinceMajor]) => sinceMajor === major);
+  if (!since) return false;
+  return minor < since[1] || (minor === since[1] && patch < since[2]);
+}
+
+/**
+ * True when Node itself must load `files` of the app, without tsx.
+ *
+ * On older Node releases (see {@link isNodeWithoutReleasedTsx}) tsx runs through asynchronous
+ * hooks. Releases up to 0.9.0-beta.35 failed to register it there, silently, so Node loaded the app.
+ * Registering it breaks files that work without it: tsx loads a file whose package has no
+ * `"type": "module"` as CommonJS, and its `import '@plumbus/core'` fails with
+ * ERR_REQUIRE_CYCLE_MODULE. The exception is TypeScript in an ESM app on a Node that cannot load
+ * TypeScript itself: nothing loaded there before, so tsx can only help.
+ */
+export function usesNodeLoaderOnly(appRoot: string, files: readonly string[]): boolean {
+  if (!isNodeWithoutReleasedTsx()) return false;
+  if (hasNativeTypeStripping() || !isNearestPackageEsm(appRoot)) return true;
+  return !files.some((file) => file.endsWith('.ts'));
 }
 
 function tsconfigFileHasPaths(tsconfigPath: string, depth = 0): boolean {
@@ -144,8 +161,8 @@ function tsconfigFileHasPaths(tsconfigPath: string, depth = 0): boolean {
 
 /** True when `appRoot`'s tsconfig.json (or a relative `extends` base) defines `compilerOptions.paths`. */
 export function hasTsconfigPaths(appRoot: string = process.cwd()): boolean {
-  const tsconfigPath = findTsconfigPath(appRoot);
-  return tsconfigPath !== undefined && tsconfigFileHasPaths(tsconfigPath);
+  const tsconfigPath = path.join(path.resolve(appRoot), 'tsconfig.json');
+  return fs.existsSync(tsconfigPath) && tsconfigFileHasPaths(tsconfigPath);
 }
 
 /**
@@ -157,94 +174,62 @@ export function shouldFallbackToTsx(error: unknown): boolean {
   return typeof code === 'string' && TSX_FALLBACK_ERROR_CODES.has(code);
 }
 
-function isTsxActiveForTsconfig(tsconfigPath: string | undefined): boolean {
-  if (!loader.active) return false;
-  return tsconfigPath === undefined || loader.active.tsconfigPath === tsconfigPath;
-}
-
-/** True when `tsx` has been registered in this process (optionally for a specific appRoot). */
-export function isTsxRegistered(appRoot?: string): boolean {
-  if (!loader.active) return false;
-  if (appRoot === undefined) return true;
-  return isTsxActiveForTsconfig(findTsconfigPath(appRoot));
+/** True while `tsx` is registered in this process. */
+export function isTsxRegistered(): boolean {
+  return loader.active !== null;
 }
 
 /**
- * Ensure `tsx/esm/api` is registered for `appRoot`.
- * Idempotent across `loadAppConfig`, `discoverResources`, and `loadServerExtensions`:
- * `tsx.register()` is called at most once for a given `tsconfig.json` (and concurrent
- * callers share the same in-flight promise).
+ * Register `tsx/esm/api`, unless a load in progress has already. There is never more than one
+ * registration, whichever apps are loading, so none can be left behind. As in 0.9.0-beta.35, tsx picks
+ * the tsconfig itself: `TSX_TSCONFIG_PATH`, or the one that applies to the working directory.
  */
-export async function ensureTsxRegistered(appRoot: string = process.cwd()): Promise<boolean> {
-  const tsconfigPath = findTsconfigPath(appRoot);
-  if (isTsxActiveForTsconfig(tsconfigPath)) {
-    return true;
-  }
-  if (loader.pending && loader.pending.tsconfigPath === tsconfigPath) {
-    return loader.pending.promise;
-  }
-
-  const pending: { tsconfigPath: string | undefined; promise: Promise<boolean> } = {
-    tsconfigPath,
-    promise: Promise.resolve(false),
-  };
-  pending.promise = (async (): Promise<boolean> => {
+function ensureTsxRegistered(): Promise<boolean> {
+  if (loader.active) return Promise.resolve(true);
+  loader.pending ??= (async (): Promise<boolean> => {
     try {
-      if (loader.active) {
-        await loader.active.unregister();
-        loader.active = null;
-      }
-      // Import tsx/esm/api directly through ESM package exports (never createRequire().resolve,
-      // which resolves the CJS entry and fails on Node 22.12–22.22.2 and 24.0–24.11.0).
+      // Import through ESM package exports: createRequire().resolve picks the CJS entry.
       const tsx = (await import('tsx/esm/api')) as {
-        register: (opts?: { tsconfig?: string }) => () => void | Promise<void>;
+        register: () => () => void | Promise<void>;
       };
-      const unregister = tsx.register(tsconfigPath ? { tsconfig: tsconfigPath } : undefined);
-      loader.active = { tsconfigPath, unregister };
+      loader.active = { unregister: tsx.register() };
       return true;
     } catch {
       // tsx not available; only natively supported modules can be imported
       return false;
     } finally {
-      if (loader.pending === pending) {
-        loader.pending = null;
-      }
+      loader.pending = null;
     }
   })();
-
-  loader.pending = pending;
-  return pending.promise;
-}
-
-/** End an import that needed tsx only while it ran. `force` also ends a kept registration. */
-async function endTransientUse(force: boolean): Promise<void> {
-  loader.users = Math.max(0, loader.users - 1);
-  if (loader.users === 0 && (force || !loader.kept)) await resetTsxLoader();
+  return loader.pending;
 }
 
 /**
  * Prepare the loader for a batch of discovered files: registers `tsx/esm/api` once before the
  * first import (including mixed `.js` → `.ts` apps), so Node's ESM module cache never splits
  * module identity or caches pre-tsx resolution failures. Call {@link releaseTsLoader} afterwards.
+ * Returns false when Node loads `files` itself.
  */
-export async function prepareTsLoader(appRoot: string): Promise<boolean> {
-  if (isNearestPackageEsm(appRoot)) loader.kept = true;
-  else loader.users += 1;
+export async function prepareTsLoader(appRoot: string, files: readonly string[]): Promise<boolean> {
+  loader.users += 1;
   if (!loader.active) await preloadModules?.();
-  return ensureTsxRegistered(appRoot);
+  if (usesNodeLoaderOnly(appRoot, files)) return false;
+  return ensureTsxRegistered();
 }
 
 /**
- * End a batch started with {@link prepareTsLoader}. An app without `"type": "module"` gets tsx
- * unregistered again once nothing else is loading, so another package that registers its own
- * (as releases before core 0.8.13 do) can still load the app's files.
+ * End a batch started with {@link prepareTsLoader}: tsx is unregistered once nothing else is
+ * loading, as in 0.9.0-beta.35. While registered it also rewrites what the running app imports later, e.g.
+ * a `tsconfig` path that points a package at its declarations makes `import()` in a handler load
+ * the `.d.ts` file. It would also get in the way of a package that registers its own tsx.
  */
-export async function releaseTsLoader(appRoot: string): Promise<void> {
-  if (!isNearestPackageEsm(appRoot)) await endTransientUse(true);
+export async function releaseTsLoader(): Promise<void> {
+  loader.users = Math.max(0, loader.users - 1);
+  if (loader.users === 0) await resetTsxLoader();
 }
 
 export interface ImportModuleOptions {
-  /** Never load or register `tsx` (compiled JavaScript, voice workers). */
+  /** Never load or register `tsx` (used by compiled JavaScript-only workers). */
   javascriptOnly?: boolean;
   /** Caller already ran `prepareTsLoader(appRoot, ...)` for this batch. */
   prechecked?: boolean;
@@ -252,9 +237,11 @@ export interface ImportModuleOptions {
 
 /**
  * Dynamically import a `.js` or `.ts` module.
- * - `javascriptOnly` imports use Node's native loader without registering a TS hook.
- * - Everything else goes through `tsx`, registered once per tsconfig. A JavaScript file gets it
- *   only for its own import (it may have `.ts` siblings), so a compiled app stays without it.
+ * - Compiled (`javascriptOnly`) imports always use Node's native loader without any TS hook.
+ * - Everything else goes through `tsx`, registered while files are loading, also when the app
+ *   contains only JavaScript: such code may rely on it for extensionless and directory
+ *   imports, `tsconfig` path aliases, and JSON imports without an attribute. The exception is
+ *   {@link usesNodeLoaderOnly}.
  */
 export async function importModuleWithTsxFallback(
   filePath: string,
@@ -265,15 +252,17 @@ export async function importModuleWithTsxFallback(
   if (options.javascriptOnly || options.prechecked) {
     return (await import(fileUrl)) as Record<string, unknown>;
   }
-  const typeless = !isNearestPackageEsm(appRoot);
-  const transient = typeless || !filePath.endsWith('.ts');
-  if (transient) loader.users += 1;
-  else loader.kept = true;
+  return importWithTsx(fileUrl, !usesNodeLoaderOnly(appRoot, [filePath]));
+}
+
+/** Import one file, with tsx registered while it loads unless `useTsx` is false. */
+async function importWithTsx(fileUrl: string, useTsx = true): Promise<Record<string, unknown>> {
+  loader.users += 1;
   try {
-    await ensureTsxRegistered(appRoot);
+    if (useTsx) await ensureTsxRegistered();
     return (await import(fileUrl)) as Record<string, unknown>;
   } finally {
-    if (transient) await endTransientUse(typeless);
+    await releaseTsLoader();
   }
 }
 
@@ -282,7 +271,10 @@ function isLoadFailure(error: unknown): boolean {
   return (
     error instanceof SyntaxError ||
     shouldFallbackToTsx(error) ||
-    (error as { code?: unknown } | null)?.code === 'MODULE_NOT_FOUND'
+    // tsx reads the file as CommonJS: a bare import it cannot resolve, or ESM on older Node releases.
+    ['MODULE_NOT_FOUND', 'ERR_REQUIRE_CYCLE_MODULE'].includes(
+      String((error as { code?: unknown } | null)?.code),
+    )
   );
 }
 
@@ -297,10 +289,12 @@ export async function importAppConfigModule(
   appRoot: string,
   options: Pick<ImportModuleOptions, 'javascriptOnly'> = {},
 ): Promise<Record<string, unknown>> {
+  if (options.javascriptOnly) return importModuleWithTsxFallback(filePath, appRoot, options);
   try {
-    return await importModuleWithTsxFallback(filePath, appRoot, options);
+    // tsx on every Node release: unlike the other app files, the config always got it.
+    return await importWithTsx(pathToFileURL(filePath).href);
   } catch (error) {
-    if (options.javascriptOnly || isNearestPackageEsm(filePath) || !isLoadFailure(error)) {
+    if (isNearestPackageEsm(filePath) || !isLoadFailure(error)) {
       throw error;
     }
     const { tsImport } = await import('tsx/esm/api');
@@ -314,9 +308,8 @@ export async function importAppConfigModule(
 /** Unregister any active `tsx` hook. Intended for test isolation. */
 export async function resetTsxLoader(): Promise<void> {
   if (loader.pending) {
-    await loader.pending.promise;
+    await loader.pending;
   }
-  loader.kept = false;
   if (loader.active) {
     const prev = loader.active;
     loader.active = null;

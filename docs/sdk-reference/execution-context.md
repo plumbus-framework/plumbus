@@ -194,7 +194,7 @@ interface EventService {
 
 All events in a single `emitMany` call must share the same event name so TypeScript can enforce the payload shape. Empty arrays short-circuit without touching the database.
 
-At the queue layer, `EventQueue` also exposes an optional `publishMany?(envelopes: EventEnvelope[], options?: { shouldContinue?: () => boolean }): Promise<void>` method used by the outbox dispatcher and pending-job recovery to enqueue batches while preserving FIFO order. `RedisQueue` splits the batch into `LPUSH` chunks of 500 envelopes.
+At the queue layer, `EventQueue` also exposes an optional `publishMany?(envelopes: EventEnvelope[], options?: { shouldContinue?: () => boolean }): Promise<void>` method used by the outbox dispatcher and pending-job recovery to enqueue batches while preserving FIFO order (not with queues that set `durable: false`, such as the in-memory one). `RedisQueue` splits the batch into `LPUSH` chunks of 500 envelopes.
 
 When a batch stops partway, `publishMany` throws `QueueBatchPublishError` with two counts of leading envelopes:
 

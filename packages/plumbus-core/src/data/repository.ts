@@ -147,6 +147,34 @@ export interface RepositoryOptions {
   exactDecimals?: ReadonlyMap<string, DecimalSize>;
 }
 
+const timestampColumnsCache = new WeakMap<PgTableWithColumns<any>, readonly string[]>();
+
+/** Columns whose driver mapping takes a `Date` and fails on a string. */
+function getTimestampColumns(table: PgTableWithColumns<any>): readonly string[] {
+  let names = timestampColumnsCache.get(table);
+  if (!names) {
+    const columns = (getTableColumns(table) ?? {}) as Record<string, { columnType?: string }>;
+    names = Object.keys(columns).filter((name) => columns[name]?.columnType === 'PgTimestamp');
+    timestampColumnsCache.set(table, names);
+  }
+  return names;
+}
+
+/** A date and time with a time zone, so the instant does not depend on the server's zone. */
+const ISO_INSTANT = /^(\d{4}-\d{2}-\d{2})T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/;
+
+/** The instant of an ISO string, or `undefined`: a day that does not exist must not roll over. */
+function parseIsoInstant(value: string): Date | undefined {
+  const day = ISO_INSTANT.exec(value)?.[1];
+  if (day === undefined) return undefined;
+  const midnight = new Date(`${day}T00:00:00Z`);
+  if (Number.isNaN(midnight.getTime()) || midnight.toISOString().slice(0, 10) !== day) {
+    return undefined;
+  }
+  const instant = new Date(value);
+  return Number.isNaN(instant.getTime()) ? undefined : instant;
+}
+
 /**
  * Creates a Repository<T> for an entity that automatically enforces
  * tenant isolation, emits audit records on mutations, and masks
@@ -361,7 +389,18 @@ export function createRepository<
         stored[field] = requireDecimal(stored[field], size, { entity: entity.name, field });
       }
     }
+    convertIsoTimestamps(stored);
     return { stored, plaintexts };
+  }
+
+  /** Turn ISO strings for timestamp columns into a `Date`, the only form the driver accepts. */
+  function convertIsoTimestamps(stored: Record<string, unknown>): void {
+    for (const field of getTimestampColumns(table)) {
+      const value = stored[field];
+      if (typeof value !== 'string') continue;
+      const instant = parseIsoInstant(value);
+      if (instant) stored[field] = instant;
+    }
   }
 
   function decryptRecordFields(record: Record<string, unknown>): Record<string, unknown> {
@@ -1245,6 +1284,7 @@ export function createRepository<
       const { limit, conditions, inner } = planSetWrite('updateMany', query, setOptions);
       const updateData: Record<string, unknown> = { ...changes, updatedAt: new Date() };
       encryptStoredFields(updateData);
+      convertIsoTimestamps(updateData);
       const rows = await db
         .update(table)
         .set(updateData)

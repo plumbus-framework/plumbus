@@ -383,7 +383,7 @@ export async function discoverResources(
 
   // Prepare the loader once, before the first import, so no module is resolved without it — but
   // only when TypeScript files are present: precompiled .js deployments never pay for tsx.
-  if (needsTsx) await prepareTsLoader(appRoot);
+  if (needsTsx) await prepareTsLoader(appRoot, listed);
 
   const [
     capExports,
@@ -410,7 +410,7 @@ export async function discoverResources(
       onLoadError,
     ),
     scanSchemaDirFiles(schemaDir, schemaFiles, appRoot, strict.has('schemas'), onLoadError),
-  ]).finally(() => (needsTsx ? releaseTsLoader(appRoot) : undefined));
+  ]).finally(() => (needsTsx ? releaseTsLoader() : undefined));
 
   const decisions: DecisionDefinition[] = [];
   if (decisionExports.length > 0) {

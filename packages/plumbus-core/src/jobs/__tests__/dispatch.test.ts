@@ -164,6 +164,42 @@ describe('publishPendingJobs', () => {
     expect(updateWhere).toHaveBeenCalledTimes(1);
   });
 
+  it('publishes and finalizes one job at a time on an in-memory queue', async () => {
+    const steps: string[] = [];
+    const db = {
+      execute: vi.fn().mockResolvedValue(
+        ['one', 'two', 'three'].map((id) => ({
+          id,
+          capability_domain: 'orders',
+          capability_name: 'processOrder',
+          input_json: {},
+          auth_snapshot_json: { userId: 'u1' },
+          tenant_id: 't1',
+          correlation_id: id,
+          source: 'http',
+          created_at: new Date('2026-01-01T00:00:00Z'),
+          dispatch_attempts: 0,
+        })),
+      ),
+      update: () => ({
+        set: () => ({
+          where: async () => {
+            steps.push('finalized');
+            return { rowCount: 1 };
+          },
+        }),
+      }),
+    } as never;
+    const queue = createInMemoryQueue();
+    queue.subscribe(async (envelope) => {
+      steps.push(envelope.id);
+    });
+
+    // A batch would start every job at once.
+    expect(await publishPendingJobs(db, queue)).toBe(3);
+    expect(steps).toEqual(['one', 'finalized', 'two', 'finalized', 'three', 'finalized']);
+  });
+
   it('falls back to per-job publish when publishMany fails, isolating poison jobs', async () => {
     const claimedRows = Array.from({ length: 4 }, (_, i) => ({
       id: `job-${i}`,

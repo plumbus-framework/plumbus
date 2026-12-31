@@ -15,6 +15,7 @@ Peer ranges unchanged. Contains the performance work and fixes of stable core 0.
 - **Large binary inputs:** the array limit check visited every byte of a `Buffer` (about half a second for 4 MiB). It skips binary values now.
 - **Computed schema defaults** (`.default(() => …)`) in MCP tools and AI schemas are evaluated for every request, never reused from an earlier caller.
 - **Config files in apps without `"type": "module"`** that use TypeScript features Node cannot strip load again.
+- **ISO strings in timestamp fields.** Repository writes accept an ISO string with a time zone; until now the PostgreSQL driver failed with `value.toISOString is not a function`. That error also broke every step of confirming a chat action on PostgreSQL (`@plumbus/chat`).
 
 ### Added (all opt-in)
 
@@ -34,7 +35,7 @@ Peer ranges unchanged. Contains the performance work and fixes of stable core 0.
 ### Faster
 
 - **Input validation:** the array limit check follows a schema once, not for every value. A call with a list of 100 items takes about a third of the time.
-- **Outbox, jobs and schedules work in batches** on every data plane: one claim, one publish and one update for many rows. A plane with a full batch is visited again at once; quiet tenants keep their turn.
+- **Outbox, jobs and schedules work in batches** on every data plane: one claim, one publish and one update for many rows. A plane with a full batch is visited again at once; quiet tenants keep their turn. This needs a durable queue (Redis): with the in-memory queue, or a custom queue without `publishMany`, events and waiting jobs are published one at a time as before, because such a queue starts every handler at once.
 - **Flows:** steps reuse the row the worker already holds and write only what changed. Before every step the worker still checks its claim, lease and cancellation in the execution's own database.
 - **`createMany`** with 25 or more rows sends one JSON parameter instead of one per value.
 - **CLI:** commands load only their own code; generators do not rewrite unchanged files.
@@ -42,7 +43,8 @@ Peer ranges unchanged. Contains the performance work and fixes of stable core 0.
 
 ### Behaviour to know about
 
-- **Events after a hard crash:** up to one batch (100 by default) can be sent again, where it was one event before. Delivery stays at-least-once.
+- **Events after a hard crash, with Redis:** up to one batch of new events and one of due retries (100 each by default) can be sent again, where it was one event before. Delivery stays at-least-once.
+- **Loading TypeScript app files:** files that load at the same time share one `tsx` registration, removed once they are loaded, as before. It also works for apps with `"type": "module"` on Node 22.12–22.17. On Node before 22.22.3 and on 24.0–24.11.0, Node itself still loads the files it can.
 - `scheduler.poll()` returns `0` after `stop()`, and one poll can start more than 50 schedules.
 - `plumbus_outbox_pending` counts the rows that really wait, over all tenant planes.
 - GET handlers get a copy of the query object.

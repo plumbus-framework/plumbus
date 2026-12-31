@@ -2041,7 +2041,7 @@ describe('createRepository', () => {
         repoTs.createMany(
           Array.from({ length: 25 }, (_, i) => ({
             title: `ok-${i}`,
-            happenedAt: '2026-01-01T00:00:00Z',
+            happenedAt: '2026-01-01',
           })) as any,
         ),
       ).rejects.toThrow(/toISOString/);

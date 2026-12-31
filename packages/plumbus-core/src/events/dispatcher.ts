@@ -276,6 +276,12 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
       `tenantListCacheMs must be a whole number of milliseconds, 0 or more (received ${String(effectiveTenantListCacheMs)})`,
     );
   }
+  // An in-memory queue starts every handler as soon as its event is published. Handing it a whole
+  // batch would run up to 200 handlers at once, and one that needs a second connection while its
+  // transaction is open waits forever once they hold the whole pool. Its rows are claimed, published
+  // and finalized one at a time, as in 0.9.0-beta.35; those database round trips pace the handlers.
+  // A queue without `publishMany` may be one of these too.
+  const batched = queue.publishMany !== undefined && queue.durable !== false;
   /** Idle tenant planes and when each is due again; absent means due now. */
   const idlePlanes = new Map<string, IdleState>();
   let cachedTenantRefs: string[] | undefined;
@@ -525,6 +531,19 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
     }
 
     // Fallback for Drizzle query-builder mocks (unit tests without `db.execute`).
+    const { candidates, pendingCount } = await selectDueRows(targetDb, now);
+    return {
+      claimedRows: await claimRows(targetDb, candidates, now),
+      pendingCount,
+      usedExecute: false,
+    };
+  }
+
+  /** Pending rows in order, then the rows whose retry is due. `pendingCount` has every retry. */
+  async function selectDueRows(
+    targetDb: PostgresJsDatabase,
+    now: Date,
+  ): Promise<{ candidates: OutboxRow[]; pendingCount: number }> {
     const rows = await targetDb
       .select()
       .from(outboxTable)
@@ -562,9 +581,16 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
       }
     }
 
-    if (candidates.length === 0) {
-      return { claimedRows: [], pendingCount, usedExecute: false };
-    }
+    return { candidates, pendingCount };
+  }
+
+  /** Mark `candidates` as being processed by this dispatcher; returns the ones it got. */
+  async function claimRows(
+    targetDb: PostgresJsDatabase,
+    candidates: OutboxRow[],
+    now: Date,
+  ): Promise<OutboxRow[]> {
+    if (candidates.length === 0) return [];
 
     const candidateIds = candidates.map((r) => r.id);
     const uniqueStatuses = Array.from(new Set(candidates.map((r) => r.status)));
@@ -588,13 +614,8 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
       .where(and(idCondition, statusCondition))
       .returning({ id: outboxTable.id });
 
-    if (claimed.length === 0) {
-      return { claimedRows: [], pendingCount, usedExecute: false };
-    }
-
     const claimedIdSet = new Set(claimed.map((c) => c.id));
-    const claimedRows = candidates.filter((r) => claimedIdSet.has(r.id));
-    return { claimedRows, pendingCount, usedExecute: false };
+    return candidates.filter((r) => claimedIdSet.has(r.id));
   }
 
   /** Count the plane's waiting events for the gauge, at most every `pendingCountIntervalMs`. */
@@ -669,10 +690,28 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
     }
 
     const gaugeRefreshed = await refreshPendingGauge(targetDb, planeKey, nowMs);
+    if (!batched) {
+      const { candidates, pendingCount } = await selectDueRows(targetDb, now);
+      if (metrics && !gaugeRefreshed) {
+        setPending(planeKey, pendingCount);
+        lastPendingCountAt.set(planeKey, nowMs);
+      }
+      let dispatched = 0;
+      let hadError = false;
+      for (const candidate of candidates) {
+        if (isAborted()) break;
+        const rowTimestamp = new Date();
+        const claimed = await claimRows(targetDb, [candidate], rowTimestamp);
+        if (claimed.length === 0) continue;
+        const result = await dispatchClaimedRows(targetDb, claimed, rowTimestamp);
+        dispatched += result.dispatchedCount;
+        hadError ||= result.hadFinalizationError;
+      }
+      const more = drainWhileFull && !hadError && dispatched > 0 && candidates.length >= batchSize;
+      return { dispatched, seen: pendingCount, more };
+    }
+
     const claimTimestamp = new Date();
-    const claimDeadlineMs =
-      claimTimestamp.getTime() +
-      Math.max(1, Math.floor(claimTimeoutMs * CLAIM_LEASE_DEADLINE_RATIO));
     const { claimedRows, pendingCount, usedExecute } = await claimBatch(targetDb, claimTimestamp);
     if (metrics && !gaugeRefreshed) {
       if (!usedExecute) {
@@ -692,6 +731,32 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
         (await hasWaitingEvents(targetDb));
       return { dispatched: 0, seen: waiting ? 1 : pendingCount, more: false };
     }
+
+    const { dispatchedCount, hadFinalizationError } = await dispatchClaimedRows(
+      targetDb,
+      claimedRows,
+      claimTimestamp,
+    );
+    // Only drain immediately on durable queues when at least one row dispatched
+    // without finalization errors and the batch was full, preventing hot-loops
+    // during outages.
+    const more =
+      drainWhileFull &&
+      !hadFinalizationError &&
+      dispatchedCount > 0 &&
+      claimedRows.length >= batchSize;
+    return { dispatched: dispatchedCount, seen: Math.max(pendingCount, claimedRows.length), more };
+  }
+
+  /** Audit, publish and finalize rows this dispatcher has claimed. */
+  async function dispatchClaimedRows(
+    targetDb: PostgresJsDatabase,
+    claimedRows: OutboxRow[],
+    claimTimestamp: Date,
+  ): Promise<{ dispatchedCount: number; hadFinalizationError: boolean }> {
+    const claimDeadlineMs =
+      claimTimestamp.getTime() +
+      Math.max(1, Math.floor(claimTimeoutMs * CLAIM_LEASE_DEADLINE_RATIO));
 
     // Record dispatch attempt audits as one batch BEFORE publishing so a
     // crash or failed DB update after publish never drops attempt history.
@@ -744,7 +809,7 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
           unattempted.push(item.row);
         }
         remainingItems = [];
-      } else if (items.length > 1 && queue.publishMany) {
+      } else if (items.length > 1 && batched && queue.publishMany) {
         try {
           await queue.publishMany(
             items.map((item) => item.envelope),
@@ -1072,16 +1137,7 @@ export function createOutboxDispatcher(config: DispatcherConfig) {
       }
     }
 
-    // Only drain immediately on durable queues when at least one row dispatched
-    // without finalization errors and the batch was full, preventing unbounded
-    // concurrent handler storms on non-durable in-memory queues and hot-loops
-    // during outages.
-    const more =
-      drainWhileFull &&
-      !hadFinalizationError &&
-      dispatchedCount > 0 &&
-      claimedRows.length >= batchSize;
-    return { dispatched: dispatchedCount, seen: Math.max(pendingCount, claimedRows.length), more };
+    return { dispatchedCount, hadFinalizationError };
   }
 
   async function pumpDispatchOutbox(target: PumpTarget): Promise<number> {
