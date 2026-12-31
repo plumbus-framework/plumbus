@@ -24,7 +24,7 @@ export async function loadAppConfig(
     if (!existsSync(path)) continue;
     // Compiled voice workers load JavaScript natively (never loading tsx). Everywhere else
     // every extension goes through tsx, so a .js config may import .ts siblings.
-    const module = await importAppConfigModule(path, root, {
+    const module = await importAppConfigModule(path, {
       javascriptOnly: moduleOptions.javascriptOnly,
     });
     const exports = z

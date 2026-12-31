@@ -586,7 +586,7 @@ export interface DataServiceMap {
 | `field.decimal()` | `number` |
 | `field.decimal({ precision, scale })` | `string` |
 | `field.boolean()` | `boolean` |
-| `field.timestamp()` | `Date` |
+| `field.timestamp()` | `Date` (writes also accept an ISO string with a time zone, such as `2026-12-31T08:00:00Z`) |
 | `field.json()` | `unknown` |
 | `field.enum([...])` | Union of string literals |
 | `field.relation(...)` | `string` |

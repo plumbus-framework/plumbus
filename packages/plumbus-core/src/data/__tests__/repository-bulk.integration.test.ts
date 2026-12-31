@@ -361,4 +361,38 @@ describe.skipIf(!HAS_POSTGRES)('createMany jsonb_to_recordset PostgreSQL integra
     const bad = Array.from({ length: 30 }, (_, i) => ({ title: i === 3 ? 'a\u0000b' : 'ok' }));
     await expect(repo.createMany(bad)).rejects.toMatchObject({ cause: { code: '22021' } });
   });
+
+  it('stores ISO strings in timestamp columns on every write path', async () => {
+    const repo = createRepository<any>({
+      entity: bulkEntity,
+      table: bulkItemsTable,
+      db: db as any,
+      auth: makeAuth('tenant-iso'),
+    });
+    const row = (occurredAt: unknown) => ({
+      title: 'iso',
+      count: 1,
+      bigVal: 1n,
+      active: true,
+      status: 'draft',
+      occurredAt,
+    });
+    const iso = '2026-12-31T08:09:10.123Z';
+
+    const created = await repo.create(row(iso));
+    expect(created.occurredAt).toEqual(new Date(iso));
+    const updated = await repo.update(created.id, { occurredAt: '2026-12-31T10:00:00+02:00' });
+    expect(updated.occurredAt).toEqual(new Date('2026-12-31T08:00:00Z'));
+    const swapped = await repo.updateWhere(created.id, { status: 'draft' }, { occurredAt: iso });
+    expect(swapped.row?.occurredAt).toEqual(new Date(iso));
+    for (const size of [2, 30]) {
+      const many = await repo.createMany(Array.from({ length: size }, () => row(iso)));
+      expect(many.map((item) => item.occurredAt)).toEqual(Array(size).fill(new Date(iso)));
+    }
+
+    // Without a time zone the instant would depend on the server, so it is still refused.
+    await expect(repo.create(row('2026-12-31T08:09:10'))).rejects.toThrow();
+    await expect(repo.create(row('tomorrow'))).rejects.toThrow();
+    await expect(repo.create(row('2026-02-30T08:00:00Z'))).rejects.toThrow();
+  });
 });

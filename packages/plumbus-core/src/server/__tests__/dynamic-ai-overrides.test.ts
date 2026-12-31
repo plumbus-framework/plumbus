@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { createAIService, PromptRegistry } from '../../ai/index.js';
@@ -163,6 +164,53 @@ describe('wrapAIServiceWithDynamicOverrides (real AIService integration)', () =>
     );
     await wrapped.withContext({ tenantId: 't1' }).generate({ prompt: 'hi', input: {} });
     expect(complete).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    'generate',
+    'generateWithUsage',
+    'streamGenerate',
+  ] as const)('keeps the overrides of concurrent %s() calls in one scope apart', async (method) => {
+    const seen: string[] = [];
+    const response = { usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } };
+    const makeProvider = (name: string) => ({
+      name,
+      complete: vi.fn(async (req: { prompt?: string; model?: string }) => {
+        seen.push(`${req.prompt?.split('\n')[0]} ${name} ${req.model}`);
+        return { ...response, content: JSON.stringify({ text: 'ok' }), model: req.model ?? '' };
+      }),
+      stream: vi.fn(async function* (req: { prompt?: string; model?: string }) {
+        seen.push(`${req.prompt?.split('\n')[0]} ${name} ${req.model}`);
+        yield { ...response, content: '{"text":"ok"}', done: true };
+      }),
+      embed: vi.fn(),
+    });
+    const baseConfig = {
+      providers: { a: makeProvider('a') as any, b: makeProvider('b') as any },
+      defaultProvider: 'a',
+      defaultModel: 'base',
+    };
+    const caller = new AsyncLocalStorage<string>();
+    const scope = wrapAIServiceWithDynamicOverrides(
+      createAIService(baseConfig),
+      baseConfig,
+      async () => ({
+        defaultProvider: caller.getStore(),
+        defaultModel: `${caller.getStore()}-model`,
+      }),
+      {} as any,
+    ).withContext({ tenantId: 't1' });
+    const call = async (prompt: string) => {
+      if (method !== 'streamGenerate') return scope[method]({ prompt, input: {} });
+      for await (const _ of scope.streamGenerate({ prompt, input: {} })) void _;
+    };
+
+    await Promise.all([
+      caller.run('a', () => call('first')),
+      caller.run('b', () => call('second')),
+    ]);
+
+    expect(seen.sort()).toEqual(['first a a-model', 'second b b-model']);
   });
 
   it('deep-clones cached promptOverrides entries and nested reasoning settings during TTL', async () => {

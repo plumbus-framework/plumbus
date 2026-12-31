@@ -96,6 +96,8 @@ export async function evaluateBudgetPreflight(
   const dayAgo =
     hasPerUserDaily || hasPerTenant ? new Date(now.getTime() - 24 * 60 * 60 * 1000) : undefined;
 
+  // Per-user limits follow the user, so no tenant is passed: a repository scoped to a tenant adds
+  // its own, and an unscoped or custom store counts the user in every tenant, as in 0.3.5.
   const [rawSessionAgg, rawUserHourly, rawUserDaily, rawTenantDaily] = await Promise.all([
     hasPerSession
       ? aggregateForBudget(ctx, {
@@ -107,14 +109,12 @@ export async function evaluateBudgetPreflight(
     hasPerUserHourly && hourAgo
       ? aggregateForBudget(ctx, {
           userId: args.userId,
-          tenantId: args.tenantId,
           since: hourAgo,
         })
       : Promise.resolve(null),
     hasPerUserDaily && dayAgo
       ? aggregateForBudget(ctx, {
           userId: args.userId,
-          tenantId: args.tenantId,
           since: dayAgo,
         })
       : Promise.resolve(null),

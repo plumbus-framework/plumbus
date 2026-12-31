@@ -12,6 +12,8 @@
 | `cron-parser` npm package | provided by core | Used by scheduled flows; consumers do not install it |
 | TypeScript | ≥ 5.7 | Type system |
 
+Keep `"type": "module"` in the app's `package.json`, as `plumbus create` writes it, and prefer Node 22.22.3+, 24.11.1+ or 26+. On older Node releases, Node itself loads the app's TypeScript files where it can, so `tsconfig` path aliases, `enum`s and extensionless imports do not work in `app/` there.
+
 ## Install the CLI
 
 The current family is core 0.8.x, UI 0.9.x, MCP 0.7.x, voice 0.6.x, and other add-ons 0.3.x. Existing applications must follow the [stabilization upgrade guide](../upgrading-stabilization.md) before adopting this family.

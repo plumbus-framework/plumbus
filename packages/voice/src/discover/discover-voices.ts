@@ -43,6 +43,28 @@ function isNearestPackageEsm(directory: string): boolean {
   }
 }
 
+/** Node before 22.22.3, 24.0–24.11.0 and 25.0, where voice 0.6.4 never got tsx registered. */
+function isNodeWithoutReleasedTsx(): boolean {
+  const [major = 0, minor = 0, patch = 0] = process.versions.node
+    .split('.')
+    .map((part) => Number.parseInt(part, 10));
+  if (major === 22) return minor < 22 || (minor === 22 && patch < 3);
+  if (major === 24) return minor < 11 || (minor === 11 && patch < 1);
+  return major === 25 && minor < 1;
+}
+
+/**
+ * True when Node itself must load the app's voices, without tsx. Registering tsx on those Node
+ * releases breaks voices that work without it. Same rule as `usesNodeLoaderOnly` in
+ * `@plumbus/core`, where it is explained.
+ */
+function usesNodeLoaderOnly(appRoot: string, files: readonly string[]): boolean {
+  if (!isNodeWithoutReleasedTsx()) return false;
+  const features = process.features as { typescript?: string | boolean } | undefined;
+  if (features?.typescript || !isNearestPackageEsm(appRoot)) return true;
+  return !files.some((file) => file.endsWith('.ts'));
+}
+
 /**
  * An app without `"type": "module"` gets tsx unregistered again once nothing else is loading, so
  * another package that registers its own can still load the app's files.
@@ -56,11 +78,17 @@ async function releaseVoiceTsx(): Promise<void> {
   await active?.unregister();
 }
 
+/** The working directory's tsconfig.json first, as tsx picks it; same rule as `@plumbus/core`. */
 function findTsconfigPath(appRoot: string): string | undefined {
   const envTsconfig = process.env.TSX_TSCONFIG_PATH?.trim();
   if (envTsconfig) {
     const resolved = path.resolve(envTsconfig);
     if (fs.existsSync(resolved)) return resolved;
+  }
+  for (let dir = process.cwd(); ; dir = path.dirname(dir)) {
+    const candidate = path.join(dir, 'tsconfig.json');
+    if (fs.existsSync(candidate)) return candidate;
+    if (path.dirname(dir) === dir) break;
   }
   const candidate = path.join(path.resolve(appRoot), 'tsconfig.json');
   return fs.existsSync(candidate) ? candidate : undefined;
@@ -87,8 +115,7 @@ async function ensureVoiceTsxRegistered(tsconfigPath: string | undefined): Promi
         await loader.active.unregister();
         loader.active = null;
       }
-      // Import tsx/esm/api via ESM exports (never createRequire().resolve, which picks
-      // the CJS entry and fails on Node 22.12–22.22.2 and 24.0–24.11.0).
+      // Import through ESM package exports: createRequire().resolve picks the CJS entry.
       const tsx = (await import('tsx/esm/api')) as {
         register: (opts?: { tsconfig?: string }) => () => void | Promise<void>;
       };
@@ -143,7 +170,9 @@ async function scanVoicesDir(
   // .js voices: they may import TypeScript helpers, path aliases or JSON elsewhere in the app.
   const releaseAfterwards = !javascriptOnly && !isNearestPackageEsm(appRoot);
   if (releaseAfterwards) loader.users += 1;
-  if (!javascriptOnly) await ensureVoiceTsxRegistered(findTsconfigPath(appRoot));
+  if (!javascriptOnly && !usesNodeLoaderOnly(appRoot, files)) {
+    await ensureVoiceTsxRegistered(findTsconfigPath(appRoot));
+  }
 
   const perFileVoices: Array<VoiceDefinition[] | undefined> = new Array(files.length);
   const perFileErrors: unknown[] = new Array(files.length);

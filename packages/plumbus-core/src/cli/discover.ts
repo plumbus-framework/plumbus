@@ -342,7 +342,16 @@ export async function discoverResources(
   const schemaFiles = listSchemaFiles(schemaDir);
 
   // Prepare the loader once, before the first import, so no module is resolved without it.
-  await prepareTsLoader(appRoot);
+  await prepareTsLoader(appRoot, [
+    ...capFiles,
+    ...entityFiles,
+    ...flowFiles,
+    ...eventFiles,
+    ...promptFiles,
+    ...decisionFiles,
+    ...translationFiles,
+    ...schemaFiles,
+  ]);
 
   const [
     capExports,
