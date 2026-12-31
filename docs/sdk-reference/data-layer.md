@@ -216,7 +216,7 @@ await ctx.data.Hold.updateMany({ batchId }, { releasedAt: now }, { limit: 1000 }
 | `orderBy` / `orderDir` | Which rows a call takes when more than `limit` match (default `id` ascending). |
 | `audit` | `'per-row'` (default) or `'summary'` — below. |
 
-`updateMany` sets `updatedAt` as `update` does, encrypts `encrypted: true` fields, and refuses `id`, `tenantId`, fields the entity does not have and an empty change (`DataValidationError`).
+`updateMany` sets `updatedAt` as `update` does, encrypts `encrypted: true` fields, and refuses exact decimals that do not fit their column, `id`, `tenantId`, fields the entity does not have and an empty change (`DataValidationError`).
 
 **Audit.** A set-based write is never less visible than the loop it replaces unless the caller says so:
 

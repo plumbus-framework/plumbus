@@ -15,6 +15,9 @@ Peer ranges unchanged. Contains the performance work and fixes of stable core 0.
 - **Large binary inputs:** the array limit check visited every byte of a `Buffer` (about half a second for 4 MiB). It skips binary values now.
 - **Computed schema defaults** (`.default(() => …)`) in MCP tools and AI schemas are evaluated for every request, never reused from an earlier caller.
 - **Config files in apps without `"type": "module"`** that use TypeScript features Node cannot strip load again.
+- **Flows that end with a `wait` step complete.** They went back to waiting every time the event came.
+- **`updateMany` refuses a decimal that does not fit its column**, as `create` and `update` do. PostgreSQL rounded it.
+- **GET queries:** a number or boolean behind `z.preprocess`, `.transform()` or `.pipe()` is converted when the schema refuses the string. A step that converts the string itself still gets the string.
 - **ISO strings in timestamp fields.** Repository writes accept an ISO string with a time zone; until now the PostgreSQL driver failed with `value.toISOString is not a function`. That error also broke every step of confirming a chat action on PostgreSQL (`@plumbus/chat`).
 
 ### Added (all opt-in)

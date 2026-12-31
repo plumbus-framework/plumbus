@@ -266,10 +266,20 @@ async function importWithTsx(fileUrl: string, useTsx = true): Promise<Record<str
   }
 }
 
+/**
+ * A `SyntaxError` from parsing a module. One that running code threw (`JSON.parse`, `new RegExp`)
+ * has that code on top of its stack, not the module loader.
+ */
+function isModuleParseError(error: unknown): boolean {
+  if (!(error instanceof SyntaxError)) return false;
+  const top = error.stack?.split('\n').find((line) => /^\s+at /.test(line));
+  return top === undefined || /node:internal\/|[\\/](?:tsx|esbuild)[\\/]/.test(top);
+}
+
 /** The file (or one it imports) could not be resolved or parsed; its own code did not throw. */
 function isLoadFailure(error: unknown): boolean {
   return (
-    error instanceof SyntaxError ||
+    isModuleParseError(error) ||
     shouldFallbackToTsx(error) ||
     // tsx reads the file as CommonJS: a bare import it cannot resolve, or ESM on older Node releases.
     ['MODULE_NOT_FOUND', 'ERR_REQUIRE_CYCLE_MODULE'].includes(

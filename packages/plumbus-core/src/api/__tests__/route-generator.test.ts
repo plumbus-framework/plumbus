@@ -1626,6 +1626,60 @@ describe('GET query param coercion', () => {
     expect(badBoolReply.status).toHaveBeenCalledWith(400);
   });
 
+  it.each([
+    {
+      name: 'fields behind z.preprocess',
+      input: z.object({
+        page: z.preprocess((v) => v, z.number()),
+        archived: z.preprocess((v) => v, z.boolean()).optional(),
+      }),
+      query: { page: '3', archived: 'false' },
+      expected: { page: 3, archived: false },
+    },
+    {
+      name: 'an object behind z.preprocess',
+      input: z.preprocess((v) => v, z.object({ page: z.number(), archived: z.boolean() })),
+      query: { page: '3', archived: 'true' },
+      expected: { page: 3, archived: true },
+    },
+    {
+      name: 'a number that is transformed',
+      input: z.object({ page: z.number().transform((n) => n * 2) }),
+      query: { page: '3' },
+      expected: { page: 6 },
+    },
+    {
+      name: 'a step that converts the string itself, next to a plain number',
+      input: z.preprocess(
+        (v) => ({ ...(v as object), on: (v as { on: unknown }).on === 'true' }),
+        z.object({ on: z.boolean(), page: z.number() }),
+      ),
+      query: { on: 'true', page: '3' },
+      expected: { on: true, page: 3 },
+    },
+    {
+      name: 'a field that converts the string itself',
+      input: z.object({ on: z.preprocess((v) => v === 'true', z.boolean()) }),
+      query: { on: 'true' },
+      expected: { on: true },
+    },
+  ])('converts query strings only where the schema refuses them: $name', async (entry) => {
+    const app = makeMockApp();
+    const handlerSpy = vi.fn().mockResolvedValue({ ok: true });
+    const cap = makeCapability({
+      kind: 'query',
+      name: 'piped',
+      input: entry.input,
+      output: z.object({ ok: z.boolean() }),
+      handler: handlerSpy,
+    });
+    registerCapabilityRoute(app as any, cap, makeMockConfig());
+    const reply = makeMockReply();
+    await app.get.mock.calls[0]?.at(-1)(makeMockRequest(entry.query), reply);
+    expect(reply.status).toHaveBeenCalledWith(200);
+    expect(handlerSpy).toHaveBeenCalledWith(expect.anything(), entry.expected);
+  });
+
   it('copies null-prototype request.query into a plain object on no-coercion GET routes', async () => {
     const app = makeMockApp();
     const config = makeMockConfig();

@@ -1438,6 +1438,8 @@ function getCoercibleQueryFields(schema: z.ZodTypeAny): ReadonlyMap<string, Coer
 /**
  * Coerce query-string values (always strings) to the types expected by the Zod schema.
  * Handles number and boolean coercion for top-level fields in ZodObject schemas.
+ * A `z.preprocess` or `.transform()` step still gets the string, which it may be there to convert;
+ * see {@link coerceRefusedStrings} for when it does not.
  * Always a plain copy: Fastify's query object has no prototype, and a `z.preprocess` step
  * may change what it is given.
  */
@@ -1453,17 +1455,63 @@ function coerceQueryParams(query: unknown, schema: z.ZodTypeAny): Record<string,
       result[key] = value;
       continue;
     }
-    const expectedType = fields.get(key);
-    if (expectedType === 'number') {
-      const n = Number(value);
-      result[key] = Number.isNaN(n) ? value : n;
-    } else if (expectedType === 'boolean') {
-      result[key] = value === 'true' ? true : value === 'false' ? false : value;
-    } else {
-      result[key] = value;
-    }
+    result[key] = coerceQueryValue(value, fields.get(key));
+  }
+  return hasPipe(schema) ? coerceRefusedStrings(result, schema) : result;
+}
+
+function coerceQueryValue(value: string, expected: CoercibleQueryKind | undefined): unknown {
+  if (expected === 'number') {
+    const n = Number(value);
+    return Number.isNaN(n) ? value : n;
+  }
+  if (expected === 'boolean') return value === 'true' ? true : value === 'false' ? false : value;
+  return value;
+}
+
+/** Convert only the strings the schema refuses because it wants a number or a boolean there. */
+function coerceRefusedStrings(
+  query: Record<string, unknown>,
+  schema: z.ZodTypeAny,
+): Record<string, unknown> {
+  let issues: readonly z.core.$ZodIssue[];
+  try {
+    const parsed = schema.safeParse({ ...query });
+    if (parsed.success) return query;
+    issues = parsed.error.issues;
+  } catch {
+    // An async step, or one that throws: the real parse reports it.
+    return query;
+  }
+  const result = { ...query };
+  for (const issue of issues) {
+    const [key] = issue.path;
+    if (issue.code !== 'invalid_type' || issue.path.length !== 1 || typeof key !== 'string')
+      continue;
+    const value = query[key];
+    if (typeof value !== 'string') continue;
+    if (issue.expected === 'number') result[key] = coerceQueryValue(value, 'number');
+    else if (issue.expected === 'boolean') result[key] = coerceQueryValue(value, 'boolean');
   }
   return result;
+}
+
+const pipeCache = new WeakMap<object, boolean>();
+
+/** Whether a `z.preprocess`, `.transform()` or `.pipe()` handles the query or one of its fields. */
+function hasPipe(schema: z.ZodTypeAny): boolean {
+  let found = pipeCache.get(schema);
+  if (found === undefined) {
+    const isPiped = (value: unknown): boolean => {
+      for (let current = value; current; current = zodInnerType(current)) {
+        if (zodTypeName(current) === 'ZodEffects') return true;
+      }
+      return false;
+    };
+    found = isPiped(schema) || Object.values(getSchemaShape(schema) ?? {}).some(isPiped);
+    pipeCache.set(schema, found);
+  }
+  return found;
 }
 
 /** Unwrap ZodOptional / ZodDefault / ZodNullable to find the inner type name. */

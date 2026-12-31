@@ -169,6 +169,8 @@ Pauses until a specific event is received:
 ```
 
 `approval_pending` (`APPROVAL_PENDING_WAIT`) is the Stage 4 wait event for an in-flight approval. It uses this Wait step — not a second engine. See [approvals](./approvals.md).
+When a wait or delay is the last step, the flow completes once it is over.
+
 The event resumes only executions in the **same tenant** as the event (the
 tenant of the caller that emitted it). A tenantless event (emitted with no
 tenant in its auth context) resumes only tenantless executions; it never

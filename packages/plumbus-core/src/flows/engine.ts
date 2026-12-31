@@ -2745,7 +2745,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
     // Advance past an event wait; a delay or retry wait already points at the step to run.
     // Set to created so claimNext picks it up.
     const nextStep = row.waitingForEvent
-      ? getNextStepName(flow.steps, row.currentStep ?? '')
+      ? (getNextStepName(flow.steps, row.currentStep ?? '') ?? null) // none left: it completes
       : row.currentStep;
 
     const resumed = await store
@@ -2904,7 +2904,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
         const now = new Date();
         const setPayload: FlowExecutionUpdate & { updatedAt: Date } = {
           status: FlowStatus.Created,
-          currentStep: group.nextStep,
+          currentStep: group.nextStep ?? null, // `undefined` would leave it on the wait step
           retryCount: group.retryCount,
           ...(signal !== undefined ? { state: signal } : {}),
           waitingForEvent: null,
@@ -4412,6 +4412,7 @@ function toNullableDate(value: unknown): Date | null {
  * The row a raw `claimNext` / `claimExecution` statement returned (snake_case columns beside a few
  * camelCase aliases) as a `FlowExecutionRow` to run the first step from. `null` when a column is
  * missing or not as the driver decodes it, so the engine loads the row instead.
+ * Its JSON values are copies: the claimed row goes to the caller, who may change it.
  */
 function toCacheableFlowExecutionRow(raw: unknown): FlowExecutionRow | null {
   if (!isPlainObject(raw)) return null;
@@ -4438,17 +4439,17 @@ function toCacheableFlowExecutionRow(raw: unknown): FlowExecutionRow | null {
     flowName,
     domain: text(raw.domain) ?? '',
     status,
-    input,
-    state: state ?? null,
+    input: cloneStepInput(input),
+    state: cloneStepInput(state ?? null),
     currentStep: text(read('currentStep', 'current_step')),
-    stepHistory: [...stepHistory],
+    stepHistory: structuredClone(stepHistory),
     retryCount: typeof retryCount === 'number' ? retryCount : 0,
     lastError: text(read('lastError', 'last_error')),
     waitingForEvent: text(read('waitingForEvent', 'waiting_for_event')),
     wakeAt: toNullableDate(read('wakeAt', 'wake_at')),
     actor,
     tenantId: text(read('tenantId', 'tenant_id')),
-    authSnapshotJson,
+    authSnapshotJson: cloneStepInput(authSnapshotJson),
     correlationId: text(read('correlationId', 'correlation_id')),
     traceparent: text(raw.traceparent),
     triggerEventId: text(read('triggerEventId', 'trigger_event_id')),

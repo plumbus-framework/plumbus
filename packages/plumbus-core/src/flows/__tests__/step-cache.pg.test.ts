@@ -207,6 +207,85 @@ describe('rows kept between steps on a tenant plane', () => {
   }, 60_000);
 });
 
+describe('a claimed row', () => {
+  it('can be changed by the caller without changing what the step gets', async () => {
+    const database = await createDurableTestDatabase({
+      kind: 'flowclaimed',
+      ddl: flowExecutionsDdl(),
+    });
+    try {
+      const registry = new FlowRegistry();
+      registry.register(
+        defineFlow({
+          name: 'claimed',
+          domain: 'ops',
+          input: z.object({ item: z.object({ amount: z.number() }) }),
+          steps: [{ name: 'use', type: FlowStepType.Capability, capability: 'use' }],
+        }),
+      );
+      const seen: unknown[] = [];
+      const engine = createFlowEngine({
+        db: database.db,
+        registry,
+        stepDeps: {
+          executeCapability: async (_name, _stepCtx, input) => {
+            seen.push((input as { item: unknown }).item);
+            return { success: true };
+          },
+          evaluateCondition: () => true,
+        },
+      });
+      const { id } = await engine.start('claimed', { item: { amount: 20 } }, auth);
+      const [row] = await engine.claimNext(1);
+      (row?.input as { item: { amount: number } }).item.amount = 10;
+      await engine.runNext(id, ctx, row?.leaseToken ?? undefined);
+      expect(seen).toEqual([{ amount: 20 }]);
+    } finally {
+      await database.close();
+    }
+  }, 60_000);
+});
+
+describe('flows that end with a wait', () => {
+  it.each(['resume', 'event', 'delay'])('complete once it is over (%s)', async (how) => {
+    const database = await createDurableTestDatabase({ kind: 'flowend', ddl: flowExecutionsDdl() });
+    try {
+      const registry = new FlowRegistry();
+      registry.register(
+        defineFlow({
+          name: 'ends',
+          domain: 'ops',
+          input: z.object({}),
+          steps: [
+            how === 'delay'
+              ? { name: 'nap', type: FlowStepType.Delay, duration: '1s' }
+              : { name: 'hold', type: FlowStepType.Wait, event: 'go' },
+          ],
+        }),
+      );
+      const engine = createFlowEngine({
+        db: database.db,
+        registry,
+        stepDeps: {
+          executeCapability: async () => ({ success: true }),
+          evaluateCondition: () => true,
+        },
+      });
+      const { id } = await engine.start('ends', {}, auth);
+      expect((await engine.runNext(id, ctx)).status).toBe(FlowStatus.Waiting);
+      if (how === 'resume') await engine.resume(id, { ok: true });
+      else if (how === 'event')
+        await engine.resumeWaitingByEvent('go', { ok: true }, { tenantId: 'tenant-a' });
+      else await database.db.update(flowExecutionsTable).set({ wakeAt: new Date(0) });
+      expect((await engine.runNext(id, ctx)).status).toBe(FlowStatus.Completed);
+      const [row] = await database.db.select().from(flowExecutionsTable);
+      expect([row?.status, row?.currentStep]).toEqual([FlowStatus.Completed, null]);
+    } finally {
+      await database.close();
+    }
+  }, 60_000);
+});
+
 describe('batched event resume with compiled definitions', () => {
   it('moves each execution to the next step of the version it is pinned to', async () => {
     const database = await createDurableTestDatabase({

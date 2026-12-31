@@ -383,14 +383,17 @@ export function createRepository<
   ): { stored: Record<string, unknown>; plaintexts: Record<string, string> | undefined } {
     const stored: Record<string, unknown> = extra ? { ...record, ...extra } : { ...record };
     const plaintexts = encryptStoredFields(stored);
-    if (exactDecimals.size > 0) {
-      for (const [field, size] of exactDecimals) {
-        if (stored[field] == null) continue;
-        stored[field] = requireDecimal(stored[field], size, { entity: entity.name, field });
-      }
+    normalizeColumnValues(stored);
+    return { stored, plaintexts };
+  }
+
+  /** Check exact decimals, and turn ISO strings for timestamp columns into a `Date`. In place. */
+  function normalizeColumnValues(stored: Record<string, unknown>): void {
+    for (const [field, size] of exactDecimals) {
+      if (stored[field] == null) continue;
+      stored[field] = requireDecimal(stored[field], size, { entity: entity.name, field });
     }
     convertIsoTimestamps(stored);
-    return { stored, plaintexts };
   }
 
   /** Turn ISO strings for timestamp columns into a `Date`, the only form the driver accepts. */
@@ -1284,7 +1287,7 @@ export function createRepository<
       const { limit, conditions, inner } = planSetWrite('updateMany', query, setOptions);
       const updateData: Record<string, unknown> = { ...changes, updatedAt: new Date() };
       encryptStoredFields(updateData);
-      convertIsoTimestamps(updateData);
+      normalizeColumnValues(updateData);
       const rows = await db
         .update(table)
         .set(updateData)

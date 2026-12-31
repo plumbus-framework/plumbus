@@ -671,6 +671,27 @@ export const hello = {
     },
   );
 
+  it.each([
+    'JSON.parse("{bad")',
+    'new RegExp("(")',
+    'throw new SyntaxError("own")',
+  ])('runs a config that fails with a SyntaxError of its own only once: %s', async (statement) => {
+    const root = await mkdtemp(join(tmpdir(), 'plumbus-ts-loader-once-'));
+    directories.push(root);
+    await mkdir(join(root, 'config'), { recursive: true });
+    await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'typeless-app' }));
+    await writeFile(
+      join(root, 'config/app.config.ts'),
+      `(globalThis as any).runs = ((globalThis as any).runs ?? 0) + 1;\n${statement};\nexport default {};`,
+    );
+    const result = runSubprocess<{ runs: number; error: string }>(`
+      const { loadAppConfig } = await import(${JSON.stringify(pathToFileURL(builtAppConfig).href)});
+      const error = await loadAppConfig({ env: {} }, ${JSON.stringify(root)}).then(() => 'none', (e) => e.name);
+      process.stdout.write(JSON.stringify({ runs: globalThis.runs ?? 0, error }));
+    `);
+    expect(result).toEqual({ runs: 1, error: 'SyntaxError' });
+  });
+
   itWithTsx(
     'uses the tsconfig.json of the working directory before the one of the app',
     async () => {
