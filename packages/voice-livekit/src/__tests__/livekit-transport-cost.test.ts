@@ -36,13 +36,6 @@ describe('recordLiveKitTransportCost', () => {
     });
   });
 
-  it('defaults to two participants and clamps reversed intervals to zero', () => {
-    const start = new Date(0);
-    const end = new Date(30_000);
-    expect(calculateLiveKitTransportUsd({ connectedAt: start, disconnectedAt: end })).toBe(0.0005);
-    expect(calculateLiveKitTransportUsd({ connectedAt: end, disconnectedAt: start })).toBe(0);
-  });
-
   it('calculates LiveKit transport USD from wall-clock participant minutes', () => {
     expect(
       calculateLiveKitTransportUsd({

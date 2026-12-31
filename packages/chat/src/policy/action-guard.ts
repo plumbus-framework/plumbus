@@ -1,7 +1,12 @@
+import type { ExecutionContext } from '@plumbus/core';
 import { resolveChatSessionStore } from '../session/session-store.js';
 import type { Guard } from '../types/policy.js';
 import type { PendingAction } from '../types/action.js';
-import { capabilityActionHashV2, legacyActionSchemaHash } from './action-schema-hash.js';
+import {
+  capabilityActionHashV2,
+  isV2SchemaHash,
+  legacyActionSchemaHash,
+} from './action-schema-hash.js';
 
 export const actionGuard: Guard = async (turnCtx, state) => {
   const output = state.modelOutput;
@@ -14,7 +19,7 @@ export const actionGuard: Guard = async (turnCtx, state) => {
   };
 
   const allowed = state.policy.action?.allowedCapabilities;
-  if (!allowed?.includes(req.capabilityName)) {
+  if (allowed && !allowed.includes(req.capabilityName)) {
     return { decision: 'block', reason: 'action_not_allowed' };
   }
 
@@ -70,7 +75,7 @@ export const actionGuard: Guard = async (turnCtx, state) => {
     ? capabilityActionHashV2(described.inputSchema, req.input)
     : legacyActionSchemaHash(req.input);
 
-  if (!described) {
+  if (!described && !isV2SchemaHash(hash)) {
     console.warn(
       `[@plumbus/chat] action-guard: ctx.capabilities.describe unavailable for "${req.capabilityName}" — using legacy payload hash`,
     );
@@ -89,3 +94,15 @@ export const actionGuard: Guard = async (turnCtx, state) => {
 
   return { decision: 'require_confirmation', pendingAction: pending };
 };
+
+export function currentCapabilityActionHash(
+  ctx: ExecutionContext,
+  capabilityName: string,
+  input: unknown,
+): string | undefined {
+  const described = ctx.capabilities.describe?.(
+    capabilityName as import('@plumbus/core').RegisteredCapabilityName,
+  );
+  if (!described) return undefined;
+  return capabilityActionHashV2(described.inputSchema, input);
+}

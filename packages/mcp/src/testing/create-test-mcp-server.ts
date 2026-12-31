@@ -50,16 +50,26 @@ export async function createTestMcpServer(
 
   const defaultAuth: McpServerConfig['authAdapter'] = {
     async authenticate(header) {
-      const bearer = header?.startsWith('Bearer ');
-      const userId = opts.auth?.userId ?? (bearer ? 'test-user' : undefined);
-      if (userId === undefined) return null;
-      return {
-        userId,
-        roles: opts.auth?.roles ?? [],
-        scopes: opts.auth?.scopes ?? [],
-        tenantId: opts.auth?.tenantId,
-        provider: bearer ? 'mcp' : (opts.auth?.provider ?? 'mcp'),
-      };
+      if (header?.startsWith('Bearer ')) {
+        const auth: AuthContext = {
+          userId: opts.auth?.userId ?? 'test-user',
+          roles: opts.auth?.roles ?? [],
+          scopes: opts.auth?.scopes ?? [],
+          tenantId: opts.auth?.tenantId,
+          provider: 'mcp',
+        };
+        return auth;
+      }
+      if (opts.auth?.userId !== undefined) {
+        return {
+          userId: opts.auth.userId,
+          roles: opts.auth?.roles ?? [],
+          scopes: opts.auth?.scopes ?? [],
+          tenantId: opts.auth?.tenantId,
+          provider: opts.auth?.provider ?? 'mcp',
+        };
+      }
+      return null;
     },
   };
 

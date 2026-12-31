@@ -52,6 +52,20 @@ describe('EntityRegistry', () => {
     expect(Object.keys(tables)).toEqual(['Foo', 'Bar']);
   });
 
+  it('createDataService returns repos for all entities', () => {
+    const registry = new EntityRegistry();
+    registry.registerAll([makeEntity('Order'), makeEntity('Item')]);
+
+    // Use a mock db — the DataService creation just wires up repos
+    const mockDb = {} as any;
+    const auth = { userId: 'u1', roles: ['admin'], scopes: [], provider: 'test' };
+
+    const dataService = registry.createDataService({ db: mockDb, auth });
+    expect(Object.keys(dataService)).toEqual(['Order', 'Item']);
+    expect(dataService.Order).toBeDefined();
+    expect(dataService.Item).toBeDefined();
+  });
+
   it('createDataService accepts bypassTenantScope option', () => {
     const registry = new EntityRegistry();
     registry.registerAll([makeEntity('Order', { tenantScoped: true })]);
@@ -103,7 +117,7 @@ describe('EntityRegistry', () => {
     const dataService = registry.createDataService({ db: {} as any, auth });
 
     // Enumerable keys match registered entities before any getter runs.
-    expect(Object.keys(dataService)).toEqual(['User', 'Order']);
+    expect(Object.keys(dataService).sort()).toEqual(['Order', 'User']);
     expect(Object.getOwnPropertyDescriptor(dataService, 'User')?.get).toBeTypeOf('function');
     expect(Object.getOwnPropertyDescriptor(dataService, 'Order')?.get).toBeTypeOf('function');
 
@@ -113,7 +127,6 @@ describe('EntityRegistry', () => {
     expect(dataService.User).toBe(userRepo);
     expect(Object.getOwnPropertyDescriptor(dataService, 'User')?.get).toBeUndefined();
     expect(Object.getOwnPropertyDescriptor(dataService, 'Order')?.get).toBeTypeOf('function');
-    expect(dataService.Order).toBeDefined();
   });
 
   it('preserves full Proxy object semantics for in, keys, descriptors, spread, delete, and custom properties', () => {

@@ -13,6 +13,11 @@ describe('web-speech STT smoke', () => {
     });
     const sendAudio = vi.fn();
     sttProvider.sendAudio = sendAudio;
+    sttProvider.onClientTranscript?.({
+      text: 'שלום עולם',
+      final: true,
+      language: 'he',
+    });
 
     const seenTranscripts: string[] = [];
     const voice = defineVoice({

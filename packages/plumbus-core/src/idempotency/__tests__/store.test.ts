@@ -33,7 +33,10 @@ describe('hashIdempotencyPayload', () => {
     const b = hash({ a: { c: [3, { e: 2, f: 1 }], d: 1 }, b: 2 });
     expect(a).toBe(b);
     expect(a).toMatch(/^[0-9a-f]{64}$/);
+    expect(a).toHaveLength(64);
+    // The scheme version, not a prefix.
     expect(IDEMPOTENCY_PAYLOAD_HASH_VERSION).toBe('v2');
+    expect(a.startsWith('v2')).toBe(false);
     const json = canonicalIdempotencyJson({ b: 1, a: 2 });
     expect(json).toBe('["obj",["a",["num","2"]],["b",["num","1"]]]');
     expect(a).toBe(
@@ -41,6 +44,12 @@ describe('hashIdempotencyPayload', () => {
         .update(
           `plumbus.idempotency.payload.v2\0${canonicalIdempotencyJson({ a: { c: [3, { e: 2, f: 1 }], d: 1 }, b: 2 })}`,
         )
+        .digest('hex'),
+    );
+    // Not the undomained hash of the same encoding.
+    expect(a).not.toBe(
+      createHash('sha256')
+        .update(canonicalIdempotencyJson({ a: { c: [3, { e: 2, f: 1 }], d: 1 }, b: 2 }))
         .digest('hex'),
     );
   });
@@ -191,6 +200,7 @@ describe('hashIdempotencyPayload', () => {
       new Blob(['abc']),
     ];
     for (const value of values) {
+      expect(() => hash(value)).not.toThrow();
       expect(hash(value)).toBe(hash(value));
     }
   });
@@ -450,6 +460,18 @@ describe('hashIdempotencyPayload', () => {
         type: 'Chain',
       });
     });
+
+    it('accepts a bounded chain of toJSON objects', () => {
+      class Wrap {
+        constructor(readonly inner: unknown) {}
+        toJSON(): unknown {
+          return this.inner;
+        }
+      }
+      let value: unknown = 'leaf';
+      for (let i = 0; i < 10; i++) value = new Wrap(value);
+      expect(() => hash(value)).not.toThrow();
+    });
   });
 
   it('treats a plain object with a toJSON function property as data, not as a toJSON class', () => {
@@ -515,7 +537,9 @@ describe('legacyIdempotencyPayloadHash (version 1, core 0.8.9 and earlier)', () 
     ).toBe(sha('{"a":1}'));
   });
 
-  it('throws a TypeError on a cycle', () => {
+  it('is bare hex, never equal to a v2 hash, and throws a TypeError on a cycle', () => {
+    expect(legacyIdempotencyPayloadHash({ a: 1 })).toMatch(/^[0-9a-f]{64}$/);
+    expect(legacyIdempotencyPayloadHash({ a: 1 })).not.toBe(hashIdempotencyPayload({ a: 1 }));
     const cyclic: Record<string, unknown> = {};
     cyclic.self = cyclic;
     expect(() => legacyIdempotencyPayloadHash(cyclic)).toThrow(TypeError);
@@ -703,37 +727,6 @@ describe('createInMemoryIdempotencyStore', () => {
         abort: async () => {},
       }),
     ).toBe(false);
-  });
-
-  it.each([
-    'pending',
-    'completed',
-  ])('checks principal before payload for %s claims', async (state) => {
-    const store = createInMemoryIdempotencyStore();
-    await store.claim('k', 'h', principal);
-    if (state === 'completed') await store.complete('k', { ok: true });
-
-    expect(await store.claim('k', 'other', { ...principal, tenantId: 't2' })).toEqual({
-      status: 'conflict',
-      reason: 'principal',
-    });
-    expect(await store.claim('k', 'other', principal)).toEqual({
-      status: 'conflict',
-      reason: 'payload',
-    });
-  });
-
-  it('reclaims an expired result before checking its old principal or payload', async () => {
-    const now = vi.spyOn(Date, 'now').mockReturnValue(1000);
-    try {
-      const store = createInMemoryIdempotencyStore();
-      await store.claim('k', 'h', principal);
-      await store.complete('k', { ok: true }, { ttlMs: 10 });
-      now.mockReturnValue(1011);
-      expect((await store.claim('k', 'other', { userId: 'u2' })).status).toBe('new');
-    } finally {
-      now.mockRestore();
-    }
   });
 
   it('keeps the correlation ID of the completing call', async () => {

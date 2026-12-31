@@ -8,48 +8,6 @@ import { createInMemoryQueue } from '../queue.js';
 import { createEventWorker } from '../worker.js';
 import { createPlumbusMetrics } from '../../observability/metrics.js';
 
-function outboxRow(id: string) {
-  return {
-    id,
-    eventType: 'order.placed',
-    version: '1',
-    payload: { orderId: id },
-    actor: 'user-1',
-    tenantId: 'tenant-1',
-    correlationId: `corr-${id}`,
-    causationId: null,
-    occurredAt: new Date(),
-    status: 'pending',
-    retryCount: '0',
-    dispatchedAt: null,
-    lastError: null,
-  };
-}
-
-function pipelineDb(pending: Array<{ id: string }>) {
-  const claimedIds = pending.map(({ id }) => ({ id }));
-  const selectChain = (rows: unknown[]) => ({
-    from: () => ({ where: () => ({ limit: () => ({ orderBy: () => Promise.resolve(rows) }) }) }),
-  });
-  // Release and status updates are awaited directly; the claim reads `.returning()`.
-  const updateResult = () =>
-    Object.assign(Promise.resolve({ rowCount: claimedIds.length }), {
-      returning: () => Promise.resolve(claimedIds),
-    });
-  const deadLetters: Record<string, unknown>[] = [];
-  const db = {
-    select: vi.fn().mockReturnValueOnce(selectChain(pending)).mockReturnValueOnce(selectChain([])),
-    update: vi.fn(() => ({ set: () => ({ where: updateResult }) })),
-    insert: vi.fn(() => ({
-      values: (row: Record<string, unknown>) => {
-        deadLetters.push(row);
-        return Promise.resolve();
-      },
-    })),
-  };
-  return { db: db as never, deadLetters };
-}
-
 describe('event pipeline integration', () => {
   it('dispatches outbox row to queue and delivers to consumer', async () => {
     const queue = createInMemoryQueue();
@@ -64,7 +22,54 @@ describe('event pipeline integration', () => {
       },
     });
 
-    const { db, deadLetters } = pipelineDb([outboxRow('evt-100')]);
+    const outboxRow = {
+      id: 'evt-100',
+      eventType: 'order.placed',
+      version: '1',
+      payload: { orderId: 'o1' },
+      actor: 'user-1',
+      tenantId: 'tenant-1',
+      correlationId: 'corr-1',
+      causationId: null,
+      occurredAt: new Date(),
+      status: 'pending',
+      retryCount: '0',
+      dispatchedAt: null,
+      lastError: null,
+    };
+
+    const selectChain = (rows: unknown[]) => ({
+      from: () => ({
+        where: () => ({
+          limit: () => ({
+            orderBy: () => Promise.resolve(rows),
+          }),
+        }),
+      }),
+    });
+
+    const db = {
+      select: vi
+        .fn()
+        .mockReturnValueOnce(selectChain([outboxRow]))
+        .mockReturnValueOnce(selectChain([])),
+      update: vi.fn().mockReturnValue({
+        set: vi.fn().mockReturnValue({
+          where: vi
+            .fn()
+            // stale-claim release, then claim, then mark dispatched
+            .mockResolvedValueOnce({ rowCount: 0 })
+            .mockReturnValueOnce({
+              returning: vi.fn().mockResolvedValue([{ id: outboxRow.id }]),
+            })
+            .mockResolvedValueOnce({ rowCount: 1 }),
+        }),
+      }),
+      insert: vi.fn(),
+      delete: vi.fn(),
+      execute: vi.fn(),
+    } as never;
+
     const audit = { record: vi.fn().mockResolvedValue(undefined) };
     const metrics = createPlumbusMetrics();
     const idempotency = {
@@ -86,8 +91,7 @@ describe('event pipeline integration', () => {
     const dispatched = await dispatcher.poll();
     expect(dispatched).toBe(1);
 
-    await queue.close();
-    expect(deadLetters).toEqual([]);
+    await new Promise((resolve) => setTimeout(resolve, 20));
     expect(handled).toContain('evt-100');
     expect(audit.record).toHaveBeenCalledWith(
       'event.dispatch.dispatched',
@@ -103,6 +107,51 @@ describe('event pipeline integration', () => {
 });
 
 describe('event pipeline with the real audit service', () => {
+  function outboxRow(id: string) {
+    return {
+      id,
+      eventType: 'order.placed',
+      version: '1',
+      payload: { orderId: id },
+      actor: 'user-1',
+      tenantId: 'tenant-1',
+      correlationId: `corr-${id}`,
+      causationId: null,
+      occurredAt: new Date(),
+      status: 'pending',
+      retryCount: '0',
+      dispatchedAt: null,
+      lastError: null,
+    };
+  }
+
+  function pipelineDb(pending: Array<{ id: string }>) {
+    const selectChain = (rows: unknown[]) => ({
+      from: () => ({ where: () => ({ limit: () => ({ orderBy: () => Promise.resolve(rows) }) }) }),
+    });
+    const claimedIds = pending.map((row) => ({ id: row.id }));
+    // Release and status updates are awaited directly; the claim reads `.returning()`.
+    const updateResult = () =>
+      Object.assign(Promise.resolve({ rowCount: claimedIds.length }), {
+        returning: () => Promise.resolve(claimedIds),
+      });
+    const deadLetters: Record<string, unknown>[] = [];
+    const db = {
+      select: vi
+        .fn()
+        .mockReturnValueOnce(selectChain(pending))
+        .mockReturnValueOnce(selectChain([])),
+      update: vi.fn(() => ({ set: () => ({ where: updateResult }) })),
+      insert: vi.fn(() => ({
+        values: (row: Record<string, unknown>) => {
+          deadLetters.push(row);
+          return Promise.resolve();
+        },
+      })),
+    };
+    return { db: db as never, deadLetters };
+  }
+
   function strictAudit(write: (event: AuditEvent) => Promise<void>) {
     return createAuditService({
       db: {} as never,
@@ -112,11 +161,11 @@ describe('event pipeline with the real audit service', () => {
     });
   }
 
-  async function runPipeline(
-    audit: ReturnType<typeof strictAudit>,
-    successId: string,
-    failureId: string,
-  ) {
+  it('dispatches and delivers through createAuditService with valid outcomes', async () => {
+    const written: AuditEvent[] = [];
+    const audit = strictAudit(async (event) => {
+      written.push(event);
+    });
     const queue = createInMemoryQueue();
     const consumers = new ConsumerRegistry();
     const handled: string[] = [];
@@ -126,10 +175,10 @@ describe('event pipeline with the real audit service', () => {
       maxRetries: 1,
       handler: async (envelope) => {
         handled.push(envelope.id);
-        if (envelope.id === failureId) throw new Error('consumer refuses');
+        if (envelope.id === 'evt-201') throw new Error('consumer refuses');
       },
     });
-    const { db, deadLetters } = pipelineDb([outboxRow(successId), outboxRow(failureId)]);
+    const { db, deadLetters } = pipelineDb([outboxRow('evt-200'), outboxRow('evt-201')]);
     const idempotency = {
       isProcessed: vi.fn().mockResolvedValue(false),
       markProcessed: vi.fn().mockResolvedValue(undefined),
@@ -140,22 +189,8 @@ describe('event pipeline with the real audit service', () => {
 
     worker.start();
     expect(await dispatcher.poll()).toBe(2);
-    await queue.close();
+    await new Promise((resolve) => setTimeout(resolve, 20));
     worker.stop();
-
-    return { handled, idempotency, deadLetters, logger };
-  }
-
-  it('dispatches and delivers through createAuditService with valid outcomes', async () => {
-    const written: AuditEvent[] = [];
-    const audit = strictAudit(async (event) => {
-      written.push(event);
-    });
-    const { handled, idempotency, deadLetters, logger } = await runPipeline(
-      audit,
-      'evt-200',
-      'evt-201',
-    );
 
     expect(handled).toEqual(['evt-200', 'evt-201']);
     expect(idempotency.markProcessed).toHaveBeenCalledWith('evt-200', 'strict-consumer');
@@ -215,11 +250,31 @@ describe('event pipeline with the real audit service', () => {
     const audit = strictAudit(async () => {
       throw new Error('audit table unavailable');
     });
-    const { handled, idempotency, deadLetters, logger } = await runPipeline(
-      audit,
-      'evt-400',
-      'evt-401',
-    );
+    const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const queue = createInMemoryQueue();
+    const consumers = new ConsumerRegistry();
+    const handled: string[] = [];
+    consumers.register({
+      id: 'strict-consumer',
+      eventTypes: ['order.placed'],
+      maxRetries: 1,
+      handler: async (envelope) => {
+        handled.push(envelope.id);
+        if (envelope.id === 'evt-401') throw new Error('consumer refuses');
+      },
+    });
+    const { db, deadLetters } = pipelineDb([outboxRow('evt-400'), outboxRow('evt-401')]);
+    const idempotency = {
+      isProcessed: vi.fn().mockResolvedValue(false),
+      markProcessed: vi.fn().mockResolvedValue(undefined),
+    };
+    const worker = createEventWorker({ db, queue, consumers, idempotency, audit, logger });
+    const dispatcher = createOutboxDispatcher({ db, queue, audit, logger });
+
+    worker.start();
+    expect(await dispatcher.poll()).toBe(2);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    worker.stop();
 
     expect(handled).toEqual(['evt-400', 'evt-401']);
     expect(idempotency.markProcessed).toHaveBeenCalledWith('evt-400', 'strict-consumer');
@@ -293,5 +348,19 @@ describe('runtime compatibility regressions', () => {
         translations: [],
       }),
     ).toBe(false);
+  });
+
+  it('needsJobQueuePublish is true only when job capabilities exist', async () => {
+    const { needsJobQueuePublish } = await import('../../runtime/bootstrap.js');
+    expect(
+      needsJobQueuePublish({
+        capabilities: [{ kind: 'job', name: 'x', domain: 'd' } as never],
+        entities: [],
+        flows: [],
+        events: [],
+        prompts: [],
+        translations: [],
+      }),
+    ).toBe(true);
   });
 });

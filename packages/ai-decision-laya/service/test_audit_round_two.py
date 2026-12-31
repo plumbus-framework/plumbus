@@ -5,6 +5,7 @@ import socket
 import struct
 import sys
 import threading
+import unittest
 from types import ModuleType
 from unittest.mock import Mock, patch
 
@@ -13,7 +14,35 @@ import test_server as fixtures
 from server import LayaBackend, RequestError, check_token_budget, create_server
 
 
-class ServiceRoundTwo(fixtures.ServiceTestCase):
+class ServiceRoundTwo(unittest.TestCase):
+    def setUp(self):
+        self.backend = fixtures.FakeBackend()
+        self.server = create_server(("127.0.0.1", 0), self.backend, "test-key")
+        self.thread = threading.Thread(target=lambda: self.server.serve_forever(poll_interval=0.01), daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join()
+
+    def send(self, extra=(), length="auto", auth="Bearer test-key", address=None):
+        data = json.dumps(fixtures.request_body()).encode()
+        conn = http.client.HTTPConnection(*(address or self.server.server_address), timeout=2)
+        try:
+            conn.putrequest("POST", "/v1/systemone")
+            conn.putheader("Authorization", auth)
+            conn.putheader("Content-Type", "application/json")
+            if length is not None:
+                conn.putheader("Content-Length", str(len(data)) if length == "auto" else length)
+            for key, value in extra:
+                conn.putheader(key, value)
+            conn.endheaders(data)
+            response = conn.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            conn.close()
+
     def test_L23_missing_length_cannot_start_inference(self):
         self.assertEqual(self.send(length=None)[0], 400)
         self.assertEqual(self.backend.calls, [])

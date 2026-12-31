@@ -93,6 +93,7 @@ export function buildApp(config, { fetch: fetchImpl = globalThis.fetch } = {}) {
       },
       ai,
       data: {},
+      audit: { async record() {} },
       logger: { debug() {}, info() {}, warn() {}, error() {} },
     });
   }

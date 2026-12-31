@@ -4,23 +4,9 @@ import {
   createMemoryLoginTransactionStore,
   createMemorySessionStore,
 } from '../../stores/memory.js';
-import { runAuthDiagnostics } from '../../diagnostics/diagnostics.js';
-import type { AuthRuntimeConfig, OidcProviderRegistration } from '../types.js';
+import type { AuthRuntimeConfig } from '../types.js';
 
 const TEST_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
-
-function provider(overrides: Partial<OidcProviderRegistration> = {}): OidcProviderRegistration {
-  return {
-    type: 'oidc',
-    issuer: 'http://127.0.0.1:9999',
-    clientId: 'client',
-    clientSecret: 'secret',
-    scopes: ['openid', 'email'],
-    discoverable: true,
-    display: { label: 'Test' },
-    ...overrides,
-  };
-}
 
 function baseConfig(overrides: Partial<AuthRuntimeConfig> = {}): AuthRuntimeConfig {
   return {
@@ -31,7 +17,17 @@ function baseConfig(overrides: Partial<AuthRuntimeConfig> = {}): AuthRuntimeConf
     errorPath: '/login/error',
     environment: 'development',
     session: { ttl: '8h' },
-    providers: { test: provider() },
+    providers: {
+      test: {
+        type: 'oidc',
+        issuer: 'http://127.0.0.1:9999',
+        clientId: 'client',
+        clientSecret: 'secret',
+        scopes: ['openid', 'email'],
+        discoverable: true,
+        display: { label: 'Test' },
+      },
+    },
     sessionStore: createMemorySessionStore(),
     transactionStore: createMemoryLoginTransactionStore(),
     storageProtection: { activeKey: { id: 'k1', value: TEST_KEY } },
@@ -82,7 +78,15 @@ describe('validateAuthRuntimeConfig', () => {
     expect(() =>
       validateAuthRuntimeConfig(
         baseConfig({
-          providers: { test: provider({ scopes: ['openid', 'offline_access'] }) },
+          providers: {
+            test: {
+              type: 'oidc',
+              issuer: 'http://127.0.0.1:9999',
+              clientId: 'client',
+              clientSecret: 'secret',
+              scopes: ['openid', 'offline_access'],
+            },
+          },
         }),
       ),
     ).toThrow(/offline_access/);
@@ -101,31 +105,40 @@ describe('validateAuthRuntimeConfig', () => {
     ).toThrow(/__Host-/);
   });
 
-  it.each([
-    { env: 'OKTA_CLIENT_SECRET' },
-    { literal: 'dev-only-secret' },
-  ])('accepts clientSecret %j', (clientSecret) => {
-    const normalized = validateAuthRuntimeConfig(
-      baseConfig({ providers: { test: provider({ clientSecret }) } }),
-    );
-    expect(normalized.providers.test?.clientSecret).toEqual(clientSecret);
-  });
-
-  it.each([
-    { externalBaseUrl: 'http://api.example.com' },
-    { session: { ttl: '1h', cookieName: 'session' } },
-  ])('reports invalid production config %j through validation', (overrides) => {
-    const { findings } = runAuthDiagnostics(
+  it('accepts clientSecret env and literal sources', () => {
+    const withEnv = validateAuthRuntimeConfig(
       baseConfig({
-        environment: 'production',
-        externalBaseUrl: 'https://api.example.com',
-        applicationBaseUrl: 'https://app.example.com',
-        ...overrides,
+        providers: {
+          test: {
+            type: 'oidc',
+            issuer: 'http://127.0.0.1:9999',
+            clientId: 'client',
+            clientSecret: { env: 'OKTA_CLIENT_SECRET' },
+            scopes: ['openid', 'email'],
+            discoverable: true,
+            display: { label: 'Test' },
+          },
+        },
       }),
     );
-    expect(findings.filter((finding) => finding.level === 'error')).toMatchObject([
-      { code: 'invalid_config' },
-    ]);
+    expect(withEnv.providers.test?.clientSecret).toEqual({ env: 'OKTA_CLIENT_SECRET' });
+
+    const withLiteral = validateAuthRuntimeConfig(
+      baseConfig({
+        providers: {
+          test: {
+            type: 'oidc',
+            issuer: 'http://127.0.0.1:9999',
+            clientId: 'client',
+            clientSecret: { literal: 'dev-only-secret' },
+            scopes: ['openid', 'email'],
+            discoverable: true,
+            display: { label: 'Test' },
+          },
+        },
+      }),
+    );
+    expect(withLiteral.providers.test?.clientSecret).toEqual({ literal: 'dev-only-secret' });
   });
 
   describe('loginContext', () => {

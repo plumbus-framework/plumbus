@@ -6,17 +6,12 @@
 // Amounts are integers in minor units (cents) stored as 64-bit bigint.
 
 import { defineEntity, ErrorCode, field, PlumbusError } from '@plumbus/core/sdk';
-import {
-  ChargeFlow,
-  ChargeStatus,
-  SubscriptionStatus,
-  DisputeStatus,
-  InvoiceStatus,
-  PayoutStatus,
-  RefundStatus,
-} from '../types/provider.js';
 
-/** Explicit compatibility check for the bigint fields used by payment amounts. */
+/**
+ * The peer range admits every core 0.7.x, but money columns need
+ * `field.bigint()` (core 0.7.7+). Fail with a clear message instead of
+ * "field.bigint is not a function" on older cores.
+ */
 export function assertCoreSupportsPayments(fields: object = field): void {
   if (typeof (fields as { bigint?: unknown }).bigint !== 'function') {
     throw new PlumbusError(
@@ -26,7 +21,6 @@ export function assertCoreSupportsPayments(fields: object = field): void {
     );
   }
 }
-
 assertCoreSupportsPayments();
 
 export const PaymentEntityName = {
@@ -46,7 +40,27 @@ export const PaymentEntityName = {
   ProviderEvent: 'PaymentProviderEvent',
 } as const;
 
-const FLOWS = Object.values(ChargeFlow);
+const CHARGE_STATUSES = [
+  'open',
+  'requires_action',
+  'processing',
+  'authorized',
+  'paid',
+  'failed',
+  'expired',
+  'canceled',
+] as const;
+const SUBSCRIPTION_STATUSES = [
+  'incomplete',
+  'incomplete_expired',
+  'trialing',
+  'active',
+  'past_due',
+  'unpaid',
+  'paused',
+  'canceled',
+] as const;
+const FLOWS = ['direct', 'destination', 'platform'] as const;
 
 const merchantRelation = (optional = false) =>
   field.relation({
@@ -141,7 +155,7 @@ export const paymentChargeEntity = defineEntity({
     providerChargeId: field.string({ required: true }),
     providerPaymentId: field.string({ optional: true }),
     requestId: field.string({ optional: true }),
-    status: field.enum(Object.values(ChargeStatus), { required: true }),
+    status: field.enum(CHARGE_STATUSES, { required: true }),
     amount: field.bigint({ required: true }),
     customAmount: field.boolean({ required: true, default: false }),
     amountTotal: field.bigint({ optional: true }),
@@ -197,7 +211,7 @@ export const paymentRefundEntity = defineEntity({
     requestId: field.string({ optional: true }),
     amount: field.bigint({ required: true }),
     currency: field.string({ required: true }),
-    status: field.enum(Object.values(RefundStatus), {
+    status: field.enum(['pending', 'requires_action', 'succeeded', 'failed', 'canceled'], {
       required: true,
     }),
     reason: field.string({ optional: true }),
@@ -230,7 +244,7 @@ export const paymentDisputeEntity = defineEntity({
     providerPaymentId: field.string({ required: true }),
     amount: field.bigint({ required: true }),
     currency: field.string({ required: true }),
-    status: field.enum(Object.values(DisputeStatus), {
+    status: field.enum(['needs_response', 'under_review', 'won', 'lost', 'closed'], {
       required: true,
     }),
     providerStatus: field.string({ required: true }),
@@ -289,11 +303,10 @@ export const paymentSubscriptionEntity = defineEntity({
     provider: field.string({ required: true }),
     providerSubscriptionId: field.string({ required: true }),
     providerCheckoutId: field.string({ optional: true }),
-    checkoutRequestHash: field.string({ optional: true, classification: 'internal' }),
     requestId: field.string({ optional: true }),
     plan: field.string({ optional: true }),
     planPrice: field.string({ optional: true }),
-    status: field.enum(Object.values(SubscriptionStatus), { required: true }),
+    status: field.enum(SUBSCRIPTION_STATUSES, { required: true }),
     currency: field.string({ required: true }),
     items: field.json({ optional: true }),
     quantity: field.number({ required: true, default: 1 }),
@@ -304,7 +317,6 @@ export const paymentSubscriptionEntity = defineEntity({
     trialEnd: field.timestamp({ optional: true }),
     applicationFeePercent: field.decimal({ optional: true }),
     checkoutUrl: field.string({ optional: true, classification: 'internal' }),
-    clientSecret: field.string({ optional: true, classification: 'internal', maskedInLogs: true }),
     checkoutExpiresAt: field.timestamp({ optional: true }),
     latestInvoiceId: field.string({ optional: true }),
     createdBy: field.string({ optional: true }),
@@ -341,7 +353,7 @@ export const paymentInvoiceEntity = defineEntity({
     billingCustomerId: field.string({ optional: true }),
     provider: field.string({ required: true }),
     providerInvoiceId: field.string({ required: true }),
-    status: field.enum(Object.values(InvoiceStatus), { required: true }),
+    status: field.enum(['draft', 'open', 'paid', 'void', 'uncollectible'], { required: true }),
     currency: field.string({ required: true }),
     amountDue: field.bigint({ required: true, default: 0 }),
     amountPaid: field.bigint({ required: true, default: 0 }),
@@ -436,7 +448,7 @@ export const paymentPayoutEntity = defineEntity({
     providerPayoutId: field.string({ required: true }),
     amount: field.bigint({ required: true }),
     currency: field.string({ required: true }),
-    status: field.enum(Object.values(PayoutStatus), {
+    status: field.enum(['pending', 'in_transit', 'paid', 'failed', 'canceled'], {
       required: true,
     }),
     method: field.enum(['standard', 'instant'], { required: true }),

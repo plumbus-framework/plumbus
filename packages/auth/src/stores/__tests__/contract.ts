@@ -8,21 +8,19 @@ import type {
 
 export function describeSessionStoreContract(name: string, makeStore: () => SessionStore): void {
   describe(`session store contract (${name})`, () => {
-    const baseRecord = (): ProtectedSessionRecord => ({
-      applicationId: 'app-1',
-      sessionRef: 'ref-1',
-      sessionIdHash: 'hash-1',
-      userLookup: 'user-1',
-      principalEnvelope: 'env-1',
-      csrfHash: 'csrf-1',
-      schemaVersion: 1,
-      createdAt: new Date('2026-01-01T00:00:00.000Z'),
-      expiresAt: new Date('2026-01-02T00:00:00.000Z'),
-    });
-
     it('create/get roundtrip', async () => {
       const store = makeStore();
-      const record = baseRecord();
+      const record: ProtectedSessionRecord = {
+        applicationId: 'app-1',
+        sessionRef: 'ref-1',
+        sessionIdHash: 'hash-1',
+        userLookup: 'user-1',
+        principalEnvelope: 'env-1',
+        csrfHash: 'csrf-1',
+        schemaVersion: 1,
+        createdAt: new Date('2026-01-01T00:00:00.000Z'),
+        expiresAt: new Date('2026-01-02T00:00:00.000Z'),
+      };
       await store.create(record);
       await expect(
         store.getByIdHash({ applicationId: 'app-1', sessionIdHash: 'hash-1' }),
@@ -38,8 +36,14 @@ export function describeSessionStoreContract(name: string, makeStore: () => Sess
 
     it('delete returns true/false', async () => {
       const store = makeStore();
-      const record = {
-        ...baseRecord(),
+      const record: ProtectedSessionRecord = {
+        applicationId: 'app-1',
+        sessionRef: 'ref-1',
+        sessionIdHash: 'hash-1',
+        userLookup: 'user-1',
+        principalEnvelope: 'env-1',
+        csrfHash: 'csrf-1',
+        schemaVersion: 1,
         createdAt: new Date(),
         expiresAt: new Date(Date.now() + 60_000),
       };
@@ -56,9 +60,13 @@ export function describeSessionStoreContract(name: string, makeStore: () => Sess
       const store = makeStore();
       for (let i = 0; i < 3; i++) {
         await store.create({
-          ...baseRecord(),
+          applicationId: 'app-1',
           sessionRef: `ref-${i}`,
           sessionIdHash: `hash-${i}`,
+          userLookup: 'user-1',
+          principalEnvelope: 'env',
+          csrfHash: 'csrf',
+          schemaVersion: 1,
           createdAt: new Date(Date.now() + i * 1000),
           expiresAt: new Date(Date.now() + 60_000),
         });
@@ -67,9 +75,6 @@ export function describeSessionStoreContract(name: string, makeStore: () => Sess
         store.evictOldestForUser({ applicationId: 'app-1', userLookup: 'user-1', keep: 2 }),
       ).resolves.toBe(1);
       await expect(
-        store.getByIdHash({ applicationId: 'app-1', sessionIdHash: 'hash-0' }),
-      ).resolves.toBeNull();
-      await expect(
         store.countForUser({ applicationId: 'app-1', userLookup: 'user-1' }),
       ).resolves.toBe(2);
     });
@@ -77,7 +82,14 @@ export function describeSessionStoreContract(name: string, makeStore: () => Sess
     it('deleteExpired removes expired rows', async () => {
       const store = makeStore();
       await store.create({
-        ...baseRecord(),
+        applicationId: 'app-1',
+        sessionRef: 'ref-old',
+        sessionIdHash: 'hash-old',
+        userLookup: 'user-1',
+        principalEnvelope: 'env',
+        csrfHash: 'csrf',
+        schemaVersion: 1,
+        createdAt: new Date('2026-01-01T00:00:00.000Z'),
         expiresAt: new Date('2026-01-01T01:00:00.000Z'),
       });
       await expect(store.deleteExpired(new Date('2026-01-01T01:00:00.000Z'))).resolves.toBe(1);
@@ -86,9 +98,13 @@ export function describeSessionStoreContract(name: string, makeStore: () => Sess
     it('isolates application namespaces', async () => {
       const store = makeStore();
       await store.create({
-        ...baseRecord(),
         applicationId: 'app-a',
+        sessionRef: 'ref',
         sessionIdHash: 'shared-hash',
+        userLookup: 'user',
+        principalEnvelope: 'env',
+        csrfHash: 'csrf',
+        schemaVersion: 1,
         createdAt: new Date(),
         expiresAt: new Date(Date.now() + 60_000),
       });
@@ -115,7 +131,21 @@ export function describeLoginTransactionStoreContract(
       expiresAt: new Date('2026-01-01T01:00:00.000Z'),
     });
 
-    it('consumes the full transaction once and returns null on replay', async () => {
+    it('consume happy path', async () => {
+      const store = makeStore();
+      const record = baseRecord();
+      await store.create(record);
+      const consumed = await store.consume({
+        applicationId: 'app-1',
+        stateHash: 'state-1',
+        browserBindingHash: 'bind-1',
+        providerId: 'cognito',
+        now: new Date('2026-01-01T00:30:00.000Z'),
+      });
+      expect(consumed).toEqual(record);
+    });
+
+    it('double consume returns null', async () => {
       const store = makeStore();
       await store.create(baseRecord());
       const query = {

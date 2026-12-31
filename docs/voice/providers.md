@@ -33,13 +33,6 @@ Cloud/vendor adapters (including OpenAI) ship as separate packages. Install the 
 | TTS | `minimax` | `@plumbus/voice-minimax` | richer delivery-axis mapping; maps `base_resp` API errors; validates audio enums; optional `textNormalization` / `forceCbr` / `voiceModify`; catalog includes system/cloned/generated voices; custom `webSocketFactory` sockets in `websocket` mode should implement `pause()`/`resume()` to avoid hitting the 1 MiB incoming frame backpressure cap |
 | TTS | `elevenlabs` | `@plumbus/voice-elevenlabs` | flash + v3 via official SDK |
 
-For MiniMax and OpenAI, `synthesizeStream()` accepts partial delivery parameters.
-Direct utterances such as backchannels and hearing repairs keep the configured
-model and voice when no tone is supplied. A pitch or speed override changes only
-the supplied value. Invalid field types fail validation before synthesis.
-For OpenAI and ElevenLabs playback in LiveKit, see the
-[PCM output rules](./livekit-continuous-voice.md#streaming-brain--tts).
-
 ## How to choose
 
 | Decision | Recommendation |

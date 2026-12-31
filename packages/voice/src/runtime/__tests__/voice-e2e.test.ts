@@ -2,7 +2,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
 import type { E2EServerContext } from '../../../../plumbus-core/src/testing/e2e.js';
 import { createE2EServer } from '../../../../plumbus-core/src/testing/e2e.js';
-import { depsFromAuth, SECRET } from './http-fixtures.js';
+import { createTestContext } from '@plumbus/core/testing';
 import { defineVoice } from '../../define/defineVoice.js';
 import { createProviderRegistry } from '../../providers/registry.js';
 import { registerVoiceRoutes } from '../http.js';
@@ -71,16 +71,37 @@ describe('voice e2e', () => {
           {
             ...routeConfig,
             createDependencies: (auth) => {
-              const ctx = depsFromAuth(auth);
+              const ctx = createTestContext({
+                auth: {
+                  userId: auth.userId,
+                  roles: auth.roles,
+                  scopes: auth.scopes ?? [],
+                  provider: auth.provider,
+                  tenantId: auth.tenantId,
+                },
+                config: {
+                  voiceSessionTokenSecret: 'voice-session-secret-for-tests-1234567890',
+                },
+              });
+              const baseRecord = ctx.ai.recordProviderCost.bind(ctx.ai);
               return {
-                ...ctx,
+                auth: ctx.auth,
+                data: ctx.data,
+                events: ctx.events,
+                flows: ctx.flows,
                 ai: {
                   ...ctx.ai,
                   async recordProviderCost(entry, costContext) {
                     recordedCosts.push({ operation: entry.operation });
-                    await ctx.ai.recordProviderCost(entry, costContext);
+                    await baseRecord(entry, costContext);
                   },
                 },
+                audit: ctx.audit,
+                logger: ctx.logger,
+                time: ctx.time,
+                config: ctx.config,
+                security: ctx.security,
+                translations: ctx.translations,
               };
             },
           },
@@ -94,7 +115,7 @@ describe('voice e2e', () => {
               },
             },
             registry,
-            sessionTokenSecret: SECRET,
+            sessionTokenSecret: 'voice-session-secret-for-tests-1234567890',
             websocketOriginAllowlist: ['https://voice.test'],
           },
         );
@@ -111,31 +132,38 @@ describe('voice e2e', () => {
     expect(session.wsUrl).toContain('/api/voice/testVoice/stream');
     expect(typeof session.sessionToken).toBe('string');
 
-    const received = await new Promise<number>((resolve, reject) => {
-      const socket = new WebSocket(session.wsUrl, [`voice-session.${session.sessionToken}`], {
-        origin: 'https://voice.test',
-      });
-      let binaryCount = 0;
+    const result = await new Promise<{ turnCompleted: boolean; binaryCount: number }>(
+      (resolve, reject) => {
+        const socket = new WebSocket(session.wsUrl, [`voice-session.${session.sessionToken}`], {
+          origin: 'https://voice.test',
+        });
+        let turnCompleted = false;
+        let binaryCount = 0;
 
-      socket.once('open', () => {
-        socket.send(pcmSampleFrames.pulse16kMono);
-        socket.send(JSON.stringify({ type: 'stt.final', text: 'start interview', language: 'en' }));
-        socket.send(JSON.stringify({ type: 'ptt.up', language: 'en' }));
-      });
+        socket.once('open', () => {
+          socket.send(pcmSampleFrames.pulse16kMono);
+          socket.send(
+            JSON.stringify({ type: 'stt.final', text: 'start interview', language: 'en' }),
+          );
+          socket.send(JSON.stringify({ type: 'ptt.up', language: 'en' }));
+        });
 
-      socket.on('message', (data, isBinary) => {
-        if (isBinary) {
-          binaryCount += 1;
-        } else if (data.toString().includes('"type":"turn.completed"')) {
-          socket.close();
-          resolve(binaryCount);
-        }
-      });
+        socket.on('message', (data, isBinary) => {
+          if (isBinary) {
+            binaryCount += 1;
+          } else if (data.toString().includes('"type":"turn.completed"')) {
+            turnCompleted = true;
+            socket.close();
+            resolve({ turnCompleted, binaryCount });
+          }
+        });
 
-      socket.once('error', reject);
-    });
+        socket.once('error', reject);
+      },
+    );
 
-    expect(received).toBeGreaterThan(0);
+    expect(result.turnCompleted).toBe(true);
+    expect(result.binaryCount).toBeGreaterThan(0);
     expect(recordedCosts.map((entry) => entry.operation).sort()).toEqual([
       'synthesize',
       'transcribe',

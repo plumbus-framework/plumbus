@@ -6,9 +6,13 @@ import type { NormalizedOidcProviderRegistration } from '../config/types.js';
 import type { ProviderAvailabilityMap } from './availability.js';
 
 export interface DiscoveredProvider {
+  providerId: string;
+  issuer: string;
   config: client.Configuration;
   metadata: {
     authorizationEndpoint: string;
+    tokenEndpoint: string;
+    jwksUri: string;
     userinfoEndpoint?: string;
     endSessionEndpoint?: string;
   };
@@ -67,11 +71,11 @@ function cacheKey(
   return fingerprint;
 }
 
-async function readLimitedBody(
-  body: ReadableStream<Uint8Array>,
-  maxBytes: number,
-): Promise<ArrayBuffer> {
-  const reader = body.getReader();
+async function readLimitedBody(response: Response, maxBytes: number): Promise<ArrayBuffer> {
+  const reader = response.body?.getReader();
+  if (!reader) {
+    return new ArrayBuffer(0);
+  }
   const chunks: Uint8Array[] = [];
   let total = 0;
   let reachedEof = false;
@@ -117,13 +121,11 @@ function createBoundedFetch(
       let currentUrl = new URL(
         typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
       );
-      const request = (url: URL) =>
-        fetch(url, {
-          ...init,
-          redirect: 'manual',
-          signal: controller.signal,
-        });
-      let response = await request(currentUrl);
+      let response = await fetch(currentUrl, {
+        ...init,
+        redirect: 'manual',
+        signal: controller.signal,
+      });
       let redirects = 0;
       while (response.status >= 300 && response.status < 400) {
         if (redirects >= PROVIDER_MAX_REDIRECTS) {
@@ -146,11 +148,15 @@ function createBoundedFetch(
         }
         await response.body?.cancel?.().catch(() => {});
         currentUrl = next;
-        response = await request(currentUrl);
+        response = await fetch(currentUrl, {
+          ...init,
+          redirect: 'manual',
+          signal: controller.signal,
+        });
         redirects += 1;
       }
       if (response.body) {
-        const body = await readLimitedBody(response.body, PROVIDER_RESPONSE_MAX_BYTES);
+        const body = await readLimitedBody(response, PROVIDER_RESPONSE_MAX_BYTES);
         return new Response(body, {
           status: response.status,
           statusText: response.statusText,
@@ -171,10 +177,10 @@ export interface DiscoverProviderOptions {
   fetchTimeoutMs: number;
   clientSecret: string;
   availability: ProviderAvailabilityMap;
-  /** Updates the runtime map on cache hits, fresh discovery and successful retries. */
+  /** Invoked when a scheduled retry succeeds so the owning runtime updates its map. */
   onDiscovered?: (provider: DiscoveredProvider) => void;
-  /** Retry timers owned by this runtime. */
-  retryRegistry: Map<string, ReturnType<typeof setTimeout>>;
+  /** Optional per-runtime retry timer registry (defaults to module-level map). */
+  retryRegistry?: Map<string, ReturnType<typeof setTimeout>>;
   /** Optional signal that cancels further retries when the owning runtime closes. */
   signal?: AbortSignal;
 }
@@ -193,7 +199,7 @@ export async function discoverProvider(
     if (cached.expiresAt > now) {
       discoveryCache.delete(key);
       discoveryCache.set(key, cached);
-      const result = buildDiscovered(cached.config);
+      const result = buildDiscovered(providerId, registration.issuer, cached.config);
       opts.availability.set(providerId, 'available');
       opts.onDiscovered?.(result);
       return result;
@@ -228,7 +234,7 @@ export async function discoverProvider(
       expiresAt: Date.now() + DISCOVERY_CACHE_TTL_MS,
     });
     opts.availability.set(providerId, 'available');
-    const result = buildDiscovered(config);
+    const result = buildDiscovered(providerId, registration.issuer, config);
     opts.onDiscovered?.(result);
     return result;
   } catch {
@@ -238,17 +244,27 @@ export async function discoverProvider(
   }
 }
 
-function buildDiscovered(config: client.Configuration): DiscoveredProvider {
+function buildDiscovered(
+  providerId: string,
+  issuer: string,
+  config: client.Configuration,
+): DiscoveredProvider {
   const metadata = config.serverMetadata();
   return {
+    providerId,
+    issuer,
     config,
     metadata: {
       authorizationEndpoint: metadata.authorization_endpoint ?? '',
+      tokenEndpoint: metadata.token_endpoint ?? '',
+      jwksUri: metadata.jwks_uri ?? '',
       userinfoEndpoint: metadata.userinfo_endpoint,
       endSessionEndpoint: metadata.end_session_endpoint,
     },
   };
 }
+
+const retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 function scheduleRetry(
   providerId: string,
@@ -257,7 +273,7 @@ function scheduleRetry(
   attempt: number,
 ): void {
   if (opts.signal?.aborted) return;
-  const registry = opts.retryRegistry;
+  const registry = opts.retryRegistry ?? retryTimers;
   if (registry.has(providerId)) return;
   const baseDelay = Math.min(MAX_RETRY_DELAY_MS, 1000 * 2 ** Math.min(attempt - 1, 6));
   const jitter = Math.floor(Math.random() * Math.min(1000, Math.floor(baseDelay * 0.25) + 1));
@@ -271,7 +287,9 @@ function scheduleRetry(
   registry.set(providerId, timer);
 }
 
-export function clearDiscoveryRetries(registry: Map<string, ReturnType<typeof setTimeout>>): void {
+export function clearDiscoveryRetries(
+  registry: Map<string, ReturnType<typeof setTimeout>> = retryTimers,
+): void {
   for (const timer of registry.values()) {
     clearTimeout(timer);
   }

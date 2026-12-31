@@ -10,7 +10,7 @@ import type { ExecutionContext } from '@plumbus/core';
 import { defineCapability } from '@plumbus/core';
 import { z } from '@plumbus/core/zod';
 import { PaymentEntityName } from '../entities/index.js';
-import { subscriptionEvents } from '../events/index.js';
+import { PaymentEventName } from '../events/index.js';
 import {
   currentPlanSubscription,
   ensureBillingCustomer,
@@ -42,12 +42,7 @@ import {
 } from '../runtime/subscription-engine.js';
 import type { NormalizedPaymentsConfig } from '../types/config.js';
 import type { PaymentSubscriptionRow } from '../types/records.js';
-import {
-  intervalSchema,
-  invoiceViewSchema,
-  subscriptionCheckoutSchema,
-  subscriptionViewSchema,
-} from './schemas.js';
+import { intervalSchema, invoiceViewSchema, subscriptionViewSchema } from './schemas.js';
 
 const planChoice = z.object({
   plan: z.string().min(1).max(40),
@@ -60,6 +55,11 @@ export function createBillingCapabilities(runtime: PaymentsRuntime) {
   const billing = config.billing as NonNullable<NormalizedPaymentsConfig['billing']>;
   const external = [`payments:${provider.id}`];
   const namespace = namespaceOf(runtime);
+  const subscriptionEvents = [
+    PaymentEventName.SubscriptionStarted,
+    PaymentEventName.SubscriptionUpdated,
+    PaymentEventName.SubscriptionEnded,
+  ];
 
   function requirePlan(
     ctx: ExecutionContext,
@@ -155,7 +155,7 @@ export function createBillingCapabilities(runtime: PaymentsRuntime) {
       ui: z.enum(['hosted', 'embedded']).optional(),
       requestId: z.string().min(1).max(100).optional(),
     }),
-    output: subscriptionCheckoutSchema,
+    output: z.object({ subscription: subscriptionViewSchema, created: z.boolean() }),
     access: config.access.billing,
     effects: {
       data: [PaymentEntityName.Subscription, PaymentEntityName.BillingCustomer],
@@ -177,10 +177,13 @@ export function createBillingCapabilities(runtime: PaymentsRuntime) {
         payee: 'platform' as const,
         merchantAccountId: null,
         billingCustomerId: customer.id,
+        owner,
         routing: PLATFORM_ROUTING,
       };
-      const request = await subscriptionForRequest(ctx, runtime, party, input);
-      if (request.result) return request.result;
+      if (input.requestId) {
+        const existing = await subscriptionForRequest(ctx, party, input.requestId);
+        if (existing) return { subscription: subscriptionView(existing), created: false };
+      }
       const current = await currentPlanSubscription(ctx, customer);
       if (isLive(current)) {
         throw ctx.errors.conflict('Already subscribed; use changePlan to switch plans', {
@@ -191,8 +194,8 @@ export function createBillingCapabilities(runtime: PaymentsRuntime) {
       const ui = input.ui ?? config.checkout.ui;
       const success = requireUrl(ctx, runtime, 'billingSuccess');
       // A provider that lost the saved customer gets a new one, and the page is tried once more.
-      return withBillingCustomer(ctx, runtime, owner, customer, input.email, (current) =>
-        startSubscription(ctx, runtime, party, request, {
+      const row = await withBillingCustomer(ctx, runtime, owner, customer, input.email, (current) =>
+        startSubscription(ctx, runtime, party, {
           client: null,
           providerCustomerId: current.providerCustomerId,
           currency: price.currency,
@@ -230,6 +233,7 @@ export function createBillingCapabilities(runtime: PaymentsRuntime) {
             automaticTax: billing.automaticTax,
             ...(config.checkout.locale ? { locale: config.checkout.locale } : {}),
           },
+          requestId: input.requestId ?? null,
           metadata: null,
           providerMetadata: ownerMetadata(runtime, owner, {
             plumbus_billing_customer_id: customer.id,
@@ -237,6 +241,7 @@ export function createBillingCapabilities(runtime: PaymentsRuntime) {
           createdBy: ctx.auth.userId ?? null,
         }),
       );
+      return { subscription: subscriptionView(row), created: true };
     },
   });
 

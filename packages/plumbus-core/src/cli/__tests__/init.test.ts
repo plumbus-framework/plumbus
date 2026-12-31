@@ -33,76 +33,110 @@ describe('plumbus init', () => {
       expect(content).toContain(`plumbus:agent-wiring version=${AGENT_WIRING_VERSION}`);
       expect(content).toContain('Non-Negotiable Guardrails');
       expect(content).toContain('git checkout');
+      expect(content).toContain('node_modules/@plumbus/core/instructions/guardrails.md');
+      expect(content).toContain('node_modules/@plumbus/core/instructions/framework.md');
+      expect(content).toContain('node_modules/@plumbus/ui/instructions/framework.md');
+      expect(content).toContain('node_modules/@plumbus/knowledge-base/instructions/conventions.md');
+      expect(content).toContain('node_modules/@plumbus/knowledge-base/instructions/README.md');
+      expect(content).toContain('node_modules/@plumbus/chat-ui/instructions/framework.md');
+      expect(content).toContain('node_modules/@plumbus/chat-ui/instructions/wiring-chat-panel.md');
+      expect(content).toContain('node_modules/@plumbus/chat-ui/instructions/custom-ui.md');
+      expect(content).toContain(
+        'node_modules/@plumbus/chat-ui/instructions/action-confirmation.md',
+      );
+      expect(content).toContain('node_modules/@plumbus/chat-ui/instructions/README.md');
       expect(content).toContain(
         'open `node_modules/@plumbus/<package>/instructions/README.md` first',
       );
-      const instructions = {
-        core: ['guardrails', 'framework', 'capabilities', 'upgrading-0.5-capabilities'],
-        ui: ['framework'],
-        'knowledge-base': ['conventions', 'README'],
-        'chat-ui': ['framework', 'wiring-chat-panel', 'custom-ui', 'action-confirmation', 'README'],
-        voice: [
-          'framework',
-          'client-stt',
-          'local-providers',
-          'defining-voices',
-          'continuous-sessions',
-          'providers',
-          'cost-tracking',
-          'testing',
-          'security',
-          'noise-cancellation',
-          'README',
-        ],
-        'voice-deepdub': ['README', 'framework'],
-        'voice-soniox': ['README', 'framework'],
-        'voice-elevenlabs': ['README', 'framework'],
-        'voice-minimax': ['README', 'framework'],
-        'voice-livekit': [
-          'README',
-          'framework',
-          'client-session',
-          'agent-worker',
-          'noise-cancellation',
-        ],
-        'voice-openai': ['README', 'framework'],
-        mcp: ['framework', 'expose-a-capability', 'tasks', 'testing', 'README'],
-        'ai-bedrock': ['framework', 'pricing', 'README'],
-        api: ['framework', 'expose-a-capability', 'manifest-and-cli', 'testing', 'README'],
-        'browser-extension': ['browser-extension'],
-        auth: [
-          'framework',
-          'configure-runtime',
-          'providers',
-          'sessions-and-csrf',
-          'resolvers',
-          'testing',
-          'README',
-        ],
-        'auth-cognito': [
-          'framework',
-          'configure-cognito',
-          'hosted-login-options',
-          'logout',
-          'attested-sign-in',
-          'testing',
-          'README',
-        ],
-        payments: [
-          'framework',
-          'wiring',
-          'options',
-          'capabilities-and-events',
-          'testing',
-          'README',
-        ],
-        'payments-stripe': ['framework', 'configure-stripe', 'webhooks', 'testing', 'README'],
-      };
-      for (const [pkg, files] of Object.entries(instructions)) {
-        for (const file of files) {
-          expect(content).toContain(`node_modules/@plumbus/${pkg}/instructions/${file}.md`);
-        }
+      expect(content).toContain('node_modules/@plumbus/voice/instructions/framework.md');
+      expect(content).toContain('node_modules/@plumbus/voice/instructions/client-stt.md');
+      expect(content).toContain('node_modules/@plumbus/voice/instructions/local-providers.md');
+      expect(content).toContain('node_modules/@plumbus/voice/instructions/defining-voices.md');
+      expect(content).toContain('node_modules/@plumbus/voice/instructions/continuous-sessions.md');
+      expect(content).toContain('node_modules/@plumbus/voice/instructions/providers.md');
+      expect(content).toContain('node_modules/@plumbus/voice/instructions/cost-tracking.md');
+      expect(content).toContain('node_modules/@plumbus/voice/instructions/testing.md');
+      expect(content).toContain('node_modules/@plumbus/voice/instructions/security.md');
+      expect(content).toContain('node_modules/@plumbus/voice/instructions/noise-cancellation.md');
+      expect(content).toContain('node_modules/@plumbus/voice/instructions/README.md');
+      expect(content).toContain('node_modules/@plumbus/voice-deepdub/instructions/README.md');
+      expect(content).toContain('node_modules/@plumbus/voice-deepdub/instructions/framework.md');
+      expect(content).toContain('node_modules/@plumbus/voice-soniox/instructions/README.md');
+      expect(content).toContain('node_modules/@plumbus/voice-soniox/instructions/framework.md');
+      expect(content).toContain('node_modules/@plumbus/voice-elevenlabs/instructions/README.md');
+      expect(content).toContain('node_modules/@plumbus/voice-elevenlabs/instructions/framework.md');
+      expect(content).toContain('node_modules/@plumbus/voice-minimax/instructions/README.md');
+      expect(content).toContain('node_modules/@plumbus/voice-minimax/instructions/framework.md');
+      expect(content).toContain('node_modules/@plumbus/voice-livekit/instructions/README.md');
+      expect(content).toContain('node_modules/@plumbus/voice-livekit/instructions/framework.md');
+      expect(content).toContain(
+        'node_modules/@plumbus/voice-livekit/instructions/client-session.md',
+      );
+      expect(content).toContain('node_modules/@plumbus/voice-livekit/instructions/agent-worker.md');
+      expect(content).toContain(
+        'node_modules/@plumbus/voice-livekit/instructions/noise-cancellation.md',
+      );
+      expect(content).toContain('node_modules/@plumbus/voice-openai/instructions/README.md');
+      expect(content).toContain('node_modules/@plumbus/voice-openai/instructions/framework.md');
+      expect(content).toContain('node_modules/@plumbus/mcp/instructions/framework.md');
+      expect(content).toContain('node_modules/@plumbus/ai-bedrock/instructions/framework.md');
+      expect(content).toContain('node_modules/@plumbus/ai-bedrock/instructions/pricing.md');
+      expect(content).toContain('node_modules/@plumbus/ai-bedrock/instructions/README.md');
+      expect(content).toContain('node_modules/@plumbus/mcp/instructions/expose-a-capability.md');
+      expect(content).toContain('node_modules/@plumbus/mcp/instructions/tasks.md');
+      expect(content).toContain('node_modules/@plumbus/mcp/instructions/testing.md');
+      expect(content).toContain('node_modules/@plumbus/mcp/instructions/README.md');
+      expect(content).toContain('node_modules/@plumbus/api/instructions/framework.md');
+      expect(content).toContain('node_modules/@plumbus/api/instructions/expose-a-capability.md');
+      expect(content).toContain('node_modules/@plumbus/api/instructions/manifest-and-cli.md');
+      expect(content).toContain('node_modules/@plumbus/api/instructions/testing.md');
+      expect(content).toContain('node_modules/@plumbus/api/instructions/README.md');
+      expect(content).toContain(
+        'node_modules/@plumbus/browser-extension/instructions/browser-extension.md',
+      );
+      expect(content).toContain('node_modules/@plumbus/auth/instructions/framework.md');
+      expect(content).toContain('node_modules/@plumbus/auth/instructions/configure-runtime.md');
+      expect(content).toContain('node_modules/@plumbus/auth/instructions/providers.md');
+      expect(content).toContain('node_modules/@plumbus/auth/instructions/sessions-and-csrf.md');
+      expect(content).toContain('node_modules/@plumbus/auth/instructions/resolvers.md');
+      expect(content).toContain('node_modules/@plumbus/auth/instructions/testing.md');
+      expect(content).toContain('node_modules/@plumbus/auth/instructions/README.md');
+      expect(content).toContain('node_modules/@plumbus/auth-cognito/instructions/framework.md');
+      expect(content).toContain(
+        'node_modules/@plumbus/auth-cognito/instructions/configure-cognito.md',
+      );
+      expect(content).toContain(
+        'node_modules/@plumbus/auth-cognito/instructions/hosted-login-options.md',
+      );
+      expect(content).toContain('node_modules/@plumbus/auth-cognito/instructions/logout.md');
+      expect(content).toContain(
+        'node_modules/@plumbus/auth-cognito/instructions/attested-sign-in.md',
+      );
+      expect(content).toContain('node_modules/@plumbus/auth-cognito/instructions/testing.md');
+      expect(content).toContain('node_modules/@plumbus/auth-cognito/instructions/README.md');
+      for (const file of [
+        'framework.md',
+        'wiring.md',
+        'options.md',
+        'capabilities-and-events.md',
+        'testing.md',
+        'README.md',
+      ]) {
+        expect(content).toContain(`node_modules/@plumbus/payments/instructions/${file}`);
       }
+      for (const file of [
+        'framework.md',
+        'configure-stripe.md',
+        'webhooks.md',
+        'testing.md',
+        'README.md',
+      ]) {
+        expect(content).toContain(`node_modules/@plumbus/payments-stripe/instructions/${file}`);
+      }
+      expect(content).toContain('node_modules/@plumbus/core/instructions/capabilities.md');
+      expect(content).toContain(
+        'node_modules/@plumbus/core/instructions/upgrading-0.5-capabilities.md',
+      );
       expect(content).toContain('Edit Zones');
       expect(content).toContain('plumbus ui generate');
       expect(content).toContain('Documentation Maintenance');
@@ -223,7 +257,6 @@ describe('plumbus init', () => {
       const brief = generateProjectBrief();
       expect(brief).toContain('Project Brief');
       expect(brief).toContain('plumbus agent sync');
-      expect(brief).not.toContain('## Configuration');
     });
 
     it('can skip writing the placeholder brief', () => {
@@ -484,6 +517,27 @@ describe('security release agent wiring', () => {
     }
     expect(generateCursorCapabilityRule()).toContain(recipe);
   });
+
+  it('patches v15 managed guidance while preserving app-owned text', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'plumbus-wiring-v16-'));
+    try {
+      const old = generateAgentsMd(false)
+        .replace(`version=${AGENT_WIRING_VERSION}`, 'version=15')
+        .split('\n')
+        .filter((line) => !line.includes('upgrading-security-release.md'))
+        .join('\n');
+      writeFileSync(path.join(root, 'AGENTS.md'), `App-owned preface\n${old}\nApp-owned footer\n`);
+      const results = writeAgentFiles(root, ['agents-md'], false, false, false, 'patch');
+      const updated = readFileSync(path.join(root, 'AGENTS.md'), 'utf8');
+      expect(results[0]?.action).toBe('patched');
+      expect(updated).toContain(`version=${AGENT_WIRING_VERSION}`);
+      expect(updated).toContain(recipe);
+      expect(updated.startsWith('App-owned preface\n')).toBe(true);
+      expect(updated.endsWith('\nApp-owned footer\n')).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('classification agent discovery', () => {
@@ -516,52 +570,52 @@ describe('classification agent discovery', () => {
     expect(generateCursorCapabilityRule()).toContain(recipe);
     expect(generateCursorCapabilityRule()).toContain('TypeSafe/Jev, Laya, or OpenAI Decisions');
   });
-});
 
-it.each([
-  {
-    version: 15,
-    remove: /upgrading-security-release\.md/,
-    restored: ['core/instructions/upgrading-security-release.md'],
-  },
-  {
-    version: 16,
-    remove: /ai-classification|ai-decision/,
-    restored: [
-      'core/instructions/ai-classification.md',
-      'ai-decision-typesafe/instructions/README.md',
-    ],
-  },
-  {
-    version: 18,
-    remove: /ai-decision-openai/,
-    restored: ['ai-decision-openai/instructions/README.md'],
-  },
-])('patches v$version AGENTS.md while preserving app text', ({ version, remove, restored }) => {
-  const root = mkdtempSync(path.join(tmpdir(), 'plumbus-patch-wiring-'));
-  try {
-    const old = generateAgentsMd(false)
-      .replace(`version=${AGENT_WIRING_VERSION}`, `version=${version}`)
-      .split('\n')
-      .filter((line) => !remove.test(line))
-      .join('\n');
-    const file = path.join(root, 'AGENTS.md');
-    const footer = version === 18 ? '\n' : '\nApp-owned footer\n';
-    writeFileSync(file, `App-owned preface\n${old}${footer}`);
-    const results = writeAgentFiles(root, ['agents-md'], false, false, false, 'patch');
-    const updated = readFileSync(file, 'utf8');
-    expect(results[0]?.action).toBe('patched');
-    expect(updated).toContain(`version=${AGENT_WIRING_VERSION}`);
-    for (const recipe of restored) {
-      const reference = `node_modules/@plumbus/${recipe}`;
-      expect(old).not.toContain(reference);
-      expect(updated).toContain(reference);
+  it('patches v16 instructions to include classification while preserving app text', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'plumbus-classification-wiring-'));
+    try {
+      const old = generateAgentsMd(false)
+        .replace(`version=${AGENT_WIRING_VERSION}`, 'version=16')
+        .split('\n')
+        .filter((line) => !line.includes('ai-classification') && !line.includes('ai-decision'))
+        .join('\n');
+      writeFileSync(path.join(root, 'AGENTS.md'), `App-owned preface\n${old}\nApp-owned footer\n`);
+      const results = writeAgentFiles(root, ['agents-md'], false, false, false, 'patch');
+      const updated = readFileSync(path.join(root, 'AGENTS.md'), 'utf8');
+      expect(results[0]?.action).toBe('patched');
+      expect(updated).toContain(`version=${AGENT_WIRING_VERSION}`);
+      expect(updated).toContain(recipe);
+      expect(updated).toContain(
+        'node_modules/@plumbus/ai-decision-typesafe/instructions/README.md',
+      );
+      expect(updated.startsWith('App-owned preface\n')).toBe(true);
+      expect(updated.endsWith('\nApp-owned footer\n')).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
-    expect(updated.startsWith('App-owned preface\n')).toBe(true);
-    expect(updated.endsWith(footer)).toBe(true);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+  });
+
+  it('patches v18 instructions to include the OpenAI Decisions provider', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'plumbus-openai-decision-wiring-'));
+    const openai = 'node_modules/@plumbus/ai-decision-openai/instructions/README.md';
+    try {
+      const old = generateAgentsMd(false)
+        .replace(`version=${AGENT_WIRING_VERSION}`, 'version=18')
+        .split('\n')
+        .filter((line) => !line.includes('ai-decision-openai'))
+        .join('\n');
+      expect(old).not.toContain(openai);
+      writeFileSync(path.join(root, 'AGENTS.md'), `App-owned preface\n${old}\n`);
+      const results = writeAgentFiles(root, ['agents-md'], false, false, false, 'patch');
+      const updated = readFileSync(path.join(root, 'AGENTS.md'), 'utf8');
+      expect(results[0]?.action).toBe('patched');
+      expect(updated).toContain(`version=${AGENT_WIRING_VERSION}`);
+      expect(updated).toContain(openai);
+      expect(updated.startsWith('App-owned preface\n')).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 it.each([

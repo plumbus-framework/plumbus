@@ -510,8 +510,8 @@ export function createPostgresLoginTransactionStore(
     now: Date,
     limit: number,
     skipLocked: boolean,
-    maxBatch: number,
   ): Promise<EvictionCounts> {
+    const maxBatch = MAX_EVICTIONS_PER_CREATE;
     const countLimit = limit + maxBatch - 1;
     const nowIso = now.toISOString();
     const expiredLockClause = skipLocked ? sql.raw('for update skip locked') : sql.empty();
@@ -615,8 +615,8 @@ export function createPostgresLoginTransactionStore(
     now: Date,
     limit: number,
     skipLocked: boolean,
-    maxBatch: number,
   ): Promise<EvictionCounts> {
+    const maxBatch = MAX_EVICTIONS_PER_CREATE;
     const countLimit = limit + maxBatch - 1;
     const nowIso = now.toISOString();
     const expiredLockClause = skipLocked ? sql.raw('for update skip locked') : sql.empty();
@@ -679,12 +679,11 @@ export function createPostgresLoginTransactionStore(
     now: Date,
     limit: number,
     fair: boolean,
-    maxBatch: number,
   ): Promise<EvictionCounts & { skipped: boolean }> {
     const runStatement = (executor: TxExecutor, skipLocked: boolean) =>
       fair
-        ? evictFair(executor, now, limit, skipLocked, maxBatch)
-        : evictOldest(executor, now, limit, skipLocked, maxBatch);
+        ? evictFair(executor, now, limit, skipLocked)
+        : evictOldest(executor, now, limit, skipLocked);
 
     if (serializeEviction && typeof db.transaction === 'function') {
       for (let attempt = 0; attempt < 3; attempt++) {
@@ -802,12 +801,7 @@ export function createPostgresLoginTransactionStore(
       }
     }
 
-    const { countBefore, evicted, skipped } = await evictOverflow(
-      now,
-      limit,
-      fair,
-      MAX_EVICTIONS_PER_CREATE,
-    );
+    const { countBefore, evicted, skipped } = await evictOverflow(now, limit, fair);
     if (skipped) {
       // Another concurrent create is already evicting; stay anchored at/above the cap so
       // our next create runs an exact check instead of granting headroom.
@@ -816,14 +810,6 @@ export function createPostgresLoginTransactionStore(
     }
     if (countBefore === null || evicted === null) {
       // The remaining row count is unknown: drop the baseline so the next create counts again.
-      resetHeadroom();
-      return;
-    }
-    // Another writer may remove a selected victim and insert a replacement.
-    // Recheck overflow in one fresh statement, keeping the same per-create budget.
-    // Never spin on locked rows or grant cached headroom after contention.
-    if (evicted < Math.min(MAX_EVICTIONS_PER_CREATE, countBefore - limit + 1)) {
-      await evictOverflow(now, limit, fair, MAX_EVICTIONS_PER_CREATE - evicted);
       resetHeadroom();
       return;
     }
@@ -933,7 +919,9 @@ export function createPostgresLoginTransactionStore(
         eq(table.providerId, q.providerId),
         gt(table.expiresAt, q.now),
       );
-      const deleted = await db.delete(table).where(where).returning();
+      const deleted = fair
+        ? await db.delete(authLoginTransactionsWithClientBucket).where(where).returning()
+        : await db.delete(t).where(where).returning();
       const row = deleted[0];
       return row ? mapRow(row) : null;
     },

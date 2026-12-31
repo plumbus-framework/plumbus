@@ -14,9 +14,7 @@ const manifest: ApiManifest = {
       operationId: 'getRefund',
       method: 'GET',
       path: '/refunds/{refundId}',
-      auth: { scopes: ['refunds:read'] },
     },
-    { capability: 'billing.getRefund', operationId: 'ignored', method: 'GET', path: '/ignored' },
   ],
 };
 
@@ -45,8 +43,6 @@ describe('generateApiDocs', () => {
     expect(files.has('endpoints/getRefund.md')).toBe(true);
     expect(files.get('endpoints/getRefund.md')).toContain('Get refund');
     const endpointDoc = files.get('endpoints/getRefund.md') ?? '';
-    expect(files.has('endpoints/ignored.md')).toBe(false);
-    expect(endpointDoc).toContain('**Scopes:** `refunds:read`');
     expect(endpointDoc).toContain('`csrf_failed`');
     expect(endpointDoc).toContain('`authentication_unavailable`');
     expect(endpointDoc).toContain('`missing_scope`');

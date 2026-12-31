@@ -20,14 +20,17 @@ import { registerAttestedRoutes, startAttestedDemo } from './lib/attested.mjs';
 const results = [];
 function record(name, status, detail = '') {
   results.push({ name, status, detail });
-  console.log(`[  ${status}  ] ${name}${detail ? ` — ${detail}` : ''}`);
+  const badge = { PASS: '  PASS  ', FAIL: '  FAIL  ', BLOCKED: 'BLOCKED ', WARN: '  WARN  ' }[status];
+  console.log(`[${badge}] ${name}${detail ? ` — ${detail}` : ''}`);
 }
-async function check(name, fn) {
+function check(name, fn) {
   try {
-    const detail = await fn();
+    const detail = fn();
     record(name, 'PASS', detail || '');
+    return true;
   } catch (err) {
     record(name, 'FAIL', err.message);
+    return false;
   }
 }
 function assert(cond, msg) {
@@ -68,7 +71,7 @@ async function main() {
   }
 
   // --- Discovery ----------------------------------------------------------
-  await check('discovery document reachable', () => {
+  check('discovery document reachable', () => {
     assert(cfg.discovery.authorization_endpoint, 'no authorization_endpoint');
     assert(cfg.discovery.token_endpoint, 'no token_endpoint');
     return `authz=${cfg.discovery.authorization_endpoint}`;
@@ -100,7 +103,7 @@ async function main() {
   runtime.registerRoutes(app);
   await app.ready();
 
-  await check('runtime initialized; cognito provider available', async () => {
+  await checkAsync('runtime initialized; cognito provider available', async () => {
     const res = await app.inject({ method: 'GET', url: '/auth/providers' });
     const body = res.json();
     const cognitoProvider = body.providers?.find((p) => p.id === 'cognito');
@@ -110,7 +113,7 @@ async function main() {
   });
 
   // --- Package behavior: validateRegistration warning ---------------------
-  await check('cognito().validateRegistration warns on non-AWS issuer', () => {
+  check('cognito().validateRegistration warns on non-AWS issuer', () => {
     const warnings = integration.validateRegistration?.({
       issuer: cfg.issuer,
       scopes: ['openid', 'email', 'profile'],
@@ -124,8 +127,12 @@ async function main() {
   });
 
   // --- Package behavior: authorize redirect + PKCE ------------------------
-  const expectedAuthz = `${cfg.oidcIssuer}/oauth2/authorize`;
-  await check('login redirect targets authorize endpoint with PKCE', async () => {
+  // With the nonce proxy in front, the authorize endpoint is the proxy's (which
+  // transparently forwards to cognitox); without it, cognitox's directly.
+  const expectedAuthz = cfg.oidcIssuer
+    ? `${cfg.oidcIssuer}/oauth2/authorize`
+    : cfg.discovery.authorization_endpoint;
+  await checkAsync('login redirect targets authorize endpoint with PKCE', async () => {
     const res = await app.inject({ method: 'GET', url: '/auth/login/cognito?returnTo=/' });
     assert(res.statusCode === 302, `expected 302, got ${res.statusCode}`);
     const loc = new URL(res.headers.location);
@@ -143,7 +150,7 @@ async function main() {
 
   // --- Package behavior: identity_provider allowlisting (hosted UI) --------
   const allowlisted = cfg.allowedIdps.find((i) => i !== 'COGNITO') ?? cfg.allowedIdps[0];
-  await check(`identity_provider="${allowlisted}" forwarded to authorize URL`, async () => {
+  await checkAsync(`identity_provider="${allowlisted}" forwarded to authorize URL`, async () => {
     const res = await app.inject({
       method: 'GET',
       url: `/auth/login/cognito?identity_provider=${encodeURIComponent(allowlisted)}`,
@@ -157,7 +164,7 @@ async function main() {
     return `authorize URL carries identity_provider=${allowlisted}`;
   });
 
-  await check('non-allowlisted identity_provider is rejected (400)', async () => {
+  await checkAsync('non-allowlisted identity_provider is rejected (400)', async () => {
     const res = await app.inject({
       method: 'GET',
       url: '/auth/login/cognito?identity_provider=NotAllowed',
@@ -166,14 +173,14 @@ async function main() {
     return 'blocked before redirect';
   });
 
-  await check('unknown hosted-UI parameter is rejected (400)', async () => {
+  await checkAsync('unknown hosted-UI parameter is rejected (400)', async () => {
     const res = await app.inject({ method: 'GET', url: '/auth/login/cognito?foo=bar' });
     assert(res.statusCode === 400, `expected 400, got ${res.statusCode}`);
     return 'integration rejects unsupported params';
   });
 
   // --- Package behavior: buildProviderLogoutUrl ---------------------------
-  await check('cognito().buildProviderLogoutUrl builds federated logout URL', () => {
+  check('cognito().buildProviderLogoutUrl builds federated logout URL', () => {
     const withDomain = cognito({ logout: { domain: 'https://demo.auth.us-east-1.amazoncognito.com' } });
     const url = withDomain.buildProviderLogoutUrl?.({
       metadata: {},
@@ -187,7 +194,7 @@ async function main() {
     return `${url.origin}/logout?client_id=…&logout_uri=…`;
   });
 
-  await check('cognito().buildProviderLogoutUrl returns null for http origin', () => {
+  check('cognito().buildProviderLogoutUrl returns null for http origin', () => {
     const noHttps = cognito();
     const url = noHttps.buildProviderLogoutUrl?.({
       metadata: { endSessionEndpoint: 'http://localhost:9229/logout' },
@@ -200,7 +207,7 @@ async function main() {
 
   // --- cognitox nonce diagnostic ------------------------------------------
   let cognitoxEchoesNonce = false;
-  await check('diagnostic: does cognitox echo the OIDC nonce claim?', async () => {
+  await checkAsync('diagnostic: does cognitox echo the OIDC nonce claim?', async () => {
     const idClaims = await rawIdTokenClaims(cfg, credentials);
     cognitoxEchoesNonce = Object.prototype.hasOwnProperty.call(idClaims, 'nonce');
     const listed = (cfg.discovery.claims_supported ?? []).includes('nonce');
@@ -211,16 +218,27 @@ async function main() {
 
   // --- Full headless login: login -> (proxy -> cognitox) -> callback -> session
   //     Routed through the nonce proxy, so the session step now completes. -----
-  await fullLogin(app, cfg, cognitoxEchoesNonce, identitySeen);
+  await fullLogin(app, cfg, credentials, cognitoxEchoesNonce, identitySeen);
 
   // --- Server-attested sign-in (magic link → Cognito) — in-process fake Cognito,
   //     because cognitox answers CUSTOM_AUTH with NotImplementedException. -----
-  await attestedChecks();
+  await attestedChecks(checkAsync);
 
   await runtime.close?.();
   await app.close();
   await proxy.stop();
   return finish();
+
+  async function checkAsync(name, fn) {
+    try {
+      const detail = await fn();
+      record(name, 'PASS', detail || '');
+      return true;
+    } catch (err) {
+      record(name, 'FAIL', err.message);
+      return false;
+    }
+  }
 }
 
 /** Raw authorize+token round-trip (bypassing plumbus) to inspect id_token claims. */
@@ -301,7 +319,7 @@ async function passOtpChallenge(cx, cfg) {
 }
 
 /** Drive the full browserless flow and classify the outcome. */
-async function fullLogin(app, cfg, cognitoxEchoesNonce, identitySeen) {
+async function fullLogin(app, cfg, credentials, cognitoxEchoesNonce, identitySeen) {
   let code;
   let binding;
   try {
@@ -366,7 +384,7 @@ async function fullLogin(app, cfg, cognitoxEchoesNonce, identitySeen) {
 }
 
 /** Server-attested sign-in through @plumbus/auth-cognito/server against the fake Cognito. */
-async function attestedChecks() {
+async function attestedChecks(checkAsync) {
   let clock = Date.now();
   const demo = await startAttestedDemo({ now: () => clock });
   const app = Fastify({ logger: false });
@@ -382,7 +400,7 @@ async function attestedChecks() {
     throw new Error(`expected refusal ${reason}`);
   };
   try {
-    await check('attested: pool is admin-only, trigger-gated, deletion-protected', async () => {
+    await checkAsync('attested: pool is admin-only, trigger-gated, deletion-protected', async () => {
       const { poolSettings } = demo.describe();
       assert(poolSettings.allowAdminCreateUserOnly === true, 'self sign-up is allowed');
       assert(poolSettings.deletionProtection === 'ACTIVE', 'deletion protection is off');
@@ -392,7 +410,7 @@ async function attestedChecks() {
     });
 
     let first;
-    await check('attested: magic link → Cognito sign-in → verified identity', async () => {
+    await checkAsync('attested: magic link → Cognito sign-in → verified identity', async () => {
       const { token } = demo.requestLink('member@tenant-a.example');
       first = await demo.redeem(token);
       const { identity } = first;
@@ -403,34 +421,34 @@ async function attestedChecks() {
       return `sub=${identity.subject}`;
     });
 
-    await check('attested: user is confirmed and the refresh token was revoked', async () => {
+    await checkAsync('attested: user is confirmed and the refresh token was revoked', async () => {
       const state = demo.session(first.sessionId);
       assert(state.cognitoUser?.status === 'CONFIRMED', `status ${state.cognitoUser?.status}`);
       assert(state.refreshTokensIssued === 1 && state.refreshTokensRevoked === 1, JSON.stringify(state));
       return 'no Cognito tokens kept';
     });
 
-    await check('attested: second sign-in reuses the same Cognito user', async () => {
+    await checkAsync('attested: second sign-in reuses the same Cognito user', async () => {
       const again = await demo.redeem(demo.requestLink('member@tenant-a.example').token);
       assert(again.identity.subject === first.identity.subject, 'a second Cognito user was created');
       return 'same sub';
     });
 
-    await check('attested: a used link is refused', async () => {
+    await checkAsync('attested: a used link is refused', async () => {
       const { token } = demo.requestLink('member@tenant-a.example');
       await demo.redeem(token);
       await refusedWith(demo.redeem(token), 'link-invalid');
       return 'link-invalid';
     });
 
-    await check('attested: an expired link is refused', async () => {
+    await checkAsync('attested: an expired link is refused', async () => {
       const { token } = demo.requestLink('member@tenant-a.example');
       clock += 6 * 60_000;
       await refusedWith(demo.redeem(token), 'link-expired');
       return 'link-expired';
     });
 
-    await check('attested: a user disabled in the pool cannot sign in', async () => {
+    await checkAsync('attested: a user disabled in the pool cannot sign in', async () => {
       await demo.setEnabled('member@tenant-a.example', false);
       await refusedWith(demo.redeem(demo.requestLink('member@tenant-a.example').token), 'user-disabled');
       await demo.setEnabled('member@tenant-a.example', true);
@@ -438,14 +456,14 @@ async function attestedChecks() {
       return 'user-disabled, then signs in again once re-enabled';
     });
 
-    await check('attested: a Cognito outage fails closed as provider-unavailable', async () => {
+    await checkAsync('attested: a Cognito outage fails closed as provider-unavailable', async () => {
       demo.setOutage(true);
       await refusedWith(demo.redeem(demo.requestLink('member@tenant-a.example').token), 'provider-unavailable');
       demo.setOutage(false);
       return 'provider-unavailable';
     });
 
-    await check('attested: browser routes set an HttpOnly session and refuse replays', async () => {
+    await checkAsync('attested: browser routes set an HttpOnly session and refuse replays', async () => {
       const requested = await app.inject({
         method: 'POST',
         url: '/attested/request',
@@ -478,9 +496,14 @@ async function attestedChecks() {
 
 function finish() {
   const fails = results.filter((r) => r.status === 'FAIL');
+  const blocked = results.filter((r) => r.status === 'BLOCKED');
   const passes = results.filter((r) => r.status === 'PASS');
   console.log('\n' + '='.repeat(38));
-  console.log(`Summary: ${passes.length} passed, ${fails.length} failed`);
+  console.log(`Summary: ${passes.length} passed, ${fails.length} failed, ${blocked.length} blocked`);
+  if (blocked.length) {
+    console.log('\nBLOCKED (environment limitation, not a package defect):');
+    for (const b of blocked) console.log(`  · ${b.name}\n    ${b.detail}`);
+  }
   if (fails.length) {
     console.log('\nFAILED:');
     for (const f of fails) console.log(`  · ${f.name} — ${f.detail}`);

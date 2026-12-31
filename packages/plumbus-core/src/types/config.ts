@@ -202,7 +202,7 @@ export interface PlumbusConfig {
   };
   mcp?: McpConfig;
   /** Single-provider AI config (legacy) */
-  ai?: AIProviderConfig & { security?: AISecurityConfig };
+  ai?: AIProviderConfig;
   /** Multi-provider AI config — takes precedence over `ai` when set */
   aiProviders?: AIProvidersConfig;
   auth: AuthAdapterConfig;

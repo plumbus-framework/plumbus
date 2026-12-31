@@ -24,14 +24,10 @@ export interface DocumentChunk {
 export function chunkDocument(text: string, config?: ChunkConfig): DocumentChunk[] {
   const strategy = config?.strategy ?? 'size';
 
-  const maxSize = config?.maxChunkSize ?? 1000;
-  if (!Number.isFinite(maxSize) || maxSize <= 0) {
-    throw new DataValidationError('maxChunkSize must be a positive finite number');
-  }
   if (strategy === 'paragraph') {
-    return chunkByParagraph(text, maxSize);
+    return chunkByParagraph(text, config);
   }
-  return chunkBySize(text, maxSize, config?.overlap ?? 200);
+  return chunkBySize(text, config);
 }
 
 /**
@@ -65,7 +61,12 @@ function snapToSentenceBoundary(text: string, pos: number, minPos: number): numb
   return pos;
 }
 
-function chunkBySize(text: string, maxSize: number, rawOverlap: number): DocumentChunk[] {
+function chunkBySize(text: string, config?: ChunkConfig): DocumentChunk[] {
+  const maxSize = config?.maxChunkSize ?? 1000;
+  if (!Number.isFinite(maxSize) || maxSize <= 0) {
+    throw new DataValidationError('maxChunkSize must be a positive finite number');
+  }
+  const rawOverlap = config?.overlap ?? 200;
   const overlap = Math.max(0, Math.min(rawOverlap, maxSize - 1));
   const chunks: DocumentChunk[] = [];
 
@@ -80,6 +81,9 @@ function chunkBySize(text: string, maxSize: number, rawOverlap: number): Documen
 
     if (end < text.length) {
       end = snapToSentenceBoundary(text, end, start);
+    }
+    if (end <= start) {
+      end = Math.min(start + maxSize, text.length);
     }
 
     chunks.push({ content: text.slice(start, end), index: idx });
@@ -104,12 +108,22 @@ function chunkBySize(text: string, maxSize: number, rawOverlap: number): Documen
       }
     }
     start = nextStart;
+
+    // Avoid tiny trailing chunks
+    if (text.length - start <= overlap) {
+      chunks.push({ content: text.slice(start), index: idx });
+      break;
+    }
   }
 
   return chunks;
 }
 
-function chunkByParagraph(text: string, maxSize: number): DocumentChunk[] {
+function chunkByParagraph(text: string, config?: ChunkConfig): DocumentChunk[] {
+  const maxSize = config?.maxChunkSize ?? 1000;
+  if (!Number.isFinite(maxSize) || maxSize <= 0) {
+    throw new DataValidationError('maxChunkSize must be a positive finite number');
+  }
   const paragraphs = text.split(/\n\s*\n/).filter((p) => p.trim().length > 0);
   const chunks: DocumentChunk[] = [];
 

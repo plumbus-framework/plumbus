@@ -1,6 +1,13 @@
 export function parseDurationToMs(duration: string, opts?: { label?: string }): number {
   const trimmed = duration.trim().toLowerCase();
-  const [, valueRaw, unit] = trimmed.match(/^(\d+)(ms|s|m|h|d)$/) ?? [];
+  const match = trimmed.match(/^(\d+)(ms|s|m|h|d)$/);
+  if (!match) {
+    throw new Error(
+      `Invalid ${opts?.label ? `${opts.label} ` : ''}duration "${duration}". Expected formats like "30s", "5m", "1h".`,
+    );
+  }
+
+  const [, valueRaw, unit] = match;
   if (!valueRaw || !unit) {
     throw new Error(
       `Invalid ${opts?.label ? `${opts.label} ` : ''}duration "${duration}". Expected formats like "30s", "5m", "1h".`,

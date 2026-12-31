@@ -1,7 +1,7 @@
 import type { KnowledgeProvider } from '../types/provider.js';
-import { unsupportedTiers } from './unsupported-tiers.js';
 import type { ScoredBlock } from '../types/result.js';
 import type { KnowledgeScope } from '../types/scope.js';
+import { KnowledgeError, KnowledgeErrorCode } from '../internal/knowledge-error.js';
 import { scopeSpecificityRanker } from '../ranker/scope-specificity.js';
 import { cloneScope, createScopeIndex } from '../ranker/scope-index.js';
 import { packBlocks } from '../ranker/pack-blocks.js';
@@ -28,6 +28,11 @@ export function staticBlocks(opts: {
       const ranked = activeRanker(filtered, cloneScope(scope));
       return packBlocks(ranked, maxTokens);
     },
-    ...unsupportedTiers,
+    async getTools() {
+      throw new KnowledgeError(KnowledgeErrorCode.tierNotSupported, 'tier 2 getTools');
+    },
+    async search() {
+      throw new KnowledgeError(KnowledgeErrorCode.tierNotSupported, 'tier 3 search');
+    },
   };
 }

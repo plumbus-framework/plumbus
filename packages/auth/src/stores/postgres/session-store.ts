@@ -1,12 +1,11 @@
-import { and, desc, eq, inArray, is, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, is, lte, sql } from 'drizzle-orm';
 import { PgTransaction } from 'drizzle-orm/pg-core';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type { ProtectedSessionRecord, SessionStore } from '../types.js';
-import { deleteExpired } from './delete-expired.js';
 import { createWarnOnce, resultRows, sqlState } from './driver.js';
 import { authSessions } from './schema.js';
 
-function sessionFields(row: ProtectedSessionRecord): ProtectedSessionRecord {
+function mapRow(row: typeof authSessions.$inferSelect): ProtectedSessionRecord {
   return {
     applicationId: row.applicationId,
     sessionRef: row.sessionRef,
@@ -136,6 +135,21 @@ async function lockUserSessions(
   }
 }
 
+/** Column values of one session row. */
+function sessionValues(record: ProtectedSessionRecord): typeof authSessions.$inferInsert {
+  return {
+    applicationId: record.applicationId,
+    sessionRef: record.sessionRef,
+    sessionIdHash: record.sessionIdHash,
+    userLookup: record.userLookup,
+    principalEnvelope: record.principalEnvelope,
+    csrfHash: record.csrfHash,
+    schemaVersion: record.schemaVersion,
+    createdAt: record.createdAt,
+    expiresAt: record.expiresAt,
+  };
+}
+
 /** IDs of one user's sessions beyond the `keep` newest (equal timestamps: highest `id` wins). */
 function overflowSessions(
   tx: Pick<CapTx, 'select'>,
@@ -191,7 +205,7 @@ async function insertAndEvictOverflow(
 ): Promise<number> {
   const keepExisting = Math.floor(keep) - 1;
   if (keepExisting < 0) {
-    await tx.insert(authSessions).values(sessionFields(record));
+    await tx.insert(authSessions).values(sessionValues(record));
     return evictOverflow(tx, {
       applicationId: record.applicationId,
       userLookup: record.userLookup,
@@ -201,7 +215,7 @@ async function insertAndEvictOverflow(
   // PostgreSQL always runs a data-modifying CTE to completion, referenced or not.
   const inserted = tx
     .$with('inserted')
-    .as(tx.insert(authSessions).values(sessionFields(record)).returning({ id: authSessions.id }));
+    .as(tx.insert(authSessions).values(sessionValues(record)).returning({ id: authSessions.id }));
   const overflow = tx.$with('overflow').as(overflowSessions(tx, record, keepExisting));
   const evicted = await tx
     .with(inserted, overflow)
@@ -294,7 +308,7 @@ export function createPostgresSessionStore(db: PostgresJsDatabase): SessionStore
 
   return {
     async create(record) {
-      await db.insert(authSessions).values(sessionFields(record));
+      await db.insert(authSessions).values(sessionValues(record));
     },
     async createWithSessionCap(record, keep) {
       return capped(
@@ -316,7 +330,7 @@ export function createPostgresSessionStore(db: PostgresJsDatabase): SessionStore
         )
         .limit(1);
       const row = rows[0];
-      return row ? sessionFields(row) : null;
+      return row ? mapRow(row) : null;
     },
     async deleteByIdHash(q) {
       const deleted = await db
@@ -357,8 +371,23 @@ export function createPostgresSessionStore(db: PostgresJsDatabase): SessionStore
     async evictOldestForUser(q) {
       return capped(q.applicationId, q.userLookup, (tx) => evictOverflow(tx, q), true);
     },
-    deleteExpired(now) {
-      return deleteExpired(db, authSessions, now);
+    async deleteExpired(now) {
+      const batchSize = 1_000;
+      let totalDeleted = 0;
+      for (;;) {
+        const expiredBatch = db
+          .select({ id: authSessions.id })
+          .from(authSessions)
+          .where(lte(authSessions.expiresAt, now))
+          .limit(batchSize);
+        const deleted = await db
+          .delete(authSessions)
+          .where(inArray(authSessions.id, expiredBatch))
+          .returning({ id: authSessions.id });
+        totalDeleted += deleted.length;
+        if (deleted.length < batchSize) break;
+      }
+      return totalDeleted;
     },
   };
 }

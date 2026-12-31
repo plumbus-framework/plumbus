@@ -1,5 +1,4 @@
 import type { AICostRecord } from '@plumbus/core';
-import { roundUsd } from './voice-pricing.js';
 
 export interface VoiceCostLedgerEntry {
   record: AICostRecord;
@@ -86,4 +85,8 @@ function amortizeTransport(transportUsd: number | null, turnCount: number): numb
     return null;
   }
   return roundUsd(transportUsd / Math.max(1, turnCount));
+}
+
+function roundUsd(value: number): number {
+  return Math.round(value * 1_000_000) / 1_000_000;
 }

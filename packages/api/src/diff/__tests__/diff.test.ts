@@ -67,63 +67,180 @@ describe('diffOpenApi', () => {
     expect(diff.breaking.some((b) => b.kind === 'removed-test-behavior')).toBe(true);
   });
 
-  function listResponse(properties: Record<string, unknown>, required: string[]): OpenApiDocument {
-    const data = { type: 'object', properties, required };
-    const schema = { type: 'object', properties: { data } };
-    return {
+  it('detects breaking removed response field', () => {
+    const prev: OpenApiDocument = {
       ...baseDoc(),
       paths: {
         '/api/v1/items': {
           get: {
             operationId: 'listItems',
             responses: {
-              '200': { description: 'ok', content: { 'application/json': { schema } } },
+              '200': {
+                description: 'ok',
+                content: {
+                  'application/json': {
+                    schema: {
+                      type: 'object',
+                      properties: {
+                        data: {
+                          type: 'object',
+                          properties: { id: { type: 'string' }, name: { type: 'string' } },
+                          required: ['id', 'name'],
+                        },
+                      },
+                    },
+                  },
+                },
+              },
             },
           },
         },
       },
     };
-  }
-
-  it('detects breaking removed response field', () => {
-    const prev = listResponse({ id: { type: 'string' }, name: { type: 'string' } }, ['id', 'name']);
-    const next = listResponse({ id: { type: 'string' } }, ['id']);
+    const next: OpenApiDocument = {
+      ...prev,
+      paths: {
+        '/api/v1/items': {
+          get: {
+            operationId: 'listItems',
+            responses: {
+              '200': {
+                description: 'ok',
+                content: {
+                  'application/json': {
+                    schema: {
+                      type: 'object',
+                      properties: {
+                        data: {
+                          type: 'object',
+                          properties: { id: { type: 'string' } },
+                          required: ['id'],
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    };
     const diff = diffOpenApi(prev, next);
     expect(diff.breaking.some((b) => b.kind === 'removed-response-field')).toBe(true);
   });
 
   it('detects breaking added required request input', () => {
-    function createRequest(
-      properties: Record<string, unknown>,
-      required: string[],
-    ): OpenApiDocument {
-      const schema = { type: 'object', properties, required };
-      return {
-        ...baseDoc(),
-        paths: {
-          '/api/v1/items': {
-            post: {
-              operationId: 'createItem',
-              requestBody: { content: { 'application/json': { schema } } },
-              responses: { '201': { description: 'created' } },
+    const prev: OpenApiDocument = {
+      ...baseDoc(),
+      paths: {
+        '/api/v1/items': {
+          post: {
+            operationId: 'createItem',
+            requestBody: {
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'object',
+                    properties: { name: { type: 'string' } },
+                    required: ['name'],
+                  },
+                },
+              },
             },
+            responses: { '201': { description: 'created' } },
           },
         },
-      };
-    }
-    const prev = createRequest({ name: { type: 'string' } }, ['name']);
-    const next = createRequest({ name: { type: 'string' }, category: { type: 'string' } }, [
-      'name',
-      'category',
-    ]);
+      },
+    };
+    const next: OpenApiDocument = {
+      ...prev,
+      paths: {
+        '/api/v1/items': {
+          post: {
+            operationId: 'createItem',
+            requestBody: {
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'object',
+                    properties: {
+                      name: { type: 'string' },
+                      category: { type: 'string' },
+                    },
+                    required: ['name', 'category'],
+                  },
+                },
+              },
+            },
+            responses: { '201': { description: 'created' } },
+          },
+        },
+      },
+    };
     const diff = diffOpenApi(prev, next);
     expect(diff.breaking.some((b) => b.kind === 'added-required-input')).toBe(true);
   });
 
   it('treats response field became required as non-breaking', () => {
-    const properties = { id: { type: 'string' }, name: { type: 'string' } };
-    const prev = listResponse(properties, ['id']);
-    const next = listResponse(properties, ['id', 'name']);
+    const prev: OpenApiDocument = {
+      ...baseDoc(),
+      paths: {
+        '/api/v1/items': {
+          get: {
+            operationId: 'listItems',
+            responses: {
+              '200': {
+                description: 'ok',
+                content: {
+                  'application/json': {
+                    schema: {
+                      type: 'object',
+                      properties: {
+                        data: {
+                          type: 'object',
+                          properties: { id: { type: 'string' }, name: { type: 'string' } },
+                          required: ['id'],
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    };
+    const next: OpenApiDocument = {
+      ...prev,
+      paths: {
+        '/api/v1/items': {
+          get: {
+            operationId: 'listItems',
+            responses: {
+              '200': {
+                description: 'ok',
+                content: {
+                  'application/json': {
+                    schema: {
+                      type: 'object',
+                      properties: {
+                        data: {
+                          type: 'object',
+                          properties: { id: { type: 'string' }, name: { type: 'string' } },
+                          required: ['id', 'name'],
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    };
     const diff = diffOpenApi(prev, next);
     expect(diff.breaking.some((b) => b.kind === 'response-field-became-required')).toBe(false);
     expect(diff.nonBreaking.some((b) => b.kind === 'response-field-became-required')).toBe(true);
@@ -144,40 +261,62 @@ describe('diffOpenApi', () => {
     expect(changed?.path).toBe('/api/v1/items');
   });
 
-  function securedList(auth: {
-    security: Record<string, string[]>[];
-    'x-plumbus-required-scopes'?: string[];
-  }): OpenApiDocument {
-    return {
+  it('detects breaking tightened scopes for oauth2 security', () => {
+    const prev: OpenApiDocument = {
       ...baseDoc(),
       paths: {
         '/api/v1/items': {
           get: {
             operationId: 'listItems',
-            ...auth,
+            security: [{ oauth2: ['items:read'] }],
             responses: { '200': { description: 'ok' } },
           },
         },
       },
     };
-  }
-
-  it('detects breaking tightened scopes for oauth2 security', () => {
-    const prev = securedList({ security: [{ oauth2: ['items:read'] }] });
-    const next = securedList({ security: [{ oauth2: ['items:read', 'items:admin'] }] });
+    const next: OpenApiDocument = {
+      ...prev,
+      paths: {
+        '/api/v1/items': {
+          get: {
+            operationId: 'listItems',
+            security: [{ oauth2: ['items:read', 'items:admin'] }],
+            responses: { '200': { description: 'ok' } },
+          },
+        },
+      },
+    };
     const diff = diffOpenApi(prev, next);
     expect(diff.breaking.some((b) => b.kind === 'tightened-scopes')).toBe(true);
   });
 
   it('detects breaking tightened scopes for named bearer schemes', () => {
-    const prev = securedList({
-      security: [{ bearer: [] }],
-      'x-plumbus-required-scopes': ['items:read'],
-    });
-    const next = securedList({
-      security: [{ bearer: [] }],
-      'x-plumbus-required-scopes': ['items:read', 'items:admin'],
-    });
+    const prev: OpenApiDocument = {
+      ...baseDoc(),
+      paths: {
+        '/api/v1/items': {
+          get: {
+            operationId: 'listItems',
+            security: [{ bearer: [] }],
+            'x-plumbus-required-scopes': ['items:read'],
+            responses: { '200': { description: 'ok' } },
+          },
+        },
+      },
+    };
+    const next: OpenApiDocument = {
+      ...prev,
+      paths: {
+        '/api/v1/items': {
+          get: {
+            operationId: 'listItems',
+            security: [{ bearer: [] }],
+            'x-plumbus-required-scopes': ['items:read', 'items:admin'],
+            responses: { '200': { description: 'ok' } },
+          },
+        },
+      },
+    };
     const diff = diffOpenApi(prev, next);
     expect(diff.breaking.some((b) => b.kind === 'tightened-scopes')).toBe(true);
   });

@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
-import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   checkAgentWiring,
   checkLegacyArtifacts,
@@ -29,13 +29,6 @@ import {
 afterEach(() => {
   vi.restoreAllMocks();
 });
-
-function createProject() {
-  const dir = mkdtempSync(path.join(tmpdir(), 'plumbus-doctor-'));
-  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
-  vi.spyOn(process, 'cwd').mockReturnValue(dir);
-  return dir;
-}
 
 describe('plumbus doctor', () => {
   it('checks Node.js version', () => {
@@ -140,139 +133,184 @@ describe('plumbus doctor', () => {
   });
 
   it('checkAgentWiring returns ok when no generated wiring exists', () => {
-    createProject();
-    const check = checkAgentWiring();
-    expect(check.name).toBe('agent-wiring');
-    expect(check.status).toBe('ok');
-    expect(check.message).toContain('No generated agent wiring detected');
+    const tempDir = mkdtempSync(path.join(tmpdir(), 'plumbus-doctor-agent-wiring-'));
+    try {
+      vi.spyOn(process, 'cwd').mockReturnValue(tempDir);
+      const check = checkAgentWiring();
+      expect(check.name).toBe('agent-wiring');
+      expect(check.status).toBe('ok');
+      expect(check.message).toContain('No generated agent wiring detected');
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 
   it('checkAgentWiring warns on unversioned generated wiring', () => {
-    const tempDir = createProject();
-    mkdirSync(path.join(tempDir, '.github'), { recursive: true });
-    writeFileSync(
-      path.join(tempDir, '.github', 'copilot-instructions.md'),
-      '# Plumbus Framework — Copilot Instructions\n\nlegacy content',
-      'utf-8',
-    );
+    const tempDir = mkdtempSync(path.join(tmpdir(), 'plumbus-doctor-agent-wiring-'));
+    try {
+      vi.spyOn(process, 'cwd').mockReturnValue(tempDir);
+      mkdirSync(path.join(tempDir, '.github'), { recursive: true });
+      writeFileSync(
+        path.join(tempDir, '.github', 'copilot-instructions.md'),
+        '# Plumbus Framework — Copilot Instructions\n\nlegacy content',
+        'utf-8',
+      );
 
-    const check = checkAgentWiring();
-    expect(check.status).toBe('warn');
-    expect(check.message).toContain('unversioned');
-    expect(check.message).toContain('plumbus init --force');
+      const check = checkAgentWiring();
+      expect(check.status).toBe('warn');
+      expect(check.message).toContain('unversioned');
+      expect(check.message).toContain('plumbus init --force');
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 
   it('checkAgentWiring recommends patch for stale patchable wiring', () => {
-    const tempDir = createProject();
-    mkdirSync(path.join(tempDir, '.github'), { recursive: true });
-    writeFileSync(
-      path.join(tempDir, '.github', 'copilot-instructions.md'),
-      [
-        '<!-- plumbus:agent-wiring version=1 format=copilot mode=reference layout=flat -->',
-        '# Plumbus Framework — Copilot Instructions',
-        '',
-        '<!-- /plumbus:agent-wiring -->',
-      ].join('\n'),
-      'utf-8',
-    );
+    const tempDir = mkdtempSync(path.join(tmpdir(), 'plumbus-doctor-agent-wiring-'));
+    try {
+      vi.spyOn(process, 'cwd').mockReturnValue(tempDir);
+      mkdirSync(path.join(tempDir, '.github'), { recursive: true });
+      writeFileSync(
+        path.join(tempDir, '.github', 'copilot-instructions.md'),
+        [
+          '<!-- plumbus:agent-wiring version=1 format=copilot mode=reference layout=flat -->',
+          '# Plumbus Framework — Copilot Instructions',
+          '',
+          '<!-- /plumbus:agent-wiring -->',
+        ].join('\n'),
+        'utf-8',
+      );
 
-    const check = checkAgentWiring();
-    expect(check.status).toBe('warn');
-    expect(check.message).toContain('version 1');
-    expect(check.message).toContain('plumbus init --patch');
+      const check = checkAgentWiring();
+      expect(check.status).toBe('warn');
+      expect(check.message).toContain('version 1');
+      expect(check.message).toContain('plumbus init --patch');
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 
   it('checkAgentWiring recommends patch for v18 generated wiring', () => {
-    const tempDir = createProject();
-    writeFileSync(
-      path.join(tempDir, 'AGENTS.md'),
-      generateAgentsMd(false).replace(`version=${AGENT_WIRING_VERSION}`, 'version=18'),
-      'utf-8',
-    );
+    const tempDir = mkdtempSync(path.join(tmpdir(), 'plumbus-doctor-agent-wiring-'));
+    try {
+      vi.spyOn(process, 'cwd').mockReturnValue(tempDir);
+      writeFileSync(
+        path.join(tempDir, 'AGENTS.md'),
+        generateAgentsMd(false).replace(`version=${AGENT_WIRING_VERSION}`, 'version=18'),
+        'utf-8',
+      );
 
-    const check = checkAgentWiring();
-    expect(check.status).toBe('warn');
-    expect(check.message).toContain(
-      `AGENTS.md uses wiring version 18 (current: ${AGENT_WIRING_VERSION})`,
-    );
-    expect(check.message).toContain('plumbus init --patch');
+      const check = checkAgentWiring();
+      expect(check.status).toBe('warn');
+      expect(check.message).toContain(
+        `AGENTS.md uses wiring version 18 (current: ${AGENT_WIRING_VERSION})`,
+      );
+      expect(check.message).toContain('plumbus init --patch');
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 
   it('checkAgentWiring accepts current generated wiring', () => {
-    const tempDir = createProject();
-    mkdirSync(path.join(tempDir, '.github'), { recursive: true });
-    mkdirSync(path.join(tempDir, '.cursor', 'rules'), { recursive: true });
-    writeFileSync(
-      path.join(tempDir, '.github', 'copilot-instructions.md'),
-      generateCopilotInstructions(false),
-      'utf-8',
-    );
-    writeFileSync(
-      path.join(tempDir, '.cursor', 'rules', 'plumbus.mdc'),
-      generateCursorRule(false),
-      'utf-8',
-    );
-    writeFileSync(
-      path.join(tempDir, '.cursor', 'rules', 'plumbus-capabilities.mdc'),
-      generateCursorCapabilityRule(),
-      'utf-8',
-    );
-    writeFileSync(path.join(tempDir, 'AGENTS.md'), generateAgentsMd(false), 'utf-8');
+    const tempDir = mkdtempSync(path.join(tmpdir(), 'plumbus-doctor-agent-wiring-'));
+    try {
+      vi.spyOn(process, 'cwd').mockReturnValue(tempDir);
+      mkdirSync(path.join(tempDir, '.github'), { recursive: true });
+      mkdirSync(path.join(tempDir, '.cursor', 'rules'), { recursive: true });
+      writeFileSync(
+        path.join(tempDir, '.github', 'copilot-instructions.md'),
+        generateCopilotInstructions(false),
+        'utf-8',
+      );
+      writeFileSync(
+        path.join(tempDir, '.cursor', 'rules', 'plumbus.mdc'),
+        generateCursorRule(false),
+        'utf-8',
+      );
+      writeFileSync(
+        path.join(tempDir, '.cursor', 'rules', 'plumbus-capabilities.mdc'),
+        generateCursorCapabilityRule(),
+        'utf-8',
+      );
+      writeFileSync(path.join(tempDir, 'AGENTS.md'), generateAgentsMd(false), 'utf-8');
 
-    const check = checkAgentWiring();
-    expect(check.status).toBe('ok');
-    expect(check.message).toContain(`template version ${AGENT_WIRING_VERSION}`);
+      const check = checkAgentWiring();
+      expect(check.status).toBe('ok');
+      expect(check.message).toContain(`template version ${AGENT_WIRING_VERSION}`);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 
   it('checkAgentWiring recommends patch when cursor wiring is incomplete', () => {
-    const tempDir = createProject();
-    mkdirSync(path.join(tempDir, '.cursor', 'rules'), { recursive: true });
-    writeFileSync(
-      path.join(tempDir, '.cursor', 'rules', 'plumbus.mdc'),
-      generateCursorRule(false),
-      'utf-8',
-    );
+    const tempDir = mkdtempSync(path.join(tmpdir(), 'plumbus-doctor-agent-wiring-'));
+    try {
+      vi.spyOn(process, 'cwd').mockReturnValue(tempDir);
+      mkdirSync(path.join(tempDir, '.cursor', 'rules'), { recursive: true });
+      writeFileSync(
+        path.join(tempDir, '.cursor', 'rules', 'plumbus.mdc'),
+        generateCursorRule(false),
+        'utf-8',
+      );
 
-    const check = checkAgentWiring();
-    expect(check.status).toBe('warn');
-    expect(check.message).toContain('Cursor wiring is incomplete');
-    expect(check.message).toContain('plumbus init --patch');
+      const check = checkAgentWiring();
+      expect(check.status).toBe('warn');
+      expect(check.message).toContain('Cursor wiring is incomplete');
+      expect(check.message).toContain('plumbus init --patch');
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 
   it('checkAgentWiring ignores non-generated AGENTS.md files', () => {
-    const tempDir = createProject();
-    writeFileSync(
-      path.join(tempDir, 'AGENTS.md'),
-      '# Framework Development Notes\n\nThis is not generated by plumbus init.',
-      'utf-8',
-    );
+    const tempDir = mkdtempSync(path.join(tmpdir(), 'plumbus-doctor-agent-wiring-'));
+    try {
+      vi.spyOn(process, 'cwd').mockReturnValue(tempDir);
+      writeFileSync(
+        path.join(tempDir, 'AGENTS.md'),
+        '# Framework Development Notes\n\nThis is not generated by plumbus init.',
+        'utf-8',
+      );
 
-    const check = checkAgentWiring();
-    expect(check.status).toBe('ok');
-    expect(check.message).toContain('No generated agent wiring detected');
+      const check = checkAgentWiring();
+      expect(check.status).toBe('ok');
+      expect(check.message).toContain('No generated agent wiring detected');
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 
   it('checkAgentWiring treats generated CLAUDE.md as agent wiring', () => {
-    const tempDir = createProject();
-    writeFileSync(path.join(tempDir, 'CLAUDE.md'), generateClaudeMd(false), 'utf-8');
-    writeFileSync(path.join(tempDir, 'AGENTS.md'), generateAgentsMd(false), 'utf-8');
+    const tempDir = mkdtempSync(path.join(tmpdir(), 'plumbus-doctor-agent-wiring-'));
+    try {
+      vi.spyOn(process, 'cwd').mockReturnValue(tempDir);
+      writeFileSync(path.join(tempDir, 'CLAUDE.md'), generateClaudeMd(false), 'utf-8');
+      writeFileSync(path.join(tempDir, 'AGENTS.md'), generateAgentsMd(false), 'utf-8');
 
-    const check = checkAgentWiring();
-    expect(check.status).toBe('ok');
-    expect(check.message).toContain(`template version ${AGENT_WIRING_VERSION}`);
+      const check = checkAgentWiring();
+      expect(check.status).toBe('ok');
+      expect(check.message).toContain(`template version ${AGENT_WIRING_VERSION}`);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 
   it('checkAgentWiring ignores non-generated CLAUDE.md files', () => {
-    const tempDir = createProject();
-    writeFileSync(
-      path.join(tempDir, 'CLAUDE.md'),
-      '# Personal Claude notes\n\nThis is not generated by plumbus init.',
-      'utf-8',
-    );
+    const tempDir = mkdtempSync(path.join(tmpdir(), 'plumbus-doctor-agent-wiring-'));
+    try {
+      vi.spyOn(process, 'cwd').mockReturnValue(tempDir);
+      writeFileSync(
+        path.join(tempDir, 'CLAUDE.md'),
+        '# Personal Claude notes\n\nThis is not generated by plumbus init.',
+        'utf-8',
+      );
 
-    const check = checkAgentWiring();
-    expect(check.status).toBe('ok');
-    expect(check.message).toContain('No generated agent wiring detected');
+      const check = checkAgentWiring();
+      expect(check.status).toBe('ok');
+      expect(check.message).toContain('No generated agent wiring detected');
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -295,27 +333,37 @@ describe('MCP doctor checks', () => {
 
 describe('PostgreSQL extension doctor check', () => {
   it('returns null when no entity declares indexes requiring extensions', async () => {
-    createProject();
-    const result = await checkRequiredPostgresExtensions();
-    expect(result).toBeNull();
+    const tempDir = mkdtempSync(path.join(tmpdir(), 'plumbus-doctor-ext-none-'));
+    try {
+      vi.spyOn(process, 'cwd').mockReturnValue(tempDir);
+      const result = await checkRequiredPostgresExtensions();
+      expect(result).toBeNull();
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 
   it('warns when an entity requires pg_trgm and config/app.config.ts is absent', async () => {
-    const tempDir = createProject();
-    mkdirSync(path.join(tempDir, 'app', 'entities'), { recursive: true });
-    writeFileSync(
-      path.join(tempDir, 'app', 'entities', 'doc.entity.ts'),
-      `export const Doc = {
-        name: 'Doc',
-        fields: { id: { type: 'id', options: {} }, body: { type: 'string', options: {} } },
-        indexes: [{ columns: ['body'], method: 'gin', opclass: 'gin_trgm_ops' }],
-      };`,
-      'utf-8',
-    );
-    const result = await checkRequiredPostgresExtensions();
-    expect(result).not.toBeNull();
-    expect(result?.name).toBe('postgresql-extensions');
-    expect(result?.status).toBe('warn');
-    expect(result?.message).toContain('pg_trgm');
+    const tempDir = mkdtempSync(path.join(tmpdir(), 'plumbus-doctor-ext-trgm-'));
+    try {
+      mkdirSync(path.join(tempDir, 'app', 'entities'), { recursive: true });
+      writeFileSync(
+        path.join(tempDir, 'app', 'entities', 'doc.entity.ts'),
+        `export const Doc = {
+          name: 'Doc',
+          fields: { id: { type: 'id', options: {} }, body: { type: 'string', options: {} } },
+          indexes: [{ columns: ['body'], method: 'gin', opclass: 'gin_trgm_ops' }],
+        };`,
+        'utf-8',
+      );
+      vi.spyOn(process, 'cwd').mockReturnValue(tempDir);
+      const result = await checkRequiredPostgresExtensions();
+      expect(result).not.toBeNull();
+      expect(result?.name).toBe('postgresql-extensions');
+      expect(result?.status).toBe('warn');
+      expect(result?.message).toContain('pg_trgm');
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 });

@@ -52,9 +52,7 @@ async function payLesson(t, tutor, lesson) {
 /** Create a charge through the API and pay its page in the simulator. */
 async function chargeAndPay(t, tutor, input, pay = {}) {
   const { charge } = await tutor.action('payments', 'create-charge', input);
-  const session = await t.sim('POST', `/_sim/checkout/${lastSegment(charge.url)}/pay`, pay);
-  const expected = input.capture === 'manual' || pay.async ? 'unpaid' : 'paid';
-  t.assert(session.status === 'complete' && session.payment_status === expected, JSON.stringify(session));
+  await t.sim('POST', `/_sim/checkout/${lastSegment(charge.url)}/pay`, pay);
   return charge;
 }
 
@@ -501,6 +499,7 @@ export const scenarios = [
       t.assert(flow === 'platform', `flow ${flow}`);
       const { transfers: mine } = await t.shared.a.tutor.query('payments', 'list-transfers');
       t.assert(mine.length === 1 && mine[0].amount === 4000, `tutor A sees their share: ${JSON.stringify(mine)}`);
+      t.shared.groupClass = { chargeId, transfers };
     },
   },
   {

@@ -47,14 +47,6 @@ Account status mapping: `chargesEnabled` = merchant `card_payments` `active`; `t
 
 Charge status mapping: Checkout Session `open` → `open`, `expired` → `expired`; `complete` with the PaymentIntent `requires_capture` → `authorized`, `succeeded` → `paid`, `canceled` → `canceled`, `requires_payment_method` → `failed`, otherwise `processing`. An off-session PaymentIntent maps directly (`requires_action` or an `authentication_required` error → `requires_action`). Invoices: `open` → `open`, `paid` → `paid`, `void` → `canceled`, `uncollectible` → `failed`. A partial capture's `amountTotal` is the captured amount.
 
-## Invoice draft recovery
-
-When a pending invoice charge is retried, the adapter looks for its Stripe invoice by customer and `plumbus_charge_id`. If the recent invoices are only a partial list, it also searches older drafts. It checks every line, fetching additional pages from `GET /v1/invoices/:id/lines` when needed. Each new line carries the charge id and its zero-based `plumbus_item_index`. Older lines with just the charge id are matched once each by description, currency, quantity and amount.
-
-The adapter adds only missing items, then reads the invoice again to verify the lines and subtotal before finalizing and sending it. Overlapping attempts use the same Stripe idempotency keys for invoice creation, each item, finalization and sending. An already-open invoice is returned without another email.
-
-If lines are unrecognized, duplicated, changed or still missing after the writes, or the subtotal differs, the adapter stops before finalization with `conflict` and `metadata.reason: 'stripe_invoice_draft_mismatch'`. Check `metadata.invoiceId` against the saved charge before retrying. Avoid editing the draft in Stripe while a charge is in progress, as verification and finalization are separate requests.
-
 ## Keys
 
 - `secretKey`: `sk_…` or, preferably, a restricted `rk_…` key. Live/test mode comes from the prefix; events from the other mode are ignored. The worker needs the key too (it re-reads Stripe per event).
@@ -66,9 +58,6 @@ If lines are unrecognized, duplicated, changed or still missing after the writes
 ## Checkout sessions
 
 - `expires_at` is kept between 31 minutes and 23 h 59 min after the request. Stripe accepts 30 minutes to 24 hours measured from when *it* creates the session, so the minute on each side absorbs request time and clock skew; `checkout.expiresAfterMinutes: 30` gives 31-minute pages and `1440` gives 23 h 59 min.
-- Subscription checkout saves the effective deadline in `PaymentSubscription.checkoutExpiresAt` before contacting Stripe. Retrying `createSubscription` or `subscribeToPlan` sends that same deadline and idempotency key. See [subscription checkout migration and recovery](./options.md#subscription-checkout-and-retries).
-- For seller and platform charges, Plumbus saves the effective whole-second deadline in `PaymentCharge.expiresAt` before contacting Stripe. A retry of a pending charge sends the same `expires_at` with the same idempotency key, even on another worker. It never extends the deadline. If Stripe did not create a session and less than 30 minutes remain, Stripe can reject the original deadline.
-- After the deadline, or for a legacy Stripe checkout with only `pending:<id>` and no request fingerprint, recovery returns `payments_reconciliation_required`. [Reconcile the charge](./webhooks.md#retrying-charges-and-transfers) before issuing another request. Upgrade `@plumbus/payments` and `@plumbus/payments-stripe` together to enable saved deadlines. Charge recovery needs no new column.
 - Item names on the page are cut to 250 characters, never in the middle of an emoji (half a surrogate pair cannot be sent).
 - Embedded pages use `ui_mode: embedded_page` and `return_url`; the client secret is only returned while the page is open.
 - The card-saving page takes cards only: Stripe needs a currency for other methods on setup pages, and saving is not tied to a currency.

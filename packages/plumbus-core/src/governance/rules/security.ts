@@ -26,12 +26,13 @@ export const ruleCapabilityMissingAccessPolicy: GovernanceRule = {
   },
 };
 
-/** Capabilities granting access to the wildcard role */
+/** Overly permissive roles (wildcard or admin-only) */
 export const ruleOverlyPermissiveRoles: GovernanceRule = {
   id: 'security.overly-permissive-roles',
   category: 'security',
   severity: GovernanceSeverity.Warning,
-  description: "Capabilities should not use the wildcard role '*'",
+  description:
+    "Capabilities should not use overly permissive roles like '*' or empty role arrays with public access",
   evaluate(inventory) {
     return inventory.capabilities
       .filter((cap) => cap.access?.roles?.includes('*'))

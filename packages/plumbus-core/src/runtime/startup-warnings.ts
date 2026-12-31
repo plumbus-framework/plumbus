@@ -26,7 +26,7 @@ export function warnEncryptedFieldsWithoutKey(
 /** One-time warn when AI security block mode is enabled at bootstrap. */
 export function warnAiSecurityBlockMode(config: PlumbusConfig, logger: LoggerService): void {
   if (warnedAiSecurityBlock) return;
-  const mode = (config.aiProviders ?? config.ai)?.security?.mode;
+  const mode = config.aiProviders?.security?.mode;
   if (mode !== 'block') return;
   warnedAiSecurityBlock = true;
   logger.warn(

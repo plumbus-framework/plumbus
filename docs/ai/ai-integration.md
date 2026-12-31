@@ -174,10 +174,6 @@ When structured-output validation still fails, Plumbus throws an `AIValidationEr
 
 `ctx.ai.streamGenerate({ prompt, input, ... })` yields `AIStreamEvent` values (`delta` with partial text, then `done` with validated `data` and usage, or `error`). Token accounting and optional `onAICostRecorded` behave like non-streaming calls. Streaming uses the same prompt registry, substitution, validation, and structured-output paths as `generate()`, and frames incoming SSE lines incrementally across decoded chunks to avoid quadratic buffer reallocation on fragmented or large streams.
 
-A custom `AIProviderAdapter.stream()` must yield `{ type: 'done' }` when the provider confirms completion, even for plain text. A finish reason is optional. The service also collects usage sent after `done`. A generator's return value and a `done: true` property on a text chunk do not signal completion.
-
-If the adapter finishes iterating without a `done` or `error` event, `streamGenerate()` throws `AIIncompleteOutputError` with the partial text and records an incomplete call. Report provider failures by throwing or yielding an `error` event. For example, an OpenAI or Anthropic error inside an HTTP 200 stream yields an `error` event and records a failed call. Neither a missing completion event nor a provider error triggers a validation retry.
-
 ### Native multi-turn (`messages`)
 
 Optional **`messages`**: `Array<{ role: 'user' | 'assistant'; content: string }>`.
@@ -479,22 +475,7 @@ A present-but-empty OpenAI or Anthropic API-key slot is treated as unset: the sl
 
 When an adapter returns `cost` on `ProviderResponse` / stream `done` (Bedrock), `createAIService` uses that value instead of the hardcoded OpenAI/Anthropic `MODEL_PRICING` catalog.
 
-In multi-provider mode the API and workers call `resolveAiOverrides(db)` from
-`app/server.ts` before each `generate`, `generateWithUsage` and `streamGenerate`.
-Plumbus trims model names and skips empty or whitespace-only values. Generation and streaming use the first nonblank name from the call, the configured prompt override, the prompt definition, the service default, and the adapter default, in that order. Hard spending limits reserve against the model sent to the provider and refuse a missing or unpriced model before dispatch. Embeddings use their own model and adapter default.
-
-For validation errors, incomplete output, and cost records, an explicit request, prompt, or service model takes precedence. Otherwise Plumbus uses the response model for that attempt, falling back to the adapter default and then the adapter name when the response model is blank.
-
-Explicit call parameters win, followed by per-prompt overrides, the prompt's
-`model` fields and finally the default model and provider. The hook can replace
-individual prompt entries or change either default for that invocation. Returning
-`{}` uses the original configuration, even after earlier or concurrent overrides.
-All calls continue to use the same cost tracker within the service.
-
-Concurrent generations resolve overrides independently by default. Set
-`aiOverridesCacheTtlMs` above zero only if every caller of the service can share
-the same overrides. A positive TTL shares in-flight lookups and caches successful
-results across calls and context clones until expiry.
+**Resolution order** for each call: `resolveAiOverrides` hook (from `app/server.ts`) → per-prompt env vars → prompt `model` fields → `AI_DEFAULT_MODEL` / `AI_DEFAULT_PROVIDER`.
 
 Hardcoding `model.provider` and `model.name` in `definePrompt()` is valid when you want the contract to pin a model; omit them when you prefer env-driven resolution.
 
@@ -831,8 +812,6 @@ Every AI call is metered. Cost resolution:
 
 Bedrock APIs never include dollars — only token usage. See [Amazon Bedrock](#amazon-bedrock-plumbusaibedrock) and `packages/ai-bedrock/instructions/pricing.md` for Price List URLs and the mounted pricing-file recipe.
 
-When the request and service leave the model unset, Plumbus uses each completion’s response model for pricing. The final model appears in the result and ledger. For streams, the OpenAI and Anthropic adapters expose their configured or built-in `defaultModel`. Custom adapters can declare this optional field too. Hard spending limits still require a model with a known price before dispatch.
-
 ### Automatic Per-Request Cost
 
 `generateWithUsage()` returns a `cost` field with the dollar amount calculated from actual token usage:
@@ -919,8 +898,6 @@ The framework detects this automatically based on the model name and total input
 > These budgets are estimates kept in one process: parallel calls can exceed them and a restart forgets them. For a limit that holds, use [hard spending limits](./spending-limits.md).
 
 Successful generation (including streaming and validation fallback), extraction, and classification record adapter-supplied USD cost, falling back to catalog estimates for known models. Both stream and fallback usage/cost are included in the final streaming result and ledger row. Explicit zero cost is valid for free/local providers. Unpriced providers record `null` and remain usable without dollar caps; an adapter for a known-free provider can report `cost: 0` to participate in a shared dollar budget.
-
-Token checks and hard spending reservations that refuse a request before the first provider call create no ledger row and do not fire `onAICostRecorded`. If a later validation retry is refused, truncated, or fails, the service still records earlier usage and charges, including any original stream. When a failed call includes both priced and unpriced attempts, the ledger separates them into two rows. This preserves known charges and keeps dollar caps blocked for uncertain spend, including a dispatched retry that fails without reporting usage.
 
 When a dollar cap is configured, any prior unpriced row in its scope prevents further requests, including when other rows have known costs. A fresh budget starts at zero; a zero-dollar cap blocks calls. Token pre-checks estimate input from UTF-8 request bytes divided by four plus the requested output cap, including validation retries. These are estimates, not tokenizer-exact bounds. In-memory budgets are process-local pre-checks, not atomic spend reservations across concurrent workers; persist and coordinate a ledger for a deployment-wide hard cap.
 
@@ -1082,28 +1059,10 @@ const { data } = await ctx.ai.generateWithUsage({
 
 ### Ingestion
 
-The [ingest CLI](../cli/commands.md#plumbus-rag-ingest) uses the single-provider `ai` settings for OpenAI embeddings. Supply the app's persistent index in `app/rag/index.ts` or `app/rag/index.js`. For example, given an app-owned `persistentStore` implementing `VectorStore`:
-
-```typescript
-// app/rag/index.ts
-import type { VectorStore } from "@plumbus/core";
-import { persistentStore } from "./store.js";
-
-export const vectorStore: VectorStore & { durable: true } = {
-  durable: true,
-  insert: (chunks) => persistentStore.insert(chunks),
-  search: (embedding, options) => persistentStore.search(embedding, options),
-  deleteByDocumentId: (id) => persistentStore.deleteByDocumentId(id),
-};
-```
-
-Only declare `durable: true` when `insert` waits for the write to commit. The CLI checks this declaration before embedding and trusts the app's storage implementation. Use the same index and embedding model in the pipeline supplied to `createAIService` for `ctx.ai.retrieve`. The CLI calls an optional `vectorStore.close()` when ingestion finishes or fails.
-
 ```bash
-plumbus rag ingest ./docs/guide.md --corpus help-docs --source knowledge-base --classification internal
+# CLI
+plumbus rag ingest ./docs --source knowledge-base --classification internal
 ```
-
-For programmatic ingestion, the following example uses an in-memory store for a single process. Use a persistent store for retrieval across processes.
 
 ```typescript
 // Programmatic
@@ -1199,7 +1158,7 @@ Each AI invocation records:
 | Entity field classification | Recursively scans prompt input keys against registered entity field names and classifications |
 | Mode `redact` (default) | Replaces fields at/above `redactThreshold` with `[REDACTED]` and continues |
 | Mode `block` | Aborts the AI call when fields at/above `warnThreshold` are detected |
-| Auto-wiring | When `aiProviders.security` or single-provider `ai.security` is set, bootstraps pass registered entities to `buildAISecurityConfig()`. With decision providers registered, scanning defaults to redaction. |
+| Auto-wiring | When `aiProviders.security` is set, bootstraps merge the entity registry into `buildAISecurityConfig()` — omit `security` to leave scanning off |
 | Model restriction | Prompts specify allowed models |
 | Budget enforcement | Daily cost limits prevent runaway spending |
 
@@ -1222,7 +1181,7 @@ ctx.ai.generate() / generateWithUsage() / streamGenerate()
   Provider call
 ```
 
-Configure via `aiProviders.security`, single-provider `ai.security`, or environment variables:
+Configure via `aiProviders.security` in config or environment:
 
 ```bash
 AI_SECURITY_MODE=redact          # or block

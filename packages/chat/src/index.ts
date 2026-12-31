@@ -33,6 +33,7 @@ export { knowledgeContext, CHAT_TIER_TOOLS_ERROR_PREFIX } from './context/knowle
 export { ragContext } from './context/rag-context.js';
 /**
  * @deprecated Use `ragContext` for direct RAG access, or `knowledgeContext` with a registry.
+ * Removal target: `@plumbus/chat` v0.2.
  */
 export { ragContext as knowledgeContextLegacy } from './context/rag-context.js';
 export { capabilityContext } from './context/capability-context.js';

@@ -99,14 +99,17 @@ export function evaluateAccess(
   policy: AccessPolicy | undefined,
   auth: AuthContext,
 ): AuthorizationResult {
+  // No policy → deny by default
   if (!policy) {
     return { allowed: false, reason: 'No access policy defined' };
   }
 
+  // Public capabilities are always allowed
   if (policy.public) {
     return { allowed: true };
   }
 
+  // Must be authenticated (have a userId)
   if (!auth.userId) {
     return { allowed: false, reason: 'Authentication required' };
   }
@@ -121,6 +124,7 @@ export function evaluateAccess(
     }
   }
 
+  // Tenant scope enforcement
   if (policy.tenantScoped && !auth.tenantId) {
     return { allowed: false, reason: 'Tenant context required' };
   }

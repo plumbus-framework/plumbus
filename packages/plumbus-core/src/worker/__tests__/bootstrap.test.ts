@@ -1,9 +1,9 @@
-import { makeConfig } from '../../testing/__tests__/development-config.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import type { EventQueue } from '../../events/queue.js';
 import type { StepExecutorDeps } from '../../flows/step-executor.js';
 import type { AuditService } from '../../types/audit.js';
+import type { PlumbusConfig } from '../../types/config.js';
 import type { LoggerService } from '../../types/context.js';
 
 // ── Mocks ──
@@ -70,7 +70,13 @@ vi.mock('../../runtime/register-consumers.js', () => ({
   registerCapabilityConsumers: vi.fn(),
 }));
 
-import { createExecutionContext } from '../../execution/context-factory.js';
+vi.mock('../../events/idempotency.js', () => ({
+  createIdempotencyService: vi.fn(() => ({
+    check: vi.fn(async () => false),
+    record: vi.fn(async () => {}),
+  })),
+}));
+
 import { EntityRegistry } from '../../data/registry.js';
 import { ConsumerRegistry } from '../../events/consumer-registry.js';
 import { createOutboxDispatcher } from '../../events/dispatcher.js';
@@ -78,7 +84,6 @@ import { EventRegistry } from '../../events/registry.js';
 import { CapabilityRegistry } from '../../execution/capability-registry.js';
 import { createFlowEngine } from '../../flows/engine.js';
 import { FlowRegistry } from '../../flows/registry.js';
-import { createInMemoryIdempotencyStore } from '../../idempotency/index.js';
 import { buildStepDeps } from '../../runtime/bootstrap.js';
 import { registerCapabilityConsumers } from '../../runtime/register-consumers.js';
 import { createTestContext } from '../../testing/context.js';
@@ -94,6 +99,21 @@ function createWorkerPool(config: WorkerPoolConfig): ReturnType<typeof createPoo
   const pool = createPool(config);
   createdPools.push(pool);
   return pool;
+}
+
+function makeConfig(): PlumbusConfig {
+  return {
+    environment: 'development',
+    database: {
+      host: 'localhost',
+      port: 5432,
+      database: 'plumbus_dev',
+      user: 'postgres',
+      password: 'postgres',
+    },
+    queue: { host: 'localhost', port: 6379, prefix: 'plumbus:dev' },
+    auth: { provider: 'jwt', secret: 'test-secret-placeholder-32chars-min' },
+  };
 }
 
 function makeQueue(): EventQueue {
@@ -369,68 +389,6 @@ describe('Worker Bootstrap', () => {
     });
   });
 
-  it.each([
-    true,
-    false,
-  ])('wires the store into flow contexts (full wiring %s) and consumers', (full) => {
-    const idempotencyStore = createInMemoryIdempotencyStore();
-    createWorkerPool(
-      makePoolConfig({
-        capabilities: new CapabilityRegistry(),
-        ...(full ? { entities: new EntityRegistry(), eventRegistry: new EventRegistry() } : {}),
-        idempotencyStore,
-      }),
-    );
-    const context = vi
-      .mocked(createFlowEngine)
-      .mock.calls[0]?.[0].createContext?.(
-        { userId: 'u1', roles: [], scopes: [], provider: 'test' },
-        { correlationId: 'c1', flowId: 'f1' },
-      );
-    expect(context?.__runtime?.idempotencyStore).toBe(idempotencyStore);
-    if (full) {
-      expect(vi.mocked(registerCapabilityConsumers).mock.calls[0]?.[0].idempotencyStore).toBe(
-        idempotencyStore,
-      );
-    }
-  });
-
-  const stepAuth = {
-    userId: 'u1',
-    tenantId: 't1',
-    roles: ['member'],
-    scopes: [],
-    provider: 'test',
-  };
-
-  it.each([
-    true,
-    false,
-  ])('starts nested flows on the pool engine with step auth (full wiring %s)', async (full) => {
-    const result = { id: 'exec-real-1', flowName: 'nested', status: 'created' };
-    mockFlowEngine.start.mockResolvedValueOnce(result);
-    const pool = createWorkerPool(
-      makePoolConfig(
-        full ? { entities: new EntityRegistry(), eventRegistry: new EventRegistry() } : {},
-      ),
-    );
-    const ctx = vi
-      .mocked(createFlowEngine)
-      .mock.calls[0]?.[0].createContext?.(stepAuth, { correlationId: 'c1', flowId: 'parent' });
-    expect(await ctx?.flows.start('nested', { foo: 'bar' })).toEqual(result);
-    expect(pool.flowEngine.start).toHaveBeenCalledExactlyOnceWith(
-      'nested',
-      { foo: 'bar' },
-      stepAuth,
-      undefined,
-    );
-  });
-
-  it('returns an empty execution when no flow service is installed', async () => {
-    const ctx = createExecutionContext({ auth: stepAuth, data: {} as never });
-    expect(await ctx.flows.start('anything', {})).toMatchObject({ id: '', status: 'not_started' });
-  });
-
   describe('lease-column preflight', () => {
     it('rethrows a friendly error when flow_executions is missing lease columns', async () => {
       const undefinedColumnError = Object.assign(
@@ -489,42 +447,7 @@ describe('Worker Bootstrap', () => {
       expect(matched[0]?.id).toBe('plumbus:flow-trigger');
     });
 
-    it('routes a wait-only event once to tenant-scoped resume without starting a flow', async () => {
-      const consumers = new ConsumerRegistry();
-      const flows = new FlowRegistry();
-      flows.register({
-        name: 'approval',
-        domain: 'test',
-        input: z.object({}),
-        steps: [
-          { name: 'first', type: 'wait', event: 'test.approved' },
-          { name: 'second', type: 'wait', event: 'test.approved' },
-          { name: 'notify', type: 'eventEmit', event: 'test.done' },
-        ],
-      });
-      createWorkerPool(makePoolConfig({ consumers, flows }));
-      expect(consumers.getConsumers('test.done')).toHaveLength(0);
-      const matched = consumers.getConsumers('test.approved');
-      expect(matched).toHaveLength(1);
-      await matched[0]?.handler({
-        id: 'e1',
-        eventType: 'test.approved',
-        version: '1',
-        actor: 'u1',
-        tenantId: 't1',
-        correlationId: 'c1',
-        occurredAt: new Date(),
-        payload: { approved: true },
-      });
-      expect(mockFlowEngine.resumeWaitingByEvent).toHaveBeenCalledExactlyOnceWith(
-        'test.approved',
-        { approved: true },
-        { tenantId: 't1' },
-      );
-      expect(mockFlowEngine.start).not.toHaveBeenCalled();
-    });
-
-    it('skips the flow consumer when there are no triggers or waits', () => {
+    it('does not register a trigger consumer when no flows have event triggers', () => {
       const consumers = new ConsumerRegistry();
       const flows = new FlowRegistry();
 
@@ -567,8 +490,20 @@ describe('Worker Bootstrap', () => {
         return { status: 'completed' };
       });
 
+      const db = {
+        execute: vi.fn(async () => undefined),
+        select: vi.fn(() => ({
+          from: vi.fn(() => ({
+            where: vi.fn(() => ({
+              limit: vi.fn(async () => []),
+            })),
+          })),
+        })),
+      };
+
       const pool = createWorkerPool(
         makePoolConfig({
+          db: db as any,
           enableFlowRunner: true,
           flowPollIntervalMs: 10,
           flowStopTimeoutMs: 500,
@@ -591,6 +526,19 @@ describe('Worker Bootstrap', () => {
       await stopPromise;
       expect(stopped).toBe(true);
     });
+
+    function flowDb() {
+      return {
+        execute: vi.fn(async () => undefined),
+        select: vi.fn(() => ({
+          from: vi.fn(() => ({
+            where: vi.fn(() => ({
+              limit: vi.fn(async () => []),
+            })),
+          })),
+        })),
+      };
+    }
 
     function makeLogger(): LoggerService & { warn: ReturnType<typeof vi.fn> } {
       return { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } as any;
@@ -617,6 +565,7 @@ describe('Worker Bootstrap', () => {
       const queue = makeQueue();
       const pool = createWorkerPool(
         makePoolConfig({
+          db: flowDb() as any,
           queue,
           logger,
           enableFlowRunner: true,
@@ -676,6 +625,7 @@ describe('Worker Bootstrap', () => {
       const logger = makeLogger();
       const pool = createWorkerPool(
         makePoolConfig({
+          db: flowDb() as any,
           logger,
           enableFlowRunner: true,
           flowPollIntervalMs: 10,
@@ -714,6 +664,7 @@ describe('Worker Bootstrap', () => {
       const logger = makeLogger();
       const pool = createWorkerPool(
         makePoolConfig({
+          db: flowDb() as any,
           logger,
           enableFlowRunner: true,
           flowPollIntervalMs: 10,
@@ -830,6 +781,7 @@ describe('Worker Bootstrap', () => {
       });
       const pool = createWorkerPool(
         makePoolConfig({
+          db: flowDb() as any,
           enableFlowRunner: true,
           flowPollIntervalMs: 10,
           flowStopTimeoutMs: 2_000,
@@ -921,6 +873,7 @@ describe('Worker Bootstrap', () => {
       });
       const pool = createWorkerPool(
         makePoolConfig({
+          db: flowDb() as any,
           enableFlowRunner: true,
           flowPollIntervalMs: 10,
           flowStopTimeoutMs: 2_000,
@@ -971,6 +924,7 @@ describe('Worker Bootstrap', () => {
 
       const pool = createWorkerPool(
         makePoolConfig({
+          db: flowDb() as any,
           enableFlowRunner: true,
           flowPollIntervalMs: 60_000,
           flowConcurrency: 3,
@@ -1005,7 +959,7 @@ describe('Worker Bootstrap', () => {
           return { status: 'completed' };
         });
         const pool = createWorkerPool(
-          makePoolConfig({ enableFlowRunner: true, flowPollIntervalMs: 10 }),
+          makePoolConfig({ db: flowDb() as any, enableFlowRunner: true, flowPollIntervalMs: 10 }),
         );
         await pool.start();
         await vi.waitFor(() => expect([...running.keys()]).toEqual(['a1', 'b1']));
@@ -1033,7 +987,7 @@ describe('Worker Bootstrap', () => {
       });
       mockFlowEngine.runNext.mockResolvedValue({ status: 'completed' });
       const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
-      const db = Object.assign(makeDb(), { $client: { options: { max: 10 } } });
+      const db = Object.assign(flowDb() as object, { $client: { options: { max: 10 } } });
       const pool = createWorkerPool(
         makePoolConfig({
           db: db as any,
@@ -1062,6 +1016,7 @@ describe('Worker Bootstrap', () => {
       mockFlowEngine.runNext.mockResolvedValue({ status: 'completed' });
       const pool = createWorkerPool(
         makePoolConfig({
+          db: flowDb() as any,
           enableFlowRunner: true,
           flowPollIntervalMs: 60_000,
           flowConcurrency: 2,
@@ -1106,6 +1061,7 @@ describe('Worker Bootstrap', () => {
       const pool = createWorkerPool(
         makePoolConfig({
           config,
+          db: flowDb() as any,
           enableFlowRunner: true,
           flowPollIntervalMs: 60_000,
         }),
@@ -1153,6 +1109,7 @@ describe('Worker Bootstrap', () => {
 
       const pool = createWorkerPool(
         makePoolConfig({
+          db: flowDb() as any,
           enableFlowRunner: true,
           flowPollIntervalMs: 10,
           flowClaimBatchSize: 50,
@@ -1243,6 +1200,7 @@ describe('Worker Bootstrap', () => {
 
       const pool = createWorkerPool(
         makePoolConfig({
+          db: flowDb() as any,
           flowsQueue,
           enableFlowRunner: true,
           flowPollIntervalMs: 60_000,
@@ -1278,7 +1236,7 @@ describe('Worker Bootstrap', () => {
       });
       let sweepCount = 0;
       const sweepDb = {
-        ...makeDb(),
+        ...flowDb(),
         select: vi.fn(() => ({
           from: vi.fn(() => ({
             where: vi.fn(() => ({
@@ -1375,6 +1333,7 @@ describe('Worker Bootstrap', () => {
 
       const pool = createWorkerPool(
         makePoolConfig({
+          db: flowDb() as any,
           enableFlowRunner: true,
           flowPollIntervalMs: 60_000,
           flowStopTimeoutMs: 2_000,
@@ -1427,6 +1386,7 @@ describe('Worker Bootstrap', () => {
       const logger = makeLogger();
       const pool = createWorkerPool(
         makePoolConfig({
+          db: flowDb() as any,
           logger,
           enableFlowRunner: true,
           flowPollIntervalMs: 60_000,

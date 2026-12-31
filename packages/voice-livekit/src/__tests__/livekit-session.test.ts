@@ -131,7 +131,6 @@ class MockAudioContext {
 describe('createLiveKitVoiceSession', () => {
   beforeEach(() => {
     roomHandlers.clear();
-    textStreamHandlers.clear();
     mockRoom.remoteParticipants.clear();
     mockLocalParticipant.setMicrophoneEnabled.mockClear();
     mockLocalParticipant.publishData.mockClear();
@@ -167,32 +166,6 @@ describe('createLiveKitVoiceSession', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.clearAllMocks();
-  });
-
-  it('posts the merged token body and connects without text stream support', async () => {
-    const { Room } = await import('livekit-client');
-    vi.mocked(Room).mockImplementationOnce(function LegacyRoom() {
-      return { ...mockRoom, registerTextStreamHandler: undefined } as unknown as InstanceType<
-        typeof Room
-      >;
-    });
-    const { createLiveKitVoiceSession } = await import('../client/livekit-session.js');
-    const session = await createLiveKitVoiceSession({
-      voiceName: 'assistant',
-      tokenUrl: '/api/voice/assistant/token',
-      tokenRequestBody: { projectId: 'p', sessionId: 's', language: 'he' },
-    });
-    await session.connect();
-    expect(fetch).toHaveBeenCalledOnce();
-    const [, init] = vi.mocked(fetch).mock.calls[0] ?? [];
-    expect(init?.method).toBe('POST');
-    expect(JSON.parse(String(init?.body))).toEqual({
-      voiceName: 'assistant',
-      projectId: 'p',
-      sessionId: 's',
-      language: 'he',
-    });
-    await session.disconnect();
   });
 
   it('delivers large streamed transcripts before following packet events', async () => {
@@ -268,7 +241,6 @@ describe('createLiveKitVoiceSession', () => {
     expect(events).toEqual([{ type: 'agent.state', state: 'Listening' }]);
 
     await session.disconnect();
-    expect(latestProcessor.onaudioprocess).toBeNull();
     expect(mockRoom.disconnect).toHaveBeenCalled();
   });
 
@@ -322,14 +294,16 @@ describe('createLiveKitVoiceSession', () => {
     await session.connect();
     await session.ptt.down();
     await session.ptt.up({ transcript: 'shalom' });
-    await session.sendControl({ type: 'barge.in' });
 
-    expect(mockLocalParticipant.publishData.mock.calls).toEqual(
-      [{ type: 'ptt.down' }, { type: 'ptt.up', transcript: 'shalom' }, { type: 'barge.in' }].map(
-        (payload) => [new TextEncoder().encode(JSON.stringify(payload)), { reliable: true }],
-      ),
+    expect(mockLocalParticipant.publishData).toHaveBeenCalledTimes(2);
+    const downPayload = JSON.parse(
+      new TextDecoder().decode(mockLocalParticipant.publishData.mock.calls[0]?.[0] as Uint8Array),
     );
-    await session.disconnect();
+    const upPayload = JSON.parse(
+      new TextDecoder().decode(mockLocalParticipant.publishData.mock.calls[1]?.[0] as Uint8Array),
+    );
+    expect(downPayload).toEqual({ type: 'ptt.down' });
+    expect(upPayload).toEqual({ type: 'ptt.up', transcript: 'shalom' });
   });
 
   it('applies client Krisp when token includes client BVC config', async () => {

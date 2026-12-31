@@ -14,4 +14,5 @@ export const ErrorHints = {
 export const ErrorDocUrls = {
   flowConditions: '/docs/core-concepts/flows.md#conditional-step',
   aiIntegration: '/docs/ai/ai-integration.md',
+  securityModel: '/docs/security/security-model.md',
 } as const;

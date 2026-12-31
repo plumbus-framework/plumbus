@@ -42,27 +42,6 @@ A capability is an **auto/read** tool when its only effect is `ai: true` (all of
 
 A confirm-mode tool pauses the turn with a `confirmation_required` event. The client commits with `POST /chat/:name/confirm`; the server executes the confirmed capability through the framework pipeline (deny-by-default access preserved), then **resumes the turn for a single answer-only completion — no further tool rounds and no nested confirmation**. See [policies.md → Tool calling (Path B)](./policies.md#tool-calling-path-b) for the full confirm round-trip, error vocabulary, and HTTP status mapping.
 
-For server-owned conversations, the pending row keeps the answer prompt input,
-including the rendered system instructions, user message, history and any
-server-supplied prompt fields. Before offering confirmation, both modes serialize
-the input to JSON and validate the resulting value against the answer prompt.
-Use JSON-compatible fields such as ISO date strings. A schema requiring a
-JavaScript `Date` rejects the stored string and the turn fails with
-`chat.resume_payload_invalid` before the tool runs. The input and tool transcript
-must fit together in the 256 KiB resume payload.
-
-The answer uses the saved input and the confirmed tool observation, then passes
-through the [post-turn guards](./policies.md#policycustompostturn--post-turn-output-moderation).
-Programmatic callers that inject a `sessionStore` into `runChatTurn` should pass
-the same store to `resumeAfterConfirm` for cooldown tracking. HTTP routes do this
-automatically.
-
-Older staged v1 proposals lack the saved prompt input. Chat uses their native
-transcript, session audience and locale, current instructions and saved source
-handles. The original retrieved text and custom prompt fields cannot be recovered.
-Let old proposals expire before upgrading if your answer prompt requires these
-fields.
-
 ## Required staged-mode app setup (D5)
 
 Package prompts are not auto-registered. Re-export the two tool-calling prompts into your `app/prompts/` directory so directory discovery registers them (the same setup as the chat entities and `chat.turn`):

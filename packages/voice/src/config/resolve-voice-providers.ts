@@ -6,7 +6,7 @@ import type { VoiceProvidersConfig } from '../types/provider.js';
  * Cloud/vendor credentials come from each `@plumbus/voice-*` package
  * (or explicit `voice.providers` / `app/voice/registry.ts`).
  */
-export function resolveVoiceProvidersFromEnv(
+export function resolveVoiceProviders(
   config: { voice?: { providers?: VoiceProvidersConfig['providers'] } } = {},
 ): VoiceProvidersConfig {
   const configured = config.voice?.providers ?? {};
@@ -19,4 +19,10 @@ export function resolveVoiceProvidersFromEnv(
       ...configured,
     },
   };
+}
+
+export function resolveVoiceProvidersFromEnv(
+  config: Parameters<typeof resolveVoiceProviders>[0] = {},
+): VoiceProvidersConfig {
+  return resolveVoiceProviders(config);
 }

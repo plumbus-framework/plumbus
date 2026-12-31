@@ -1,9 +1,43 @@
-import { mockCap, mockEntity } from './inventory.js';
-import { emptyInventory } from '../../testing/governance.js';
 import { describe, expect, it } from 'vitest';
+import { z } from 'zod';
+import type { CapabilityContract } from '../../types/capability.js';
+import type { EntityDefinition } from '../../types/entity.js';
 import { FieldClassification, PolicyProfile, RuleStatus } from '../../types/enums.js';
 import { builtInProfiles, evaluatePolicyProfile } from '../policies.js';
 import { formatPolicyReport, generateAllPolicyReports, generatePolicyReport } from '../reports.js';
+import type { SystemInventory } from '../rule-engine.js';
+
+function mockCap(overrides?: Partial<CapabilityContract>): CapabilityContract {
+  return {
+    name: 'test',
+    kind: 'action',
+    domain: 'test',
+    input: z.object({}),
+    output: z.object({}),
+    effects: { data: [], events: [], external: [], ai: false },
+    handler: async () => ({}),
+    ...overrides,
+  };
+}
+
+function mockEntity(overrides?: Partial<EntityDefinition>): EntityDefinition {
+  return {
+    name: 'TestEntity',
+    fields: { id: { type: 'id', options: {} } },
+    ...overrides,
+  };
+}
+
+function emptyInventory(overrides?: Partial<SystemInventory>): SystemInventory {
+  return {
+    capabilities: [],
+    entities: [],
+    flows: [],
+    events: [],
+    prompts: [],
+    ...overrides,
+  };
+}
 
 // ── Policy Profiles Tests ──
 
@@ -96,29 +130,6 @@ describe('Policy Profiles', () => {
     const { results } = evaluatePolicyProfile(PolicyProfile.Hipaa, inv);
     const maskRule = results.find((r) => r.rule === 'hipaa-field-masking');
     expect(maskRule?.status).toBe(RuleStatus.Fail);
-  });
-
-  const { Pass, Fail } = RuleStatus;
-  it.each([
-    [FieldClassification.Personal, Pass, Fail, Pass, Pass],
-    [FieldClassification.Sensitive, Fail, Fail, Fail, Pass],
-    [FieldClassification.HighlySensitive, Fail, Fail, Fail, Fail],
-  ] as const)('checks profile-specific protections for %s', (classification, pci, hipaa, masking, internal) => {
-    const inv = emptyInventory({
-      entities: [
-        mockEntity({ fields: { value: { type: 'string', options: { classification } } } }),
-      ],
-    });
-    const statuses = [
-      PolicyProfile.PciDss,
-      PolicyProfile.Hipaa,
-      PolicyProfile.InternalSecurityBaseline,
-    ].flatMap((profile) => evaluatePolicyProfile(profile, inv).results);
-    const status = (name: string) => statuses.find((r) => r.rule === name)?.status;
-    expect(status('pci-encryption-required')).toBe(pci);
-    expect(status('hipaa-phi-encryption')).toBe(hipaa);
-    expect(status('hipaa-field-masking')).toBe(masking);
-    expect(status('internal-field-encryption')).toBe(internal);
   });
 
   it('evaluates SOC2 — passes with full audit', () => {

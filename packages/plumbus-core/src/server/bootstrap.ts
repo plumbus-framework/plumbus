@@ -7,13 +7,13 @@ import type { AISpendLimiter } from '../ai/spend/types.js';
 import { sql } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import type { FastifyInstance } from 'fastify';
-import { buildRuntimeAiService } from '../runtime/ai-service.js';
-export {
-  type DynamicOverridesOptions,
-  wrapAIServiceWithDynamicOverrides,
-} from '../runtime/ai-service.js';
+import { z } from 'zod';
 import type { AICostRecord } from '../ai/cost-tracker.js';
+import { createCostTracker } from '../ai/cost-tracker.js';
+import { type AIServiceConfig, createAIService, singleProviderConfig } from '../ai/index.js';
 import type { PromptRegistry } from '../ai/prompt-registry.js';
+import { createProviderAdapter } from '../ai/provider.js';
+import { buildAISecurityConfig } from '../ai/security.js';
 import type { RouteGeneratorConfig } from '../api/route-generator.js';
 import { registerAllRoutes } from '../api/route-generator.js';
 import {
@@ -27,6 +27,7 @@ import type { AuthAdapter } from '../auth/adapter.js';
 import { createJwtAdapter } from '../auth/adapter.js';
 import { resolveEncryptionKey } from '../data/field-encryption.js';
 import type { EntityRegistry } from '../data/registry.js';
+import { DataValidationError } from '../errors/data-errors.js';
 import { logHookError } from '../errors/hook-log.js';
 import { GENERIC_INTERNAL_MESSAGE } from '../errors/http.js';
 import type { ConsumerRegistry } from '../events/consumer-registry.js';
@@ -41,8 +42,7 @@ import {
   createInvocationEmitScope,
   resolveInvocationCausationId,
 } from '../execution/invocation-emit-scope.js';
-import { createConsoleLogger } from '../observability/console-logger.js';
-import { createRequestFlowEngine } from '../flows/engine.js';
+import { createFlowEngine } from '../flows/engine.js';
 import { createFlowService } from '../flows/flow-service.js';
 import type { FlowRegistry } from '../flows/registry.js';
 import { assertTransactionalIdempotency, type IdempotencyStore } from '../idempotency/index.js';
@@ -58,7 +58,7 @@ import {
 import { createTranslationService, TranslationRegistry } from '../translations/index.js';
 import type { AuditWriter } from '../types/audit.js';
 import type { PlumbusConfig } from '../types/config.js';
-import type { AICostContext, LoggerService } from '../types/context.js';
+import type { AICostContext, AIService, LoggerService } from '../types/context.js';
 import type { AuthContext } from '../types/security.js';
 import type { TranslationDefinition } from '../types/translation.js';
 import type { HttpAuthenticationRuntime } from './authentication-runtime.js';
@@ -186,8 +186,8 @@ export interface ServerConfig {
   /**
    * Optional TTL in milliseconds to cache results from `resolveAiOverrides` across
    * sequential AI calls and `withContext()` clones (default: `0`, no cross-call TTL cache).
-   * A positive TTL also shares concurrent lookups. Leave it at zero for
-   * caller-specific overrides. Errors are never cached.
+   * Concurrent in-flight calls always coalesce onto a single resolver invocation regardless
+   * of TTL, and errors are never cached.
    */
   aiOverridesCacheTtlMs?: number;
   /**
@@ -234,7 +234,7 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
     trustProxy,
   } = serverConfig;
 
-  const logger = serverConfig.logger ?? createConsoleLogger(`[plumbus:${config.environment}]`);
+  const logger = serverConfig.logger ?? createConsoleLogger(config.environment);
   const translationRegistry = new TranslationRegistry();
   translationRegistry.registerAll(serverConfig.translations ?? []);
   const defaultLocale = serverConfig.translations?.[0]?.defaultLocale ?? 'en';
@@ -329,32 +329,103 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
     app.get('/metrics', async () => serverConfig.metrics?.registry.serialize());
   }
 
-  const providers = config.aiProviders;
-  const aiService = buildRuntimeAiService({
-    config: providers?.promptOverrides
-      ? {
-          ...config,
-          aiProviders: { ...providers, promptOverrides: { ...providers.promptOverrides } },
-        }
-      : config,
-    db,
-    entities,
-    promptRegistry: serverConfig.promptRegistry,
-    decisions: serverConfig.decisions,
-    onAICostRecorded: serverConfig.onAICostRecorded
-      ? (record, context, database) => serverConfig.onAICostRecorded?.(record, context, database)
-      : undefined,
-    resolveAiOverrides: serverConfig.resolveAiOverrides,
-    aiOverridesCacheTtlMs: serverConfig.aiOverridesCacheTtlMs,
-    enableStrictStructuredOutputs: serverConfig.enableStrictStructuredOutputs,
-    spendLimiter: serverConfig.aiSpendLimiter,
-  });
+  // AI service wiring
+  let aiService: AIService | undefined;
+
+  // Adapt the consumer-facing `onAICostRecorded(record, ctx, db)` into the
+  // inner AI-service-level `OnAICostRecorded(record, ctx)` contract by
+  // pre-binding the DB. Undefined passes through unchanged.
+  const onAICostRecordedAdapter = serverConfig.onAICostRecorded
+    ? (record: AICostRecord, costContext: AICostContext | undefined) =>
+        serverConfig.onAICostRecorded?.(record, costContext, db)
+    : undefined;
+
   if (config.aiProviders) {
+    // Multi-provider setup
+    const providerAdapters: Record<string, ReturnType<typeof createProviderAdapter>> = {};
+    for (const [name, provCfg] of Object.entries(config.aiProviders.providers)) {
+      providerAdapters[name] = createProviderAdapter(name, provCfg);
+    }
+    const costTracker = createCostTracker({
+      maxTokensPerRequest: Object.values(config.aiProviders.providers)[0]?.maxTokensPerRequest,
+      dailyCostLimit: Object.values(config.aiProviders.providers)[0]?.dailyCostLimit,
+      ...serverConfig.decisions?.budget,
+    });
+    const aiServiceConfig: AIServiceConfig = {
+      providers: providerAdapters,
+      decisions: serverConfig.decisions,
+      defaultProvider: config.aiProviders.defaultProvider,
+      defaultModel: config.aiProviders.defaultModel,
+      costTracker,
+      spendLimiter: serverConfig.aiSpendLimiter,
+      promptRegistry: serverConfig.promptRegistry,
+      promptOverrides: config.aiProviders.promptOverrides
+        ? { ...config.aiProviders.promptOverrides }
+        : undefined,
+      onAICostRecorded: onAICostRecordedAdapter,
+      enableStrictStructuredOutputs: serverConfig.enableStrictStructuredOutputs,
+      cache: config.aiProviders.cache,
+      security: buildAISecurityConfig(
+        entities.getAllEntities(),
+        config.aiProviders.security ?? (serverConfig.decisions ? {} : undefined),
+      ),
+    };
+    aiService = createAIService(aiServiceConfig);
+
+    // Wrap AI service with dynamic prompt overrides resolver
+    if (serverConfig.resolveAiOverrides) {
+      aiService = wrapAIServiceWithDynamicOverrides(
+        aiService,
+        aiServiceConfig,
+        serverConfig.resolveAiOverrides,
+        db,
+        serverConfig.aiOverridesCacheTtlMs !== undefined
+          ? { cacheTtlMs: serverConfig.aiOverridesCacheTtlMs }
+          : undefined,
+      );
+    }
+
     logger.info(
-      `AI service configured with ${Object.keys(config.aiProviders.providers).length} providers (default: ${config.aiProviders.defaultProvider})`,
+      `AI service configured with ${Object.keys(providerAdapters).length} providers (default: ${config.aiProviders.defaultProvider})`,
     );
   } else if (config.ai) {
+    // Single-provider setup (legacy)
+    const adapter = createProviderAdapter(config.ai.provider, config.ai);
+    const costTracker = createCostTracker({
+      maxTokensPerRequest: config.ai.maxTokensPerRequest,
+      dailyCostLimit: config.ai.dailyCostLimit,
+      ...serverConfig.decisions?.budget,
+    });
+    aiService = createAIService(
+      singleProviderConfig(adapter, {
+        decisions: serverConfig.decisions,
+        security: serverConfig.decisions
+          ? buildAISecurityConfig(entities.getAllEntities(), {})
+          : undefined,
+        costTracker,
+        spendLimiter: serverConfig.aiSpendLimiter,
+        promptRegistry: serverConfig.promptRegistry,
+        onAICostRecorded: onAICostRecordedAdapter,
+        enableStrictStructuredOutputs: serverConfig.enableStrictStructuredOutputs,
+        cache: config.ai.cache,
+      }),
+    );
     logger.info(`AI service configured with single provider: ${config.ai.provider}`);
+  }
+
+  if (!aiService && serverConfig.decisions) {
+    aiService = createAIService({
+      providers: {},
+      defaultProvider: '',
+      decisions: serverConfig.decisions,
+      costTracker: createCostTracker(serverConfig.decisions.budget),
+      spendLimiter: serverConfig.aiSpendLimiter,
+      onAICostRecorded: onAICostRecordedAdapter,
+      security: buildAISecurityConfig(
+        entities.getAllEntities(),
+        config.aiProviders?.security ?? {},
+      ),
+    });
   }
 
   const ownedBatchedAuditWriter: BatchedAuditWriter | undefined =
@@ -374,11 +445,21 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
     serverConfig.auditWriter ?? ownedBatchedAuditWriter ?? createDatabaseAuditWriter(db);
 
   // Route generator config
-  const requestFlowEngine = createRequestFlowEngine(
+  const requestFlowEngine = createFlowEngine({
     db,
-    flows,
-    'Flow execution is worker-owned in HTTP server bootstrap',
-  );
+    registry: flows,
+    stepDeps: {
+      async executeCapability() {
+        return {
+          success: false,
+          error: 'Flow execution is worker-owned in HTTP server bootstrap',
+        };
+      },
+      evaluateCondition() {
+        return false;
+      },
+    },
+  });
 
   const routeConfig: RouteGeneratorConfig = {
     db,
@@ -573,6 +654,286 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
       }
       if (hasCloseError) throw closeError;
       logger.info('Server stopped');
+    },
+  };
+}
+
+// ── Dynamic Prompt Overrides Wrapper ──
+
+const dynamicOverridesOptionsSchema = z
+  .object({
+    cacheTtlMs: z.number().finite().min(0).optional(),
+  })
+  .optional();
+
+export interface DynamicOverridesOptions {
+  /**
+   * Cache TTL in milliseconds for resolved dynamic overrides (default: `0`, disabled).
+   * Must be a non-negative finite number. Concurrent calls always coalesce onto a single
+   * in-flight resolver call, and errors are never cached.
+   */
+  cacheTtlMs?: number;
+}
+
+type DynamicOverridesResult = Awaited<ReturnType<NonNullable<ServerConfig['resolveAiOverrides']>>>;
+
+interface BaseOverrideSnapshot {
+  baseConfig: AIServiceConfig;
+  defaultModel: AIServiceConfig['defaultModel'];
+  defaultProvider: AIServiceConfig['defaultProvider'];
+  promptOverrides: AIServiceConfig['promptOverrides'];
+}
+
+interface DynamicOverridesState {
+  baseSnapshot: BaseOverrideSnapshot;
+  cacheTtlMs: number;
+  cachedResult: DynamicOverridesResult | undefined;
+  expiresAt: number;
+  inFlight: Promise<DynamicOverridesResult> | null;
+  inFlightSince: number;
+}
+
+/** Later calls stop waiting for a shared override lookup this old and start their own. */
+const MAX_SHARED_OVERRIDE_LOOKUP_MS = 1_000;
+
+function clonePromptOverrides(
+  overrides: AIServiceConfig['promptOverrides'],
+): AIServiceConfig['promptOverrides'] {
+  if (!overrides) return undefined;
+  const copy: NonNullable<AIServiceConfig['promptOverrides']> = {};
+  for (const [key, entry] of Object.entries(overrides)) {
+    if (!entry || typeof entry !== 'object') continue;
+    copy[key] = {
+      ...entry,
+      ...(entry.reasoning && typeof entry.reasoning === 'object'
+        ? { reasoning: { ...entry.reasoning } }
+        : {}),
+    };
+  }
+  return copy;
+}
+
+function cloneDynamicOverridesResult(dynamic: DynamicOverridesResult): DynamicOverridesResult {
+  if (!dynamic || typeof dynamic !== 'object') return {};
+  return {
+    ...(dynamic.defaultModel !== undefined ? { defaultModel: dynamic.defaultModel } : {}),
+    ...(dynamic.defaultProvider !== undefined ? { defaultProvider: dynamic.defaultProvider } : {}),
+    ...(dynamic.promptOverrides !== undefined
+      ? { promptOverrides: clonePromptOverrides(dynamic.promptOverrides) }
+      : {}),
+  };
+}
+
+function applyDynamicOverrides(
+  targetConfig: AIServiceConfig,
+  baseSnapshot: BaseOverrideSnapshot,
+  dynamic: DynamicOverridesResult | undefined,
+): void {
+  // Always compute fresh from the untouched immutable base snapshot so removing an override
+  // (e.g. resolver returning `{}`) reverts cleanly to env/base config rather than staying stuck.
+  targetConfig.defaultModel = dynamic?.defaultModel || baseSnapshot.defaultModel;
+  // An override that names a provider the app has not configured has always been ignored.
+  const dynamicProvider = dynamic?.defaultProvider;
+  targetConfig.defaultProvider =
+    dynamicProvider && Object.hasOwn(targetConfig.providers, dynamicProvider)
+      ? dynamicProvider
+      : baseSnapshot.defaultProvider;
+  const basePrompts = clonePromptOverrides(baseSnapshot.promptOverrides);
+  const dynamicPrompts = clonePromptOverrides(dynamic?.promptOverrides);
+  if (dynamicPrompts) {
+    targetConfig.promptOverrides = {
+      ...basePrompts,
+      ...dynamicPrompts,
+    };
+  } else {
+    targetConfig.promptOverrides = basePrompts;
+  }
+}
+
+function createDynamicOverridesWrapper(
+  base: AIService,
+  generateService: AIService,
+  generateConfig: AIServiceConfig,
+  resolver: NonNullable<ServerConfig['resolveAiOverrides']>,
+  db: PostgresJsDatabase,
+  state: DynamicOverridesState,
+): AIService {
+  async function resolveDynamicOverrides(): Promise<DynamicOverridesResult> {
+    if (state.cacheTtlMs > 0 && state.cachedResult !== undefined && Date.now() < state.expiresAt) {
+      return state.cachedResult;
+    }
+
+    // Without a TTL every call reads its own overrides: a call made after a change sees it, a
+    // resolver may depend on its caller (e.g. AsyncLocalStorage), and one that hangs blocks
+    // only itself. With a TTL, results are shared anyway, so concurrent calls share a lookup.
+    if (state.cacheTtlMs === 0) {
+      return cloneDynamicOverridesResult(await resolver(db));
+    }
+
+    if (!state.inFlight || Date.now() - state.inFlightSince >= MAX_SHARED_OVERRIDE_LOOKUP_MS) {
+      // Wrap via `Promise.resolve().then(...)` so both synchronous plain-JS resolvers and
+      // synchronous throws normalize cleanly into a settled promise and always clear `inFlight`.
+      const pending: Promise<DynamicOverridesResult> = Promise.resolve()
+        .then(() => resolver(db))
+        .then((dynamic) => {
+          const snapshot = cloneDynamicOverridesResult(dynamic);
+          // A lookup that was given up on must not overwrite a newer result.
+          if (state.inFlight === pending) {
+            state.cachedResult = snapshot;
+            state.expiresAt = Date.now() + state.cacheTtlMs;
+          }
+          return snapshot;
+        });
+      state.inFlight = pending;
+      state.inFlightSince = Date.now();
+      pending.then(
+        () => {
+          if (state.inFlight === pending) state.inFlight = null;
+        },
+        () => {
+          if (state.inFlight === pending) state.inFlight = null;
+        },
+      );
+    }
+
+    return state.inFlight;
+  }
+
+  /** Apply this call's overrides and return a service that only this call uses. */
+  async function resolveCallService(): Promise<AIService> {
+    const dynamic = await resolveDynamicOverrides();
+    // Apply to this scope's private config, so `state.baseSnapshot`, the caller's root config
+    // and sibling `withContext()` scopes are never mutated. `extract()` and `classify()` do not
+    // look overrides up themselves but use the ones a generation in this scope applied.
+    applyDynamicOverrides(generateConfig, state.baseSnapshot, dynamic);
+    // The call itself runs on a copy: another call in this scope may apply different overrides
+    // while this one is still running, and must not move it to another provider or model.
+    return createAIService({ ...generateConfig });
+  }
+
+  return {
+    withContext(identity) {
+      const { baseConfig, promptOverrides } = state.baseSnapshot;
+      const scopedGenerateConfig: AIServiceConfig = {
+        ...baseConfig,
+        promptOverrides: clonePromptOverrides(promptOverrides),
+        budget: { ...identity },
+      };
+      const scopedService = createAIService(scopedGenerateConfig);
+      return createDynamicOverridesWrapper(
+        scopedService,
+        scopedService,
+        scopedGenerateConfig,
+        resolver,
+        db,
+        state,
+      );
+    },
+    features: base.features,
+    decide: (params) => base.decide(params),
+    recordProviderCost(entry, costContext) {
+      return base.recordProviderCost(entry, costContext);
+    },
+    checkProviderCostBudget(config) {
+      return base.checkProviderCostBudget(config);
+    },
+    async generate(params) {
+      const service = await resolveCallService();
+      return service.generate(params);
+    },
+    generateWithUsage: (async (config: Parameters<AIService['generateWithUsage']>[0]) => {
+      const service = await resolveCallService();
+      return service.generateWithUsage(config);
+    }) as AIService['generateWithUsage'],
+    async *streamGenerate(params) {
+      const service = await resolveCallService();
+      yield* service.streamGenerate(params);
+    },
+    extract(params) {
+      return generateService.extract(params);
+    },
+    classify(params) {
+      return generateService.classify(params);
+    },
+    retrieve(params) {
+      return base.retrieve(params);
+    },
+  };
+}
+
+/**
+ * Wraps an AI service to call a resolver before each AI invocation.
+ * The resolver returns dynamic overrides (e.g. from DB) that are merged
+ * into the calling scope's private config, taking priority over env-based config while
+ * leaving the caller's root config untouched.
+ *
+ * By default every generation runs the resolver itself. `options.cacheTtlMs` shares resolved
+ * overrides between calls (including `withContext()` clones) and lets concurrent calls share
+ * one lookup; the resolver must then not depend on its caller. Errors are never cached.
+ */
+export function wrapAIServiceWithDynamicOverrides(
+  base: AIService,
+  aiServiceConfig: AIServiceConfig,
+  resolver: NonNullable<ServerConfig['resolveAiOverrides']>,
+  db: PostgresJsDatabase,
+  options?: DynamicOverridesOptions,
+): AIService {
+  const parsed = dynamicOverridesOptionsSchema.safeParse(options);
+  if (!parsed.success) {
+    throw new DataValidationError('aiOverridesCacheTtlMs must be a non-negative finite number', {
+      field: 'aiOverridesCacheTtlMs',
+      issues: parsed.error.issues,
+    });
+  }
+  const cacheTtlMs = parsed.data?.cacheTtlMs ?? 0;
+  const basePromptOverrides = clonePromptOverrides(aiServiceConfig.promptOverrides);
+  const baseSnapshot: BaseOverrideSnapshot = {
+    baseConfig: {
+      ...aiServiceConfig,
+      promptOverrides: basePromptOverrides,
+    },
+    defaultModel: aiServiceConfig.defaultModel,
+    defaultProvider: aiServiceConfig.defaultProvider,
+    promptOverrides: basePromptOverrides,
+  };
+  const rootGenerateConfig: AIServiceConfig = {
+    ...baseSnapshot.baseConfig,
+    promptOverrides: clonePromptOverrides(basePromptOverrides),
+  };
+  const state: DynamicOverridesState = {
+    baseSnapshot,
+    cacheTtlMs,
+    cachedResult: undefined,
+    expiresAt: 0,
+    inFlight: null,
+    inFlightSince: 0,
+  };
+  return createDynamicOverridesWrapper(
+    base,
+    createAIService(rootGenerateConfig),
+    rootGenerateConfig,
+    resolver,
+    db,
+    state,
+  );
+}
+
+// ── Console Logger ──
+
+function createConsoleLogger(env: string): LoggerService {
+  const prefix = `[plumbus:${env}]`;
+  return {
+    debug(message, metadata) {
+      console.debug(`${prefix} ${message}`, metadata ? JSON.stringify(metadata) : '');
+    },
+    info(message, metadata) {
+      console.info(`${prefix} ${message}`, metadata ? JSON.stringify(metadata) : '');
+    },
+    warn(message, metadata) {
+      console.warn(`${prefix} ${message}`, metadata ? JSON.stringify(metadata) : '');
+    },
+    error(message, metadata) {
+      console.error(`${prefix} ${message}`, metadata ? JSON.stringify(metadata) : '');
     },
   };
 }

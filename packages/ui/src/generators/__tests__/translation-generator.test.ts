@@ -85,6 +85,7 @@ describe('generateTranslationModule', () => {
     expect(index).toContain('? []');
     expect(index).toContain('[values?: A]');
     expect(index).toContain('[values: A]');
+    expect(index).toContain('MessageArgsOf');
     expect(index).toContain('useCatalogTranslations');
     expect(index).not.toMatch(/\sas\s+(?:Locale|any|unknown|const)\b/);
     expect(index).toContain('export type {');
@@ -222,7 +223,6 @@ describe('generateRequestConfig (via generateTranslationModule)', () => {
     const c = requestContent();
     expect(c).not.toContain('next/headers');
     expect(c).not.toContain('cookies()');
-    expect(c).not.toContain('LOCALE_COOKIE_KEY');
     expect(c).toContain('isLocale(requested)');
     expect(c).toContain('const locale: Locale =');
   });
@@ -230,8 +230,7 @@ describe('generateRequestConfig (via generateTranslationModule)', () => {
   it('reads the locale cookie via next/headers when serverLocaleCookie is enabled', () => {
     const c = requestContent({ serverLocaleCookie: true });
     expect(c).toContain('import { cookies } from "next/headers"');
-    expect(c).toContain('const LOCALE_COOKIE_KEY = "plumbus-ui-locale"');
-    expect(c).toContain('requested ?? fromCookie ?? defaultLocale');
+    expect(c).toContain('LOCALE_COOKIE_KEY');
     expect(c).toContain('isLocale(candidate)');
   });
 

@@ -1,13 +1,25 @@
+import type { CapabilityContract } from '@plumbus/core';
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
-import { makeCap } from './capability.js';
-import { isZeroInputCapabilityInput, selectSampleCapability } from '../sample-capability.js';
+import { selectSampleCapability } from '../sample-capability.js';
+
+function makeCap(overrides: Partial<CapabilityContract> = {}): CapabilityContract {
+  return {
+    name: 'listItems',
+    kind: 'query',
+    domain: 'items',
+    input: z.object({}),
+    output: z.object({ items: z.array(z.string()) }),
+    effects: { data: [], events: [], external: [], ai: false },
+    handler: async () => ({ items: [] }),
+    ...overrides,
+  } as CapabilityContract;
+}
 
 describe('selectSampleCapability', () => {
   it('picks first zero-input query by stable name order', () => {
     const caps = [
       makeCap({ name: 'zQuery', input: z.object({ id: z.string() }) }),
-      makeCap({ name: 'bQuery' }),
       makeCap({ name: 'aQuery', input: z.object({}) }),
     ];
     const sel = selectSampleCapability(caps);
@@ -18,21 +30,19 @@ describe('selectSampleCapability', () => {
   it('returns none when every query requires input', () => {
     const sel = selectSampleCapability([
       makeCap({ input: z.object({ id: z.string() }) }),
-      makeCap({ name: 'other', kind: 'action', input: z.object({}) }),
+      makeCap({ name: 'other', kind: 'command', input: z.object({}) }),
     ]);
     expect(sel.mode).toBe('none');
   });
 
-  it('rejects malformed object shapes', () => {
-    expect(isZeroInputCapabilityInput({ _def: { typeName: 'ZodObject' } })).toBe(false);
-    expect(isZeroInputCapabilityInput({ _def: { typeName: 'ZodObject', shape: () => null } })).toBe(
-      false,
-    );
-  });
-
-  it('accepts optional or defaulted fields', () => {
-    const input = z.object({ q: z.string().optional().nullable(), page: z.number().default(1) });
-    expect(isZeroInputCapabilityInput(input)).toBe(true);
+  it('does not select scalar-only capabilities with required fields', () => {
+    const sel = selectSampleCapability([
+      makeCap({
+        name: 'search',
+        input: z.object({ q: z.string() }),
+      }),
+    ]);
+    expect(sel.mode).toBe('none');
   });
 
   it('does not treat non-object inputs as zero-input', () => {

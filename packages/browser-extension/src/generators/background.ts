@@ -64,14 +64,11 @@ async function wrapHandler(fn: CapabilityHandler, input: unknown): Promise<Invok
       };
     }
 
-    const run = async (requestHeaders: Record<string, string>): Promise<InvokeResponse> => {
-      const data = await fn(input, { headers: requestHeaders });
-      // Keep data present even when the capability returns void and messaging uses JSON.
-      return { ok: true, data: data ?? null };
-    };
+    const run = () => fn(input, { headers });
 
     try {
-      return await run(headers);
+      const data = await run();
+      return { ok: true, data };
     } catch (err) {
       if (!isUnauthorized(err)) {
         return { ok: false, error: plumbusError(err) };
@@ -99,7 +96,8 @@ async function wrapHandler(fn: CapabilityHandler, input: unknown): Promise<Invok
       }
       try {
         const retryHeaders = { Authorization: \`Bearer \${refreshed.token}\` };
-        return await run(retryHeaders);
+        const data = await fn(input, { headers: retryHeaders });
+        return { ok: true, data };
       } catch (retryErr) {
         if (!isUnauthorized(retryErr)) {
           return { ok: false, error: plumbusError(retryErr) };

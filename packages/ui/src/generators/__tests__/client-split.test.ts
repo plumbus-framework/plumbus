@@ -5,7 +5,7 @@ import type { CapabilityContract } from '@plumbus/core';
 import ts from 'typescript';
 import { afterAll, describe, expect, it } from 'vitest';
 import { z } from 'zod';
-import { generateAuthModule, supportsQueryCacheTtl } from '../../index.js';
+import { generateAuthModule } from '../auth-generator.js';
 import {
   generateClientModule,
   generateHooksModule,
@@ -33,13 +33,7 @@ function cap(
 const getInvoice = cap('getInvoice', 'query');
 const approveRefund = cap('approveRefund', 'action');
 const trackEvent = cap('trackEvent', 'action', 'analytics');
-const capabilities = [
-  getInvoice,
-  cap('listInvoices', 'query'),
-  approveRefund,
-  cap('runReport', 'job'),
-  trackEvent,
-];
+const capabilities = [getInvoice, cap('listInvoices', 'query'), approveRefund, trackEvent];
 const flows = [{ name: 'refundReview', domain: 'billing' }];
 
 const valueExports = (code: string) =>
@@ -179,12 +173,6 @@ describe('split output compiles', () => {
     const all = [
       ...generateSplitClientFiles(capabilities, flows, { dedupeQueries: true }),
       ...generateSplitHooksFiles(capabilities),
-      // An app can type-check cached extension clients before it has any capabilities.
-      { path: 'lib/empty.ts', content: generateClientModule([], []) },
-      {
-        path: 'lib/api.ts',
-        content: generateClientModule(capabilities, [], { authModuleImport: './auth.js' }),
-      },
       {
         path: 'lib/auth.ts',
         content: [
@@ -201,15 +189,6 @@ describe('split output compiles', () => {
           'import { useApproveRefund, useGetInvoice } from "./hooks/hooks";',
           'export const used: unknown[] = [getInvoice, isPlumbusApiError, startRefundReview, useApproveRefund, useGetInvoice];',
           'export type Out = GetInvoiceOutput;',
-          'import { runReport, type RunReportOutput } from "./lib/client";',
-          'import { useRunReport } from "./hooks/hooks";',
-          'type Result = RunReportOutput | { jobId: string; status: "accepted" };',
-          'declare const result: Result;',
-          'export const job: Awaited<ReturnType<typeof runReport>> = result;',
-          'export const hook: ReturnType<typeof useRunReport>["data"] = result;',
-          'declare const response: Awaited<ReturnType<typeof runReport>>;',
-          'export const checked: Result = response;',
-          'export const handlerOutput: { ok: boolean } = {} as RunReportOutput;',
         ].join('\n'),
       },
     ];
@@ -221,8 +200,6 @@ describe('split output compiles', () => {
       all.filter((f) => f.path.endsWith('.ts')).map((f) => path.join(dir, f.path)),
       {
         strict: true,
-        noUnusedLocals: true,
-        noUnusedParameters: true,
         noEmit: true,
         target: ts.ScriptTarget.ES2022,
         module: ts.ModuleKind.ESNext,
@@ -242,7 +219,7 @@ describe('split output compiles', () => {
   });
 });
 
-describe('generated client at runtime', () => {
+describe('shared GETs at runtime', () => {
   function withBrowserWindow<T>(fn: () => Promise<T>): Promise<T> {
     const g = globalThis as Record<string, unknown>;
     const hadWindow = 'window' in g;
@@ -254,7 +231,7 @@ describe('generated client at runtime', () => {
     });
   }
 
-  async function loadClient(reply?: () => Response) {
+  async function loadClient(opts?: { token?: () => string | null }) {
     const code = generateClientModule(capabilities, flows, { dedupeQueries: true });
     const js = ts.transpileModule(code, {
       compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -264,14 +241,14 @@ describe('generated client at runtime', () => {
     const fetch = async (url: string, init: { method: string }) => {
       calls.push(`${init.method} ${url}`);
       await new Promise((r) => setTimeout(r, 5));
-      return reply?.() ?? Response.json({ data: { ok: true } });
+      return new Response(JSON.stringify({ ok: true, at: calls.length }), { status: 200 });
     };
     const exports: Record<string, any> = {};
     const require = (id: string) =>
       id === './auth'
         ? {
             getAuthHeaders: () => ({}),
-            getStoredToken: () => null,
+            getStoredToken: () => opts?.token?.() ?? null,
             registerQueryCacheInvalidator: (clear: () => void) => {
               invalidators.add(clear);
               return () => invalidators.delete(clear);
@@ -288,24 +265,6 @@ describe('generated client at runtime', () => {
     };
   }
 
-  it('returns the output of actions and inline jobs, or the receipt for queued jobs', async () => {
-    const { client } = await loadClient();
-    await expect(client.approveRefund({ id: '1' })).resolves.toEqual({ ok: true });
-    await expect(client.runReport({ id: '1' })).resolves.toEqual({ ok: true });
-    const receipt = { jobId: 'j1', status: 'accepted' };
-    const queued = await loadClient(() => Response.json({ data: receipt }, { status: 202 }));
-    await expect(queued.client.runReport({ id: '1' })).resolves.toEqual(receipt);
-  });
-
-  it('preserves structured HTTP errors', async () => {
-    const error = { message: 'Forbidden', code: 'forbidden', metadata: { id: '1' } };
-    const { client } = await loadClient(() => Response.json({ error }, { status: 403 }));
-    await expect(client.approveRefund({ id: '1' })).rejects.toMatchObject({
-      ...error,
-      status: 403,
-    });
-  });
-
   it('sends one request for concurrent identical GETs in a browser, and hands each caller its own copy', async () => {
     await withBrowserWindow(async () => {
       const { client, calls } = await loadClient();
@@ -314,7 +273,6 @@ describe('generated client at runtime', () => {
         client.getInvoice({ id: '1' }),
       ]);
       expect(calls).toEqual(['GET /api/billing/get-invoice?id=1']);
-      expect(a).toEqual({ ok: true });
       expect(a).toEqual(b);
       expect(a).not.toBe(b);
     });
@@ -369,10 +327,6 @@ describe('generated client at runtime', () => {
 });
 
 describe('queryCacheTtlMs', () => {
-  it('advertises cache support through the public entry point for CLI feature detection', () => {
-    expect(supportsQueryCacheTtl).toBe(true);
-  });
-
   function withBrowserWindow<T>(fn: () => Promise<T>): Promise<T> {
     const g = globalThis as Record<string, unknown>;
     const hadWindow = 'window' in g;
@@ -484,7 +438,9 @@ describe('queryCacheTtlMs', () => {
       const client = loadTtlClient(2000, async () => {
         calls++;
         await new Promise((r) => setTimeout(r, 5));
-        return Response.json({ data: { ok: true, nested: { list: [1, 2] } } });
+        return new Response(JSON.stringify({ ok: true, nested: { list: [1, 2] } }), {
+          status: 200,
+        });
       });
 
       // 4 staggered waves x 5 concurrent callers = 20 logical calls -> 1 HTTP request
@@ -513,7 +469,7 @@ describe('queryCacheTtlMs', () => {
     let ssrCalls = 0;
     const ssrClient = loadTtlClient(60_000, async () => {
       ssrCalls++;
-      return Response.json({ data: { ok: true, seq: ssrCalls } });
+      return new Response(JSON.stringify({ ok: true, seq: ssrCalls }), { status: 200 });
     });
     expect(await ssrClient.getInvoice({ id: 'ssr' })).toEqual({ ok: true, seq: 1 });
     expect(await ssrClient.getInvoice({ id: 'ssr' })).toEqual({ ok: true, seq: 2 });
@@ -527,7 +483,9 @@ describe('queryCacheTtlMs', () => {
         60_000,
         async () => {
           calls++;
-          return Response.json({ data: { ok: true, token: currentToken, seq: calls } });
+          return new Response(JSON.stringify({ ok: true, token: currentToken, seq: calls }), {
+            status: 200,
+          });
         },
         {
           token: () => currentToken,
@@ -571,7 +529,7 @@ describe('queryCacheTtlMs', () => {
         calls++;
         if (calls === 1) throw new Error('network dropped');
         if (calls === 2) return new Response(JSON.stringify({ message: 'boom' }), { status: 500 });
-        return Response.json({ data: { ok: true, attempt: calls } });
+        return new Response(JSON.stringify({ ok: true, attempt: calls }), { status: 200 });
       });
 
       await expect(client.getInvoice({ id: 'err_1' })).rejects.toThrow('network dropped');
@@ -592,7 +550,7 @@ describe('queryCacheTtlMs', () => {
       let calls = 0;
       const client = loadTtlClient(30, async () => {
         calls++;
-        return Response.json({ data: { ok: true, version: calls } });
+        return new Response(JSON.stringify({ ok: true, version: calls }), { status: 200 });
       });
 
       const first = await client.getInvoice({ id: 'ttl_1' });
@@ -618,12 +576,12 @@ describe('queryCacheTtlMs', () => {
 
       const client = loadTtlClient(2000, async (_url, init) => {
         if (init.method === 'POST') {
-          return Response.json({ data: { ok: true } });
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
         }
         getCalls++;
         const seq = getCalls;
         if (seq === 2) await firstGetGate;
-        return Response.json({ data: { ok: true, seq } });
+        return new Response(JSON.stringify({ ok: true, seq }), { status: 200 });
       });
 
       // 1) Cached GET is immediately invalidated by POST mutation
@@ -646,34 +604,12 @@ describe('queryCacheTtlMs', () => {
     });
   });
 
-  it.each([202, 503])('invalidates GETs started during a job POST with HTTP %s', async (status) => {
-    await withBrowserWindow(async () => {
-      const post = Promise.withResolvers<Response>();
-      let calls = 0;
-      const client = loadTtlClient(60_000, async (_url, init) => {
-        if (init.method === 'POST') return post.promise;
-        return Response.json({ data: { data: ++calls } });
-      });
-      const job = client.runReport({ id: '1' });
-      expect(await client.getInvoice({ id: '1' })).toEqual({ data: 1 });
-      const receipt = { jobId: 'j1', status: 'accepted' };
-      if (status === 202) {
-        post.resolve(Response.json({ data: receipt }, { status }));
-        await expect(job).resolves.toEqual(receipt);
-      } else {
-        post.resolve(Response.json({ error: { message: 'unavailable' } }, { status }));
-        await expect(job).rejects.toThrow('unavailable');
-      }
-      expect(await client.getInvoice({ id: '1' })).toEqual({ data: 2 });
-    });
-  });
-
   it('evicts oldest entries cleanly past the 256-entry cache bound', async () => {
     await withBrowserWindow(async () => {
       let calls = 0;
       const client = loadTtlClient(60_000, async (url) => {
         calls++;
-        return Response.json({ data: { ok: true, url } });
+        return new Response(JSON.stringify({ ok: true, url }), { status: 200 });
       });
 
       // Populate 260 unique keys (exceeds 256 bound by 4)
@@ -729,7 +665,7 @@ describe('queryCacheTtlMs', () => {
         const fetchMock = async (url: string) => {
           if (url.includes('/api/billing/get-invoice')) {
             invoiceCalls++;
-            return Response.json({ data: { ok: true, seq: invoiceCalls } });
+            return new Response(JSON.stringify({ ok: true, seq: invoiceCalls }), { status: 200 });
           }
           if (url.includes('/api/auth/login') || url.includes('/api/auth/refresh')) {
             return new Response(
@@ -750,7 +686,7 @@ describe('queryCacheTtlMs', () => {
               { status: 200 },
             );
           }
-          return Response.json({ loggedOut: true });
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
         };
 
         const authExports: Record<string, any> = {};

@@ -1,9 +1,5 @@
 # Changelog
 
-## Unreleased
-
-- Compatibility checks now report changes in nested request fields, query parameters and required idempotency headers.
-
 ## 0.3.5 — 2026-12-30
 
 ### Performance

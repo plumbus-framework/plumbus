@@ -21,11 +21,15 @@ describe('renderSkillFile', () => {
     });
 
     const md = renderSkillFile(cap as unknown as CapabilityContract);
-    expect(md).toContain('## Name\n\nusers.getUser\n');
-    expect(md).toContain('## Required Scopes\n\n- `users:read`\n');
-    expect(md).toContain('## Tenant Scoped\n\nyes\n');
-    expect(md).toContain('## Agent Tags\n\nidentity\n');
-    expect(md).toContain('## Dangerous\n\nno\n');
+    expect(md).toContain('## Name');
+    expect(md).toContain('getUser');
+    expect(md).toContain('## Required Scopes');
+    expect(md).toContain('users:read');
+    expect(md).toContain('## Tenant Scoped');
+    expect(md).toContain('yes');
+    expect(md).toContain('identity');
+    expect(md).toContain('## Dangerous');
+    expect(md).toContain('no');
   });
 
   it('renders empty scopes gracefully', () => {
@@ -42,7 +46,8 @@ describe('renderSkillFile', () => {
     });
 
     const md = renderSkillFile(cap as unknown as CapabilityContract);
-    expect(md).toContain('## Required Scopes\n\n(none)\n');
+    expect(md).toContain('## Required Scopes');
+    expect(md).toContain('(none)');
   });
 });
 

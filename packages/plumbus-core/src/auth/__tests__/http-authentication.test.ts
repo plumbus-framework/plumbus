@@ -17,15 +17,31 @@ function makeAdapter(
 }
 
 describe('wrapAuthAdapter', () => {
-  it.each([
-    undefined,
-    '',
-    '   ',
-  ])('returns anonymous for authorization %j', async (authorization) => {
+  it('returns anonymous when authorization is undefined', async () => {
     const wrapped = wrapAuthAdapter(makeAdapter(async () => authContext));
     await expect(
-      wrapped.authenticate({ authorization, cookies: {}, method: 'GET', path: '/' }),
-    ).resolves.toEqual({ status: 'anonymous' });
+      wrapped.authenticate({ authorization: undefined, cookies: {}, method: 'GET', path: '/' }),
+    ).resolves.toEqual({
+      status: 'anonymous',
+    });
+  });
+
+  it('returns anonymous when authorization is empty', async () => {
+    const wrapped = wrapAuthAdapter(makeAdapter(async () => authContext));
+    await expect(
+      wrapped.authenticate({ authorization: '', cookies: {}, method: 'GET', path: '/' }),
+    ).resolves.toEqual({
+      status: 'anonymous',
+    });
+  });
+
+  it('returns anonymous when authorization is whitespace', async () => {
+    const wrapped = wrapAuthAdapter(makeAdapter(async () => authContext));
+    await expect(
+      wrapped.authenticate({ authorization: '   ', cookies: {}, method: 'GET', path: '/' }),
+    ).resolves.toEqual({
+      status: 'anonymous',
+    });
   });
 
   it('returns authenticated with the same AuthContext object', async () => {

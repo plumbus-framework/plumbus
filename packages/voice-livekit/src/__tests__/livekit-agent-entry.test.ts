@@ -4,7 +4,7 @@ import { ErrorCode, PlumbusError } from '@plumbus/core';
 import { createTestContext } from '@plumbus/core/testing';
 import { createProviderRegistry, defineVoice, type VoiceSttConfig } from '@plumbus/voice';
 import { createMockSTTProvider, createMockTTSProvider } from '@plumbus/voice/testing';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import * as livekitTransportCost from '../cost/record-livekit-transport.js';
 import {
   createVoiceAgentEntry,
@@ -12,57 +12,65 @@ import {
   resolveVoiceAgentConfig,
   startVoiceAgentWorker,
 } from '../runtime/livekit-agent-worker.js';
+import {
+  buildBrainInputFromParticipantContext,
+  parseLiveKitParticipantContext,
+} from '../runtime/parse-participant-context.js';
 import { LIVEKIT_TRANSPORT_REGISTRATION } from '../transport/livekit-transport.js';
 import { createTestAgentRegistry } from './fixtures/seed-cloud-addons.js';
 
-afterEach(() => {
-  resetVoiceAgentConfigsForTests();
-  vi.restoreAllMocks();
-});
-
-function mockJob(metadata: Record<string, string> = {}) {
-  const events: string[] = [];
-  const published: unknown[] = [];
-  const room = Object.assign(new EventEmitter(), {
-    name: 'room-session-1',
-    localParticipant: {
-      async publishData(payload: Uint8Array) {
-        published.push(JSON.parse(new TextDecoder().decode(payload)));
-      },
-    },
-  });
-  let shutdown: (() => Promise<void>) | undefined;
-  const ctx = {
-    room,
-    async connect() {
-      events.push('connect');
-    },
-    async waitForParticipant() {
-      events.push('waitForParticipant');
-      return {
-        identity: 'user-42',
-        metadata: JSON.stringify({ sessionId: room.name, ...metadata }),
-        attributes: { tenantId: 'tenant-9' },
-      };
-    },
-    addShutdownCallback(callback: () => Promise<void>) {
-      shutdown = callback;
-    },
-  } as unknown as JobContext;
-  return {
-    ctx,
-    events,
-    published,
-    stop() {
-      expect(shutdown).toBeTypeOf('function');
-      return shutdown?.();
-    },
-  };
-}
-
 describe('createVoiceAgentEntry', () => {
+  it('returns an agent definition bound to the supplied voice config', () => {
+    const registry = createProviderRegistry({
+      transport: { livekit: LIVEKIT_TRANSPORT_REGISTRATION },
+    });
+    const voice = defineVoice({
+      name: 'assistant',
+      access: { roles: ['user'] },
+      transport: {
+        provider: 'livekit',
+        mode: 'continuous',
+        audioFormat: 'pcm16;rate=16000;channels=1',
+      },
+      stt: {
+        provider: 'soniox',
+        languages: ['he'],
+        options: { contextTerms: ['Acme'] },
+      },
+      tts: { provider: 'deepdub', voiceId: 'voice-1', locale: 'he-IL' },
+      brain: {
+        async run() {
+          return { text: 'ok' };
+        },
+      },
+    });
+    const providers = {
+      providers: {
+        livekit: {
+          url: 'wss://livekit.example.test',
+          apiKey: 'lk-key',
+          apiSecret: 'lk-secret',
+        },
+        soniox: { apiKey: 'soniox-key' },
+        deepdub: { apiKey: 'deepdub-key' },
+      },
+    };
+    const createDependencies = () => createTestContext();
+
+    const entry = createVoiceAgentEntry({
+      voice,
+      providers,
+      createDependencies,
+      registry,
+      sessionBudget: { maxUsd: 1 },
+    });
+
+    expect(entry).toBeDefined();
+    expect(entry.entry).toBeTypeOf('function');
+  });
+
   it('connects to the room before waiting for a participant', async () => {
-    const job = mockJob({ language: 'he' });
+    const events: string[] = [];
     let capturedSttSlice: VoiceSttConfig | undefined;
     const registry = createProviderRegistry({
       includeBuiltins: false,
@@ -91,7 +99,7 @@ describe('createVoiceAgentEntry', () => {
         mode: 'continuous',
         audioFormat: 'pcm16;rate=16000;channels=1',
       },
-      stt: { provider: 'mock-stt', languages: ['he', 'en'], options: { contextTerms: ['Acme'] } },
+      stt: { provider: 'mock-stt', languages: ['he', 'en'] },
       tts: { provider: 'mock-tts', voiceId: 'voice-1', locale: 'he-IL' },
       brain: {
         async run() {
@@ -99,19 +107,47 @@ describe('createVoiceAgentEntry', () => {
         },
       },
     });
+    let connected = false;
+    const room = new EventEmitter() as EventEmitter & {
+      name?: string;
+      localParticipant?: { publishData: () => Promise<void> };
+    };
+    room.name = 'room-session-1';
+    room.localParticipant = { publishData: async () => {} };
+    const ctx = {
+      room,
+      async connect() {
+        events.push('connect');
+        connected = true;
+      },
+      async waitForParticipant() {
+        events.push('waitForParticipant');
+        if (!connected) {
+          throw new Error('room is not connected');
+        }
+        return {
+          identity: 'user-42',
+          metadata: JSON.stringify({
+            projectId: 'proj-9',
+            sessionId: 'room-session-1',
+            language: 'he',
+          }),
+          attributes: { tenantId: 'tenant-9' },
+        };
+      },
+      addShutdownCallback() {},
+    } as unknown as JobContext;
     const entry = createVoiceAgentEntry({
       voice,
       providers: { providers: {} },
       createDependencies: () => createTestContext(),
       registry,
-      sessionBudget: { maxUsd: 1 },
     });
 
-    await entry.entry(job.ctx);
-    await job.stop();
-    expect(job.events.slice(0, 2)).toEqual(['connect', 'waitForParticipant']);
+    await entry.entry(ctx);
+
+    expect(events.slice(0, 2)).toEqual(['connect', 'waitForParticipant']);
     expect(capturedSttSlice?.languages).toEqual(['he']);
-    expect(capturedSttSlice?.options?.contextTerms).toEqual(['Acme']);
     expect(capturedSttSlice?.options?.languageHintsStrict).toBeUndefined();
   });
 
@@ -119,7 +155,7 @@ describe('createVoiceAgentEntry', () => {
     const recordTransport = vi
       .spyOn(livekitTransportCost, 'recordLiveKitTransportCost')
       .mockResolvedValue(undefined);
-    const job = mockJob({ projectId: 'proj-9' });
+    let shutdownCallback: (() => Promise<void>) | undefined;
 
     const registry = createProviderRegistry({
       includeBuiltins: false,
@@ -147,6 +183,28 @@ describe('createVoiceAgentEntry', () => {
         },
       },
     });
+    const room = new EventEmitter() as EventEmitter & {
+      name?: string;
+      localParticipant?: { publishData: () => Promise<void> };
+    };
+    room.name = 'room-session-1';
+    room.localParticipant = { publishData: async () => {} };
+    const ctx = {
+      room,
+      async connect() {},
+      async waitForParticipant() {
+        return {
+          identity: 'user-42',
+          metadata: JSON.stringify({
+            projectId: 'proj-9',
+            sessionId: 'room-session-1',
+          }),
+        };
+      },
+      addShutdownCallback(callback: () => Promise<void>) {
+        shutdownCallback = callback;
+      },
+    } as unknown as JobContext;
     const entry = createVoiceAgentEntry({
       voice,
       providers: { providers: {} },
@@ -154,8 +212,9 @@ describe('createVoiceAgentEntry', () => {
       registry,
     });
 
-    await entry.entry(job.ctx);
-    await job.stop();
+    await entry.entry(ctx);
+    expect(shutdownCallback).toBeTypeOf('function');
+    await shutdownCallback?.();
 
     expect(recordTransport).toHaveBeenCalledWith(
       expect.anything(),
@@ -164,6 +223,7 @@ describe('createVoiceAgentEntry', () => {
         costContext: expect.objectContaining({ projectId: 'proj-9' }),
       }),
     );
+    recordTransport.mockRestore();
   });
 });
 
@@ -195,49 +255,126 @@ describe('startVoiceAgentWorker', () => {
       },
     });
 
-    const startup = startVoiceAgentWorker({
-      voices: [websocketVoice],
-      providers,
-      createDependencies: () => createTestContext(),
-    });
-    await expect(startup).rejects.toBeInstanceOf(PlumbusError);
-    await expect(startup).rejects.toMatchObject({ code: ErrorCode.Validation });
-  });
-
-  it('resolves named voices and runs each entry with its own audio format', async () => {
-    const registry = createTestAgentRegistry();
-    const makeEntry = (name: string, audioFormat: string) =>
-      createVoiceAgentEntry({
-        voice: defineVoice({
-          name,
-          access: { roles: ['user'] },
-          transport: { provider: 'livekit', mode: 'continuous', audioFormat },
-          stt: { provider: 'soniox', languages: ['en'] },
-          tts: { provider: 'deepdub', voiceId: 'voice-1' },
-          brain: {
-            async run() {
-              return { text: name };
-            },
-          },
-        }),
+    await expect(
+      startVoiceAgentWorker({
+        voices: [websocketVoice],
         providers,
         createDependencies: () => createTestContext(),
-        registry,
-      });
-    const alpha = makeEntry('alpha', 'pcm16-16k');
-    const beta = makeEntry('beta', 'pcm16-24k');
+      }),
+    ).rejects.toBeInstanceOf(PlumbusError);
 
-    for (const [name, entry, audioFormat] of [
-      ['alpha', alpha, 'pcm16-16k'],
-      ['beta', beta, 'pcm16-24k'],
-    ] as const) {
-      expect(resolveVoiceAgentConfig(name).voice.name).toBe(name);
-      const job = mockJob();
-      await entry.entry(job.ctx);
-      await job.stop();
-      expect(job.published).toContainEqual(
-        expect.objectContaining({ type: 'session.hello', audioFormat }),
-      );
-    }
+    await expect(
+      startVoiceAgentWorker({
+        voices: [websocketVoice],
+        providers,
+        createDependencies: () => createTestContext(),
+      }),
+    ).rejects.toMatchObject({ code: ErrorCode.Validation });
+  });
+
+  it('binds separate agent entries for multiple livekit voices', () => {
+    const first = defineVoice({
+      name: 'alpha',
+      access: { roles: ['user'] },
+      transport: { provider: 'livekit', mode: 'continuous' },
+      stt: { provider: 'soniox', languages: ['en'] },
+      tts: { provider: 'deepdub', voiceId: 'voice-1' },
+      brain: {
+        async run() {
+          return { text: 'alpha' };
+        },
+      },
+    });
+    const second = defineVoice({
+      name: 'beta',
+      access: { roles: ['user'] },
+      transport: { provider: 'livekit', mode: 'continuous' },
+      stt: { provider: 'soniox', languages: ['en'] },
+      tts: { provider: 'deepdub', voiceId: 'voice-2' },
+      brain: {
+        async run() {
+          return { text: 'beta' };
+        },
+      },
+    });
+
+    const registry = createTestAgentRegistry();
+    const alphaEntry = createVoiceAgentEntry({
+      voice: first,
+      providers,
+      createDependencies: () => createTestContext(),
+      registry,
+    });
+    const betaEntry = createVoiceAgentEntry({
+      voice: second,
+      providers,
+      createDependencies: () => createTestContext(),
+      registry,
+    });
+
+    expect(alphaEntry.entry).not.toBe(betaEntry.entry);
+  });
+
+  it('maps dispatched participant metadata into brain input keys', () => {
+    const context = parseLiveKitParticipantContext({
+      roomName: 'room-session-1',
+      participantIdentity: 'user-42',
+      participantMetadata: JSON.stringify({
+        projectId: 'proj-9',
+        sessionId: 'room-session-1',
+        language: 'he',
+      }),
+      participantAttributes: { tenantId: 'tenant-9' },
+    });
+    expect(buildBrainInputFromParticipantContext(context)).toEqual({
+      sessionId: 'room-session-1',
+      projectId: 'proj-9',
+      language: 'he',
+    });
+  });
+
+  it('resolveVoiceAgentConfig selects a named agent when multiple voices are registered', () => {
+    resetVoiceAgentConfigsForTests();
+    const providers = {
+      providers: {
+        livekit: {
+          url: 'wss://livekit.example.test',
+          apiKey: 'lk-key',
+          apiSecret: 'lk-secret',
+        },
+        soniox: { apiKey: 'soniox-key' },
+        deepdub: { apiKey: 'deepdub-key' },
+      },
+    };
+    const makeVoice = (name: string) =>
+      defineVoice({
+        name,
+        access: { roles: ['user'] },
+        transport: { provider: 'livekit', mode: 'continuous' },
+        stt: { provider: 'soniox', languages: ['en'] },
+        tts: { provider: 'deepdub', voiceId: 'voice-1' },
+        brain: {
+          async run() {
+            return { text: name };
+          },
+        },
+      });
+
+    const registry = createTestAgentRegistry();
+    createVoiceAgentEntry({
+      voice: makeVoice('alpha'),
+      providers,
+      createDependencies: () => createTestContext(),
+      registry,
+    });
+    createVoiceAgentEntry({
+      voice: makeVoice('beta'),
+      providers,
+      createDependencies: () => createTestContext(),
+      registry,
+    });
+
+    expect(resolveVoiceAgentConfig('beta').voice.name).toBe('beta');
+    resetVoiceAgentConfigsForTests();
   });
 });

@@ -89,11 +89,19 @@ describe('shared decision audit', () => {
       kind: 'invalid_response',
     });
   });
-  it('[S09] enforces deadlines even when an injected fetch ignores AbortSignal', {
-    timeout: 150,
-  }, async () => {
-    const post = postWith(() => new Promise<Response>(() => undefined), { timeoutMs: 15 });
-    await expect(post({})).rejects.toMatchObject({ kind: 'timeout' });
+  it('[S09] enforces deadlines even when an injected fetch ignores AbortSignal', async () => {
+    const pending = postWith(() => new Promise<Response>(() => undefined), { timeoutMs: 15 })(
+      {},
+    ).catch((e: unknown) => e);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const sentinel = new Promise((resolve) => {
+      timer = setTimeout(() => resolve({ kind: 'hung' }), 150);
+    });
+    try {
+      expect(await Promise.race([pending, sentinel])).toMatchObject({ kind: 'timeout' });
+    } finally {
+      clearTimeout(timer);
+    }
   });
   it('[S10] ignores failures while disposing an HTTP error body', async () => {
     const body = new ReadableStream({

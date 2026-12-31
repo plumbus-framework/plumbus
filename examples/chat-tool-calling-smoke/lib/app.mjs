@@ -4,14 +4,14 @@
 // Flow of a turn: scope preflight (chat.scopeCheck) -> tool phase (chat.toolRound;
 // the model may call allowlisted tools; the runtime runs them via executeCapability)
 // -> answer phase (chat.turn). We allowlist a single READ-ONLY capability (getWeather,
-// empty effects => "auto" mode), so an in-memory session store is enough.
+// empty effects => "auto" mode), so nothing needs confirmation and no database/store
+// is involved — the whole turn runs in-memory.
 import { randomUUID } from 'node:crypto';
 import {
   PromptRegistry,
   createAIService,
   createChatRegistry,
   createExecutionContext,
-  createInMemoryChatSessionStore,
   createOpenAIAdapter,
   chatScopeCheckPrompt,
   chatToolRoundPrompt,
@@ -22,6 +22,7 @@ import {
   singleProviderConfig,
   z,
 } from './deps.mjs';
+import { createInMemoryData } from './in-memory-data.mjs';
 
 /**
  * A read-only tool the model can call. All effect arrays are empty, so the tool
@@ -80,7 +81,12 @@ export function buildApp(config) {
     singleProviderConfig(adapter, { promptRegistry: prompts, defaultModel: config.model }),
   );
 
-  // 3. This local resolver keys capabilities by the bare names in our allowlist.
+  // 3. In-memory ExecutionContext (no vitest, no Postgres): real ctx.ai +
+  //    auto-vivifying in-memory data + a capability resolver the tool phase uses
+  //    (it calls ctx.__runtime.resolveCapability(name) then executeCapability).
+  //    We resolve by the BARE capability name used in the allowlist — the provider
+  //    tool-name grammar (^[A-Za-z][A-Za-z0-9_-]{0,63}$) forbids the dotted canonical
+  //    `${domain}.${name}` that the core CapabilityRegistry keys by.
   const getWeather = defineGetWeather();
   const capabilitiesByName = new Map([[getWeather.name, getWeather]]);
   const ctx = createExecutionContext({
@@ -91,9 +97,7 @@ export function buildApp(config) {
       tenantId: 'smoke-tenant',
       provider: 'smoke',
     },
-    data: {},
-    // Tool execution requires an audit recorder even in a database-free smoke.
-    audit: { async record() {} },
+    data: createInMemoryData(),
     ai,
     resolveCapability: (name) => capabilitiesByName.get(name),
   });
@@ -120,7 +124,7 @@ export function buildApp(config) {
   // 5. Chat registry lets Path B verify chat.toolRound / chat.scopeCheck are registered.
   const chatRegistry = createChatRegistry(prompts);
 
-  return { ctx, chat, chatRegistry, sessionStore: createInMemoryChatSessionStore() };
+  return { ctx, chat, chatRegistry };
 }
 
 /**
@@ -128,16 +132,12 @@ export function buildApp(config) {
  * tool.completed, message.delta, turn.completed, ...).
  */
 export function runTurn(app, message, { audience = 'user', locale = 'en' } = {}) {
-  return runChatTurn(
-    app.ctx,
-    {
-      chatDefinition: app.chat,
-      sessionId: randomUUID(),
-      userMessage: message,
-      audience,
-      locale,
-      registry: app.chatRegistry,
-    },
-    { sessionStore: app.sessionStore },
-  );
+  return runChatTurn(app.ctx, {
+    chatDefinition: app.chat,
+    sessionId: randomUUID(),
+    userMessage: message,
+    audience,
+    locale,
+    registry: app.chatRegistry,
+  });
 }

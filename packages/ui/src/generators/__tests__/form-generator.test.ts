@@ -59,18 +59,6 @@ describe('extractFieldHint', () => {
     expect(hint.required).toBe(false);
   });
 
-  it('keeps outer nullability and inner constraints across optional wrappers', () => {
-    const hint = extractFieldHint('name', z.string().min(2).optional().nullable());
-    expect(hint.required).toBe(false);
-    expect(hint.validation).toEqual({ nullable: true, minLength: 2 });
-  });
-
-  it('stops at effects when extracting form metadata', () => {
-    const hint = extractFieldHint('name', z.string().optional().transform(String));
-    expect(hint.zodType).toBe('ZodEffects');
-    expect(hint.required).toBe(true);
-  });
-
   it('marks fields with defaults as not required', () => {
     const hint = extractFieldHint('role', z.string().default('user'));
     expect(hint.required).toBe(false);

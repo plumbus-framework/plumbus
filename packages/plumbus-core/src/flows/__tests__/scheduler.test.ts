@@ -263,9 +263,9 @@ function createTransactionalMockDb(options: {
 
   const db = {
     async transaction<T>(fn: (tx: any) => Promise<T>): Promise<T> {
-      let stagedSchedules = committedSchedules.map((r) => ({ ...r }));
+      const stagedSchedules = committedSchedules.map((r) => ({ ...r }));
       const stagedTicks = committedTicks.map((t) => ({ ...t }));
-      let stagedTickKeys = new Set(
+      const stagedTickKeys = new Set(
         stagedTicks.map((t) => `${t.scheduleId}:${t.scheduledFor.getTime()}`),
       );
       const stagedExecutions = committedExecutions.map((e) => ({ ...e }));
@@ -303,21 +303,6 @@ function createTransactionalMockDb(options: {
       };
 
       const tx: any = {
-        async transaction<T>(savepoint: (tx: unknown) => Promise<T>) {
-          const schedules = stagedSchedules.map((row) => ({ ...row }));
-          const keys = new Set(stagedTickKeys);
-          const ticks = stagedTicks.length;
-          const executions = stagedExecutions.length;
-          try {
-            return await savepoint(tx);
-          } catch (error) {
-            stagedSchedules = schedules;
-            stagedTickKeys = keys;
-            stagedTicks.length = ticks;
-            stagedExecutions.length = executions;
-            throw error;
-          }
-        },
         execute: executeFn,
         select() {
           return {
@@ -851,7 +836,7 @@ describe('batched runPoll() and SQL verification', () => {
     expect(mock.schedules.every((s) => s.lastRunAt === null)).toBe(true);
   });
 
-  it('wakes only the committed execution after a batch fails input validation', async () => {
+  it('rolls back the entire batch and emits zero wakes when a flow fails input validation', async () => {
     const now = new Date('2026-06-01T12:00:00.000Z');
     const registry = new FlowRegistry();
     const goodFlow = makeScheduledFlow('good-input-flow', { cron: 'every:1m', timezone: 'UTC' });
@@ -874,15 +859,10 @@ describe('batched runPoll() and SQL verification', () => {
       engine: { wake } as any,
     });
 
-    expect(await scheduler.poll()).toBe(1);
-    expect(mock.executions).toMatchObject([{ flowName: goodFlow.name }]);
-    expect(mock.ticks).toMatchObject([{ executionId: mock.executions[0]?.id }]);
-    expect(wake).toHaveBeenCalledExactlyOnceWith(mock.executions[0]?.id);
-    expect(mock.schedules[1]?.lastRunAt).toBeNull();
     await expect(scheduler.poll()).rejects.toThrow('invalid input');
-    expect(wake).toHaveBeenCalledTimes(1);
-    expect(mock.ticks).toHaveLength(1);
-    expect(mock.executions).toHaveLength(1);
+    expect(wake).not.toHaveBeenCalled();
+    expect(mock.ticks).toHaveLength(0);
+    expect(mock.executions).toHaveLength(0);
   });
 
   it('falls back cleanly on minimal unit-test mocks without tx.execute, .groupBy(), or multi-row .returning()', async () => {
@@ -1022,7 +1002,6 @@ describe('scheduler batching and drain behavior', () => {
     const db = {
       transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => {
         const tx = {
-          transaction: async (savepoint: (tx: unknown) => Promise<unknown>) => savepoint(tx),
           execute: vi.fn(async () => [{ now: new Date('2026-01-01T00:00:00Z') }]),
           select: vi.fn(() => ({ from: vi.fn(async () => []) })),
           insert: vi.fn(() => ({
@@ -1072,7 +1051,6 @@ describe('scheduler batching and drain behavior', () => {
         txCount++;
         const seenInTx = new Set<string>();
         const tx = {
-          transaction: async (savepoint: (tx: unknown) => Promise<unknown>) => savepoint(tx),
           execute: vi.fn(async (query?: SQL) => {
             if (query) {
               const compiled = dialect.sqlToQuery(query);
@@ -1219,7 +1197,6 @@ describe('scheduler batching and drain behavior', () => {
     const db = {
       transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => {
         const tx = {
-          transaction: async (savepoint: (tx: unknown) => Promise<unknown>) => savepoint(tx),
           execute: vi.fn(async (query?: SQL) => {
             if (query) {
               const compiled = dialect.sqlToQuery(query);
@@ -1384,7 +1361,6 @@ describe('scheduler batching and drain behavior', () => {
     const db = {
       transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => {
         const tx = {
-          transaction: async (savepoint: (tx: unknown) => Promise<unknown>) => savepoint(tx),
           execute: vi.fn(async (query?: SQL) => {
             if (query) {
               const compiled = dialect.sqlToQuery(query);
@@ -1530,7 +1506,6 @@ describe('scheduler batching and drain behavior', () => {
     const db = {
       transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => {
         const tx = {
-          transaction: async (savepoint: (tx: unknown) => Promise<unknown>) => savepoint(tx),
           execute: vi.fn(async (query?: SQL) => {
             if (query) {
               const compiled = dialect.sqlToQuery(query);
@@ -1698,7 +1673,6 @@ describe('scheduler batching and drain behavior', () => {
     const db = {
       transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => {
         const tx = {
-          transaction: async (savepoint: (tx: unknown) => Promise<unknown>) => savepoint(tx),
           execute: vi.fn(async (query?: SQL) => {
             if (query) {
               const compiled = dialect.sqlToQuery(query);

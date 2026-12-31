@@ -1,4 +1,3 @@
-import { encodePcm16 } from './pcm-fixtures.js';
 import { describe, expect, it } from 'vitest';
 import { VoiceSessionController } from '../voice-session-controller.js';
 import { defineVoice } from '../../define/defineVoice.js';
@@ -9,160 +8,230 @@ import {
   createMockTransportProvider,
 } from '../../testing/index.js';
 
-function setupRepairSession(voiceConfig: {
-  endpointDuringConnect?: boolean;
-  onHearingRepair?: Parameters<typeof defineVoice>[0]['onHearingRepair'];
-  toneProfiles?: Parameters<typeof defineVoice>[0]['toneProfiles'];
-}) {
-  const ttsCalls: Array<{ text: string; params: unknown }> = [];
-  const brainCalls: string[] = [];
-
-  const voice = defineVoice({
-    name: 'repairHookVoice',
-    access: {},
-    transport: { provider: 'livekit', mode: 'continuous', audioFormat: 'pcm16-16k' },
-    stt: { provider: 'mock-stt' },
-    tts: { provider: 'mock-tts' },
-    brain: {
-      async run(_ctx, args) {
-        brainCalls.push(args.transcript ?? '');
-        return { text: 'brain response' };
-      },
-    },
-    ...(voiceConfig.toneProfiles ? { toneProfiles: voiceConfig.toneProfiles } : {}),
-    ...(voiceConfig.onHearingRepair ? { onHearingRepair: voiceConfig.onHearingRepair } : {}),
-  });
-
-  let endpointHandler: (() => void) | undefined;
-  const sttProvider = createMockSTTProvider({
-    connect(args) {
-      if (voiceConfig.endpointDuringConnect) void args.onEndpoint?.();
-      endpointHandler = () => {
-        void args.onEndpoint?.();
-      };
-    },
-  });
-
-  const controller = new VoiceSessionController({
-    voice,
-    sessionId: 'repair-hook',
-    ctx: createTestContext(),
-    brainInput: { language: 'he' },
-    sttProvider,
-    ttsProvider: createMockTTSProvider({
-      async *synthesizeStream(text, params) {
-        ttsCalls.push({ text, params });
-        yield new Uint8Array([1, 2]);
-      },
-    }),
-    transportProvider: createMockTransportProvider(),
-    onEvent: async () => {},
-  });
-
-  return { controller, endpointHandler: () => endpointHandler?.(), ttsCalls, brainCalls };
-}
-
-async function triggerEmptyEndpointRepair(session: ReturnType<typeof setupRepairSession>) {
-  await session.controller.hello();
-  await session.controller.handleAudioChunk(encodePcm16([0.5, -0.5, 0.4, -0.4]));
-  session.endpointHandler();
-  await new Promise((resolve) => setTimeout(resolve, 0));
-}
-
-function setupLowConfidenceSession(voiceConfig: {
-  onHearingRepair?: Parameters<typeof defineVoice>[0]['onHearingRepair'];
-  toneProfiles?: Parameters<typeof defineVoice>[0]['toneProfiles'];
-}) {
-  const ttsCalls: Array<{ text: string; params: unknown }> = [];
-  const brainCalls: string[] = [];
-
-  const voice = defineVoice({
-    name: 'repairLowConfidenceVoice',
-    access: {},
-    transport: { provider: 'livekit', mode: 'continuous' },
-    stt: { provider: 'mock-stt', options: { lowConfidenceThreshold: 0.55 } },
-    tts: { provider: 'mock-tts' },
-    brain: {
-      async run(_ctx, args) {
-        brainCalls.push(args.transcript ?? '');
-        return { text: 'brain response' };
-      },
-    },
-    ...(voiceConfig.toneProfiles ? { toneProfiles: voiceConfig.toneProfiles } : {}),
-    ...(voiceConfig.onHearingRepair ? { onHearingRepair: voiceConfig.onHearingRepair } : {}),
-  });
-
-  const sttProvider = createMockSTTProvider({
-    connect(args) {
-      queueMicrotask(async () => {
-        await args.onTranscript?.({
-          text: 'John דוד',
-          final: true,
-          confidence: 0.4,
-          language: 'he',
-        });
-        await args.onEndpoint?.();
-      });
-    },
-  });
-
-  const controller = new VoiceSessionController({
-    voice,
-    sessionId: 'repair-low-confidence',
-    ctx: createTestContext(),
-    brainInput: { language: 'he' },
-    sttProvider,
-    ttsProvider: createMockTTSProvider({
-      async *synthesizeStream(text, params) {
-        ttsCalls.push({ text, params });
-        yield new Uint8Array([1]);
-      },
-    }),
-    transportProvider: createMockTransportProvider(),
-    onEvent: async () => {},
-  });
-
-  return { controller, ttsCalls, brainCalls };
-}
-
-async function triggerLowConfidence(session: ReturnType<typeof setupLowConfidenceSession>) {
-  await session.controller.hello();
-  await new Promise((resolve) => setTimeout(resolve, 50));
+function encodePcm16(samples: number[]): Uint8Array {
+  const output = new Uint8Array(samples.length * 2);
+  const view = new DataView(output.buffer);
+  for (let index = 0; index < samples.length; index += 1) {
+    view.setInt16(index * 2, Math.round((samples[index] ?? 0) * 32_767), true);
+  }
+  return output;
 }
 
 describe('voice session hearing repair', () => {
   it('does not speak a repair prompt on empty endpoint without speech energy', async () => {
-    const { controller, brainCalls, ttsCalls } = setupRepairSession({
-      endpointDuringConnect: true,
+    const brainCalls: string[] = [];
+    const ttsTexts: string[] = [];
+
+    const voice = defineVoice({
+      name: 'repairVoice',
+      access: {},
+      transport: { provider: 'livekit', mode: 'continuous' },
+      stt: { provider: 'mock-stt' },
+      tts: { provider: 'mock-tts' },
+      brain: {
+        async run(_ctx, args) {
+          brainCalls.push(args.transcript ?? '');
+          return { text: 'brain response' };
+        },
+      },
     });
+
+    const sttProvider = createMockSTTProvider({
+      connect(args) {
+        void args.onEndpoint?.();
+      },
+    });
+
+    const controller = new VoiceSessionController({
+      voice,
+      sessionId: 'repair-empty',
+      ctx: createTestContext(),
+      brainInput: { language: 'he' },
+      sttProvider,
+      ttsProvider: createMockTTSProvider({
+        async *synthesizeStream(text) {
+          ttsTexts.push(text);
+          yield new Uint8Array([1, 2]);
+        },
+      }),
+      transportProvider: createMockTransportProvider(),
+      onEvent: async () => {},
+    });
+
     await controller.hello();
     await new Promise((resolve) => setTimeout(resolve, 0));
 
     expect(brainCalls).toEqual([]);
-    expect(ttsCalls).toEqual([]);
+    expect(ttsTexts).toEqual([]);
   });
 
   it('speaks a repair prompt on empty endpoint after speech energy', async () => {
-    const session = setupRepairSession({});
-    await triggerEmptyEndpointRepair(session);
-    expect(session.ttsCalls.map((call) => call.text)).toEqual([
-      'לא הצלחתי לשמוע את זה ברור. אפשר לחזור שוב?',
-    ]);
+    const ttsTexts: string[] = [];
+
+    const voice = defineVoice({
+      name: 'repairVoiceEnergy',
+      access: {},
+      transport: { provider: 'livekit', mode: 'continuous', audioFormat: 'pcm16-16k' },
+      stt: { provider: 'mock-stt' },
+      tts: { provider: 'mock-tts' },
+      brain: {
+        async run() {
+          return { text: 'brain response' };
+        },
+      },
+    });
+
+    let endpointHandler: (() => void) | undefined;
+    const sttProvider = createMockSTTProvider({
+      connect(args) {
+        endpointHandler = () => {
+          void args.onEndpoint?.();
+        };
+      },
+    });
+
+    const controller = new VoiceSessionController({
+      voice,
+      sessionId: 'repair-energy',
+      ctx: createTestContext(),
+      brainInput: { language: 'he' },
+      sttProvider,
+      ttsProvider: createMockTTSProvider({
+        async *synthesizeStream(text) {
+          ttsTexts.push(text);
+          yield new Uint8Array([1, 2]);
+        },
+      }),
+      transportProvider: createMockTransportProvider(),
+      onEvent: async () => {},
+    });
+
+    await controller.hello();
+    await controller.handleAudioChunk(encodePcm16([0.5, -0.5, 0.4, -0.4]));
+    endpointHandler?.();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(ttsTexts).toEqual(['לא הצלחתי לשמוע את זה ברור. אפשר לחזור שוב?']);
   });
 
   it('runs a normal turn for a low-confidence transcript when no hook is configured', async () => {
-    const session = setupLowConfidenceSession({});
-    await triggerLowConfidence(session);
+    const brainCalls: string[] = [];
+    const ttsTexts: string[] = [];
+
+    const voice = defineVoice({
+      name: 'repairNameVoice',
+      access: {},
+      transport: { provider: 'livekit', mode: 'continuous' },
+      stt: { provider: 'mock-stt', options: { lowConfidenceThreshold: 0.55 } },
+      tts: { provider: 'mock-tts' },
+      brain: {
+        async run(_ctx, args) {
+          brainCalls.push(args.transcript ?? '');
+          return { text: 'brain response' };
+        },
+      },
+    });
+
+    const sttProvider = createMockSTTProvider({
+      connect(args) {
+        queueMicrotask(async () => {
+          await args.onTranscript?.({
+            text: 'John דוד',
+            final: true,
+            confidence: 0.4,
+            language: 'he',
+          });
+          await args.onEndpoint?.();
+        });
+      },
+    });
+
+    const controller = new VoiceSessionController({
+      voice,
+      sessionId: 'repair-name',
+      ctx: createTestContext(),
+      brainInput: { language: 'he' },
+      sttProvider,
+      ttsProvider: createMockTTSProvider({
+        async *synthesizeStream(text) {
+          ttsTexts.push(text);
+          yield new Uint8Array([1]);
+        },
+      }),
+      transportProvider: createMockTransportProvider(),
+      onEvent: async () => {},
+    });
+
+    await controller.hello();
+    await new Promise((resolve) => setTimeout(resolve, 50));
 
     // The framework never judges transcript content on its own: no repair
     // speech, and the low-confidence transcript still becomes a normal turn
     // (the only synthesized text is the brain's reply).
-    expect(session.brainCalls).toEqual(['John דוד']);
-    expect(session.ttsCalls.map((call) => call.text)).toEqual(['brain response']);
+    expect(brainCalls).toEqual(['John דוד']);
+    expect(ttsTexts).toEqual(['brain response']);
   });
 });
 
 describe('voice session hearing repair — app onHearingRepair hook', () => {
+  function setupRepairSession(voiceConfig: {
+    onHearingRepair?: Parameters<typeof defineVoice>[0]['onHearingRepair'];
+    toneProfiles?: Parameters<typeof defineVoice>[0]['toneProfiles'];
+  }) {
+    const ttsCalls: Array<{ text: string; params: unknown }> = [];
+    const brainCalls: string[] = [];
+
+    const voice = defineVoice({
+      name: 'repairHookVoice',
+      access: {},
+      transport: { provider: 'livekit', mode: 'continuous', audioFormat: 'pcm16-16k' },
+      stt: { provider: 'mock-stt' },
+      tts: { provider: 'mock-tts' },
+      brain: {
+        async run(_ctx, args) {
+          brainCalls.push(args.transcript ?? '');
+          return { text: 'brain response' };
+        },
+      },
+      ...(voiceConfig.toneProfiles ? { toneProfiles: voiceConfig.toneProfiles } : {}),
+      ...(voiceConfig.onHearingRepair ? { onHearingRepair: voiceConfig.onHearingRepair } : {}),
+    });
+
+    let endpointHandler: (() => void) | undefined;
+    const sttProvider = createMockSTTProvider({
+      connect(args) {
+        endpointHandler = () => {
+          void args.onEndpoint?.();
+        };
+      },
+    });
+
+    const controller = new VoiceSessionController({
+      voice,
+      sessionId: 'repair-hook',
+      ctx: createTestContext(),
+      brainInput: { language: 'he' },
+      sttProvider,
+      ttsProvider: createMockTTSProvider({
+        async *synthesizeStream(text, params) {
+          ttsCalls.push({ text, params });
+          yield new Uint8Array([1, 2]);
+        },
+      }),
+      transportProvider: createMockTransportProvider(),
+      onEvent: async () => {},
+    });
+
+    return { controller, endpointHandler: () => endpointHandler?.(), ttsCalls, brainCalls };
+  }
+
+  async function triggerEmptyEndpointRepair(session: ReturnType<typeof setupRepairSession>) {
+    await session.controller.hello();
+    await session.controller.handleAudioChunk(encodePcm16([0.5, -0.5, 0.4, -0.4]));
+    session.endpointHandler();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
   it('speaks the hook-provided text instead of the built-in default', async () => {
     const session = setupRepairSession({
       onHearingRepair: () => 'custom app repair line',
@@ -242,6 +311,67 @@ describe('voice session hearing repair — app onHearingRepair hook', () => {
   });
 
   // ── low_confidence signals: the app hook owns the content decision ──
+
+  function setupLowConfidenceSession(voiceConfig: {
+    onHearingRepair?: Parameters<typeof defineVoice>[0]['onHearingRepair'];
+    toneProfiles?: Parameters<typeof defineVoice>[0]['toneProfiles'];
+  }) {
+    const ttsCalls: Array<{ text: string; params: unknown }> = [];
+    const brainCalls: string[] = [];
+
+    const voice = defineVoice({
+      name: 'repairLowConfidenceVoice',
+      access: {},
+      transport: { provider: 'livekit', mode: 'continuous' },
+      stt: { provider: 'mock-stt', options: { lowConfidenceThreshold: 0.55 } },
+      tts: { provider: 'mock-tts' },
+      brain: {
+        async run(_ctx, args) {
+          brainCalls.push(args.transcript ?? '');
+          return { text: 'brain response' };
+        },
+      },
+      ...(voiceConfig.toneProfiles ? { toneProfiles: voiceConfig.toneProfiles } : {}),
+      ...(voiceConfig.onHearingRepair ? { onHearingRepair: voiceConfig.onHearingRepair } : {}),
+    });
+
+    const sttProvider = createMockSTTProvider({
+      connect(args) {
+        queueMicrotask(async () => {
+          await args.onTranscript?.({
+            text: 'John דוד',
+            final: true,
+            confidence: 0.4,
+            language: 'he',
+          });
+          await args.onEndpoint?.();
+        });
+      },
+    });
+
+    const controller = new VoiceSessionController({
+      voice,
+      sessionId: 'repair-low-confidence',
+      ctx: createTestContext(),
+      brainInput: { language: 'he' },
+      sttProvider,
+      ttsProvider: createMockTTSProvider({
+        async *synthesizeStream(text, params) {
+          ttsCalls.push({ text, params });
+          yield new Uint8Array([1]);
+        },
+      }),
+      transportProvider: createMockTransportProvider(),
+      onEvent: async () => {},
+    });
+
+    return { controller, ttsCalls, brainCalls };
+  }
+
+  async function triggerLowConfidence(session: ReturnType<typeof setupLowConfidenceSession>) {
+    await session.controller.hello();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
 
   it('passes the raw transcript, confidence, and language to the hook', async () => {
     const hookArgs: Array<{

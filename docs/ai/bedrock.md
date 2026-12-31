@@ -299,7 +299,7 @@ Titan accepts one text per call, so a corpus ingest is N round trips — up to `
 
 Returns `embeddings`, `usage.totalTokens` (sum of `inputTextTokenCount`), and **`cost`** when a rate is known.
 
-App code should not call the adapter directly for product features — wire the same adapter into `createRAGPipeline({ provider, vectorStore })`, ingest with `ragPipeline.ingest` and retrieve with `ctx.ai.retrieve`. Mantle OpenAI mode typically cannot embed.
+App code should not call the adapter directly for product features — wire the same adapter into `createRAGPipeline({ provider })` and use `ctx.ai.retrieve` / `plumbus rag ingest`. Mantle OpenAI mode typically cannot embed.
 
 ---
 
@@ -500,8 +500,8 @@ const ai = createAIService({
 // await ctx.ai.retrieve({ query: 'refund policy' });
 // Ingest programmatically: await ragPipeline.ingest({ documentId, content, source, … }).
 //
-// `plumbus rag ingest` requires ai.provider = "openai" and a durable app store.
-// It rejects Bedrock configuration before embedding. For Titan embeddings, ingest
+// Note: `plumbus rag ingest` today builds an OpenAI embedding adapter from
+// `ai.apiKey` — it does **not** auto-use Bedrock. For Titan embeddings, ingest
 // via `ragPipeline.ingest` (or your app bootstrap) with this adapter.
 ```
 

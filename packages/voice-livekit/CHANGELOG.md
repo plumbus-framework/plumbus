@@ -1,9 +1,5 @@
 # Changelog
 
-## Unreleased
-
-- Session tokens carry the server-supplied identity and session ID. Use PCM output for OpenAI and ElevenLabs playback.
-
 ## 0.3.3 — 2026-12-30
 
 ### Performance

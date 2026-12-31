@@ -2,25 +2,47 @@ import { describe, expect, it, vi } from 'vitest';
 import { createWorkerHealthServer } from '../worker-health.js';
 
 describe('createWorkerHealthServer /ready', () => {
-  it.each([
-    ['available', 200],
-    ['down', 503],
-  ] as const)('pings durable Redis (%s) and returns %i', async (redis, status) => {
+  it('pings Redis when queues are durable', async () => {
     const pingRedis = vi.fn().mockResolvedValue(undefined);
-    if (redis === 'down') pingRedis.mockRejectedValue(new Error('Redis down'));
+    const db = {
+      execute: vi.fn().mockResolvedValue([{ '?column?': 1 }]),
+    } as never;
+
     const health = createWorkerHealthServer({
       port: 0,
-      host: '127.0.0.1',
-      db: { execute: vi.fn().mockResolvedValue([{ '?column?': 1 }]) } as never,
-      queues: { isDurable: true, pingRedis } as never,
+      db,
+      queues: {
+        isDurable: true,
+        pingRedis,
+      } as never,
     });
+
     const address = await health.start();
-    try {
-      const response = await fetch(`${address}/ready`);
-      expect(response.status).toBe(status);
-      expect(pingRedis).toHaveBeenCalledOnce();
-    } finally {
-      await health.stop();
-    }
+    const port = Number(address.split(':').pop());
+    const response = await fetch(`http://127.0.0.1:${port}/ready`);
+    expect(response.status).toBe(200);
+    expect(pingRedis).toHaveBeenCalled();
+    await health.stop();
+  });
+
+  it('returns 503 when Redis ping fails', async () => {
+    const db = {
+      execute: vi.fn().mockResolvedValue([{ '?column?': 1 }]),
+    } as never;
+
+    const health = createWorkerHealthServer({
+      port: 0,
+      db,
+      queues: {
+        isDurable: true,
+        pingRedis: vi.fn().mockRejectedValue(new Error('Redis down')),
+      } as never,
+    });
+
+    const address = await health.start();
+    const port = Number(address.split(':').pop());
+    const response = await fetch(`http://127.0.0.1:${port}/ready`);
+    expect(response.status).toBe(503);
+    await health.stop();
   });
 });

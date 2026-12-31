@@ -163,6 +163,7 @@ export function cognitoPoolDirectoryOn(
         users.push(projectPoolUser(entry));
         if (maxUsers !== undefined && users.length >= maxUsers) break;
       }
+      if (maxUsers !== undefined && users.length >= maxUsers) break;
       token = page.PaginationToken;
     } while (token);
     return users;

@@ -5,8 +5,7 @@
       "inputs": [
         "$TURBO_DEFAULT$",
         "$TURBO_ROOT$/examples/ai-decision-smoke/**/*.mjs",
-        "$TURBO_ROOT$/scripts/test.mjs",
-        "$TURBO_ROOT$/scripts/test-memory.mjs"
+        "$TURBO_ROOT$/scripts/test.mjs"
       ]
     }
   }

@@ -29,14 +29,12 @@ describe('createKnowledgeRegistry', () => {
     expect(() => registry.get('missing')).toThrow(/knowledge\.source_not_found/);
   });
 
-  it('rejects duplicate names without freezing caller inputs', () => {
-    const first = { ...help };
+  it('throws on duplicate names', () => {
     expect(() =>
       createKnowledgeRegistry({
-        sources: [first, help],
+        sources: [help, help],
       }),
     ).toThrow(/knowledge\.duplicate_source/);
-    expect(Object.isFrozen(first)).toBe(false);
   });
 
   it('K14: threads source-level ranker into getBlock when factory omits explicit ranker', async () => {

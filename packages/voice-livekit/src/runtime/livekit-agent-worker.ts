@@ -25,6 +25,7 @@ import {
   createTTSProvider,
   type VoiceProviderRegistry,
   VoiceSessionController,
+  validateVoiceProviders,
 } from '@plumbus/voice/session';
 import {
   createVoiceSessionBudget,
@@ -35,12 +36,11 @@ import {
   type VoiceProvidersConfig,
   type VoiceSessionBudgetConfig,
 } from '@plumbus/voice/provider-kit';
-import { agentAudioTrackName } from '../audio-track.js';
+import { DEFAULT_AGENT_AUDIO_TRACK_NAME } from '../client/session-helpers.js';
 import { recordLiveKitTransportCost } from '../cost/record-livekit-transport.js';
-import { forwardRemoteAudio } from '../noise-cancellation/create-inbound-audio-stream.js';
+import { createInboundAudioStream } from '../noise-cancellation/create-inbound-audio-stream.js';
 import type { StartVoiceAgentWorkerOptions, VoiceAgentWorkerHandle } from '../types.js';
-import { assertLiveKitTransport, resolveLiveKitProviders } from './livekit-providers.js';
-import { resolveLiveKitTts } from './livekit-tts.js';
+import { consumeAudioStream } from './consume-audio-stream.js';
 import {
   buildBrainInputFromParticipantContext,
   parseLiveKitParticipantContext,
@@ -75,7 +75,11 @@ export interface VoiceAgentEntryOptions {
   registry?: VoiceProviderRegistry;
 }
 
-interface VoiceAgentRuntimeConfig extends VoiceAgentEntryOptions {
+interface VoiceAgentRuntimeConfig {
+  voice: VoiceDefinition;
+  providers: VoiceProvidersConfig;
+  createDependencies: NonNullable<StartVoiceAgentWorkerOptions['createDependencies']>;
+  sessionBudget?: VoiceSessionBudgetConfig;
   registry: VoiceProviderRegistry;
 }
 
@@ -106,6 +110,27 @@ function buildVoiceAgentRuntimeConfig(options: VoiceAgentEntryOptions): VoiceAge
   };
 }
 
+function assertLiveKitTransport(registry: VoiceProviderRegistry): VoiceProviderRegistry {
+  if (registry.transport.has('livekit')) {
+    return registry;
+  }
+  throw new PlumbusError(
+    ErrorCode.DependencyViolation,
+    'LiveKit worker registry must include transport.livekit (LIVEKIT_TRANSPORT_REGISTRATION)',
+    { installPackage: '@plumbus/voice-livekit' },
+  );
+}
+
+function resolveAgentProviderRegistry(existing?: VoiceProviderRegistry): VoiceProviderRegistry {
+  if (!existing) {
+    throw new PlumbusError(
+      ErrorCode.DependencyViolation,
+      'LiveKit worker requires an explicit registry (pass LIVEKIT_TRANSPORT_REGISTRATION and STT/TTS registrations via createProviderRegistry, or export voiceProviderRegistry from app/voice/registry.ts)',
+    );
+  }
+  return assertLiveKitTransport(existing);
+}
+
 export function resolveVoiceAgentConfig(agentName: string | undefined): VoiceAgentRuntimeConfig {
   if (agentName) {
     const named = voiceAgentConfigs.get(agentName);
@@ -128,14 +153,30 @@ export function resolveVoiceAgentConfig(agentName: string | undefined): VoiceAge
   );
 }
 
-interface VoiceAgentBootstrapPayload extends Omit<VoiceAgentEntryOptions, 'voice'> {
+interface VoiceAgentBootstrapPayload {
   voices: VoiceDefinition[];
+  providers: VoiceProvidersConfig;
+  createDependencies: NonNullable<StartVoiceAgentWorkerOptions['createDependencies']>;
+  sessionBudget?: VoiceSessionBudgetConfig;
+  registry?: VoiceProviderRegistry;
 }
 
 async function registerVoiceAgentBootstrapPayload(
   payload: VoiceAgentBootstrapPayload,
 ): Promise<void> {
-  const registry = resolveLiveKitProviders(payload, 'Voice agent bootstrap has invalid providers');
+  const registry = resolveAgentProviderRegistry(payload.registry);
+  const validation = validateVoiceProviders({
+    voices: payload.voices,
+    providers: payload.providers,
+    registry,
+  });
+  if (!validation.ok) {
+    const detail = validation.issues.map((issue) => issue.message).join('; ');
+    throw new PlumbusError(
+      ErrorCode.Validation,
+      `Voice agent bootstrap has invalid providers: ${detail}`,
+    );
+  }
 
   const livekitVoices = payload.voices.filter((voice) => voice.transport.provider === 'livekit');
   if (livekitVoices.length === 0) {
@@ -211,6 +252,13 @@ async function resolveVoiceAgentConfigForJob(
     await bootstrapVoiceAgentConfigsFromModule();
     return resolveVoiceAgentConfig(agentName);
   }
+}
+
+function resolveAgentTrackName(voice: VoiceDefinition): string {
+  const configured = voice.transport.options?.agentAudioTrackName;
+  return typeof configured === 'string' && configured.length > 0
+    ? configured
+    : DEFAULT_AGENT_AUDIO_TRACK_NAME;
 }
 
 function resolveLiveKitVoice(voices: VoiceDefinition[], agentName?: string): VoiceDefinition {
@@ -289,7 +337,6 @@ function applySessionLanguageToVoice(
 async function runVoiceAgentEntry(ctx: JobContext, config: VoiceAgentRuntimeConfig): Promise<void> {
   const { voice, providers, createDependencies, sessionBudget } = config;
   const registry = assertLiveKitTransport(config.registry);
-  const output = resolveLiveKitTts(voice.tts, registry);
 
   await ctx.connect(undefined, AutoSubscribe.AUDIO_ONLY);
   const connectedAt = new Date();
@@ -329,13 +376,14 @@ async function runVoiceAgentEntry(ctx: JobContext, config: VoiceAgentRuntimeConf
     }),
   );
 
-  const trackName = agentAudioTrackName(sessionVoice.transport.options?.agentAudioTrackName);
-  const ttsSampleRate = sessionVoice.tts.options?.sampleRate;
-  const outputAudioFormat =
-    output.outputAudioFormat ??
-    (typeof ttsSampleRate === 'number' && ttsSampleRate
-      ? `pcm16;rate=${ttsSampleRate};channels=1`
-      : sessionVoice.transport.audioFormat);
+  const trackName = resolveAgentTrackName(sessionVoice);
+  const ttsSampleRate =
+    typeof sessionVoice.tts.options?.sampleRate === 'number'
+      ? sessionVoice.tts.options.sampleRate
+      : undefined;
+  const outputAudioFormat = ttsSampleRate
+    ? `pcm16;rate=${ttsSampleRate};channels=1`
+    : (sessionVoice.transport.audioFormat ?? 'pcm16-16k');
   const transport = createRoomTransport(
     ctx.room,
     sessionVoice.transport.audioFormat ?? 'pcm16-16k',
@@ -343,7 +391,7 @@ async function runVoiceAgentEntry(ctx: JobContext, config: VoiceAgentRuntimeConf
     outputAudioFormat,
   );
   const sttProvider = createSTTProvider({ registry, providers, voiceSlice: sessionVoice.stt });
-  const ttsProvider = createTTSProvider({ registry, providers, voiceSlice: output.tts });
+  const ttsProvider = createTTSProvider({ registry, providers, voiceSlice: sessionVoice.tts });
   const budget = createVoiceSessionBudget(sessionBudget);
 
   const controller = new VoiceSessionController({
@@ -373,11 +421,14 @@ async function runVoiceAgentEntry(ctx: JobContext, config: VoiceAgentRuntimeConf
       trackAborts.get(trackSid)?.abort();
       trackAborts.set(trackSid, trackAbort);
     }
-    const streamSignal = AbortSignal.any([sessionAbort.signal, trackAbort.signal]);
+    const streamSignal =
+      typeof AbortSignal.any === 'function'
+        ? AbortSignal.any([sessionAbort.signal, trackAbort.signal])
+        : trackAbort.signal;
     let loggedFirstAudio = false;
     void forwardRemoteAudio(
       track,
-      parsePcmFormat(sessionVoice.transport.audioFormat),
+      sessionVoice.transport.audioFormat,
       readNoiseCancellationFromTransportOptions(sessionVoice.transport.options),
       async (audio) => {
         if (!loggedFirstAudio) {
@@ -571,10 +622,19 @@ export async function startVoiceAgentWorker(
   }
 
   const voice = resolveLiveKitVoice(options.voices, options.agentName);
-  const registry = resolveLiveKitProviders(
-    options,
-    'Voice agent worker cannot start with invalid providers',
-  );
+  const registry = resolveAgentProviderRegistry(options.registry);
+  const validation = validateVoiceProviders({
+    voices: options.voices,
+    providers: options.providers,
+    registry,
+  });
+  if (!validation.ok) {
+    const detail = validation.issues.map((issue) => issue.message).join('; ');
+    throw new PlumbusError(
+      ErrorCode.Validation,
+      `Voice agent worker cannot start with invalid providers: ${detail}`,
+    );
+  }
 
   const bootstrapModule =
     options.bootstrapModule ?? process.env[PLUMBUS_VOICE_AGENT_BOOTSTRAP_MODULE_ENV];
@@ -736,6 +796,26 @@ export function createRoomTransport(
       audioSource = undefined;
     },
   };
+}
+
+async function forwardRemoteAudio(
+  track: RemoteTrack,
+  audioFormat: string | undefined,
+  noiseCancellation: ReturnType<typeof readNoiseCancellationFromTransportOptions>,
+  onAudio: (audio: Uint8Array) => Promise<void> | void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const format = parsePcmFormat(audioFormat);
+  const stream = createInboundAudioStream(track, format, noiseCancellation);
+  await consumeAudioStream(
+    stream,
+    async (frame) => {
+      await onAudio(
+        new Uint8Array(frame.data.buffer, frame.data.byteOffset, frame.data.byteLength),
+      );
+    },
+    signal,
+  );
 }
 
 export function parsePcmFormat(audioFormat: string | undefined): {

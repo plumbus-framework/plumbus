@@ -5,29 +5,51 @@ import {
   STRIPE_SNAPSHOT_EVENTS,
   STRIPE_THIN_EVENTS,
 } from '../events.js';
-import { STRIPE_API_VERSION, STRIPE_DESTINATION_NAMES } from '../provider.js';
-import { destination, list, setupStripe as setup, thinDestination } from './fixtures.js';
+import { STRIPE_API_VERSION, STRIPE_DESTINATION_NAMES, stripeProvider } from '../provider.js';
+import { createStripeHttpStub } from '../testing/index.js';
+import { list } from './fixtures.js';
 
 const originalEnv = process.env.NODE_ENV;
 afterEach(() => {
   process.env.NODE_ENV = originalEnv;
 });
 
-function emptyDestinations() {
-  const { stub, provider } = setup();
-  stub.on('GET /v2/core/event_destinations', () => ({ data: [], next_page_url: null }));
-  let n = 0;
-  stub.on('POST /v2/core/event_destinations', (request) => ({
-    id: `ed_${++n}`,
-    ...request.body,
-    webhook_endpoint: { url: 'https://app.test/hook', signing_secret: `whsec_new_${n}` },
-  }));
+function destination(overrides: Record<string, unknown>) {
+  return {
+    id: 'ed_1',
+    object: 'v2.core.event_destination',
+    name: STRIPE_DESTINATION_NAMES.snapshot,
+    event_payload: 'snapshot',
+    status: 'enabled',
+    enabled_events: [...STRIPE_SNAPSHOT_EVENTS],
+    events_from: ['@self', '@accounts'],
+    snapshot_api_version: STRIPE_API_VERSION,
+    webhook_endpoint: { url: 'https://app.test/payments/webhooks/stripe' },
+    ...overrides,
+  };
+}
+
+function setup(key = 'sk_test_1', secrets = ['whsec_1', 'whsec_2']) {
+  const stub = createStripeHttpStub();
+  const provider = stripeProvider({
+    secretKey: key,
+    webhookSecrets: secrets,
+    httpClient: stub.httpClient,
+    maxNetworkRetries: 0,
+  });
   return { stub, provider };
 }
 
 describe('setupWebhooks', () => {
   it('creates a snapshot destination for sellers and a thin one for v2 accounts', async () => {
-    const { stub, provider } = emptyDestinations();
+    const { stub, provider } = setup();
+    stub.on('GET /v2/core/event_destinations', () => ({ data: [], next_page_url: null }));
+    let n = 0;
+    stub.on('POST /v2/core/event_destinations', (request) => ({
+      id: `ed_${++n}`,
+      ...request.body,
+      webhook_endpoint: { url: 'https://app.test/hook', signing_secret: `whsec_new_${n}` },
+    }));
 
     const result = await provider.setupWebhooks?.({ url: 'https://app.test/hook' });
     expect(result?.destinations).toEqual([
@@ -116,7 +138,13 @@ describe('setupWebhooks', () => {
 
 describe('setupWebhooks — a platform without sellers', () => {
   it("creates one snapshot destination for the platform's own events, and nothing for Connect", async () => {
-    const { stub, provider } = emptyDestinations();
+    const { stub, provider } = setup();
+    stub.on('GET /v2/core/event_destinations', () => ({ data: [], next_page_url: null }));
+    stub.on('POST /v2/core/event_destinations', (request) => ({
+      id: 'ed_1',
+      ...request.body,
+      webhook_endpoint: { url: 'https://app.test/hook', signing_secret: 'whsec_new_1' },
+    }));
 
     const result = await provider.setupWebhooks?.({ url: 'https://app.test/hook', sellers: false });
     expect(result?.destinations).toEqual([
@@ -155,6 +183,18 @@ describe('setupWebhooks — a platform without sellers', () => {
     expect(stub.requests.filter((r) => r.method === 'POST')).toHaveLength(0);
   });
 });
+
+function thinDestination(overrides: Record<string, unknown> = {}) {
+  return destination({
+    id: 'ed_2',
+    name: STRIPE_DESTINATION_NAMES.thin,
+    event_payload: 'thin',
+    events_from: ['@self'],
+    enabled_events: [...STRIPE_THIN_EVENTS],
+    snapshot_api_version: null,
+    ...overrides,
+  });
+}
 
 describe('diagnose — duplicate destinations', () => {
   it('keeps the destination with both sources when an old one shares its name and URL', async () => {
@@ -284,7 +324,14 @@ describe('diagnose — a platform without sellers', () => {
 
 describe('usage meter error report destination', () => {
   it('adds a thin meter destination only when the app bills usage meters', async () => {
-    const { stub, provider } = emptyDestinations();
+    const { stub, provider } = setup();
+    stub.on('GET /v2/core/event_destinations', () => ({ data: [], next_page_url: null }));
+    let n = 0;
+    stub.on('POST /v2/core/event_destinations', (request) => ({
+      id: `ed_${++n}`,
+      ...request.body,
+      webhook_endpoint: { url: 'https://app.test/hook', signing_secret: `whsec_new_${n}` },
+    }));
 
     const result = await provider.setupWebhooks?.({
       url: 'https://app.test/hook',
@@ -302,6 +349,19 @@ describe('usage meter error report destination', () => {
       events_from: ['@self'],
       enabled_events: [...STRIPE_METER_EVENTS],
     });
+
+    const plain = setup();
+    plain.stub.on('GET /v2/core/event_destinations', () => ({ data: [], next_page_url: null }));
+    plain.stub.on('POST /v2/core/event_destinations', (request) => ({
+      id: 'ed_x',
+      ...request.body,
+      webhook_endpoint: { url: 'https://app.test/hook', signing_secret: 'whsec_x' },
+    }));
+    const without = await plain.provider.setupWebhooks?.({
+      url: 'https://app.test/hook',
+      sellers: false,
+    });
+    expect(without?.destinations).toHaveLength(1);
   });
 
   it('adds the meter error report to the existing thin destination for sellers: no new secret', async () => {
@@ -438,6 +498,9 @@ describe('usage meter error report destination', () => {
   it('works with an older @plumbus/payments that passes no meters flag (version skew)', async () => {
     const { stub, provider } = setup('rk_test_1', ['whsec_only']);
     stub.on('GET /v2/core/event_destinations', () => list([platformSnapshot()]));
+    stub.on('POST /v2/core/event_destinations', () => {
+      throw new Error('must not create a destination');
+    });
     catalogStubs(stub);
     // @plumbus/payments 0.3.2 calls diagnose and setupWebhooks without `meters`.
     const findings = await provider.diagnose?.({

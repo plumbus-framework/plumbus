@@ -2,6 +2,10 @@ import type { CapabilityContract } from '../types/capability.js';
 import { MCP_IDEMPOTENCY_KEY_ARGUMENT, MCP_IDEMPOTENCY_META_KEY } from './idempotency-argument.js';
 import { buildMcpToolDefinition } from './manifest-generator.js';
 
+function formatJson(value: unknown): string {
+  return JSON.stringify(value, null, 2);
+}
+
 /** Render a markdown skill file for one MCP-exposed capability. */
 export function renderSkillFile(cap: CapabilityContract): string {
   const tool = buildMcpToolDefinition(cap);
@@ -26,7 +30,7 @@ export function renderSkillFile(cap: CapabilityContract): string {
     '## Input Schema',
     '',
     '```json',
-    JSON.stringify(tool.inputSchema, null, 2),
+    formatJson(tool.inputSchema),
     '```',
     '',
     '## Agent Tags',

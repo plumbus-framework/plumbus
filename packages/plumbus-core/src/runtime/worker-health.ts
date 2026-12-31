@@ -6,12 +6,14 @@ import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import { sql } from 'drizzle-orm';
 import { createPlumbusMetrics } from '../observability/metrics.js';
 import type { RuntimeQueues } from './queue-factory.js';
+import type { WorkerPool } from '../worker/bootstrap.js';
 
 export interface WorkerHealthServerConfig {
   port: number;
   host?: string;
   db: PostgresJsDatabase;
   queues?: RuntimeQueues;
+  workerPool?: WorkerPool;
   metrics?: ReturnType<typeof createPlumbusMetrics>;
 }
 
@@ -51,7 +53,8 @@ export function createWorkerHealthServer(config: WorkerHealthServerConfig): Work
   return {
     metrics,
     async start() {
-      return app.listen({ port: config.port, host });
+      const address = await app.listen({ port: config.port, host });
+      return typeof address === 'string' ? address : `http://${host}:${config.port}`;
     },
     async stop() {
       await app.close();

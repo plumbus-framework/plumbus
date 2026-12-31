@@ -1,11 +1,12 @@
 /**
  * @vitest-environment jsdom
  */
-import { act } from 'react';
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CHAT_CSRF_COOKIE_NAME, CHAT_CSRF_HEADER_NAME } from '@plumbus/chat';
 import { readChatStream } from '../client/event-stream.js';
-import { confirmation, renderChat } from './chat-fixtures.js';
+import { useChat } from '../hooks/useChat.js';
 
 describe('readChatStream', () => {
   it('parses SSE frames', async () => {
@@ -91,40 +92,23 @@ describe('readChatStream', () => {
   });
 });
 
-function resolved(decision: 'confirm' | 'reject') {
-  return Response.json({
-    events: [
-      {
-        type: 'confirmation.resolved',
-        actionId: 'a1',
-        decision,
-        pendingStatus: decision === 'confirm' ? 'confirmed' : 'rejected',
-        executionStatus: decision === 'confirm' ? 'succeeded' : 'not_requested',
-      },
-    ],
-  });
-}
-
-async function proposeAction(decision: 'confirm' | 'reject') {
-  const fetchMock = vi
-    .fn()
-    .mockResolvedValueOnce(confirmation())
-    .mockResolvedValueOnce(resolved(decision));
-  vi.stubGlobal('fetch', fetchMock);
-  const { chat } = renderChat();
-  await act(async () => chat().send('trigger confirm'));
-  expect(chat().status).toBe('awaiting_confirmation');
-  return { chat, fetchMock };
-}
-
 describe('useChat', () => {
+  let root: Root | undefined;
+  let container: HTMLDivElement | undefined;
+
   afterEach(() => {
-    vi.restoreAllMocks();
+    root?.unmount();
+    container?.remove();
+    vi.unstubAllGlobals();
   });
 
   it('applies events from application/json turn responses', async () => {
-    const fetchMock = vi.fn().mockResolvedValue(
-      Response.json({
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      headers: {
+        get: (name: string) => (name.toLowerCase() === 'content-type' ? 'application/json' : null),
+      },
+      json: async () => ({
         events: [
           { type: 'message.delta', text: 'Hello from JSON' },
           {
@@ -135,19 +119,36 @@ describe('useChat', () => {
           },
         ],
       }),
-    );
+    });
     vi.stubGlobal('fetch', fetchMock);
-    const { chat } = renderChat();
+
+    let chat: ReturnType<typeof useChat> | undefined;
+    function Host() {
+      chat = useChat({
+        chatName: 'help',
+        sessionId: 'sess-1',
+        audience: 'user',
+        locale: 'en',
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(createElement(Host));
+    });
 
     await act(async () => {
-      await chat().send('hi');
+      await chat?.send('hi');
     });
 
     expect(fetchMock).toHaveBeenCalledWith(
       '/chat/help/turn',
       expect.objectContaining({ credentials: 'include', method: 'POST' }),
     );
-    const assistant = chat().messages.find((m) => m.role === 'assistant');
+    const assistant = chat?.messages.find((m) => m.role === 'assistant');
     expect(assistant?.content).toContain('Hello from JSON');
   });
 
@@ -161,36 +162,78 @@ describe('useChat', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
 
-    const { chat, unmount } = renderChat();
+    let chat: ReturnType<typeof useChat> | undefined;
+    function Host() {
+      chat = useChat({
+        chatName: 'help',
+        sessionId: 'sess-1',
+        audience: 'user',
+        locale: 'en',
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(createElement(Host));
+    });
 
     await act(async () => {
-      void chat().send('first');
+      void chat?.send('first');
     });
     expect(signals).toHaveLength(1);
     expect(signals[0]?.aborted).toBe(false);
 
     await act(async () => {
-      chat().cancel();
+      chat?.cancel();
     });
     expect(signals[0]?.aborted).toBe(true);
 
     await act(async () => {
-      void chat().send('second');
+      void chat?.send('second');
     });
     expect(signals).toHaveLength(2);
     expect(signals[1]?.aborted).toBe(false);
 
-    unmount();
+    await act(async () => {
+      root?.unmount();
+    });
     expect(signals[1]?.aborted).toBe(true);
   });
 
   it('posts to the override turnUrl when supplied', async () => {
-    const fetchMock = vi.fn().mockResolvedValue(Response.json({ events: [] }));
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      headers: {
+        get: (name: string) => (name.toLowerCase() === 'content-type' ? 'application/json' : null),
+      },
+      json: async () => ({ events: [] }),
+    });
     vi.stubGlobal('fetch', fetchMock);
-    const { chat } = renderChat({ turnUrl: '/api/chat/help/turn' });
+
+    let chat: ReturnType<typeof useChat> | undefined;
+    function Host() {
+      chat = useChat({
+        chatName: 'help',
+        sessionId: 'sess-1',
+        audience: 'user',
+        locale: 'en',
+        turnUrl: '/api/chat/help/turn',
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(createElement(Host));
+    });
 
     await act(async () => {
-      await chat().send('hi');
+      await chat?.send('hi');
     });
 
     expect(fetchMock).toHaveBeenCalledWith(
@@ -200,12 +243,72 @@ describe('useChat', () => {
   });
 
   it('confirm POSTs {actionId,inputSchemaHash,decision:confirm} with credentials include', async () => {
-    const { chat, fetchMock } = await proposeAction('confirm');
-    await act(async () => chat().confirm('a1'));
-    expect(chat().lastConfirmResult?.decision).toBe('confirm');
-    expect(chat().status).toBe('idle');
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      headers: {
+        get: (name: string) => (name.toLowerCase() === 'content-type' ? 'application/json' : null),
+      },
+      json: async () => ({ events: [] }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
 
-    const confirmCall = fetchMock.mock.calls[1];
+    let chat: ReturnType<typeof useChat> | undefined;
+    function Host() {
+      chat = useChat({
+        chatName: 'help',
+        sessionId: 'sess-1',
+        audience: 'user',
+        locale: 'en',
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      headers: {
+        get: (name: string) => (name.toLowerCase() === 'content-type' ? 'application/json' : null),
+      },
+      json: async () => ({
+        events: [
+          {
+            type: 'confirmation_required',
+            actionId: 'a1',
+            capabilityName: 'cap',
+            confirmationMessage: 'go?',
+            expiresAt: '2099-01-01T00:00:00Z',
+            inputSchemaHash: 'hash-1',
+          },
+        ],
+      }),
+    });
+
+    await act(async () => {
+      root?.render(createElement(Host));
+    });
+
+    await act(async () => {
+      await chat?.send('trigger confirm');
+    });
+
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      headers: {
+        get: (name: string) => (name.toLowerCase() === 'content-type' ? 'application/json' : null),
+      },
+      json: async () => ({ events: [] }),
+    });
+
+    await act(async () => {
+      await chat?.confirm('a1');
+    });
+
+    const confirmCall = fetchMock.mock.calls.find(
+      (call) => typeof call[0] === 'string' && call[0].includes('/confirm'),
+    );
     expect(confirmCall?.[0]).toBe('/chat/help/confirm');
     expect(confirmCall?.[1]).toMatchObject({
       method: 'POST',
@@ -219,50 +322,199 @@ describe('useChat', () => {
   });
 
   it('confirm sends the CSRF header when the cookie is present', async () => {
-    vi.spyOn(document, 'cookie', 'get').mockReturnValue(
-      `${CHAT_CSRF_COOKIE_NAME}=csrf-token-value`,
-    );
-    const { chat, fetchMock } = await proposeAction('confirm');
-    await act(async () => chat().confirm());
-    expect(chat().lastConfirmResult?.decision).toBe('confirm');
-    expect(chat().status).toBe('idle');
+    // biome-ignore lint/suspicious/noDocumentCookie: testing CSRF cookie echo in hook
+    document.cookie = `${CHAT_CSRF_COOKIE_NAME}=csrf-token-value`;
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      headers: {
+        get: (name: string) => (name.toLowerCase() === 'content-type' ? 'application/json' : null),
+      },
+      json: async () => ({ events: [] }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
 
-    const confirmCall = fetchMock.mock.calls[1];
-    expect(confirmCall?.[0]).toBe('/chat/help/confirm');
+    let chat: ReturnType<typeof useChat> | undefined;
+    function Host() {
+      chat = useChat({
+        chatName: 'help',
+        sessionId: 'sess-1',
+        audience: 'user',
+        locale: 'en',
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      headers: {
+        get: (name: string) => (name.toLowerCase() === 'content-type' ? 'application/json' : null),
+      },
+      json: async () => ({
+        events: [
+          {
+            type: 'confirmation_required',
+            actionId: 'a1',
+            capabilityName: 'cap',
+            confirmationMessage: 'go?',
+            expiresAt: '2099-01-01T00:00:00Z',
+            inputSchemaHash: 'hash-1',
+          },
+        ],
+      }),
+    });
+
+    await act(async () => {
+      root?.render(createElement(Host));
+    });
+    await act(async () => {
+      await chat?.send('x');
+    });
+
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      headers: {
+        get: (name: string) => (name.toLowerCase() === 'content-type' ? 'application/json' : null),
+      },
+      json: async () => ({ events: [] }),
+    });
+
+    await act(async () => {
+      await chat?.confirm();
+    });
+
+    const confirmCall = fetchMock.mock.calls.find(
+      (call) => typeof call[0] === 'string' && call[0].includes('/confirm'),
+    );
     expect(confirmCall?.[1]?.headers?.[CHAT_CSRF_HEADER_NAME]).toBe('csrf-token-value');
   });
 
   it('decline POSTs decision:reject', async () => {
-    const { chat, fetchMock } = await proposeAction('reject');
-    await act(async () => chat().decline());
-    expect(chat().lastConfirmResult?.decision).toBe('reject');
-    expect(chat().status).toBe('idle');
-
-    const declineCall = fetchMock.mock.calls[1];
-    expect(declineCall?.[0]).toBe('/chat/help/confirm');
-    expect(JSON.parse(String(declineCall?.[1]?.body))).toEqual({
-      decision: 'reject',
-      actionId: 'a1',
-      inputSchemaHash: 'hash-1',
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      headers: {
+        get: (name: string) => (name.toLowerCase() === 'content-type' ? 'application/json' : null),
+      },
+      json: async () => ({ events: [] }),
     });
+    vi.stubGlobal('fetch', fetchMock);
+
+    let chat: ReturnType<typeof useChat> | undefined;
+    function Host() {
+      chat = useChat({
+        chatName: 'help',
+        sessionId: 'sess-1',
+        audience: 'user',
+        locale: 'en',
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      headers: {
+        get: (name: string) => (name.toLowerCase() === 'content-type' ? 'application/json' : null),
+      },
+      json: async () => ({
+        events: [
+          {
+            type: 'confirmation_required',
+            actionId: 'a1',
+            capabilityName: 'cap',
+            confirmationMessage: 'go?',
+            expiresAt: '2099-01-01T00:00:00Z',
+            inputSchemaHash: 'hash-1',
+          },
+        ],
+      }),
+    });
+
+    await act(async () => {
+      root?.render(createElement(Host));
+    });
+    await act(async () => {
+      await chat?.send('x');
+    });
+
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      headers: {
+        get: (name: string) => (name.toLowerCase() === 'content-type' ? 'application/json' : null),
+      },
+      json: async () => ({ events: [] }),
+    });
+
+    await act(async () => {
+      await chat?.decline();
+    });
+
+    const declineCall = fetchMock.mock.calls.find(
+      (call) => typeof call[0] === 'string' && call[0].includes('/confirm'),
+    );
+    expect(JSON.parse(String(declineCall?.[1]?.body))).toMatchObject({ decision: 'reject' });
   });
 
   it('confirm with a pending missing inputSchemaHash does not POST and sets status error', async () => {
-    const fetchMock = vi.fn().mockResolvedValueOnce(confirmation({ inputSchemaHash: undefined }));
+    const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
-    const { chat } = renderChat();
-    await act(async () => chat().send('x'));
-    expect(chat().status).toBe('awaiting_confirmation');
+
+    let chat: ReturnType<typeof useChat> | undefined;
+    function Host() {
+      chat = useChat({
+        chatName: 'help',
+        sessionId: 'sess-1',
+        audience: 'user',
+        locale: 'en',
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      headers: {
+        get: (name: string) => (name.toLowerCase() === 'content-type' ? 'application/json' : null),
+      },
+      json: async () => ({
+        events: [
+          {
+            type: 'confirmation_required',
+            actionId: 'a1',
+            capabilityName: 'cap',
+            confirmationMessage: 'go?',
+            expiresAt: '2099-01-01T00:00:00Z',
+          },
+        ],
+      }),
+    });
+
+    await act(async () => {
+      root?.render(createElement(Host));
+    });
+    await act(async () => {
+      await chat?.send('x');
+    });
 
     const callsBefore = fetchMock.mock.calls.length;
     await act(async () => {
-      await chat().confirm();
+      await chat?.confirm();
     });
     expect(fetchMock.mock.calls.length).toBe(callsBefore);
-    expect(chat().status).toBe('error');
+    expect(chat?.status).toBe('error');
   });
 
-  it('applies rapid SSE deltas in order and caps accumulated notices at 50', async () => {
+  it('batches rapid SSE deltas and caps accumulated notices at 50', async () => {
+    let renderCount = 0;
     const frames: string[] = [];
     for (let i = 0; i < 60; i++) {
       frames.push(
@@ -270,7 +522,7 @@ describe('useChat', () => {
       );
     }
     for (let i = 0; i < 20; i++) {
-      frames.push(`data: ${JSON.stringify({ type: 'message.delta', text: String(i) })}\n\n`);
+      frames.push(`data: ${JSON.stringify({ type: 'message.delta', text: 'a' })}\n\n`);
     }
     frames.push(
       `data: ${JSON.stringify({ type: 'turn.completed', turnId: 't-batch', usage: { tokensIn: 1, tokensOut: 20 }, cost: 0 })}\n\n`,
@@ -284,17 +536,34 @@ describe('useChat', () => {
     });
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(body)));
 
-    const { chat, renderCount } = renderChat({ sessionId: 'sess-batch' });
-    const rendersBeforeSend = renderCount();
+    let chat: ReturnType<typeof useChat> | undefined;
+    function Host() {
+      renderCount += 1;
+      chat = useChat({
+        chatName: 'help',
+        sessionId: 'sess-batch',
+        audience: 'user',
+        locale: 'en',
+      });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
     await act(async () => {
-      await chat().send('go');
+      root?.render(createElement(Host));
+    });
+    const rendersBeforeSend = renderCount;
+    await act(async () => {
+      await chat?.send('go');
     });
 
-    // React coalesces updates inside act. This bounds renders in this test only.
-    expect(renderCount() - rendersBeforeSend).toBeLessThan(10);
-    expect(chat().messages.at(-1)?.content).toBe('012345678910111213141516171819');
-    expect(chat().notices).toHaveLength(50);
-    expect(chat().notices[0]?.code).toBe('n.10');
-    expect(chat().notices.at(-1)?.code).toBe('n.59');
+    // 81 SSE events coalesced into a handful of React renders instead of 81 renders.
+    expect(renderCount - rendersBeforeSend).toBeLessThan(10);
+    expect(chat?.messages.at(-1)?.content).toBe('a'.repeat(20));
+    expect(chat?.notices).toHaveLength(50);
+    expect(chat?.notices[0]?.code).toBe('n.10');
+    expect(chat?.notices.at(-1)?.code).toBe('n.59');
   });
 });

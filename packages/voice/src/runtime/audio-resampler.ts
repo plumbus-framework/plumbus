@@ -103,6 +103,10 @@ export function parseAudioFormatSpec(contentType: string | undefined): AudioForm
   };
 }
 
+export function audioFormatToWireValue(format: AudioFormatSpec): string {
+  return `${format.format ?? 'pcm16'};rate=${format.sampleRate};channels=${format.channels}`;
+}
+
 function readPcm16Int16View(audio: Uint8Array): Int16Array {
   const sampleCount = audio.byteLength >>> 1;
   if (IS_LITTLE_ENDIAN && (audio.byteOffset & 1) === 0) {

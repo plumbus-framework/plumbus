@@ -85,6 +85,10 @@ function validateApiBaseUrl(url: string): void {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(`--api-base-url must use http: or https: (got ${parsed.protocol}).`);
   }
+  const bad = ['chrome-extension:', 'moz-extension:', 'file:'];
+  if (bad.includes(parsed.protocol)) {
+    throw new Error(`--api-base-url must not use ${parsed.protocol}`);
+  }
 }
 
 function normalizeApiBaseUrl(url: string): string {
@@ -113,26 +117,39 @@ function inferAppName(cwd: string): string | undefined {
   return undefined;
 }
 
-interface GeneratorModules {
-  ui: UiGeneratorModule;
-  'browser-extension': BrowserExtensionGeneratorModule;
+function resolveRepoRootFromOutput(outputDir: string): string | null {
+  const gitRoot = findGitRoot(path.resolve(outputDir));
+  return gitRoot;
 }
 
-async function loadGenerators<K extends keyof GeneratorModules>(
-  name: K,
-): Promise<GeneratorModules[K]> {
+async function loadUiGenerators(): Promise<UiGeneratorModule> {
   const resolvedPath = path.join(
     process.cwd(),
     'node_modules',
     '@plumbus',
-    name,
+    'ui',
     'dist',
     'index.js',
   );
   if (!fs.existsSync(resolvedPath)) {
-    throw new Error(`missing-${name}`);
+    throw new Error('missing-ui');
   }
-  return import(pathToFileURL(resolvedPath).href);
+  return (await import(pathToFileURL(resolvedPath).href)) as UiGeneratorModule;
+}
+
+async function loadBrowserExtensionGenerators(): Promise<BrowserExtensionGeneratorModule> {
+  const resolvedPath = path.join(
+    process.cwd(),
+    'node_modules',
+    '@plumbus',
+    'browser-extension',
+    'dist',
+    'index.js',
+  );
+  if (!fs.existsSync(resolvedPath)) {
+    throw new Error('missing-browser-extension');
+  }
+  return (await import(pathToFileURL(resolvedPath).href)) as BrowserExtensionGeneratorModule;
 }
 
 async function loadScaffoldDeps(): Promise<{
@@ -140,8 +157,8 @@ async function loadScaffoldDeps(): Promise<{
   browserExtension: BrowserExtensionGeneratorModule;
 }> {
   try {
-    const ui = await loadGenerators('ui');
-    const browserExtension = await loadGenerators('browser-extension');
+    const ui = await loadUiGenerators();
+    const browserExtension = await loadBrowserExtensionGenerators();
     return { ui, browserExtension };
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
@@ -190,7 +207,7 @@ export function registerBrowserExtensionCommand(program: Command): void {
       }
 
       const outputRoot = resolvePath(outputDir ?? 'extension');
-      const repoRoot = findGitRoot(outputRoot);
+      const repoRoot = resolveRepoRootFromOutput(outputRoot);
       if (repoRoot && path.resolve(outputRoot) === path.resolve(repoRoot) && !opts.force) {
         console.error(
           'Refusing to scaffold into repository root. Pass a subdirectory or use --force.',
@@ -274,9 +291,7 @@ export function registerBrowserExtensionCommand(program: Command): void {
 
       const plumbusCache = resolvePath('.plumbus/generated/browser-extension');
       if (path.resolve(plumbusCache) !== path.resolve(outputRoot)) {
-        // The cache is also type-checked in apps that include .plumbus/generated.
-        const clientAuth = shellFiles.find((file) => file.path === 'src/client/auth.ts');
-        writeGeneratedFiles(plumbusCache, clientAuth ? [clientFile, clientAuth] : [clientFile]);
+        writeGeneratedFiles(plumbusCache, [clientFile]);
       }
 
       const warnings: string[] = [];
@@ -301,7 +316,10 @@ export function registerBrowserExtensionCommand(program: Command): void {
         return;
       }
 
-      for (const file of result.written) {
+      for (const file of scaffoldResult.written) {
+        success(`Generated ${path.relative(process.cwd(), file)}`);
+      }
+      for (const file of clientWritten) {
         success(`Generated ${path.relative(process.cwd(), file)}`);
       }
       for (const file of scaffoldResult.skipped) {

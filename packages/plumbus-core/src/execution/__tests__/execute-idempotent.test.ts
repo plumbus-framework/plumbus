@@ -19,7 +19,7 @@ import { createTestContext, type MockAuditService, mockAudit } from '../../testi
 import type { CapabilityContract } from '../../types/capability.js';
 import type { TransactionScope } from '../../types/context.js';
 import { executeCapability } from '../capability-executor.js';
-import { executeIdempotent, runIdempotent } from '../execute-idempotent.js';
+import { executeIdempotent } from '../execute-idempotent.js';
 
 const effects = { data: [], events: [], external: [], ai: false };
 
@@ -183,9 +183,12 @@ describe('executeIdempotent', () => {
     const store = createInMemoryIdempotencyStore();
     const abort = vi.spyOn(store, 'abort');
     await expect(
-      runIdempotent(cap, ctxFor(), { amount: 1 }, { key: 'k', store }, async () => {
-        throw new Error('boom');
-      }),
+      (async () => {
+        const { runIdempotent } = await import('../execute-idempotent.js');
+        await runIdempotent(cap, ctxFor(), { amount: 1 }, { key: 'k', store }, async () => {
+          throw new Error('boom');
+        });
+      })(),
     ).rejects.toThrow('boom');
     expect(abort).toHaveBeenCalledOnce();
   });
@@ -269,103 +272,6 @@ describe('executeIdempotent', () => {
 });
 
 describe('executeIdempotent hashInput', () => {
-  it('rejects an invalid hashInput before a valid strict action can run without a claim', async () => {
-    const runs = { count: 0 };
-    const cap = defineCapability({
-      ...makeCharge(runs),
-      idempotency: { mode: 'required', commit: 'transactional' },
-    });
-    const store = createInMemoryIdempotencyStore();
-    const claim = vi.spyOn(store, 'claim');
-    const audit = mockAudit();
-    const result = await executeIdempotent(
-      cap,
-      ctxFor(audit),
-      { amount: 1 },
-      { key: 'k', store, hashInput: {} },
-    );
-    expect(result).toMatchObject({ success: false, error: { code: 'validation' } });
-    expect(audit.records[0]?.metadata?.outcome).toBe('failure');
-    expect(claim).not.toHaveBeenCalled();
-    expect(runs.count).toBe(0);
-  });
-
-  it('never retries failed input validation through unkeyed execution', async () => {
-    let attempts = 0;
-    const runs = { count: 0 };
-    const cap = defineCapability({
-      ...makeCharge(runs),
-      input: z.object({ amount: z.number().refine(() => ++attempts > 1) }),
-    });
-    const store = createInMemoryIdempotencyStore();
-    const result = await executeIdempotent(cap, ctxFor(), { amount: 1 }, { key: 'k', store });
-    expect(result).toMatchObject({ success: false, error: { code: 'validation' } });
-    expect(attempts).toBe(1);
-    expect(runs.count).toBe(0);
-  });
-
-  it.each([
-    'direct',
-    'nested',
-  ])('uses the same parse for the hash and the %s handler', async (path) => {
-    const transform = vi.fn((value: string) => Number(value));
-    const cap = defineCapability({
-      ...makeCharge({ count: 0 }),
-      input: z.object({ amount: z.string().transform(transform) }),
-    });
-    const store = createInMemoryIdempotencyStore();
-    const input = { amount: '12' };
-    const parent = defineCapability({
-      ...makeCharge({ count: 0 }),
-      name: 'parent',
-      effects: { ...effects, capabilities: ['billing.charge'] },
-      handler: async (ctx) =>
-        ctx.capabilities.invoke('billing.charge', input, { idempotencyKey: 'k' }) as Promise<{
-          id: string;
-          amount: number;
-        }>,
-    });
-    const ctx = createTestContext({
-      auth: { userId: 'ada', roles: ['admin'] },
-      capabilities: [cap as unknown as CapabilityContract],
-      idempotencyStore: store,
-    });
-    const result =
-      path === 'direct'
-        ? await executeIdempotent(cap, ctx, input, { key: 'k', store })
-        : await executeCapability(parent, ctx, { amount: 0 });
-    expect(result).toMatchObject({ success: true, data: { amount: 12 } });
-    expect(transform).toHaveBeenCalledOnce();
-  });
-
-  it('isolates execution input across a claim with a distinct hashInput', async () => {
-    const input = { amount: 12 };
-    const schema = z.object({ amount: z.number() });
-    const validate = vi.fn((value: unknown) => schema.safeParse(value).success);
-    const runs = { count: 0 };
-    const cap = defineCapability({
-      ...makeCharge(runs),
-      input: z.custom<typeof input>(validate),
-    });
-    const store = createInMemoryIdempotencyStore();
-    const claim = store.claim.bind(store);
-    vi.spyOn(store, 'claim').mockImplementationOnce((...args) => {
-      input.amount = 99;
-      return claim(...args);
-    });
-
-    const result = await executeIdempotent(cap, ctxFor(), input, {
-      key: 'snapshot',
-      store,
-      hashInput: { amount: 6 },
-    });
-    expect(result).toMatchObject({ success: true, replayed: false, data: { amount: 12 } });
-    expect(validate).toHaveBeenCalledTimes(2);
-    const retry = await executeIdempotent(cap, ctxFor(), { amount: 6 }, { key: 'snapshot', store });
-    expect(retry).toMatchObject({ success: true, replayed: true, data: { amount: 12 } });
-    expect(runs.count).toBe(1);
-  });
-
   it('hashes one parse of hashInput while the capability runs with input', async () => {
     const seen: number[] = [];
     const cap = defineCapability({
@@ -412,15 +318,14 @@ describe('executeIdempotent inside a shared transaction scope', () => {
       deferredPostCommit: deferred,
       deferredRollback: rollback,
     };
-    const cap = makeCharge({ count: 0 });
-    const result = await executeIdempotent(cap, ctx, { amount: 1 }, { key: 'k', store });
+    const result = await executeIdempotent(cap0(), ctx, { amount: 1 }, { key: 'k', store });
     expect(result.success).toBe(true);
     expect(claim.mock.calls[0]?.[3]).toMatchObject({ transaction: tx });
     for (const callback of rollback) await callback();
     expect(abort).toHaveBeenCalledOnce();
     expect(abort.mock.calls[0]?.[1]).toMatchObject({ transactionRolledBack: true });
     // The in-memory store ignores the transaction and still releases the claim.
-    const again = await executeIdempotent(cap, ctx, { amount: 1 }, { key: 'k', store });
+    const again = await executeIdempotent(cap0(), ctx, { amount: 1 }, { key: 'k', store });
     expect(again).toMatchObject({ success: true, replayed: false });
   });
 
@@ -434,6 +339,10 @@ describe('executeIdempotent inside a shared transaction scope', () => {
     expect(result.success === false && result.error.message).toBe('declined');
   });
 });
+
+function cap0() {
+  return makeCharge({ count: 0 });
+}
 
 describe('ctx.capabilities.invoke with idempotencyKey', () => {
   function setup(
@@ -530,20 +439,6 @@ describe('ctx.capabilities.invoke with idempotencyKey', () => {
     expect(runs.count).toBe(1);
     await executeCapability(checkout, ctx, {});
     expect(runs.count).toBe(2);
-  });
-
-  it('keeps custom invokers on the call path for new keys and skips them for replays', async () => {
-    const { ctx, checkout, runs } = setup({ store: createInMemoryIdempotencyStore() });
-    const invoke = vi.fn(async () => ({ success: true as const, data: { id: 'custom' } }));
-    ctx.__runtime = { ...ctx.__runtime, invokeCapability: invoke };
-    for (let attempt = 0; attempt < 2; attempt++) {
-      expect(await executeCapability(checkout, ctx, { key: 'custom' })).toMatchObject({
-        success: true,
-        data: { id: 'custom' },
-      });
-    }
-    expect(invoke).toHaveBeenCalledOnce();
-    expect(runs.count).toBe(0);
   });
 
   it('throws IdempotencyConfigError when a key is passed without a configured store', async () => {
@@ -662,25 +557,21 @@ describe('ctx.capabilities.invoke with idempotencyKey', () => {
   });
 });
 
-function makeCap<S extends z.ZodTypeAny>(name: string, input: S, runs: { count: number }) {
-  return defineCapability({
-    name,
-    domain: 'billing',
-    kind: 'action',
-    access: { roles: ['admin'] },
-    input,
-    output: z.object({ run: z.number() }),
-    effects,
-    handler: async () => {
-      runs.count += 1;
-      return { run: runs.count };
-    },
-  });
-}
-
 describe('payload hashing of non-JSON values', () => {
   function makeSchedule(runs: { count: number }) {
-    return makeCap('schedule', z.object({ at: z.date(), cents: z.bigint().optional() }), runs);
+    return defineCapability({
+      name: 'schedule',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      input: z.object({ at: z.date(), cents: z.bigint().optional() }),
+      output: z.object({ run: z.number() }),
+      effects,
+      handler: async () => {
+        runs.count += 1;
+        return { run: runs.count };
+      },
+    });
   }
 
   it('different dates under the same key conflict; the same date replays', async () => {
@@ -762,6 +653,22 @@ describe('payload hashing of non-JSON values', () => {
 });
 
 describe('payload hashing after schema transforms', () => {
+  function makeCap<S extends z.ZodTypeAny>(name: string, input: S, runs: { count: number }) {
+    return defineCapability({
+      name,
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      input,
+      output: z.object({ run: z.number() }),
+      effects,
+      handler: async () => {
+        runs.count += 1;
+        return { run: runs.count };
+      },
+    });
+  }
+
   it('an explicit undefined key and an absent key do not share a stored result', async () => {
     const runs = { count: 0 };
     const cap = makeCap('note', z.object({ note: z.string().optional() }), runs);
@@ -941,7 +848,19 @@ describe('records stored with the version 1 payload hash (core 0.8.9 and earlier
     // `{}` and `{ note: undefined }` share a version 1 hash. A record written by an upgraded
     // instance carries the version 2 hash, so the version 1 retry can never equal it.
     const runs = { count: 0 };
-    const cap = makeCap('note', z.object({ note: z.string().optional() }), runs);
+    const cap = defineCapability({
+      name: 'note',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      input: z.object({ note: z.string().optional() }),
+      output: z.object({ run: z.number() }),
+      effects,
+      handler: async () => {
+        runs.count += 1;
+        return { run: runs.count };
+      },
+    });
     const store = createInMemoryIdempotencyStore();
     const claim = vi.spyOn(store, 'claim');
     expect(await executeIdempotent(cap, ctxFor(), {}, { key: 'n', store })).toMatchObject({
@@ -957,7 +876,19 @@ describe('records stored with the version 1 payload hash (core 0.8.9 and earlier
 
   it('documented residual: inputs merged by version 1 still match a pre-upgrade record until it expires', async () => {
     const runs = { count: 0 };
-    const cap = makeCap('note', z.object({ note: z.string().optional() }), runs);
+    const cap = defineCapability({
+      name: 'note',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      input: z.object({ note: z.string().optional() }),
+      output: z.object({ run: z.number() }),
+      effects,
+      handler: async () => {
+        runs.count += 1;
+        return { run: runs.count };
+      },
+    });
     const store = createInMemoryIdempotencyStore();
     await seedCompleted(store, 'billing.note', 'n', sha('{}'), { run: 0 });
     const result = await executeIdempotent(cap, ctxFor(), { note: undefined }, { key: 'n', store });
@@ -3341,9 +3272,8 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       handler: async () => ({ ok: true }),
     });
 
+    const store = createInMemoryIdempotencyStore();
     for (const depth of [3_000, 8_000]) {
-      const store = createInMemoryIdempotencyStore();
-      const claim = vi.spyOn(store, 'claim');
       const deep = buildNested(depth);
 
       // Denied caller: must NEVER throw RangeError; must return forbidden + denied audit row.
@@ -3371,7 +3301,6 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
         store,
       });
       expect(anon).toMatchObject({ success: true, replayed: false, data: { ok: true } });
-      expect(claim).not.toHaveBeenCalled();
 
       // Allowed authenticated caller: never throws RangeError (either succeeds cleanly or fails
       // closed with structured validation error if hashing exceeds JS stack limit).

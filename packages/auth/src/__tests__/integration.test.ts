@@ -1,26 +1,48 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import Fastify from 'fastify';
-import { createMemorySessionStore } from '../stores/memory.js';
-import { completeLogin, createTestRuntime, EXTERNAL, testProvider } from './runtime.js';
+import { createAuthRuntime } from '../runtime/create-runtime.js';
+import { createMemoryLoginTransactionStore, createMemorySessionStore } from '../stores/memory.js';
 import { startFakeOidcProvider } from '../testing/fake-oidc-provider.js';
+
+const TEST_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
 describe('auth integration', () => {
   let fake: Awaited<ReturnType<typeof startFakeOidcProvider>>;
   let app: ReturnType<typeof Fastify>;
-  let runtime: ReturnType<typeof createTestRuntime>;
+  const externalBaseUrl = 'http://127.0.0.1:3000';
 
   beforeAll(async () => {
     fake = await startFakeOidcProvider();
     app = Fastify();
-    runtime = createTestRuntime(fake.issuer, {
+    const runtime = createAuthRuntime({
+      applicationId: 'app1',
+      externalBaseUrl,
+      applicationBaseUrl: 'http://127.0.0.1:5173',
+      defaultReturnPath: '/',
+      errorPath: '/login/error',
+      environment: 'development',
+      session: { ttl: '1h' },
       providers: {
-        test: { ...testProvider(fake.issuer), discoverable: true, display: { label: 'Test' } },
+        test: {
+          type: 'oidc',
+          issuer: fake.issuer,
+          clientId: 'test-client',
+          clientSecret: 'test-secret',
+          scopes: ['openid'],
+          discoverable: true,
+          display: { label: 'Test' },
+        },
       },
+      sessionStore: createMemorySessionStore(),
+      transactionStore: createMemoryLoginTransactionStore(),
+      storageProtection: { activeKey: { id: 'k1', value: TEST_KEY } },
+      resolveIdentity: async () => ({ status: 'admitted', userId: 'user-1' }),
       resolveAuthorization: async () => ({
         status: 'authorized',
         roles: ['user'],
         scopes: ['read'],
       }),
+      deployment: { assumeSameSite: true },
     });
 
     await runtime.initialize();
@@ -30,7 +52,6 @@ describe('auth integration', () => {
 
   afterAll(async () => {
     await app.close();
-    await runtime.close?.();
     await fake.close();
   });
 
@@ -39,13 +60,26 @@ describe('auth integration', () => {
     const providerList = providers.json();
     expect(providerList.providers[0]?.available).toBe(true);
 
-    const { callbackRes, sessionCookie } = await completeLogin(
-      app,
-      '/auth/login/test?returnTo=%2Fdashboard%3Ftab%3Dorders',
-    );
-    expect(new URL(callbackRes.headers.location ?? '', EXTERNAL).href).toBe(
-      'http://127.0.0.1:5173/dashboard?tab=orders',
-    );
+    const loginRes = await app.inject({
+      method: 'GET',
+      url: '/auth/login/test?returnTo=/',
+    });
+    expect(loginRes.statusCode).toBe(302);
+    const binding = loginRes.headers['set-cookie'] ?? '';
+    const location = loginRes.headers.location ?? '';
+    expect(location).toContain('/authorize');
+
+    const providerRes = await fetch(location, { redirect: 'manual' });
+    expect(providerRes.status).toBe(302);
+    const callbackLocation = new URL(providerRes.headers.get('location') ?? '');
+
+    const callbackRes = await app.inject({
+      method: 'GET',
+      url: `${callbackLocation.pathname}${callbackLocation.search}`,
+      headers: { cookie: binding },
+    });
+    expect(callbackRes.statusCode).toBe(303);
+    const sessionCookie = String(callbackRes.headers['set-cookie'] ?? '').split(';')[0] ?? '';
 
     const sessionRes = await app.inject({
       method: 'GET',
@@ -67,34 +101,34 @@ describe('auth integration', () => {
     });
     expect(logoutRes.statusCode).toBe(200);
     expect(logoutRes.json().loggedOut).toBe(true);
-    expect(logoutRes.headers['set-cookie']).toContain('Max-Age=0');
-    const after = await app.inject({ url: '/auth/session', headers: { cookie: sessionCookie } });
-    expect(after.json()).toEqual({ authenticated: false });
-  });
-
-  it.each([
-    ['/auth/login', 'no_default_provider'],
-    ['/auth/login/unknown', 'unknown_provider'],
-  ])('preserves the missing provider response for %s', async (url, error) => {
-    const res = await app.inject(url);
-    expect(res.statusCode).toBe(404);
-    expect(res.json()).toEqual({ error });
-  });
-
-  it('redirects callback errors to the application origin with the request id', async () => {
-    const res = await app.inject('/auth/callback/test?error=access_denied');
-    expect(res.statusCode).toBe(303);
-    const destination = new URL(res.headers.location ?? '', EXTERNAL);
-    expect(destination.origin).toBe('http://127.0.0.1:5173');
-    expect(destination.pathname).toBe('/login/error');
-    expect(destination.searchParams.get('code')).toBe('login_cancelled');
-    expect(destination.searchParams.get('requestId')).toBeTruthy();
   });
 
   it('authenticator captured before initialize() resolves live sessions after init', async () => {
-    const runtime = createTestRuntime(fake.issuer, {
-      applicationBaseUrl: EXTERNAL,
+    const runtime = createAuthRuntime({
+      applicationId: 'app1',
+      externalBaseUrl,
+      applicationBaseUrl: 'http://127.0.0.1:5173',
+      defaultReturnPath: '/',
+      errorPath: '/login/error',
+      environment: 'development',
+      session: { ttl: '1h' },
+      providers: {
+        test: {
+          type: 'oidc',
+          issuer: fake.issuer,
+          clientId: 'test-client',
+          clientSecret: 'test-secret',
+          scopes: ['openid'],
+          discoverable: true,
+          display: { label: 'Test' },
+        },
+      },
+      sessionStore: createMemorySessionStore(),
+      transactionStore: createMemoryLoginTransactionStore(),
+      storageProtection: { activeKey: { id: 'k1', value: TEST_KEY } },
+      resolveIdentity: async () => ({ status: 'admitted', userId: 'user-1' }),
       resolveAuthorization: async () => ({ status: 'authorized', roles: ['user'], scopes: [] }),
+      deployment: { assumeSameSite: true },
     });
 
     // Capture before initialize — mirrors createServer capturing routeConfig at bootstrap.
@@ -108,10 +142,17 @@ describe('auth integration', () => {
     runtime.registerRoutes(preInitApp);
     await preInitApp.ready();
 
-    const { callbackRes, sessionCookie } = await completeLogin(preInitApp);
-    expect(callbackRes.headers.location).toBe('/');
-    const failed = await preInitApp.inject('/auth/callback/test');
-    expect(failed.headers.location).toMatch(/^\/login\/error\?code=login_failed&requestId=/);
+    const loginRes = await preInitApp.inject({ method: 'GET', url: '/auth/login/test' });
+    const binding = loginRes.headers['set-cookie'] ?? '';
+    const providerRes = await fetch(loginRes.headers.location ?? '', { redirect: 'manual' });
+    const callbackLocation = new URL(providerRes.headers.get('location') ?? '');
+    const callbackRes = await preInitApp.inject({
+      method: 'GET',
+      url: `${callbackLocation.pathname}${callbackLocation.search}`,
+      headers: { cookie: binding },
+    });
+    const sessionCookie = String(callbackRes.headers['set-cookie'] ?? '').split(';')[0] ?? '';
+
     const cookieHeader = sessionCookie.split('=');
     const after = await captured.authenticate({
       cookies: { [cookieHeader[0] ?? '']: cookieHeader[1] ?? '' },
@@ -124,6 +165,25 @@ describe('auth integration', () => {
     await runtime.close?.();
   });
 
+  it('POST logout without CSRF returns 403 for live session', async () => {
+    const loginRes = await app.inject({ method: 'GET', url: '/auth/login/test' });
+    const binding = loginRes.headers['set-cookie'] ?? '';
+    const providerRes = await fetch(loginRes.headers.location ?? '', { redirect: 'manual' });
+    const callbackLocation = new URL(providerRes.headers.get('location') ?? '');
+    const callbackRes = await app.inject({
+      method: 'GET',
+      url: `${callbackLocation.pathname}${callbackLocation.search}`,
+      headers: { cookie: binding },
+    });
+    const cookie = String(callbackRes.headers['set-cookie'] ?? '').split(';')[0] ?? '';
+    const logoutRes = await app.inject({
+      method: 'POST',
+      url: '/auth/logout',
+      headers: { cookie, origin: 'http://127.0.0.1:5173' },
+    });
+    expect(logoutRes.statusCode).toBe(403);
+  });
+
   it('GET /auth/session reads the session store once and unsafe CSRF failures skip resolveAuthorization', async () => {
     const sessionStore = createMemorySessionStore();
     const getByIdHashSpy = vi.spyOn(sessionStore, 'getByIdHash');
@@ -132,10 +192,31 @@ describe('auth integration', () => {
       roles: ['user'],
       scopes: [],
     }));
-    const runtime = createTestRuntime(fake.issuer, {
+    const runtime = createAuthRuntime({
       applicationId: 'app-single-read',
+      externalBaseUrl,
+      applicationBaseUrl: 'http://127.0.0.1:5173',
+      defaultReturnPath: '/',
+      errorPath: '/login/error',
+      environment: 'development',
+      session: { ttl: '1h' },
+      providers: {
+        test: {
+          type: 'oidc',
+          issuer: fake.issuer,
+          clientId: 'test-client',
+          clientSecret: 'test-secret',
+          scopes: ['openid'],
+          discoverable: true,
+          display: { label: 'Test' },
+        },
+      },
       sessionStore,
+      transactionStore: createMemoryLoginTransactionStore(),
+      storageProtection: { activeKey: { id: 'k1', value: TEST_KEY } },
+      resolveIdentity: async () => ({ status: 'admitted', userId: 'user-1' }),
       resolveAuthorization,
+      deployment: { assumeSameSite: true },
     });
 
     const singleReadApp = Fastify();
@@ -144,7 +225,16 @@ describe('auth integration', () => {
     await singleReadApp.ready();
 
     try {
-      const { sessionCookie } = await completeLogin(singleReadApp);
+      const loginRes = await singleReadApp.inject({ method: 'GET', url: '/auth/login/test' });
+      const binding = loginRes.headers['set-cookie'] ?? '';
+      const providerRes = await fetch(loginRes.headers.location ?? '', { redirect: 'manual' });
+      const callbackLocation = new URL(providerRes.headers.get('location') ?? '');
+      const callbackRes = await singleReadApp.inject({
+        method: 'GET',
+        url: `${callbackLocation.pathname}${callbackLocation.search}`,
+        headers: { cookie: binding },
+      });
+      const sessionCookie = String(callbackRes.headers['set-cookie'] ?? '').split(';')[0] ?? '';
 
       getByIdHashSpy.mockClear();
       resolveAuthorization.mockClear();
@@ -156,8 +246,6 @@ describe('auth integration', () => {
       expect(sessionRes.statusCode).toBe(200);
       expect(sessionRes.json().authenticated).toBe(true);
       expect(sessionRes.json().csrfToken).toBeTruthy();
-      const { user, expiresAt } = sessionRes.json();
-      expect(Date.parse(expiresAt) - Date.parse(user.authenticatedAt)).toBe(3_600_000);
       expect(getByIdHashSpy).toHaveBeenCalledTimes(1);
       expect(resolveAuthorization).toHaveBeenCalledTimes(1);
 

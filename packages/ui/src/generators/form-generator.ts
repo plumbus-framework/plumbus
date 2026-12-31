@@ -4,8 +4,6 @@
 // and required flags for rendering form fields.
 
 import type { CapabilityContract } from '@plumbus/core';
-import { toPascalCase } from './names.js';
-import { getZodDef, getZodTypeName, unwrapWrappers } from './schema.js';
 
 // ── Form Metadata Types ──
 
@@ -89,19 +87,30 @@ function zodTypeToFieldType(typeName: string): FormFieldType {
   }
 }
 
-function extractChecks(schema: unknown, typeName: string): FormValidation {
+function getZodTypeName(schema: unknown): string {
+  if (schema && typeof schema === 'object' && '_def' in schema) {
+    const def = (schema as Record<string, unknown>)._def as Record<string, unknown>;
+    if (typeof def.typeName === 'string') return def.typeName;
+  }
+  return 'ZodUnknown';
+}
+
+function extractChecks(schema: unknown): FormValidation {
   const validation: FormValidation = {};
-  const def = getZodDef(schema);
-  if (!def) return validation;
+  if (!schema || typeof schema !== 'object' || !('_def' in schema)) return validation;
+
+  const def = (schema as Record<string, unknown>)._def as Record<string, unknown>;
 
   // ZodString/ZodNumber checks
   if (Array.isArray(def.checks)) {
     for (const check of def.checks as Record<string, unknown>[]) {
       if (check.kind === 'min' && typeof check.value === 'number') {
+        const typeName = getZodTypeName(schema);
         if (typeName === 'ZodString') validation.minLength = check.value;
         else validation.min = check.value;
       }
       if (check.kind === 'max' && typeof check.value === 'number') {
+        const typeName = getZodTypeName(schema);
         if (typeName === 'ZodString') validation.maxLength = check.value;
         else validation.max = check.value;
       }
@@ -113,12 +122,27 @@ function extractChecks(schema: unknown, typeName: string): FormValidation {
     }
   }
 
+  // Nullable / optional
+  if (def.typeName === 'ZodNullable') validation.nullable = true;
+
   return validation;
 }
 
+function unwrapSchema(schema: unknown): unknown {
+  if (!schema || typeof schema !== 'object' || !('_def' in schema)) return schema;
+  const def = (schema as Record<string, unknown>)._def as Record<string, unknown>;
+  const typeName = def.typeName;
+
+  // Unwrap wrappers to find underlying type
+  if (typeName === 'ZodOptional' || typeName === 'ZodNullable' || typeName === 'ZodDefault') {
+    return unwrapSchema(def.innerType);
+  }
+  return schema;
+}
+
 function getEnumValues(schema: unknown): string[] | undefined {
-  const def = getZodDef(schema);
-  if (!def) return undefined;
+  if (!schema || typeof schema !== 'object' || !('_def' in schema)) return undefined;
+  const def = (schema as Record<string, unknown>)._def as Record<string, unknown>;
   if (def.typeName === 'ZodEnum' && Array.isArray(def.values)) {
     return def.values as string[];
   }
@@ -126,8 +150,8 @@ function getEnumValues(schema: unknown): string[] | undefined {
 }
 
 function getDefault(schema: unknown): unknown | undefined {
-  const def = getZodDef(schema);
-  if (!def) return undefined;
+  if (!schema || typeof schema !== 'object' || !('_def' in schema)) return undefined;
+  const def = (schema as Record<string, unknown>)._def as Record<string, unknown>;
   if (def.typeName === 'ZodDefault' && 'defaultValue' in def) {
     const fn = def.defaultValue;
     if (typeof fn === 'function') {
@@ -143,14 +167,14 @@ function getDefault(schema: unknown): unknown | undefined {
 }
 
 function getDescription(schema: unknown): string | undefined {
-  const def = getZodDef(schema);
-  if (!def) return undefined;
+  if (!schema || typeof schema !== 'object' || !('_def' in schema)) return undefined;
+  const def = (schema as Record<string, unknown>)._def as Record<string, unknown>;
   return typeof def.description === 'string' ? def.description : undefined;
 }
 
 function isOptional(schema: unknown): boolean {
-  const def = getZodDef(schema);
-  if (!def) return false;
+  if (!schema || typeof schema !== 'object' || !('_def' in schema)) return false;
+  const def = (schema as Record<string, unknown>)._def as Record<string, unknown>;
   if (def.typeName === 'ZodOptional' || def.typeName === 'ZodDefault') return true;
   if (def.typeName === 'ZodNullable') return isOptional(def.innerType);
   return false;
@@ -160,7 +184,7 @@ function isOptional(schema: unknown): boolean {
 
 /** Extract form field hints from a single Zod schema field */
 export function extractFieldHint(name: string, schema: unknown): FormFieldHint {
-  const inner = unwrapWrappers(schema);
+  const inner = unwrapSchema(schema);
   const typeName = getZodTypeName(inner);
   const fieldType = zodTypeToFieldType(typeName);
 
@@ -173,7 +197,8 @@ export function extractFieldHint(name: string, schema: unknown): FormFieldHint {
     zodType: typeName,
     options: getEnumValues(inner),
     validation: {
-      ...extractChecks(inner, typeName),
+      ...extractChecks(inner),
+      ...(isOptional(schema) ? {} : {}),
       nullable: getZodTypeName(schema) === 'ZodNullable' || undefined,
     },
     description: getDescription(schema) ?? getDescription(inner),
@@ -184,10 +209,16 @@ export function extractFieldHint(name: string, schema: unknown): FormFieldHint {
 export function extractFormHints(cap: CapabilityContract): FormHints {
   const fields: FormFieldHint[] = [];
 
-  const def = getZodDef(cap.input);
-  if (def?.typeName === 'ZodObject' && typeof def.shape === 'function') {
-    for (const [name, fieldSchema] of Object.entries(def.shape())) {
-      fields.push(extractFieldHint(name, fieldSchema));
+  const schema = cap.input;
+  if (schema && typeof schema === 'object' && '_def' in schema) {
+    const def = (schema as unknown as Record<string, unknown>)._def as Record<string, unknown>;
+
+    // ZodObject — iterate the shape
+    if (def.typeName === 'ZodObject' && def.shape && typeof def.shape === 'function') {
+      const shape = (def.shape as () => Record<string, unknown>)();
+      for (const [name, fieldSchema] of Object.entries(shape)) {
+        fields.push(extractFieldHint(name, fieldSchema));
+      }
     }
   }
 
@@ -201,7 +232,7 @@ export function extractFormHints(cap: CapabilityContract): FormHints {
 /** Generate a TypeScript form hints constant from a capability */
 export function generateFormHintsCode(cap: CapabilityContract): string {
   const hints = extractFormHints(cap);
-  const pascal = toPascalCase(cap.name);
+  const pascal = cap.name.replace(/(^|[-_ ])(\w)/g, (_, _s: string, c: string) => c.toUpperCase());
 
   return `export const ${pascal}FormHints = ${JSON.stringify(hints, null, 2)} as const;`;
 }

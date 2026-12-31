@@ -5,7 +5,6 @@ import type {
   VoiceCloneProvider,
 } from '../types/clone.js';
 import type { VoiceProvidersConfig } from '../types/provider.js';
-import { resolveRegisteredProvider } from './factory.js';
 import type { VoiceProviderRegistry } from './registry.js';
 
 export interface CreateVoiceCloneProviderArgs {
@@ -26,7 +25,14 @@ export function getVoiceCloneCapabilities(
 }
 
 export function createVoiceCloneProvider(args: CreateVoiceCloneProviderArgs): VoiceCloneProvider {
-  const registration = resolveRegisteredProvider(args.registry.tts, args.providerId, 'tts');
+  const registration = args.registry.tts.get(args.providerId);
+  if (!registration) {
+    throw new PlumbusError(
+      ErrorCode.NotFound,
+      `Voice tts provider "${args.providerId}" is not registered — pass its *_REGISTRATION to createProviderRegistry()`,
+      { providerId: args.providerId, kind: 'tts' },
+    );
+  }
   if (!registration.clone) {
     throw new PlumbusError(
       ErrorCode.Validation,
@@ -44,7 +50,14 @@ export async function synthesizeWithVoiceReference(args: {
   registry: VoiceProviderRegistry;
   input: SynthesizeWithVoiceReferenceInput;
 }): Promise<Uint8Array> {
-  const registration = resolveRegisteredProvider(args.registry.tts, args.providerId, 'tts');
+  const registration = args.registry.tts.get(args.providerId);
+  if (!registration) {
+    throw new PlumbusError(
+      ErrorCode.NotFound,
+      `Voice tts provider "${args.providerId}" is not registered — pass its *_REGISTRATION to createProviderRegistry()`,
+      { providerId: args.providerId, kind: 'tts' },
+    );
+  }
   if (!registration.clone?.synthesizeWithVoiceReference) {
     throw new PlumbusError(
       ErrorCode.Validation,

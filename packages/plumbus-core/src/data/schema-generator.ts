@@ -32,6 +32,7 @@ import {
 export function generateDrizzleSchema(entity: EntityDefinition): PgTableWithColumns<any> {
   const tableName = camelToSnake(entity.name);
 
+  // Build columns using stand-alone constructors
   const columns: Record<string, any> = {};
 
   for (const [fieldName, descriptor] of Object.entries(entity.fields)) {
@@ -52,6 +53,7 @@ export function generateDrizzleSchema(entity: EntityDefinition): PgTableWithColu
     columns.updatedAt = timestamp('updated_at', { withTimezone: true }).defaultNow().notNull();
   }
 
+  // Use 3-arg form: pgTable(name, columns, (table) => indexes)
   return pgTable(tableName, columns, (table) => {
     const indexes: any[] = [];
 

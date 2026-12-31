@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import type { CapabilityContract } from '../../types/capability.js';
 import { CapabilityKind } from '../../types/enums.js';
@@ -23,21 +23,23 @@ function helloCapability(): CapabilityContract {
 // ── Tests ──
 
 describe('createE2EServer', () => {
-  let server: E2EServerContext;
-
-  beforeAll(async () => {
-    server = await createE2EServer({ capabilities: [helloCapability()] });
-  });
+  let server: E2EServerContext | undefined;
 
   afterAll(async () => {
-    await server?.close();
+    if (server) {
+      await server.close();
+    }
   });
 
-  it('starts a server and provides a baseUrl', () => {
+  it('starts a server and provides a baseUrl', async () => {
+    server = await createE2EServer({ capabilities: [helloCapability()] });
     expect(server.baseUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
   });
 
   it('serves health check endpoint', async () => {
+    if (!server) {
+      server = await createE2EServer({ capabilities: [helloCapability()] });
+    }
     const res = await server.fetch('/health');
     expect(res.ok).toBe(true);
     const body = (await res.json()) as Record<string, unknown>;
@@ -46,6 +48,9 @@ describe('createE2EServer', () => {
   });
 
   it('serves capability routes', async () => {
+    if (!server) {
+      server = await createE2EServer({ capabilities: [helloCapability()] });
+    }
     const res = await server.fetch('/api/test/hello', {
       method: 'POST',
       body: JSON.stringify({ name: 'World' }),
@@ -60,6 +65,9 @@ describe('createE2EServer', () => {
   });
 
   it('returns validation error for invalid input', async () => {
+    if (!server) {
+      server = await createE2EServer({ capabilities: [helloCapability()] });
+    }
     const res = await server.fetch('/api/test/hello', {
       method: 'POST',
       body: JSON.stringify({ name: 123 }),

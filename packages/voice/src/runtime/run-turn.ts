@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import type { ExecutionContext } from '@plumbus/core';
 import { ErrorCode, PlumbusError } from '@plumbus/core/errors';
 import type { TransportProvider } from '../providers/base/transport-provider.js';
-import type { STTProvider, STTProviderTranscriptEvent } from '../providers/base/stt-provider.js';
+import type { STTProvider } from '../providers/base/stt-provider.js';
 import type { TTSProvider } from '../providers/base/tts-provider.js';
 import type { VoiceEvent } from '../types/event.js';
 import type { VoiceDefinition } from '../types/voice.js';
@@ -64,17 +64,8 @@ export async function* runVoiceTurn(
       return;
     }
 
-    const transcriptSource =
-      args.transcriptSource === 'client-stt' ||
-      sttProvider.capabilities.execution === 'client' ||
-      voice.stt.provider === 'web-speech'
-        ? 'client-stt'
-        : 'server-stt';
     const budgetEstimate = estimateVoiceTurnCost({
       voice,
-      sttModels: sttProvider.capabilities.knownModels,
-      estimatedAudioInputSeconds: transcriptSource === 'client-stt' ? 0 : undefined,
-      ttsModels: ttsProvider.capabilities.knownModels,
       estimatedResponseCharacters: args.transcript?.length
         ? Math.max(50, args.transcript.length * 2)
         : undefined,
@@ -83,65 +74,49 @@ export async function* runVoiceTurn(
 
     const hasSuppliedTranscript = Boolean(args.transcript && args.transcript.trim().length > 0);
 
-    const projectId = readBrainProjectId(args.input);
-    let finalizedTranscript: STTProviderTranscriptEvent | undefined;
-    try {
-      // Only (re)connect the STT provider when we still need to finalize server-side
-      // audio ourselves. When the caller already supplied a transcript (e.g. the voice
-      // session controller in continuous mode), reconnecting here would overwrite the
-      // controller's onTranscript/onEndpoint callbacks on a shared provider and break
-      // every turn after the first.
-      if (!hasSuppliedTranscript) {
-        const context = await resolveSttContext(ctx, voice, {
-          sessionId: args.sessionId,
-          input: args.input,
-          language: args.language,
-        });
-        if (args.abortSignal?.aborted) return;
-        await sttProvider.connect?.({
-          sessionId: args.sessionId,
-          context,
-          signal: args.abortSignal,
-          onTranscript: async (event) => {
-            if (event.final) {
-              await args.onEvent?.({
-                type: 'stt.final',
-                text: event.text,
-                language: event.language,
-                confidence: event.confidence,
-              });
-              return;
-            }
+    // Only (re)connect the STT provider when we still need to finalize server-side
+    // audio ourselves. When the caller already supplied a transcript (e.g. the voice
+    // session controller in continuous mode), reconnecting here would overwrite the
+    // controller's onTranscript/onEndpoint callbacks on a shared provider and break
+    // every turn after the first.
+    if (!hasSuppliedTranscript) {
+      const context = await resolveSttContext(ctx, voice, {
+        sessionId: args.sessionId,
+        input: args.input,
+        language: args.language,
+      });
+      if (args.abortSignal?.aborted) return;
+      await sttProvider.connect?.({
+        sessionId: args.sessionId,
+        context,
+        signal: args.abortSignal,
+        onTranscript: async (event) => {
+          if (event.final) {
             await args.onEvent?.({
-              type: 'stt.partial',
+              type: 'stt.final',
               text: event.text,
               language: event.language,
               confidence: event.confidence,
             });
-          },
-        });
-        finalizedTranscript = await sttProvider.finalize?.();
-      }
-    } finally {
-      // Snapshot before the brain runs, even if STT failed or the text will be rejected.
-      await recordProviderUsage(ctx, sttProvider, transcriptSource === 'server-stt', {
-        sessionId: args.sessionId,
-        turnId,
-        text: finalizedTranscript?.text ?? args.transcript,
-        projectId,
-        stt: voice.stt,
+            return;
+          }
+          await args.onEvent?.({
+            type: 'stt.partial',
+            text: event.text,
+            language: event.language,
+            confidence: event.confidence,
+          });
+        },
       });
     }
-    if (args.abortSignal?.aborted) return;
 
-    const transcript = assessTranscriptTrust(
-      {
-        text: finalizedTranscript?.text ?? args.transcript ?? '',
-        source: transcriptSource,
-        language: finalizedTranscript?.language ?? args.language,
-      },
-      voice.transcript,
-    );
+    const finalizedTranscript = hasSuppliedTranscript ? undefined : await sttProvider.finalize?.();
+    const transcriptText = finalizedTranscript?.text ?? args.transcript ?? '';
+    const transcriptLanguage = finalizedTranscript?.language ?? args.language;
+    const transcriptSource =
+      finalizedTranscript?.text && finalizedTranscript.text.length > 0
+        ? 'server-stt'
+        : (args.transcriptSource ?? 'server-stt');
 
     yield* emit(args, createTurnStartedEvent(args.sessionId));
     yield* emit(args, createAgentStateEvent('Transcribing'));
@@ -155,6 +130,14 @@ export async function* runVoiceTurn(
       });
     }
 
+    const transcript = assessTranscriptTrust(
+      {
+        text: transcriptText,
+        source: transcriptSource,
+        language: transcriptLanguage,
+      },
+      voice.transcript,
+    );
     if (!transcript.ok) {
       yield* emit(
         args,
@@ -177,7 +160,6 @@ export async function* runVoiceTurn(
     }
     yield* emit(args, createAgentStateEvent('AwaitingLLM'));
 
-    if (args.abortSignal?.aborted) return;
     let completeReply: string | undefined;
     let completedBrainResult: unknown;
     const brainArgs = {
@@ -213,7 +195,6 @@ export async function* runVoiceTurn(
       assistantText: completeReply,
       brainResult: completedBrainResult,
     });
-    if (args.abortSignal?.aborted) return;
     const mappedTone = mapDeliveryToneForProvider(ttsProvider, resolvedTone);
 
     if (mappedTone.profileId) {
@@ -222,7 +203,6 @@ export async function* runVoiceTurn(
 
     yield* emit(args, createAgentStateEvent('Synthesizing'));
 
-    if (args.abortSignal?.aborted) return;
     const useStreamingPipeline = Boolean(
       voice.tts.responseMode !== 'reply' &&
         ttsProvider.capabilities.streaming &&
@@ -230,51 +210,49 @@ export async function* runVoiceTurn(
     );
 
     let responseText = '';
-    try {
-      if (useStreamingPipeline) {
-        const pipelineResult = await runStreamingTurnPipeline({
-          ctx,
-          voice,
-          sessionId: args.sessionId,
-          transcriptText: transcript.text,
-          ttsProvider,
-          transportProvider,
-          mappedTone,
-          abortSignal: args.abortSignal,
-          onEvent: args.onEvent,
-          onAudioChunk: args.onAudioChunk,
-          onAssistantDelta: args.onAssistantDelta,
-          preprocessForTts: (text) => maybePreprocessForTts(ctx, voice, text),
-          runBrain: async (onDelta) =>
-            runBrainWithDeltas(ctx, voice, brainArgs, transcript, onDelta),
-        });
-        responseText = pipelineResult.responseText;
-      } else {
-        const batchResult = await runBatchBrainAndTts({
-          ctx,
-          voice,
-          args: brainArgs,
-          transcript,
-          ttsProvider,
-          transportProvider,
-          mappedTone,
-          completeReply,
-        });
-        responseText = batchResult.responseText;
-        for (const event of batchResult.events) {
-          yield event;
-        }
-      }
-    } finally {
-      // Even an interrupted or failed turn can have synthesized billable audio.
-      await recordProviderUsage(ctx, ttsProvider, true, {
+    if (useStreamingPipeline) {
+      const pipelineResult = await runStreamingTurnPipeline({
+        ctx,
+        voice,
         sessionId: args.sessionId,
-        turnId,
-        text: responseText,
-        projectId,
-        tts: voice.tts,
+        transcriptText: transcript.text,
+        ttsProvider,
+        transportProvider,
+        mappedTone,
+        abortSignal: args.abortSignal,
+        onEvent: args.onEvent,
+        onAudioChunk: args.onAudioChunk,
+        onAssistantDelta: args.onAssistantDelta,
+        preprocessForTts: (text) => maybePreprocessForTts(ctx, voice, text),
+        runBrain: async (onDelta) => runBrainWithDeltas(ctx, voice, brainArgs, transcript, onDelta),
       });
+      responseText = pipelineResult.responseText;
+      yield* emit(
+        args,
+        createTurnCompletedEvent({
+          sessionId: args.sessionId,
+          transcript: transcript.text,
+          responseText,
+        }),
+      );
+      yield* emit(args, createAgentStateEvent('Idle'));
+    } else {
+      const batchResult = await runBatchBrainAndTts({
+        ctx,
+        voice,
+        args: brainArgs,
+        transcript,
+        ttsProvider,
+        transportProvider,
+        mappedTone,
+        completeReply,
+      });
+      responseText = batchResult.responseText;
+      for (const event of batchResult.events) {
+        yield event;
+      }
     }
+
     if (args.abortSignal?.aborted) {
       return;
     }
@@ -292,15 +270,33 @@ export async function* runVoiceTurn(
       return;
     }
 
-    yield* emit(
-      args,
-      createTurnCompletedEvent({
-        sessionId: args.sessionId,
-        transcript: transcript.text,
-        responseText,
-      }),
-    );
-    yield* emit(args, createAgentStateEvent('Idle'));
+    if (!useStreamingPipeline) {
+      yield* emit(
+        args,
+        createTurnCompletedEvent({
+          sessionId: args.sessionId,
+          transcript: transcript.text,
+          responseText,
+        }),
+      );
+      yield* emit(args, createAgentStateEvent('Idle'));
+    }
+
+    const projectId = readBrainProjectId(args.input);
+    await recordProviderUsage(ctx, sttProvider, transcript.billable, {
+      sessionId: args.sessionId,
+      turnId,
+      text: transcript.text,
+      projectId,
+      stt: voice.stt,
+    });
+    await recordProviderUsage(ctx, ttsProvider, true, {
+      sessionId: args.sessionId,
+      turnId,
+      text: responseText,
+      projectId,
+      tts: voice.tts,
+    });
   } catch (error) {
     if (args.abortSignal?.aborted) {
       return;
@@ -363,6 +359,7 @@ async function runBrainWithDeltas(
       if (args.abortSignal?.aborted) break;
       if (typeof chunk === 'string' && chunk.length > 0) {
         streamed += chunk;
+        deltaEmitted = true;
         await onDelta(chunk);
       }
     }
@@ -428,12 +425,11 @@ async function runBatchBrainAndTts(args: {
   }
 
   const responseText = stripVoiceAssistantMarkers(capturedDeltas.join(''));
-  if (args.args.abortSignal?.aborted || !responseText.trim()) {
+  if (!responseText.trim()) {
     return { responseText: '', events };
   }
 
   const preparedText = await maybePreprocessForTts(args.ctx, args.voice, responseText);
-  if (args.args.abortSignal?.aborted) return { responseText, events };
   if (args.ttsProvider.capabilities.execution === 'client') {
     await pushEvent({ type: 'tts.speak', text: preparedText });
     await pushEvent(createAgentStateEvent('Playing'));
@@ -503,7 +499,7 @@ function extractAssistantText(result: unknown): string {
   return JSON.stringify(result);
 }
 
-export function readBrainProjectId(input: Record<string, unknown> | undefined): string | undefined {
+function readBrainProjectId(input: Record<string, unknown> | undefined): string | undefined {
   const projectId = input?.projectId;
   return typeof projectId === 'string' && projectId.length > 0 ? projectId : undefined;
 }

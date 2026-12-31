@@ -274,11 +274,14 @@ describe('runChatTurn — injected session store', () => {
     });
 
     expect(() => assertChatStoresSupportChats({ chats: [chat], sessionStore: store })).toThrowError(
-      expect.objectContaining({
-        constructor: ChatStoreUnsupportedError,
-        code: 'chat.storage_unsupported',
-      }),
+      ChatStoreUnsupportedError,
     );
+
+    try {
+      assertChatStoresSupportChats({ chats: [chat], sessionStore: store });
+    } catch (err) {
+      expect((err as ChatStoreUnsupportedError).code).toBe('chat.storage_unsupported');
+    }
   });
 
   it('refuses a pending-action cap the store cannot count', async () => {

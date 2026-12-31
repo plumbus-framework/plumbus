@@ -1,5 +1,27 @@
+import type { NormalizedOidcProviderRegistration } from '../config/types.js';
 import { RESERVED_AUTH_PARAMS } from '../config/constants.js';
 import type { OidcProviderIntegration } from './integration.js';
+
+export interface ProviderRegistryEntry extends NormalizedOidcProviderRegistration {
+  id: string;
+  integration?: OidcProviderIntegration;
+}
+
+export function createProviderRegistry(
+  providers: Record<string, NormalizedOidcProviderRegistration>,
+): Map<string, ProviderRegistryEntry> {
+  const registry = new Map<string, ProviderRegistryEntry>();
+  for (const [id, registration] of Object.entries(providers)) {
+    registry.set(id, {
+      ...registration,
+      id,
+      integration: registration.integration
+        ? Object.freeze({ ...registration.integration, id: registration.integration.id ?? id })
+        : undefined,
+    });
+  }
+  return registry;
+}
 
 export function validateProviderParams(
   integration: OidcProviderIntegration | undefined,

@@ -20,19 +20,6 @@ const baseManifest: ApiManifest = {
   ],
 };
 
-const scopesOnlyManifest: ApiManifest = {
-  ...baseManifest,
-  expose: [
-    {
-      capability: 'billing.getRefund',
-      operationId: 'getRefund',
-      method: 'GET',
-      path: '/refunds/{refundId}',
-      auth: { scopes: ['refunds:read'] },
-    },
-  ],
-};
-
 describe('validateSecurityConfig', () => {
   it('flags legacy defaultAuth', () => {
     const findings = validateSecurityConfig({
@@ -66,13 +53,24 @@ describe('validateSecurityConfig', () => {
   });
 
   it('flags scopes without a security scheme', () => {
-    const findings = validateSecurityConfig(scopesOnlyManifest);
+    const findings = validateSecurityConfig({
+      ...baseManifest,
+      expose: [
+        {
+          capability: 'billing.getRefund',
+          operationId: 'getRefund',
+          method: 'GET',
+          path: '/refunds/{refundId}',
+          auth: { scopes: ['refunds:read'] },
+        },
+      ],
+    });
     expect(findings.some((f) => f.code === 'manifest.security.scopes-without-scheme')).toBe(true);
   });
 
   it('passes explicit security scheme configuration', () => {
     const findings = validateSecurityConfig({
-      ...scopesOnlyManifest,
+      ...baseManifest,
       identity: { defaultSecurityScheme: 'partnerOAuth' },
       securitySchemes: {
         partnerOAuth: {
@@ -85,6 +83,15 @@ describe('validateSecurityConfig', () => {
           },
         },
       },
+      expose: [
+        {
+          capability: 'billing.getRefund',
+          operationId: 'getRefund',
+          method: 'GET',
+          path: '/refunds/{refundId}',
+          auth: { scopes: ['refunds:read'] },
+        },
+      ],
     });
     expect(findings).toHaveLength(0);
   });
@@ -107,8 +114,19 @@ describe('validateSecurityConfig', () => {
       handler: async (_ctx, input) => ({ refundId: input.refundId }),
     });
     const legacyManifest: ApiManifest = {
-      ...scopesOnlyManifest,
+      apiVersion: 'plumbus.dev/v1',
+      name: 'partner-api',
+      basePath: '/api/v1',
       identity: { defaultAuth: 'partnerOAuth' },
+      expose: [
+        {
+          capability: 'billing.getRefund',
+          operationId: 'getRefund',
+          method: 'GET',
+          path: '/refunds/{refundId}',
+          auth: { scopes: ['refunds:read'] },
+        },
+      ],
     };
     const result = await validateApiContract(legacyManifest, [cap], process.cwd());
     expect(result.ok).toBe(true);

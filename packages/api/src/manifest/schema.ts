@@ -93,13 +93,11 @@ export const SecuritySchemeSchema = z.discriminatedUnion('type', [
 
 export type SecurityScheme = z.infer<typeof SecuritySchemeSchema>;
 
-export const ApiMethodSchema = z.enum(['GET', 'POST', 'PATCH', 'PUT', 'DELETE']);
-
 const ApiManifestEntrySchema = z
   .object({
     capability: z.string(),
     operationId: z.string(),
-    method: ApiMethodSchema,
+    method: z.enum(['GET', 'POST', 'PATCH', 'PUT', 'DELETE']),
     path: z.string(),
     stability: z.enum(['experimental', 'beta', 'stable', 'deprecated', 'internal']).optional(),
     auth: z

@@ -30,19 +30,7 @@ const jsonManifest = JSON.stringify({
   ],
 });
 
-function unexposedRefund() {
-  return defineCapability({
-    name: 'getRefund',
-    kind: 'query',
-    domain: 'billing',
-    input: z.object({ refundId: z.string() }),
-    output: z.object({ refundId: z.string() }),
-    effects: { data: [], events: [], external: [], ai: false },
-    handler: async (_ctx, input) => ({ refundId: input.refundId }),
-  });
-}
-
-function apiCap() {
+function apiCap(overrides: Record<string, unknown> = {}) {
   return defineCapability({
     name: 'getRefund',
     kind: 'query',
@@ -58,6 +46,7 @@ function apiCap() {
       docs: { summary: 'Inline summary' },
     },
     handler: async (_ctx, input) => ({ refundId: input.refundId, status: 'pending' }),
+    ...overrides,
   });
 }
 
@@ -88,7 +77,15 @@ describe('validateManifest', () => {
   });
 
   it('flags capability not exposed via api', () => {
-    const cap = unexposedRefund();
+    const cap = defineCapability({
+      name: 'getRefund',
+      kind: 'query',
+      domain: 'billing',
+      input: z.object({ refundId: z.string() }),
+      output: z.object({ refundId: z.string() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      handler: async (_ctx, input) => ({ refundId: input.refundId }),
+    });
     const manifest = parseManifest(yamlManifest, 'yaml');
     const findings = validateManifest(manifest, [cap]);
     expect(findings.some((f) => f.code === 'manifest.capability-not-exposed')).toBe(true);
@@ -158,7 +155,15 @@ describe('resolveExposure', () => {
   });
 
   it('resolver never exposes non-api capability', () => {
-    const cap = unexposedRefund();
+    const cap = defineCapability({
+      name: 'getRefund',
+      kind: 'query',
+      domain: 'billing',
+      input: z.object({ refundId: z.string() }),
+      output: z.object({ refundId: z.string() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      handler: async (_ctx, input) => ({ refundId: input.refundId }),
+    });
     expect(() => resolveExposure(cap)).toThrow('not exposed via API');
   });
 });

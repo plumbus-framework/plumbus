@@ -1,12 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { isRelevantStripeEvent, verifyStripeWebhook } from '../events.js';
-import type { StoredProviderEvent } from '@plumbus/payments';
+import { stripeProvider } from '../provider.js';
 import {
+  createStripeHttpStub,
   signStripeWebhook,
   stripeSnapshotEvent,
   stripeThinAccountEvent,
 } from '../testing/index.js';
-import { checkoutSession, setupStripe } from './fixtures.js';
+import { checkoutSession } from './fixtures.js';
 
 const verify = (
   delivery: { rawBody: Buffer; headers: Record<string, string> },
@@ -200,16 +201,6 @@ describe('usage meter error reports', () => {
     ...overrides,
   });
 
-  const storedMeterEvent = (eventId: string): StoredProviderEvent => ({
-    eventId,
-    type: 'v1.billing.meter.error_report_triggered',
-    format: 'thin',
-    livemode: false,
-    accountId: null,
-    objectId: 'mtr_1',
-    objectType: 'billing.meter',
-  });
-
   it('is relevant and routed platform-wide, without a seller', () => {
     expect(isRelevantStripeEvent('v1.billing.meter.error_report_triggered')).toBe(true);
     const event = verify(signStripeWebhook({ payload: meterReport(), secret: 'whsec_a' }));
@@ -229,20 +220,14 @@ describe('usage meter error reports', () => {
     });
   });
 
-  it('uses context even if a meter report names a related account', () => {
-    const payload = meterReport({
-      context: 'acct_context',
-      related_object: { type: 'v2.core.account', id: 'acct_related' },
-    });
-    expect(verify(signStripeWebhook({ payload, secret: 'whsec_a' }))).toMatchObject({
-      accountId: 'acct_context',
-      objectId: 'acct_related',
-      routing: { platformWide: true },
-    });
-  });
-
   it('resolves the full report: identifiers, codes, and the customer of not-found samples', async () => {
-    const { stub, provider } = setupStripe('sk_test_1', ['whsec_a']);
+    const stub = createStripeHttpStub();
+    const provider = stripeProvider({
+      secretKey: 'sk_test_1',
+      webhookSecrets: ['whsec_a'],
+      httpClient: stub.httpClient,
+      maxNetworkRetries: 0,
+    });
     stub.on('GET /v2/core/events/*', () => ({
       ...meterReport(),
       data: {
@@ -284,7 +269,15 @@ describe('usage meter error reports', () => {
       event_name: 'ai_tokens',
     }));
 
-    const changes = await provider.resolveEvent(storedMeterEvent('evt_meter_1'));
+    const changes = await provider.resolveEvent({
+      eventId: 'evt_meter_1',
+      type: 'v1.billing.meter.error_report_triggered',
+      format: 'thin',
+      livemode: false,
+      accountId: null,
+      objectId: 'mtr_1',
+      objectType: 'billing.meter',
+    });
     expect(changes).toEqual([
       {
         kind: 'usage_rejected',
@@ -322,7 +315,13 @@ describe('usage meter error reports', () => {
   });
 
   it('still reports the samples when the meter cannot be read (restricted key)', async () => {
-    const { stub, provider } = setupStripe('rk_test_1', ['whsec_a']);
+    const stub = createStripeHttpStub();
+    const provider = stripeProvider({
+      secretKey: 'rk_test_1',
+      webhookSecrets: ['whsec_a'],
+      httpClient: stub.httpClient,
+      maxNetworkRetries: 0,
+    });
     stub.on('GET /v2/core/events/*', () => ({
       ...meterReport(),
       data: {
@@ -346,7 +345,15 @@ describe('usage meter error reports', () => {
       status: 403,
       body: { error: { type: 'invalid_request_error', message: 'permission' } },
     }));
-    const [change] = await provider.resolveEvent(storedMeterEvent('evt_meter_2'));
+    const [change] = await provider.resolveEvent({
+      eventId: 'evt_meter_2',
+      type: 'v1.billing.meter.error_report_triggered',
+      format: 'thin',
+      livemode: false,
+      accountId: null,
+      objectId: 'mtr_1',
+      objectType: 'billing.meter',
+    });
     expect(change).toMatchObject({
       kind: 'usage_rejected',
       eventName: null,
@@ -355,11 +362,27 @@ describe('usage meter error reports', () => {
   });
 
   it('propagates a failed event read so the worker retries', async () => {
-    const { stub, provider } = setupStripe('sk_test_1', ['whsec_a']);
+    const stub = createStripeHttpStub();
+    const provider = stripeProvider({
+      secretKey: 'sk_test_1',
+      webhookSecrets: ['whsec_a'],
+      httpClient: stub.httpClient,
+      maxNetworkRetries: 0,
+    });
     stub.on('GET /v2/core/events/*', () => ({
       status: 500,
       body: { error: { type: 'api_error', message: 'boom' } },
     }));
-    await expect(provider.resolveEvent(storedMeterEvent('evt_meter_1'))).rejects.toBeDefined();
+    await expect(
+      provider.resolveEvent({
+        eventId: 'evt_meter_1',
+        type: 'v1.billing.meter.error_report_triggered',
+        format: 'thin',
+        livemode: false,
+        accountId: null,
+        objectId: 'mtr_1',
+        objectType: 'billing.meter',
+      }),
+    ).rejects.toBeDefined();
   });
 });

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   createProviderRegistry,
   createVoiceCloneProvider,
@@ -149,5 +149,30 @@ describe('assertCloneSampleWithinLimit via create path', () => {
     expect(() => assertCloneSampleWithinLimit(Buffer.alloc(2048), CLONE_CAPABILITIES)).toThrow(
       /maxSampleBytes/,
     );
+  });
+});
+
+describe('waitUntilReady timeout helper contract', () => {
+  it('allows providers to implement polling', async () => {
+    let calls = 0;
+    const provider: VoiceCloneProvider = {
+      ...fakeCloneProvider(),
+      async waitUntilReady(id, input) {
+        calls += 1;
+        if (calls < 2) {
+          await new Promise((r) => setTimeout(r, input?.pollIntervalMs ?? 1));
+        }
+        return {
+          id,
+          providerId: 'fake-clone',
+          displayName: id,
+          status: 'ready',
+        };
+      },
+    };
+    const spy = vi.fn(provider.waitUntilReady.bind(provider));
+    provider.waitUntilReady = spy;
+    await provider.waitUntilReady('v', { pollIntervalMs: 1, timeoutMs: 1000 });
+    expect(spy).toHaveBeenCalled();
   });
 });

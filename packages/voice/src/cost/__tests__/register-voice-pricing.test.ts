@@ -1,9 +1,8 @@
-import { createTestContext } from '@plumbus/core/testing';
-import { afterEach, describe, expect, it } from 'vitest';
-import {
-  fakeSttRegistration,
-  fakeTtsRegistration,
-} from '../../providers/__tests__/fake-registrations.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type {
+  STTProviderRegistration,
+  TTSProviderRegistration,
+} from '../../providers/base/provider-registration.js';
 import { createProviderRegistry } from '../../providers/registry.js';
 import { recordVoiceCost } from '../record-voice-cost.js';
 import {
@@ -27,6 +26,55 @@ const deepdubPricing = {
   usdPerUnit: 0.000024,
 };
 
+const mockSttRegistration: STTProviderRegistration = {
+  descriptor: {
+    id: 'soniox',
+    kind: 'stt',
+    displayName: 'Soniox',
+    credentialSchema: [],
+    hosting: 'cloud',
+    execution: 'server',
+    streaming: true,
+    languages: 'multilingual',
+    knownModels: [
+      { id: 'stt-rt-v5', displayName: 'v5', streaming: true, costModelKey: 'soniox-stt' },
+    ],
+  },
+  pricing: sonioxPricing,
+  create() {
+    return {
+      capabilities: mockSttRegistration.descriptor,
+      connect: async () => {},
+    };
+  },
+};
+
+const mockTtsRegistration: TTSProviderRegistration = {
+  descriptor: {
+    id: 'deepdub',
+    kind: 'tts',
+    displayName: 'Deepdub',
+    credentialSchema: [],
+    hosting: 'cloud',
+    execution: 'server',
+    streaming: true,
+    toneSupport: 'full',
+    deliveryAxes: [],
+    deliveryMode: 'native-params',
+    knownModels: [
+      { id: 'dd-etts-3.2', displayName: '3.2', streaming: true, costModelKey: 'deepdub-phantom-x' },
+    ],
+    voicesSource: 'live-api',
+  },
+  pricing: deepdubPricing,
+  create() {
+    return {
+      capabilities: mockTtsRegistration.descriptor,
+      mapDeliveryTone: () => ({}),
+    };
+  },
+};
+
 describe('registerVoicePricing', () => {
   afterEach(() => {
     resetRegisteredVoicePricing();
@@ -34,8 +82,8 @@ describe('registerVoicePricing', () => {
 
   it('registers pricing from createProviderRegistry registrations', () => {
     createProviderRegistry({
-      stt: { soniox: { ...fakeSttRegistration('soniox'), pricing: sonioxPricing } },
-      tts: { deepdub: { ...fakeTtsRegistration('deepdub'), pricing: deepdubPricing } },
+      stt: { soniox: mockSttRegistration },
+      tts: { deepdub: mockTtsRegistration },
     });
 
     expect(lookupVoicePricing('soniox-stt')).toEqual(sonioxPricing);
@@ -46,22 +94,28 @@ describe('registerVoicePricing', () => {
 
   it('lets recordVoiceCost compute USD for registered add-on models', async () => {
     registerVoicePricing([sonioxPricing, deepdubPricing]);
-    const ctx = createTestContext();
+    const recordProviderCost = vi.fn(async () => {});
 
-    const stt = await recordVoiceCost(ctx, {
-      operation: 'transcribe',
-      provider: 'soniox',
-      model: 'soniox-stt',
-      mediaUsage: { audioInputSeconds: 22 },
-      latencyMs: 0,
-    });
-    const tts = await recordVoiceCost(ctx, {
-      operation: 'synthesize',
-      provider: 'deepdub',
-      model: 'deepdub-phantom-x',
-      mediaUsage: { characters: 49 },
-      latencyMs: 0,
-    });
+    const stt = await recordVoiceCost(
+      { ai: { recordProviderCost } },
+      {
+        operation: 'transcribe',
+        provider: 'soniox',
+        model: 'soniox-stt',
+        mediaUsage: { audioInputSeconds: 22 },
+        latencyMs: 0,
+      },
+    );
+    const tts = await recordVoiceCost(
+      { ai: { recordProviderCost } },
+      {
+        operation: 'synthesize',
+        provider: 'deepdub',
+        model: 'deepdub-phantom-x',
+        mediaUsage: { characters: 49 },
+        latencyMs: 0,
+      },
+    );
 
     expect(stt.pricingKnown).toBe(true);
     expect(stt.cost).toBeCloseTo(0.003667, 5);

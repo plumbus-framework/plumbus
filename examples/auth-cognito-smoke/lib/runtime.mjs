@@ -43,7 +43,7 @@ export async function resolveCredentials(cfg, log = () => {}) {
       );
     }
     log('auto-provision disabled; using COGNITO_CLIENT_ID / COGNITO_CLIENT_SECRET from env');
-    return { poolId: cfg.poolId, clientId, clientSecret };
+    return { poolId: cfg.poolId, clientId, clientSecret, user: { username: cfg.username } };
   }
 
   const poolId = await ensurePool({
@@ -60,7 +60,7 @@ export async function resolveCredentials(cfg, log = () => {}) {
     logoutUrl: cfg.logoutUrl,
     log,
   });
-  await ensureUser({
+  const user = await ensureUser({
     base: cfg.cognitoxUrl,
     poolId,
     username: cfg.username,
@@ -68,7 +68,7 @@ export async function resolveCredentials(cfg, log = () => {}) {
     email: cfg.username,
     log,
   });
-  return { poolId, clientId: client.clientId, clientSecret: client.clientSecret };
+  return { poolId, clientId: client.clientId, clientSecret: client.clientSecret, user };
 }
 
 /**

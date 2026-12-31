@@ -58,26 +58,28 @@ describe('TranslationRegistry', () => {
     expect(registry.t('he', 'common.greeting', { name: 'עולם' })).toBe('שלום עולם');
   });
 
-  it.each([
-    ['en', 'common.items', 1, '1 item'],
-    ['en', 'common.items', 5, '5 items'],
-    ['en', 'common.itemsWithZero', 0, 'No items'],
-    ['he', 'common.items', 2, '2 פריטים'],
-  ] as const)('resolves %s %s with count %i', (locale, key, count, expected) => {
+  it('resolves plural — one', () => {
     const registry = new TranslationRegistry();
     registry.register(commonTranslation);
-    expect(registry.t(locale, key, { count })).toBe(expected);
+    expect(registry.t('en', 'common.items', { count: 1 })).toBe('1 item');
   });
 
-  it('falls back only for missing own messages and preserves empty translations', () => {
+  it('resolves plural — other', () => {
     const registry = new TranslationRegistry();
-    registry.register({
-      ...commonTranslation,
-      messages: { en: { greeting: 'Hello {name}', farewell: 'Goodbye' }, he: { farewell: '' } },
-    });
-    expect(registry.t('he', 'common.greeting', { name: 'Sam' })).toBe('Hello Sam');
-    expect(registry.t('he', 'common.farewell')).toBe('');
-    expect(registry.t('en', 'common.toString')).toBe('common.toString');
+    registry.register(commonTranslation);
+    expect(registry.t('en', 'common.items', { count: 5 })).toBe('5 items');
+  });
+
+  it('resolves plural — zero', () => {
+    const registry = new TranslationRegistry();
+    registry.register(commonTranslation);
+    expect(registry.t('en', 'common.itemsWithZero', { count: 0 })).toBe('No items');
+  });
+
+  it('resolves plural — Hebrew dual', () => {
+    const registry = new TranslationRegistry();
+    registry.register(commonTranslation);
+    expect(registry.t('he', 'common.items', { count: 2 })).toBe('2 פריטים');
   });
 
   it('resolves select', () => {

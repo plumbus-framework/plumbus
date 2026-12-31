@@ -1,7 +1,6 @@
 import type { DecisionProviderAdapter } from '@plumbus/ai-decision/types';
 import { AIBudgetExceededError } from '../../errors/index.js';
 import { normalizeCost, validateTokenUsage } from '../usage-validation.js';
-import { firstModel } from '../model-name.js';
 import { estimateModelCost } from '../model-pricing.js';
 import {
   type AIProviderAdapter,
@@ -217,12 +216,11 @@ export function withSpendLimits(
   const callFor = (model: string | undefined): AISpendCall => ({
     ...identity,
     provider: adapter.name,
-    model: firstModel(model, defaultModel, adapter.defaultModel) ?? '',
+    model: model ?? defaultModel ?? '',
   });
 
   function prepare(request: ProviderRequest): { guarded: GuardedCall; request: ProviderRequest } {
     const call = callFor(request.model);
-    if (!call.model) refuse('hard spending limits require a model with a known price', call);
     // An adapter treats 0 as "no limit".
     const maxTokens = request.maxTokens || limiter.defaultMaxOutputTokens;
     if (!maxTokens) {
@@ -295,7 +293,7 @@ export function withSpendLimits(
         ...identity,
         operation: 'embed',
         provider: adapter.name,
-        model: firstModel(original.model, adapter.defaultEmbeddingModel) ?? '',
+        model: original.model ?? adapter.defaultEmbeddingModel ?? '',
       };
       const inputTokens = utf8Bytes(original.texts) + INPUT_OVERHEAD_TOKENS;
       const guarded = new GuardedCall(
@@ -307,7 +305,7 @@ export function withSpendLimits(
       try {
         const response = await adapter.embed({
           ...original,
-          model: call.model || undefined,
+          model: call.model,
           onRetry: guarded.onRetry,
         });
         const { totalTokens } = response.usage;
@@ -372,7 +370,10 @@ export function withDecisionSpendLimits(
       await guarded.open();
       try {
         const result = await adapter.decide({ ...request, onRetry: guarded.onRetry });
-        await guarded.succeed(result.cost, result.usage.totalTokens > 0 ? result.usage : undefined);
+        await guarded.succeed(
+          result.cost,
+          result.usage.totalTokens > 0 ? { ...result.usage } : undefined,
+        );
         return result;
       } catch (err) {
         await guarded.fail(err);

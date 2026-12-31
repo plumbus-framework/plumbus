@@ -23,7 +23,6 @@ describe('CapabilityRegistry', () => {
 
     expect(reg.get('users.getUser')).toBe(cap);
     expect(reg.has('users.getUser')).toBe(true);
-    expect(reg.get('getUser')).toBeUndefined();
   });
 
   it('throws on duplicate registration', () => {

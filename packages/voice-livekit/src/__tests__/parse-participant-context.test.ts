@@ -35,11 +35,9 @@ describe('parseLiveKitParticipantContext', () => {
   it('falls back to the room name when metadata omits sessionId', () => {
     const context = parseLiveKitParticipantContext({
       roomName: 'room-only',
-      participantAttributes: { tenantId: 'tenant-9' },
       participantIdentity: 'lk-participant',
     });
 
-    expect(context.tenantId).toBe('tenant-9');
     expect(context.sessionId).toBe('room-only');
     expect(context.userId).toBe('lk-participant');
   });

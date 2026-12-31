@@ -17,7 +17,7 @@ import {
   createVoiceCloneProvider,
   synthesizeWithVoiceReference,
 } from '../providers/create-voice-clone-provider.js';
-import { createRegistryResolver } from '../providers/registry.js';
+import { createProviderRegistry, type VoiceProviderRegistry } from '../providers/registry.js';
 import type { ClonedVoice } from '../types/clone.js';
 import type { RegisterVoiceCloneRoutesOpts, VoiceCloneAuth } from '../types/http.js';
 import {
@@ -36,18 +36,33 @@ export function registerVoiceCloneRoutes(
   opts: RegisterVoiceCloneRoutesOpts,
 ): void {
   assertValidExternalBaseUrl(opts.externalBaseUrl);
-  const resolveRegistry = createRegistryResolver(opts);
+  let cachedRegistry: VoiceProviderRegistry | undefined = opts.registry;
+  const resolveRegistry = async (): Promise<VoiceProviderRegistry> => {
+    if (opts.resolveRegistry) {
+      return opts.resolveRegistry();
+    }
+    if (cachedRegistry) {
+      return cachedRegistry;
+    }
+    cachedRegistry = createProviderRegistry();
+    return cachedRegistry;
+  };
   const cookieNames = opts.authCookieNames ?? [];
-  const authenticate = (req: FastifyRequest, reply: FastifyReply) =>
-    authenticateCloneRequest(req, reply, routeConfig, cookieNames, opts.access, opts);
 
   app.post('/api/voice/providers/:providerId/clones', async (req, reply) => {
-    const authResult = await authenticate(req, reply);
+    const authResult = await authenticateCloneRequest(
+      req,
+      reply,
+      routeConfig,
+      cookieNames,
+      opts.access,
+      opts,
+    );
     if (!authResult.ok) {
       return reply.status(authResult.status).send(authResult.body);
     }
     const { auth } = authResult;
-    const providerId = readPathParam(req, 'providerId');
+    const providerId = readProviderId(req);
     const registry = await resolveRegistry();
     const clone = createVoiceCloneProvider({
       providerId,
@@ -63,7 +78,7 @@ export function registerVoiceCloneRoutes(
         cloneSampleLimit(clone.capabilities.maxSampleBytes, opts.maxSampleBytes),
       );
     } catch (error) {
-      if (error instanceof SampleTooLargeError) {
+      if (isSampleTooLarge(error)) {
         return reply
           .status(400)
           .send({ error: 'voice.clone.sample_too_large', message: error.message });
@@ -136,40 +151,47 @@ export function registerVoiceCloneRoutes(
   });
 
   app.get('/api/voice/providers/:providerId/clones', async (req, reply) => {
-    const authResult = await authenticate(req, reply);
+    const authResult = await authenticateCloneRequest(
+      req,
+      reply,
+      routeConfig,
+      cookieNames,
+      opts.access,
+      opts,
+    );
     if (!authResult.ok) {
       return reply.status(authResult.status).send(authResult.body);
     }
-    const providerId = readPathParam(req, 'providerId');
+    const providerId = readProviderId(req);
     const voices = await opts.listOwnedClones({ providerId, auth: authResult.auth });
     return reply.send({ voices });
   });
 
-  async function resolveOwnedClone(req: FastifyRequest, reply: FastifyReply) {
-    const authResult = await authenticate(req, reply);
-    if (!authResult.ok) return authResult;
-    const { auth } = authResult;
-    const providerId = readPathParam(req, 'providerId');
+  app.get('/api/voice/providers/:providerId/clones/:id', async (req, reply) => {
+    const authResult = await authenticateCloneRequest(
+      req,
+      reply,
+      routeConfig,
+      cookieNames,
+      opts.access,
+      opts,
+    );
+    if (!authResult.ok) {
+      return reply.status(authResult.status).send(authResult.body);
+    }
+    const providerId = readProviderId(req);
     const voiceId = readPathParam(req, 'id');
-    if (!(await assertOwnsClone(opts, providerId, voiceId, auth))) {
-      return {
-        ok: false as const,
-        status: 403,
-        body: { error: { code: 'forbidden', message: 'Clone ownership denied' } },
-      };
+    const ownerOk = await assertOwnsClone(opts, providerId, voiceId, authResult.auth);
+    if (!ownerOk) {
+      return reply
+        .status(403)
+        .send({ error: { code: 'forbidden', message: 'Clone ownership denied' } });
     }
     const clone = createVoiceCloneProvider({
       providerId,
       providers: opts.providers,
       registry: await resolveRegistry(),
     });
-    return { ok: true as const, clone, voiceId, providerId, auth };
-  }
-
-  app.get('/api/voice/providers/:providerId/clones/:id', async (req, reply) => {
-    const owned = await resolveOwnedClone(req, reply);
-    if (!owned.ok) return reply.status(owned.status).send(owned.body);
-    const { clone, voiceId } = owned;
     const voice = await clone.get(voiceId);
     if (!voice) {
       return reply.status(404).send({ error: 'voice.clone.not_found' });
@@ -178,20 +200,62 @@ export function registerVoiceCloneRoutes(
   });
 
   app.delete('/api/voice/providers/:providerId/clones/:id', async (req, reply) => {
-    const owned = await resolveOwnedClone(req, reply);
-    if (!owned.ok) return reply.status(owned.status).send(owned.body);
-    const { clone, voiceId, providerId, auth } = owned;
+    const authResult = await authenticateCloneRequest(
+      req,
+      reply,
+      routeConfig,
+      cookieNames,
+      opts.access,
+      opts,
+    );
+    if (!authResult.ok) {
+      return reply.status(authResult.status).send(authResult.body);
+    }
+    const providerId = readProviderId(req);
+    const voiceId = readPathParam(req, 'id');
+    const ownerOk = await assertOwnsClone(opts, providerId, voiceId, authResult.auth);
+    if (!ownerOk) {
+      return reply
+        .status(403)
+        .send({ error: { code: 'forbidden', message: 'Clone ownership denied' } });
+    }
+    const clone = createVoiceCloneProvider({
+      providerId,
+      providers: opts.providers,
+      registry: await resolveRegistry(),
+    });
     await clone.delete(voiceId);
-    await opts.afterCloneDelete?.({ providerId, voiceId, auth });
+    await opts.afterCloneDelete?.({ providerId, voiceId, auth: authResult.auth });
     return reply.status(204).send();
   });
 
   app.post('/api/voice/providers/:providerId/clones/:id/wait', async (req, reply) => {
-    const owned = await resolveOwnedClone(req, reply);
-    if (!owned.ok) return reply.status(owned.status).send(owned.body);
-    const { clone, voiceId } = owned;
+    const authResult = await authenticateCloneRequest(
+      req,
+      reply,
+      routeConfig,
+      cookieNames,
+      opts.access,
+      opts,
+    );
+    if (!authResult.ok) {
+      return reply.status(authResult.status).send(authResult.body);
+    }
+    const providerId = readProviderId(req);
+    const voiceId = readPathParam(req, 'id');
+    const ownerOk = await assertOwnsClone(opts, providerId, voiceId, authResult.auth);
+    if (!ownerOk) {
+      return reply
+        .status(403)
+        .send({ error: { code: 'forbidden', message: 'Clone ownership denied' } });
+    }
     const body = (req.body ?? {}) as Record<string, unknown>;
     const model = typeof body.model === 'string' ? body.model : undefined;
+    const clone = createVoiceCloneProvider({
+      providerId,
+      providers: opts.providers,
+      registry: await resolveRegistry(),
+    });
     try {
       const voice = await clone.waitUntilReady(voiceId, model ? { model } : undefined);
       return reply.send({ voice });
@@ -201,9 +265,30 @@ export function registerVoiceCloneRoutes(
   });
 
   app.post('/api/voice/providers/:providerId/clones/:id/recompute', async (req, reply) => {
-    const owned = await resolveOwnedClone(req, reply);
-    if (!owned.ok) return reply.status(owned.status).send(owned.body);
-    const { clone, voiceId } = owned;
+    const authResult = await authenticateCloneRequest(
+      req,
+      reply,
+      routeConfig,
+      cookieNames,
+      opts.access,
+      opts,
+    );
+    if (!authResult.ok) {
+      return reply.status(authResult.status).send(authResult.body);
+    }
+    const providerId = readProviderId(req);
+    const voiceId = readPathParam(req, 'id');
+    const ownerOk = await assertOwnsClone(opts, providerId, voiceId, authResult.auth);
+    if (!ownerOk) {
+      return reply
+        .status(403)
+        .send({ error: { code: 'forbidden', message: 'Clone ownership denied' } });
+    }
+    const clone = createVoiceCloneProvider({
+      providerId,
+      providers: opts.providers,
+      registry: await resolveRegistry(),
+    });
     if (!clone.recompute || !clone.capabilities.supportsRecompute) {
       return reply.status(501).send({ error: 'voice.clone.recompute_unsupported' });
     }
@@ -231,7 +316,7 @@ export function registerVoiceCloneRoutes(
       if (!authResult.ok) {
         return reply.status(authResult.status).send(authResult.body);
       }
-      const providerId = readPathParam(req, 'providerId');
+      const providerId = readProviderId(req);
       const registry = await resolveRegistry();
       const registration = registry.tts.get(providerId);
       if (!registration?.clone?.synthesizeWithVoiceReference) {
@@ -259,7 +344,7 @@ export function registerVoiceCloneRoutes(
           cloneSampleLimit(registration.clone.capabilities.maxSampleBytes, opts.maxSampleBytes),
         );
       } catch (error) {
-        if (error instanceof SampleTooLargeError) {
+        if (isSampleTooLarge(error)) {
           return reply
             .status(400)
             .send({ error: 'voice.clone.sample_too_large', message: error.message });
@@ -286,19 +371,6 @@ export function registerVoiceCloneRoutes(
             : undefined,
         });
       const started = performance.now();
-      function recordAttempt(status: 'success' | 'failed') {
-        if (!costCtx) return;
-        return recordVoiceCost(costCtx, {
-          operation: 'synthesize',
-          provider: providerId,
-          model: costModel,
-          mediaUsage,
-          latencyMs: performance.now() - started,
-          status,
-          costContext: { serviceArea: 'voice', operationName: 'synthesize-reference' },
-        });
-      }
-
       let audio: Uint8Array;
       try {
         audio = await synthesizeWithVoiceReference({
@@ -314,10 +386,28 @@ export function registerVoiceCloneRoutes(
           },
         });
       } catch (error) {
-        await recordAttempt('failed');
+        if (costCtx)
+          await recordVoiceCost(costCtx, {
+            operation: 'synthesize',
+            provider: providerId,
+            model: costModel,
+            mediaUsage,
+            latencyMs: performance.now() - started,
+            status: 'failed',
+            costContext: { serviceArea: 'voice', operationName: 'synthesize-reference' },
+          });
         return reply.status(mapVendorErrorStatus(error)).send(mapVendorErrorBody(error));
       }
-      await recordAttempt('success');
+      if (costCtx)
+        await recordVoiceCost(costCtx, {
+          operation: 'synthesize',
+          provider: providerId,
+          model: costModel,
+          mediaUsage,
+          latencyMs: performance.now() - started,
+          status: 'success',
+          costContext: { serviceArea: 'voice', operationName: 'synthesize-reference' },
+        });
       return reply.header('content-type', 'application/octet-stream').send(Buffer.from(audio));
     });
   }
@@ -366,6 +456,14 @@ async function authenticateCloneRequest(
   return { ok: true, auth };
 }
 
+function readProviderId(req: FastifyRequest): string {
+  const params = req.params as { providerId?: string };
+  if (!params.providerId) {
+    throw new PlumbusError(ErrorCode.Validation, 'providerId path param is required');
+  }
+  return params.providerId;
+}
+
 function readPathParam(req: FastifyRequest, name: string): string {
   const params = req.params as Record<string, string | undefined>;
   const value = params[name];
@@ -389,13 +487,23 @@ function cloneSampleLimit(providerMax: number, routeOverride: number | undefined
   return Math.min(routeOverride ?? Number.POSITIVE_INFINITY, providerMax);
 }
 
-class SampleTooLargeError extends PlumbusError {
-  constructor(limit: number, byteLength: number) {
-    super(ErrorCode.Validation, `Voice clone sample exceeds maxSampleBytes (${limit})`, {
-      byteLength,
-      maxSampleBytes: limit,
-    });
-  }
+const SAMPLE_TOO_LARGE = Symbol('voice.clone.sample_too_large');
+
+function sampleTooLargeError(limit: number, byteLength: number): PlumbusError {
+  const error = new PlumbusError(
+    ErrorCode.Validation,
+    `Voice clone sample exceeds maxSampleBytes (${limit})`,
+    { byteLength, maxSampleBytes: limit },
+  );
+  (error as unknown as Record<symbol, boolean>)[SAMPLE_TOO_LARGE] = true;
+  return error;
+}
+
+function isSampleTooLarge(error: unknown): error is PlumbusError {
+  return (
+    error instanceof PlumbusError &&
+    (error as unknown as Record<symbol, boolean>)[SAMPLE_TOO_LARGE] === true
+  );
 }
 
 /** `@fastify/multipart` raises this when its own `limits.fileSize` is exceeded. */
@@ -423,16 +531,16 @@ async function readBoundedStream(
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       total += buf.byteLength;
       if (total > limit) {
-        throw new SampleTooLargeError(limit, total);
+        throw sampleTooLargeError(limit, total);
       }
       chunks.push(buf);
     }
   } catch (error) {
-    if (isMultipartFileTooLarge(error)) throw new SampleTooLargeError(limit, total);
+    if (isMultipartFileTooLarge(error)) throw sampleTooLargeError(limit, total);
     throw error;
   }
   // A plugin configured not to throw on its size limit truncates silently instead.
-  if (stream.truncated === true) throw new SampleTooLargeError(limit, total);
+  if (stream.truncated === true) throw sampleTooLargeError(limit, total);
   return Buffer.concat(chunks, total);
 }
 
@@ -471,7 +579,7 @@ async function readMultipartAudio(
     try {
       file = await request.file(limitsOptions);
     } catch (error) {
-      if (isMultipartFileTooLarge(error)) throw new SampleTooLargeError(maxBytes, maxBytes + 1);
+      if (isMultipartFileTooLarge(error)) throw sampleTooLargeError(maxBytes, maxBytes + 1);
       throw error;
     }
     if (!file) {
@@ -505,8 +613,7 @@ async function readMultipartAudio(
           } else if (typeof part.toBuffer === 'function') {
             // Non-streaming shims only; @fastify/multipart always provides part.file.
             audio = await part.toBuffer();
-            if (audio.byteLength > maxBytes)
-              throw new SampleTooLargeError(maxBytes, audio.byteLength);
+            if (audio.byteLength > maxBytes) throw sampleTooLargeError(maxBytes, audio.byteLength);
           }
           filename = part.filename || filename;
           mimeType = part.mimetype;
@@ -518,7 +625,7 @@ async function readMultipartAudio(
         }
       }
     } catch (error) {
-      if (isMultipartFileTooLarge(error)) throw new SampleTooLargeError(maxBytes, maxBytes + 1);
+      if (isMultipartFileTooLarge(error)) throw sampleTooLargeError(maxBytes, maxBytes + 1);
       throw error;
     }
     if (!audio) {

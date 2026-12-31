@@ -17,7 +17,6 @@ import {
   type IdempotencyRecord,
   type IdempotencyStore,
   idempotencyStoreKeyCapability,
-  principalsMatch,
 } from './store.js';
 
 /** Default lease on an in-flight claim (30 s). A crashed holder's claim is taken over after it. */
@@ -146,6 +145,13 @@ function toRecord(row: Row): IdempotencyRecord {
   };
 }
 
+function samePrincipal(row: Row, principal: IdempotencyPrincipal): boolean {
+  return (
+    (row.principalUserId ?? undefined) === principal.userId &&
+    (row.principalTenantId ?? undefined) === principal.tenantId
+  );
+}
+
 function isReclaimable(row: Row, now: number): boolean {
   if (row.status === 'in_flight') {
     return row.leaseExpiresAt !== null && row.leaseExpiresAt.getTime() < now;
@@ -210,8 +216,11 @@ export function createPostgresIdempotencyStore(
       }, acquireTimeoutMs);
       timer.unref?.();
     });
+    const operation = Promise.resolve(query);
+    // Prevent late rejections after timeout from becoming unhandled rejections.
+    operation.catch(() => {});
     try {
-      return await Promise.race([query, timeout]);
+      return await Promise.race([operation, timeout]);
     } finally {
       clearTimeout(timer);
     }
@@ -389,7 +398,7 @@ export function createPostgresIdempotencyStore(
       }
       // The claim this waiter matched may have expired and been taken over by another call
       // (another input after its own record expired): never hand that call's result back.
-      if (!principalsMatch(principalOf(row), principal)) {
+      if (!samePrincipal(row, principal)) {
         throw new IdempotencyConflictError('principal');
       }
       if (row.payloadHash !== payloadHash) {
@@ -509,7 +518,7 @@ export function createPostgresIdempotencyStore(
         }
         // An in-flight claim, live or expired, still belongs to its principal and input: a
         // mismatch is a conflict, never a takeover.
-        if (!principalsMatch(principalOf(row), principal)) {
+        if (!samePrincipal(row, principal)) {
           return { status: 'conflict', reason: 'principal' };
         }
         if (row.payloadHash !== payloadHash) {

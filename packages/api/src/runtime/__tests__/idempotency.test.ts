@@ -45,13 +45,23 @@ describe('createInMemoryIdempotencyStore', () => {
     }
   });
 
+  it('concurrent claims with same key yield one new and one in-flight', async () => {
+    const store = createInMemoryIdempotencyStore();
+    const [first, second] = await Promise.all([
+      store.claim('k', 'hash', principal),
+      store.claim('k', 'hash', principal),
+    ]);
+    const statuses = [first.status, second.status].sort();
+    expect(statuses).toEqual(['in-flight', 'new']);
+  });
+
   it('in-flight waiter receives completed result', async () => {
     const store = createInMemoryIdempotencyStore();
     const [first, second] = await Promise.all([
       store.claim('k', 'hash', principal),
       store.claim('k', 'hash', principal),
     ]);
-    expect([first.status, second.status].sort()).toEqual(['in-flight', 'new']);
+    expect(first.status === 'new' || second.status === 'new').toBe(true);
     const waiter = first.status === 'in-flight' ? first : second;
     expect(waiter.status).toBe('in-flight');
     if (waiter.status !== 'in-flight') {
@@ -188,11 +198,19 @@ describe('createInMemoryIdempotencyStore — bounds', () => {
       await store.claim(key, 'hash', principal);
       await store.complete(key, { key });
     }
-    expect((await store.claim('k3', 'hash', principal)).status).toBe('replay');
-    expect((await store.claim('k2', 'hash', principal)).status).toBe('replay');
     expect((await store.claim('k1', 'hash', principal)).status).toBe('new');
     // Claiming k1 again pushed the store over the bound and evicted k2 (oldest completed).
     expect((await store.claim('k2', 'hash', principal)).status).toBe('new');
+  });
+
+  it('keeps the newest completed records when evicting', async () => {
+    const store = createInMemoryIdempotencyStore({ maxEntries: 2 });
+    for (const key of ['k1', 'k2', 'k3']) {
+      await store.claim(key, 'hash', principal);
+      await store.complete(key, { key });
+    }
+    expect((await store.claim('k3', 'hash', principal)).status).toBe('replay');
+    expect((await store.claim('k2', 'hash', principal)).status).toBe('replay');
   });
 
   it('never evicts in-flight claims', async () => {

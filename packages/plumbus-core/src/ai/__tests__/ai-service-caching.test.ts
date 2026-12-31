@@ -7,7 +7,7 @@ import {
   resetDecisionRuntimeCache,
   singleProviderConfig,
 } from '../ai-service.js';
-import { createMockProvider } from './mock-provider.js';
+import { createMockProvider } from './provider.test.js';
 
 describe('AI Service caching optimizations', () => {
   beforeEach(() => {

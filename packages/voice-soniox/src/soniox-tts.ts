@@ -8,7 +8,6 @@ import {
   type VoiceTtsConfig,
 } from '@plumbus/voice/provider-kit';
 import { SONIOX_TTS_DESCRIPTOR, SONIOX_TTS_MODELS, SONIOX_TTS_VOICES } from './descriptor.js';
-import { loadSonioxClientFactory } from './soniox-client.js';
 import { SONIOX_VOICE_PRICING } from './pricing.js';
 import { SONIOX_CLONE_CAPABILITIES, SonioxVoiceCloneProvider } from './soniox-voice-clone.js';
 
@@ -32,6 +31,7 @@ class SonioxTTSProvider implements TTSProvider {
   #characters = 0;
   readonly usageIsCumulative = true;
   #client: SonioxTtsClientLike | undefined;
+  #clientFactory: SonioxTtsClientFactory | undefined;
 
   constructor(
     private readonly credentials: VoiceProviderCredentials,
@@ -98,8 +98,10 @@ class SonioxTTSProvider implements TTSProvider {
 
   async #getClient(apiKey: string): Promise<SonioxTtsClientLike> {
     if (!this.#client) {
-      const factory = await resolveSonioxTtsClientFactory(this.credentials);
-      this.#client ??= factory(apiKey);
+      if (!this.#clientFactory) {
+        this.#clientFactory = await resolveSonioxTtsClientFactory(this.credentials);
+      }
+      this.#client = this.#clientFactory(apiKey);
     }
     return this.#client;
   }
@@ -194,7 +196,7 @@ function resolveBitrate(options: VoiceTtsConfig['options']): number | undefined 
 async function resolveSonioxTtsClientFactory(
   credentials: VoiceProviderCredentials,
 ): Promise<SonioxTtsClientFactory> {
-  const options = credentials.options;
+  const options = credentials.options as Record<string, unknown> | undefined;
   const injectedTts = options?.sonioxTtsClientFactory;
   if (typeof injectedTts === 'function') {
     return injectedTts as SonioxTtsClientFactory;
@@ -220,5 +222,18 @@ async function resolveSonioxTtsClientFactory(
     };
   }
 
-  return loadSonioxClientFactory();
+  const imported = (await import('@soniox/node')) as {
+    SonioxNodeClient?: new (options: { api_key: string }) => SonioxTtsClientLike;
+    default?: {
+      SonioxNodeClient?: new (options: { api_key: string }) => SonioxTtsClientLike;
+    };
+  };
+  const ClientCtor = imported.SonioxNodeClient ?? imported.default?.SonioxNodeClient;
+  if (typeof ClientCtor !== 'function') {
+    throw new PlumbusError(
+      ErrorCode.DependencyViolation,
+      'Unable to load SonioxNodeClient from @soniox/node',
+    );
+  }
+  return (apiKey) => new ClientCtor({ api_key: apiKey });
 }

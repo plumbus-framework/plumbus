@@ -69,13 +69,15 @@
     "@livekit/noise-cancellation-node": "^0.3.0",
     "@livekit/rtc-node": "1.1.0",
     "@shiguredo/rnnoise-wasm": "^2025.1.5",
-    "livekit-server-sdk": "^2.15.4"
+    "livekit-server-sdk": "^2.15.4",
+    "ws": "^8.21.0"
   },
   "devDependencies": {
     "@plumbus/core": "workspace:*",
     "@plumbus/voice": "workspace:*",
     "fastify": "^5.0.0",
     "livekit-client": "^2.19.2",
+    "tsx": "^4.23.16",
     "vitest": "5.0.5"
   },
   "license": "MIT"

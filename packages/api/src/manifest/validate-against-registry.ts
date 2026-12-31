@@ -1,10 +1,16 @@
 import { isApiExposed, type CapabilityContract } from '@plumbus/core';
 import type { ApiManifest, ApiManifestFinding } from './types.js';
 
-export function indexCapabilities(
-  capabilities: CapabilityContract[],
-): Map<string, CapabilityContract> {
-  return new Map(capabilities.map((cap) => [`${cap.domain}.${cap.name}`, cap]));
+function capabilityKey(cap: CapabilityContract): string {
+  return `${cap.domain}.${cap.name}`;
+}
+
+function buildCapabilityMap(capabilities: CapabilityContract[]): Map<string, CapabilityContract> {
+  const map = new Map<string, CapabilityContract>();
+  for (const cap of capabilities) {
+    map.set(capabilityKey(cap), cap);
+  }
+  return map;
 }
 
 export function validateManifest(
@@ -12,7 +18,7 @@ export function validateManifest(
   capabilities: CapabilityContract[],
 ): ApiManifestFinding[] {
   const findings: ApiManifestFinding[] = [];
-  const capMap = indexCapabilities(capabilities);
+  const capMap = buildCapabilityMap(capabilities);
   const operationIds = new Set<string>();
   const methodPaths = new Set<string>();
 

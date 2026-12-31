@@ -28,8 +28,6 @@ export interface ConnectLiveKitWorkerArgs {
   attributes?: Record<string, string>;
   audioTrackName?: string;
   agentAudioTrackName?: string;
-  /** PCM format for assistant playback, independent of the microphone format. */
-  outputAudioFormat?: string;
   dataTopic?: string;
   signal?: AbortSignal;
   onAudio?: (audio: Uint8Array) => Promise<void> | void;

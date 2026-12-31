@@ -3,7 +3,25 @@
 
 import { describe, expect, it } from 'vitest';
 import { PaymentEventName } from '../events/index.js';
-import { only, seller, urls } from './helpers.js';
+import { deliverTestWebhook } from '../testing/index.js';
+import type { PaymentsConfig } from '../types/config.js';
+import { onboardedSeller, urls } from './helpers.js';
+
+function only<T>(map: Map<string, T>): T {
+  const values = [...map.values()];
+  if (values.length !== 1) throw new Error(`expected one entry, found ${values.length}`);
+  return values[0] as T;
+}
+
+async function seller(overrides: Partial<PaymentsConfig> = {}) {
+  const env = await onboardedSeller({ platformFee: { percent: 10 }, ...overrides });
+  const data = env.ctx.data as any;
+  const lastInput = (method: string) =>
+    [...env.fake.calls].reverse().find((c) => c.method === method)?.input as any;
+  const deliver = (type: Parameters<typeof env.fake.event>[0], id: string) =>
+    deliverTestWebhook(env.payments, env.ctx, env.fake.event(type, id));
+  return { ...env, data, lastInput, deliver };
+}
 
 describe('what a charge asks for', () => {
   it('bills line items and computes the fee on their total', async () => {

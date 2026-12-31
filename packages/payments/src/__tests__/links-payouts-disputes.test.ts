@@ -2,7 +2,19 @@
 
 import { describe, expect, it } from 'vitest';
 import { PaymentEventName } from '../events/index.js';
-import { seller } from './helpers.js';
+import { deliverTestWebhook } from '../testing/index.js';
+import type { PaymentsConfig } from '../types/config.js';
+import { onboardedSeller } from './helpers.js';
+
+async function seller(overrides: Partial<PaymentsConfig> = {}) {
+  const env = await onboardedSeller({ platformFee: { percent: 10 }, ...overrides });
+  const data = env.ctx.data as any;
+  const deliver = (type: Parameters<typeof env.fake.event>[0], id: string) =>
+    deliverTestWebhook(env.payments, env.ctx, env.fake.event(type, id));
+  const lastInput = (method: string) =>
+    [...env.fake.calls].reverse().find((c) => c.method === method)?.input as any;
+  return { ...env, data, deliver, lastInput };
+}
 
 describe('payment links', () => {
   it('creates a reusable link; every payment through it becomes its own charge', async () => {
@@ -129,7 +141,7 @@ describe('payouts', () => {
       payouts: { sellersMayChangeSchedule: true, instant: true },
     });
     const changed = await env.run<any>('updatePayoutSchedule', {
-      schedule: { interval: 'monthly', monthlyAnchor: 15, unknownField: 'ignored' },
+      schedule: { interval: 'monthly', monthlyAnchor: 15 },
     });
     expect(changed.settings.schedule).toEqual({ interval: 'monthly', monthlyAnchor: 15 });
     const { payout } = await env.run<any>('createInstantPayout', {

@@ -132,19 +132,6 @@ export interface OidcProviderRegistration {
   providerLogout?: { returnTo: string };
 }
 
-/** Normalized login-start limiter settings (`transactions.loginStartLimit`). */
-export type LoginStartLimitSettings = {
-  /** Login starts allowed per client key (and per aggregate prefix) per window. */
-  max: number;
-  windowMs: number;
-  /** Upper bound on exact client keys tracked at once. */
-  maxTrackedClients: number;
-  /** Login starts allowed per window in the shared overflow bucket. */
-  overflowMax: number;
-  /** Limit loopback/private client addresses too (default false: never limited). */
-  limitPrivateClients?: boolean;
-};
-
 export interface NormalizedAuthRuntimeConfig {
   applicationId: string;
   externalBaseUrl: URL;
@@ -169,7 +156,13 @@ export interface NormalizedAuthRuntimeConfig {
      * `validateAuthRuntimeConfig`; optional so configs built by hand without it still
      * type-check (absent means the defaults).
      */
-    loginStartLimit?: LoginStartLimitSettings | null;
+    loginStartLimit?: {
+      max: number;
+      windowMs: number;
+      maxTrackedClients: number;
+      overflowMax: number;
+      limitPrivateClients?: boolean;
+    } | null;
   };
 
   loginContext?: {

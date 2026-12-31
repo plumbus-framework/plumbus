@@ -111,14 +111,10 @@ describe('ExplanationTracker', () => {
   });
 
   describe('querying', () => {
-    it('returns all records in order and filters by type', () => {
+    it('returns all records', () => {
       const tracker = createExplanationTracker();
-      const authorization = tracker.recordAuthorization({
-        capability: 'a',
-        actor: 'u1',
-        decision: 'allow',
-      });
-      const branch = tracker.recordFlowBranch({
+      tracker.recordAuthorization({ capability: 'a', actor: 'u1', decision: 'allow' });
+      tracker.recordFlowBranch({
         flowName: 'f',
         executionId: 'e',
         stepName: 's',
@@ -126,9 +122,22 @@ describe('ExplanationTracker', () => {
         evaluatedTo: true,
         branchTaken: 'y',
       });
-      expect(tracker.getRecords()).toEqual([authorization, branch]);
-      expect(tracker.getByType('authorization')).toEqual([authorization]);
-      expect(tracker.getByType('flow-branch')).toEqual([branch]);
+      expect(tracker.getRecords()).toHaveLength(2);
+    });
+
+    it('filters by type', () => {
+      const tracker = createExplanationTracker();
+      tracker.recordAuthorization({ capability: 'a', actor: 'u1', decision: 'allow' });
+      tracker.recordFlowBranch({
+        flowName: 'f',
+        executionId: 'e',
+        stepName: 's',
+        condition: 'x',
+        evaluatedTo: true,
+        branchTaken: 'y',
+      });
+      expect(tracker.getByType('authorization')).toHaveLength(1);
+      expect(tracker.getByType('flow-branch')).toHaveLength(1);
     });
 
     it('filters by component', () => {

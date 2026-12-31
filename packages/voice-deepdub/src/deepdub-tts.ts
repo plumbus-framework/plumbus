@@ -10,9 +10,10 @@ import {
   type VoiceTtsConfig,
 } from '@plumbus/voice/provider-kit';
 import {
+  type DeepdubClientFactory,
   type DeepdubSdkClient,
   resolveDeepdubClientFactory,
-  listDeepdubVoices,
+  resolveDeepdubRestBaseUrl,
 } from './deepdub-client.js';
 import {
   DEEPDUB_CLONE_CAPABILITIES,
@@ -468,6 +469,7 @@ class DeepdubTTSProvider implements TTSProvider {
         });
         wake = undefined;
       }
+      if (failure) throw failure;
       console.info('[voice-tts] deepdub synthesis finished', {
         producedAudio: firstChunkLogged,
         via: 'sdk',
@@ -585,8 +587,7 @@ class DeepdubTTSProvider implements TTSProvider {
       locale: toneParams?.locale ?? this.voiceSlice.locale ?? 'en-US',
     };
     const targetGender =
-      resolveGender(toneParams?.targetGender) ??
-      resolveGender(this.voiceSlice.options?.targetGender);
+      resolveDynamicGender(toneParams) ?? resolveDeepdubGender(this.voiceSlice.options);
     if (targetGender) {
       generationParams.targetGender = targetGender;
     }
@@ -648,8 +649,22 @@ export const DEEPDUB_TTS_REGISTRATION: TTSProviderRegistration = {
     return new DeepdubTTSProvider(credentials, voiceSlice);
   },
   async listVoices(credentials, modelId, _context) {
-    const { voicePrompts } = await listDeepdubVoices(credentials);
-    return normalizeVoiceList(voicePrompts, { modelId });
+    const factory = await resolveDeepdubClientFactory(credentials);
+    const client = factory(credentials.apiKey ?? '', {
+      protocol: 'http',
+      baseUrl: resolveDeepdubRestBaseUrl(credentials),
+    });
+    if (typeof client.listVoices !== 'function') {
+      throw new PlumbusError(
+        ErrorCode.DependencyViolation,
+        'DeepdubClient.listVoices is unavailable',
+      );
+    }
+    const payload = await client.listVoices();
+    const record =
+      payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : {};
+    const prompts = Array.isArray(record.voicePrompts) ? record.voicePrompts : [];
+    return normalizeVoiceList({ voices: prompts }, { modelId });
   },
   clone: {
     capabilities: DEEPDUB_CLONE_CAPABILITIES,
@@ -709,8 +724,14 @@ function isDeepdubToneParams(value: unknown): value is DeepdubToneParams {
   return typeof value === 'object' && value !== null;
 }
 
-function resolveGender(gender: unknown): string | undefined {
+function resolveDynamicGender(toneParams: DeepdubToneParams | undefined): string | undefined {
+  const gender = toneParams?.targetGender;
   return typeof gender === 'string' && gender.length > 0 ? gender : undefined;
+}
+
+function resolveDeepdubGender(options: VoiceTtsConfig['options']): string | undefined {
+  const configured = options?.targetGender;
+  return typeof configured === 'string' && configured.length > 0 ? configured : undefined;
 }
 
 function resolveDeepdubAccentControl(
@@ -758,7 +779,7 @@ function resolveVoiceReference(
  * the same seam `deepdubClientFactory` uses — so tests do not pay real seconds.
  */
 function resolveReconnectDelayMs(credentials: VoiceProviderCredentials): number {
-  const configured = credentials.options?.reconnectDelayMs;
+  const configured = (credentials.options as Record<string, unknown> | undefined)?.reconnectDelayMs;
   return typeof configured === 'number' && configured >= 0 ? configured : RECONNECT_DELAY_MS;
 }
 
@@ -770,7 +791,7 @@ function resolveOutputSampleRate(options: VoiceTtsConfig['options']): number {
 
 /** Idle window before a socket is replaced rather than trusted. Test seam. */
 function resolveIdleReconnectMs(credentials: VoiceProviderCredentials): number {
-  const configured = credentials.options?.idleReconnectMs;
+  const configured = (credentials.options as Record<string, unknown> | undefined)?.idleReconnectMs;
   return typeof configured === 'number' && configured >= 0 ? configured : IDLE_RECONNECT_MS;
 }
 
@@ -830,3 +851,5 @@ function isDeepdubDisconnectedError(error: unknown): boolean {
     error.message.includes('connect() first')
   );
 }
+
+export type { DeepdubClientFactory };

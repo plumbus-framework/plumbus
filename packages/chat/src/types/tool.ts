@@ -1,3 +1,5 @@
+// packages/chat/src/types/tool.ts
+
 export interface ToolExecutionRecord {
   toolCallId: string;
   name: string;

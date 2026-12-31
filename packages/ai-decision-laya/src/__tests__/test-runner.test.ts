@@ -5,10 +5,6 @@ const { testRunOptions } = await import(
   new URL('../../../../scripts/test.mjs', import.meta.url).href
 );
 
-const { memoryTestRunOptions } = await import(
-  new URL('../../../../scripts/test-memory.mjs', import.meta.url).href
-);
-
 describe('bounded framework test runner', () => {
   it('defaults to two package tasks and two workers, preserving other environment settings', () => {
     const options = testRunOptions(['--filter=@plumbus/ai-decision-laya'], {
@@ -40,19 +36,6 @@ describe('bounded framework test runner', () => {
     expect(options.args.slice(-args.length)).toEqual(args);
     expect(options.env.VITEST_MAX_WORKERS).toBeUndefined();
     expect(testRunOptions(['--', '--maxWorkers', '1'], {}).env.VITEST_MAX_WORKERS).toBeUndefined();
-  });
-  it('separates memory runs from forwarded Vitest options and enables GC only once', () => {
-    const args = ['--', '--concurrency=3'];
-    const options = memoryTestRunOptions(args, { NODE_OPTIONS: '--trace-warnings' });
-    expect(options.args).toEqual(['run', 'test:memory', '--concurrency=1', ...args]);
-    expect(options.env).toMatchObject({
-      PLUMBUS_MEMORY_TEST: '1',
-      VITEST_MAX_WORKERS: '1',
-      NODE_OPTIONS: '--trace-warnings --expose-gc',
-    });
-    const rerun = memoryTestRunOptions(['--concurrency=2'], options.env);
-    expect(rerun.env.NODE_OPTIONS).toBe(options.env.NODE_OPTIONS);
-    expect(rerun.args).toEqual(['run', 'test:memory', '--concurrency=2']);
   });
   it('runs Turbo with filtering and a concurrency override without running any tests', () => {
     const runner = fileURLToPath(new URL('../../../../scripts/test.mjs', import.meta.url));

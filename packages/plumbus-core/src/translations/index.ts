@@ -432,6 +432,7 @@ export class TranslationRegistry {
    *
    * @param locale - Target locale (e.g. "he")
    * @param key - Dot-namespaced key: "namespace.messageKey" (e.g. "errors.projectNotFound")
+   *              or plain key if namespace is provided separately
    * @param params - ICU interpolation params
    */
   t(locale: string, key: string, params?: Record<string, string | number>): string {

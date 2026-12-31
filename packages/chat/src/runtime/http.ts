@@ -4,7 +4,7 @@ import { z } from '@plumbus/core/zod';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { createTurnTimeout } from '../budget/timeout.js';
 import { chatActionRejectedEvent } from '../events/chat-events.js';
-import { isToolProposal, type ChatPendingActionV2 } from '../session/pending-action-v2.js';
+import type { ChatPendingActionV2 } from '../session/pending-action-v2.js';
 import { assertChatStoresSupportChats, type ChatSessionStore } from '../session/session-store.js';
 import type { ChatDefinition } from '../types/chat.js';
 import type { ChatEvent } from '../types/event.js';
@@ -255,6 +255,7 @@ export function registerChatRoutes(
   chats: ChatDefinition[],
   opts?: RegisterChatRoutesOpts,
 ): void {
+  const byName = new Map(chats.map((c) => [c.name, c]));
   const cookieNames = opts?.authCookieNames ?? [];
   const authenticator = opts?.authenticator ?? defaultAuthenticator(routeConfig, cookieNames);
   const store = opts?.store;
@@ -381,6 +382,25 @@ export function registerChatRoutes(
         }
       }
 
+      const definition = byName.get(chat.name);
+      if (!definition) {
+        if (!streaming) {
+          return reply.status(404).send({
+            events: [{ type: 'turn.failed', code: 'chat.not_found', message: 'Chat not found' }],
+          });
+        }
+        reply.raw.writeHead(200, {
+          'Content-Type': 'text/event-stream',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
+        });
+        reply.raw.write(
+          `data: ${JSON.stringify({ type: 'turn.failed', code: 'chat.not_found', message: 'Chat not found' })}\n\n`,
+        );
+        reply.raw.end();
+        return;
+      }
+
       const abortOnDisconnect = streaming && opts?.abortOnDisconnect === true;
       const disconnectController = abortOnDisconnect ? new AbortController() : undefined;
       const onDisconnect = () => {
@@ -394,7 +414,7 @@ export function registerChatRoutes(
       }
 
       const runArgs = {
-        chatDefinition: chat,
+        chatDefinition: definition,
         sessionId: parsed.data.sessionId,
         userMessage: effectiveUserMessage,
         audience: parsed.data.audience,
@@ -476,7 +496,7 @@ export function registerChatRoutes(
           externalBaseUrl,
           csrfSecret,
           csrfSecure,
-          sessionStore: opts?.sessionStore,
+          opts,
         });
       });
     }
@@ -493,7 +513,7 @@ interface ConfirmDeps {
   externalBaseUrl: string;
   csrfSecret: string;
   csrfSecure: boolean;
-  sessionStore?: ChatSessionStore;
+  opts?: RegisterChatRoutesOpts;
 }
 
 async function handleConfirm(
@@ -604,23 +624,17 @@ async function handleConfirm(
   const pendingRow: ChatPendingActionV2 = peek.pending;
   const kind = pendingRow.capabilityName.startsWith('flow__') ? 'flow' : 'capability';
 
-  // A previously enabled tool must still be in the chat's active binding set.
-  const tools = chat.policy?.toolCalling;
-  if (
-    isToolProposal(pendingRow.resumePayload) &&
-    (!tools?.enabled ||
-      !tools.capabilities?.slice(0, tools.maxTools ?? 32).includes(pendingRow.capabilityName))
-  ) {
+  const binding = await resolveToolBinding(ctx, kind, pendingRow.capabilityName, {
+    bypassCache: true,
+  });
+  if (!binding.ok) {
     reply
       .status(409)
       .send({ code: 'chat.binding_changed', actionId, expiresAt: pendingRow.expiresAt });
     return;
   }
-  const binding = await resolveToolBinding(ctx, kind, pendingRow.capabilityName, {
-    bypassCache: true,
-  });
   // Client-echoed hash must match the current binding (drift-from-client check).
-  if (!binding.ok || inputSchemaHash !== binding.inputSchemaHash) {
+  if (inputSchemaHash !== binding.inputSchemaHash) {
     reply
       .status(409)
       .send({ code: 'chat.binding_changed', actionId, expiresAt: pendingRow.expiresAt });
@@ -689,7 +703,6 @@ async function handleConfirm(
       await resumeAfterConfirm(ctx, {
         chat,
         store,
-        sessionStore: deps.sessionStore,
         pending: claimedPending,
         owner: auth,
         emit,
@@ -715,7 +728,6 @@ async function handleConfirm(
     await resumeAfterConfirm(ctx, {
       chat,
       store,
-      sessionStore: deps.sessionStore,
       pending: claimedPending,
       owner: auth,
       emit,

@@ -1,13 +1,45 @@
 import { z } from 'zod';
 import { resolveRetryPolicy } from '../config/index.js';
-import type { FlowDefinition } from '../types/flow.js';
-import { validateFlowSteps, validateSchedule } from '../flows/index.js';
+import { validateSchedule } from '../flows/index.js';
 import { deepFreeze } from '../types/deep-freeze.js';
+import type {
+  FlowDefinition,
+  FlowRetryPolicy,
+  FlowSchedule,
+  FlowStep,
+  FlowTrigger,
+} from '../types/index.js';
 import { throwDefineValidationError } from './validation-error.js';
-import { isZodSchema } from './is-zod-schema.js';
+
+function isZodSchema(value: unknown): value is z.ZodTypeAny {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    '_def' in value &&
+    'safeParse' in value &&
+    typeof (value as Record<string, unknown>).safeParse === 'function'
+  );
+}
+
+interface DefineFlowInput<TInput extends z.ZodTypeAny, TState extends z.ZodTypeAny> {
+  name: string;
+  domain: string;
+  description?: string;
+  tags?: string[];
+
+  input: TInput;
+  state?: TState;
+  steps: FlowStep[];
+
+  trigger?: FlowTrigger;
+  schedule?: FlowSchedule;
+  retry?: FlowRetryPolicy;
+  /** Commit a step's transaction only while this worker owns the step. Default `false`. */
+  fenceWrites?: boolean;
+}
 
 export function defineFlow<TInput extends z.ZodTypeAny, TState extends z.ZodTypeAny = z.ZodTypeAny>(
-  config: FlowDefinition<TInput, TState>,
+  config: DefineFlowInput<TInput, TState>,
 ): FlowDefinition<TInput, TState> {
   if (!config.name) {
     throwDefineValidationError('Flow name is required', { field: 'name' });
@@ -26,7 +58,6 @@ export function defineFlow<TInput extends z.ZodTypeAny, TState extends z.ZodType
     });
   }
 
-  validateFlowSteps(config);
   if (config.schedule) validateSchedule(config.schedule, config.name);
   if (config.retry) {
     if (config.retry.attempts !== undefined && config.retry.maxAttempts !== undefined)

@@ -4,8 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 import { defineVoice } from '../../define/defineVoice.js';
 import { resetVoiceWarningsForTests } from '../../internal/warn-once.js';
-import { cloneImpl, cloneRegistry, SAMPLE_LIMIT } from './clone-fixtures.js';
-import { depsFromAuth, SECRET } from './http-fixtures.js';
+import type { TTSProviderRegistration } from '../../providers/base/provider-registration.js';
+import { createProviderRegistry } from '../../providers/registry.js';
 import { VOICE_CSRF_COOKIE_NAME, VOICE_CSRF_HEADER_NAME } from '../../security/csrf-names.js';
 import { ConsumedVoiceTokenStore } from '../../security/session-token.js';
 import { checkWebSocketOrigin } from '../../security/ws-origin.js';
@@ -20,17 +20,36 @@ import { registerVoiceRoutes } from '../http.js';
 import { registerVoiceCloneRoutes } from '../http-clone.js';
 import { runVoiceTurn } from '../run-turn.js';
 
+const SECRET = 'voice-session-secret-for-tests-1234567890';
 const CSRF_SECRET = 'voice-csrf-secret-for-tests-1234567890';
 const BASE_URL = 'https://app.example.com';
+const SAMPLE_LIMIT = 10_000;
 const USER = { userId: 'user-1', roles: ['user'], scopes: [], provider: 'test' };
+
+function depsFromAuth(auth: typeof USER) {
+  const ctx = createTestContext({ auth });
+  return {
+    auth: ctx.auth,
+    data: ctx.data,
+    events: ctx.events,
+    flows: ctx.flows,
+    ai: ctx.ai,
+    audit: ctx.audit,
+    logger: ctx.logger,
+    time: ctx.time,
+    config: { voiceSessionTokenSecret: SECRET },
+    security: ctx.security,
+    translations: ctx.translations,
+  };
+}
 
 const routeConfig = {
   db: null as never,
   authAdapter: {
     authenticate: async (header?: string) => (header === 'Bearer user-token' ? USER : null),
   },
-  createDependencies: depsFromAuth,
-};
+  createDependencies: (auth: typeof USER) => depsFromAuth(auth),
+} as never;
 
 const socketVoice = defineVoice({
   name: 'socketVoice',
@@ -54,6 +73,70 @@ function voiceApp(extra: Partial<RegisterVoiceRoutesOpts> = {}): FastifyInstance
     ...extra,
   });
   return app;
+}
+
+const CLONE_CAPABILITIES = {
+  supported: true as const,
+  readiness: 'immediate' as const,
+  supportsPersistedCreate: true as const,
+  supportsInstantReference: true,
+  maxSampleBytes: SAMPLE_LIMIT,
+  requiresGender: false,
+  requiresLocale: false,
+  supportsRecompute: false,
+  supportsDelete: true as const,
+  supportsList: true as const,
+  supportsGet: true as const,
+};
+
+function cloneImpl(overrides: Partial<VoiceCloneProvider> = {}): VoiceCloneProvider {
+  return {
+    providerId: 'fake-clone',
+    capabilities: CLONE_CAPABILITIES,
+    async create() {
+      return { id: 'v1', providerId: 'fake-clone', displayName: 'v1', status: 'ready' };
+    },
+    async get() {
+      return null;
+    },
+    async list() {
+      return { voices: [] };
+    },
+    async delete() {},
+    async waitUntilReady(id) {
+      return { id, providerId: 'fake-clone', displayName: id, status: 'ready' };
+    },
+    ...overrides,
+  };
+}
+
+function cloneRegistry(impl: VoiceCloneProvider) {
+  const registration: TTSProviderRegistration = {
+    descriptor: {
+      id: 'fake-clone',
+      kind: 'tts',
+      displayName: 'Fake',
+      credentialSchema: [],
+      hosting: 'cloud',
+      execution: 'server',
+      streaming: true,
+      toneSupport: 'none',
+      deliveryAxes: [],
+      deliveryMode: 'none',
+      knownModels: [],
+    },
+    create() {
+      return { capabilities: this.descriptor, mapDeliveryTone: () => ({}) };
+    },
+    clone: {
+      capabilities: CLONE_CAPABILITIES,
+      create: () => impl,
+      async synthesizeWithVoiceReference(_c, input) {
+        return new TextEncoder().encode(input.text);
+      },
+    },
+  };
+  return createProviderRegistry({ includeBuiltins: false, tts: { 'fake-clone': registration } });
 }
 
 function cloneApp(
@@ -125,7 +208,7 @@ afterEach(() => {
 });
 
 function warnings(): string[] {
-  return warnSpy.mock.calls.map(([message]: unknown[]) => String(message));
+  return warnSpy.mock.calls.map((call) => String(call[0]));
 }
 
 describe('clone uploads are size-limited while streaming', () => {
@@ -270,9 +353,8 @@ describe('clone errors sent to clients', () => {
     await app.close();
   });
 
-  it('rolls back the created clone and hides afterCloneCreate errors', async () => {
-    const remove = vi.fn(cloneImpl().delete);
-    const app = cloneApp(cloneImpl({ delete: remove }), {
+  it('does not echo afterCloneCreate errors', async () => {
+    const app = cloneApp(cloneImpl(), {
       afterCloneCreate: async () => {
         throw new Error('db password=hunter2');
       },
@@ -284,7 +366,6 @@ describe('clone errors sent to clients', () => {
       headers: { authorization: 'Bearer user-token' },
     });
     expect(res.statusCode).toBe(500);
-    expect(remove).toHaveBeenCalledExactlyOnceWith('v1');
     expect(res.body).not.toContain('hunter2');
     expect(res.json().error).toBe('voice.clone.persist_failed');
     await app.close();

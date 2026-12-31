@@ -47,6 +47,25 @@ async function build(overrides: Partial<PaymentsConfig> = {}) {
 describe('registerPaymentRoutes', () => {
   it('verifies the exact raw bytes and records the event', async () => {
     const { app, fake, ledger } = await build();
+    fake.accounts.set('acct_x', {
+      id: 'acct_x',
+      dashboard: 'full',
+      feesCollector: 'provider',
+      lossesCollector: 'provider',
+      country: 'US',
+      defaultCurrency: null,
+      chargesEnabled: false,
+      transfersEnabled: false,
+      payoutsEnabled: false,
+      requirementsDue: [],
+      requirementsPastDue: [],
+      disabledReason: null,
+      closed: false,
+      livemode: false,
+      requested: { cardPayments: true, transfers: false },
+      payoutSchedule: { interval: 'daily' },
+      metadata: {},
+    });
     const delivery = fake.event('account', 'acct_x');
     // Re-serialize with spacing: a parse/re-stringify would change these bytes.
     const spaced = JSON.stringify(JSON.parse(delivery.rawBody.toString()), null, 2);
@@ -132,6 +151,25 @@ describe('registerPaymentRoutes', () => {
   it('answers 500 when the event cannot be recorded, so the provider retries', async () => {
     const { app, fake, base } = await build();
     await createAccountRow(base);
+    fake.accounts.set('acct_z', {
+      id: 'acct_z',
+      dashboard: 'full',
+      feesCollector: 'provider',
+      lossesCollector: 'provider',
+      country: 'US',
+      defaultCurrency: null,
+      chargesEnabled: true,
+      transfersEnabled: false,
+      payoutsEnabled: true,
+      requirementsDue: [],
+      requirementsPastDue: [],
+      disabledReason: null,
+      closed: false,
+      livemode: false,
+      requested: { cardPayments: true, transfers: false },
+      payoutSchedule: { interval: 'daily' },
+      metadata: {},
+    });
     const repo = (base.data as any).PaymentProviderEvent;
     repo.create = async () => {
       throw new Error('database down');

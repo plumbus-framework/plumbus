@@ -215,7 +215,7 @@ export function sessionCapacityMessage(max: number = maxPerSession): string {
   return `task.session_capacity: this session already holds ${max} unfinished tasks; wait for them to finish or open a new session`;
 }
 
-export function dropTaskBinding(taskId: string): void {
+function removeBinding(taskId: string): void {
   const binding = bindings.get(taskId);
   if (!binding) return;
   bindings.delete(taskId);
@@ -240,14 +240,14 @@ function isExpired(binding: Binding, now: number): boolean {
 
 /**
  * Drop expired bindings; a full pass over evicted bindings at most once per {@link SWEEP_INTERVAL_MS}.
- * `FifoSet[Symbol.iterator]` captures `node.next` before yielding, so `dropTaskBinding` during traversal is safe and O(1).
+ * `FifoSet[Symbol.iterator]` captures `node.next` before yielding, so `removeBinding` during traversal is safe and O(1).
  */
 function sweep(now: number): void {
   if (now - lastSweep < SWEEP_INTERVAL_MS) return;
   lastSweep = now;
   for (const taskId of evictedOrder) {
     const binding = bindings.get(taskId);
-    if (binding && isExpired(binding, now)) dropTaskBinding(taskId);
+    if (binding && isExpired(binding, now)) removeBinding(taskId);
   }
 }
 
@@ -260,7 +260,7 @@ function releaseTerminal(bucket: SessionBucket, max: number): void {
   while (bucket.all.size >= max) {
     const taskId = bucket.terminalDelivered.shift() ?? bucket.terminalOther.shift();
     if (taskId === undefined) return;
-    dropTaskBinding(taskId);
+    removeBinding(taskId);
   }
 }
 
@@ -310,7 +310,7 @@ export async function reserveTaskBinding(
   bucket = bySession.get(sessionId);
   if (bucket && bucket.all.size >= max) return false;
   if (bindings.has(taskId)) {
-    dropTaskBinding(taskId);
+    removeBinding(taskId);
     bucket = bySession.get(sessionId);
   }
   if (!bucket) {
@@ -339,6 +339,11 @@ export function markTaskCreated(taskId: string): void {
   if (binding) binding.created = true;
 }
 
+/** Row creation failed: forget the reservation. */
+export function dropTaskBinding(taskId: string): void {
+  removeBinding(taskId);
+}
+
 /** The task reached a terminal status: its binding no longer counts against the cap. */
 export function markTaskTerminal(taskId: string): void {
   const binding = bindings.get(taskId);
@@ -364,7 +369,7 @@ export function isTaskVisibleToSession(taskId: string, sessionId: string | undef
   const binding = bindings.get(taskId);
   if (!binding) return true;
   if (isExpired(binding, Date.now())) {
-    dropTaskBinding(taskId);
+    removeBinding(taskId);
     return true;
   }
   return binding.sessionId === sessionId;
@@ -376,7 +381,7 @@ export function releaseSessionBindings(sessionId: string): void {
   if (!bucket) return;
   for (const taskId of bucket.all) {
     const binding = bindings.get(taskId);
-    if (binding && !binding.evicted) dropTaskBinding(taskId);
+    if (binding && !binding.evicted) removeBinding(taskId);
   }
 }
 
@@ -401,7 +406,7 @@ export function abandonSessionBindings(sessionId: string, retentionMs?: number):
   while (evictedOrder.size > maxEvicted) {
     const oldest = evictedOrder.shift();
     if (oldest === undefined) break;
-    dropTaskBinding(oldest);
+    removeBinding(oldest);
   }
 }
 

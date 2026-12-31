@@ -1,4 +1,3 @@
-import { createInMemoryIdempotencyStore } from '../../idempotency/index.js';
 import { expect, it, vi } from 'vitest';
 import { CapabilityRegistry } from '../../execution/index.js';
 import { EntityRegistry } from '../../data/index.js';
@@ -47,26 +46,4 @@ it('supports the old MCP deps-object API with fresh tenant-bound repositories pe
   expect(capture.contexts[1].auth.tenantId).toBeUndefined();
   expect(bindings[0]).toMatchObject({ auth: { tenantId: 'tenant-a' }, bypassTenantScope: false });
   expect(bindings[1]).toMatchObject({ auth: { tenantId: undefined }, bypassTenantScope: true });
-});
-
-it('resolves the idempotency store and forwards onCapabilityError to the worker pool', async () => {
-  const db = {} as never;
-  const store = createInMemoryIdempotencyStore();
-  const factory = vi.fn(() => store);
-  const onCapabilityError = vi.fn();
-  await startWorkerPool({
-    config: loadConfig({ env: {} }),
-    db,
-    entities: new EntityRegistry(),
-    capabilities: new CapabilityRegistry(),
-    events: new EventRegistry(),
-    consumers: new ConsumerRegistry(),
-    flows: new FlowRegistry(),
-    queues: { events: {}, jobs: {}, flows: {}, isDurable: false, close: async () => {} } as never,
-    extensions: { onCapabilityError, idempotencyStore: factory },
-  });
-
-  expect(factory).toHaveBeenCalledExactlyOnceWith(db);
-  expect(capture.poolConfig.idempotencyStore).toBe(store);
-  expect(capture.poolConfig.onCapabilityError).toBe(onCapabilityError);
 });

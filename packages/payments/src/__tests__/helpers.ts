@@ -1,13 +1,12 @@
 import type { ExecutionContext } from '@plumbus/core';
 import { executeCapability } from '@plumbus/core';
 import type { MockEventService, TestContextOptions } from '@plumbus/core/testing';
-import { createPayments, type Payments } from '../runtime/create-payments.js';
+import { createPayments } from '../runtime/create-payments.js';
 import type { PaymentsConfig } from '../types/config.js';
 import {
   createFakePaymentProvider,
   createPaymentsTestContext,
   type FakePaymentProvider,
-  deliverTestWebhook,
   withAuth,
 } from '../testing/index.js';
 
@@ -65,14 +64,6 @@ export function setup(
   });
   const as = (userId: string, tenantId = 'tenant-a', roles = ['seller']) =>
     withAuth(ctx, { userId, tenantId, roles, scopes: [], provider: 'test' });
-  return { ...paymentContext(payments, ctx, fake), as };
-}
-
-export function paymentContext(
-  payments: Payments,
-  ctx: ExecutionContext,
-  fake: FakePaymentProvider,
-) {
   const run = async <T = any>(
     name: keyof typeof payments.capabilities,
     input: unknown,
@@ -87,12 +78,7 @@ export function paymentContext(
   const events = ctx.events as MockEventService;
   const emitted = (name: string) =>
     events.emitted.filter((e) => e.eventName === name).map((e) => e.payload as any);
-  const data = ctx.data as any;
-  const lastInput = (method: string) =>
-    [...fake.calls].reverse().find((c) => c.method === method)?.input as any;
-  const deliver = (type: Parameters<typeof fake.event>[0], id: string) =>
-    deliverTestWebhook(payments, ctx, fake.event(type, id));
-  return { fake, payments, ctx, run, tryRun, events, emitted, data, lastInput, deliver };
+  return { fake, payments, ctx, as, run, tryRun, events, emitted };
 }
 
 /** Onboard `seller-1` and finish onboarding at the fake provider. */
@@ -106,14 +92,4 @@ export async function onboardedSeller(
   env.fake.completeOnboarding(accountId);
   await env.run('syncMerchantAccount', {});
   return { ...env, onboarding, accountId };
-}
-
-export function only<T>(map: Map<string, T>): T {
-  const values = [...map.values()];
-  if (values.length !== 1) throw new Error(`expected one entry, found ${values.length}`);
-  return values[0] as T;
-}
-
-export function seller(overrides: Partial<PaymentsConfig> = {}) {
-  return onboardedSeller({ platformFee: { percent: 10 }, ...overrides });
 }

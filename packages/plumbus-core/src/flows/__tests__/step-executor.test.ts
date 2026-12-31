@@ -121,6 +121,25 @@ describe('StepExecutor', () => {
     });
   });
 
+  it('only the reference enters the state merge when a step returns an id', async () => {
+    const step: CapabilityStep = {
+      name: 'storeDocument',
+      type: FlowStepType.Capability,
+      capability: 'docs.storeDocument',
+    };
+    const deps: StepExecutorDeps = {
+      ...defaultDeps,
+      executeCapability: vi.fn().mockResolvedValue({
+        success: true,
+        data: { documentId: 'doc-1' },
+      }),
+    };
+    const result = await executeStep(step, mockCtx, {}, {}, deps);
+    expect(result.status).toBe(StepStatus.Completed);
+    expect(result.data).toEqual({ documentId: 'doc-1' });
+    expect(result.data).not.toHaveProperty('body');
+  });
+
   it('uses step.capability instead of step.name when provided', async () => {
     const step: CapabilityStep = {
       name: 'extractMetadata',
@@ -141,10 +160,7 @@ describe('StepExecutor', () => {
     );
   });
 
-  it.each([
-    [true, 'approve'],
-    [false, 'reject'],
-  ] as const)('routes a %s condition to %s', async (condition, target) => {
+  it('executes a conditional step — true branch', async () => {
     const step: ConditionalStep = {
       name: 'check',
       type: FlowStepType.Conditional,
@@ -154,11 +170,11 @@ describe('StepExecutor', () => {
     };
     const deps: StepExecutorDeps = {
       ...defaultDeps,
-      evaluateCondition: vi.fn().mockReturnValue(condition),
+      evaluateCondition: vi.fn().mockReturnValue(true),
     };
     const result = await executeStep(step, mockCtx, {}, {}, deps);
     expect(result.status).toBe(StepStatus.Completed);
-    expect(result.nextStep).toBe(target);
+    expect(result.nextStep).toBe('approve');
   });
 
   it('evaluates real flow conditions via evaluateFlowCondition', async () => {
@@ -176,6 +192,23 @@ describe('StepExecutor', () => {
     };
     const result = await executeStep(step, mockCtx, {}, { amount: 150 }, deps);
     expect(result.nextStep).toBe('high');
+  });
+
+  it('executes a conditional step — false branch', async () => {
+    const step: ConditionalStep = {
+      name: 'check',
+      type: FlowStepType.Conditional,
+      if: 'amount > 100',
+      then: 'approve',
+      else: 'reject',
+    };
+    const deps: StepExecutorDeps = {
+      ...defaultDeps,
+      evaluateCondition: vi.fn().mockReturnValue(false),
+    };
+    const result = await executeStep(step, mockCtx, {}, {}, deps);
+    expect(result.status).toBe(StepStatus.Completed);
+    expect(result.nextStep).toBe('reject');
   });
 
   it('executes a wait step — returns waitEvent', async () => {

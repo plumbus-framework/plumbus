@@ -125,7 +125,7 @@ describe('AI Security Boundaries', () => {
     expect(afterMutation.redactedInput?.secretCode).toBe('[REDACTED]');
   });
 
-  it('detects and redacts sensitive fields in nested objects', () => {
+  it('detects sensitive fields in nested objects', () => {
     const result = checkPromptSecurity(
       { user: { ssn: '123-45-6789', name: 'Alice' } },
       { entities },
@@ -134,7 +134,16 @@ describe('AI Security Boundaries', () => {
     expect(result.warnings).toHaveLength(1);
     expect(result.warnings[0]?.field).toBe('user.ssn');
     expect(result.warnings[0]?.classification).toBe('highly_sensitive');
-    expect(result.redactedInput).toEqual({ user: { ssn: '[REDACTED]', name: 'Alice' } });
+  });
+
+  it('redacts sensitive fields in nested objects', () => {
+    const result = checkPromptSecurity(
+      { user: { ssn: '123-45-6789', name: 'Alice' } },
+      { entities, redactThreshold: 'highly_sensitive' },
+    );
+    expect(result.redactedInput).toBeDefined();
+    expect((result.redactedInput?.user as Record<string, unknown>).ssn).toBe('[REDACTED]');
+    expect((result.redactedInput?.user as Record<string, unknown>).name).toBe('Alice');
   });
 
   it('detects sensitive fields at multiple nesting levels', () => {

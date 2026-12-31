@@ -21,7 +21,6 @@ import type {
   AIFinalGenerateResult,
   AIService,
   AITokenUsage,
-  AIToolEnabledGenerateResult,
 } from '../types/context.js';
 
 /** Observation code emitted (never executed) for a provider tool call whose arguments could not be parsed (§6.4). */
@@ -38,11 +37,6 @@ const DEFAULT_MAX_OBSERVATION_BYTES = 8192;
 /** Floor for the observation byte cap so the smallest valid-JSON envelope always fits. */
 const MIN_MAX_OBSERVATION_BYTES = 512;
 
-interface ObservationArgs {
-  call: AIToolCall;
-  outcome: { ok: true; value: unknown } | { ok: false; code: string; error?: unknown };
-}
-
 export interface RunToolLoopParams {
   /** Registered prompt NAME (C8), not prompt text. */
   prompt: string;
@@ -53,7 +47,10 @@ export interface RunToolLoopParams {
   toolExecution?: AIToolExecutionOptions;
   /** Executor only ever receives parsed calls; invalid-argument calls are never executed (§6.4, §7.7). */
   execute: (call: Extract<AIToolCall, { argumentsStatus: 'parsed' }>) => Promise<unknown>;
-  formatObservation?: (args: ObservationArgs) => string;
+  formatObservation?: (args: {
+    call: AIToolCall;
+    outcome: { ok: true; value: unknown } | { ok: false; code: string; error?: unknown };
+  }) => string;
   /** Default 8; hard maximum 20 (C10). Chat MUST NOT call this loop (chat uses maxToolRounds default 5). */
   maxRounds?: number;
   /** Observation byte cap; truncation preserves a valid JSON envelope. */
@@ -238,7 +235,13 @@ function encodeBoundedJsonFields(fields: string[], totalBudget: number): string[
  * oversized header fields are truncated safely so the envelope never exceeds
  * `maxBytes`.
  */
-function defaultFormatObservation(args: ObservationArgs, maxBytes: number): string {
+function defaultFormatObservation(
+  args: {
+    call: AIToolCall;
+    outcome: { ok: true; value: unknown } | { ok: false; code: string; error?: unknown };
+  },
+  maxBytes: number,
+): string {
   const cap = Math.max(maxBytes, MIN_MAX_OBSERVATION_BYTES);
   const header = {
     type: 'untrusted_tool_result' as const,
@@ -331,8 +334,12 @@ export async function runToolLoop<T extends Record<string, any> = Record<string,
     MIN_MAX_OBSERVATION_BYTES,
   );
   // Custom formatter is trusted to bound its own output; the default enforces the cap.
-  const formatObservation: NonNullable<RunToolLoopParams['formatObservation']> =
-    params.formatObservation ?? ((args) => defaultFormatObservation(args, maxObservationBytes));
+  const formatObservation =
+    params.formatObservation ??
+    ((a: {
+      call: AIToolCall;
+      outcome: { ok: true; value: unknown } | { ok: false; code: string; error?: unknown };
+    }) => defaultFormatObservation(a, maxObservationBytes));
 
   // Copy the caller's history — the loop never mutates the input array.
   const messages: ChatMessage[] = params.messages ? [...params.messages] : [];
@@ -340,38 +347,35 @@ export async function runToolLoop<T extends Record<string, any> = Record<string,
   let aggregatedCost = 0;
   let aggregatedCostAvailable = true;
 
-  const request = {
-    prompt: params.prompt,
-    input: params.input,
-    messages,
-    outputValidation: 'none' as const,
-    signal: params.signal,
-    costContext: params.costContext,
-    seed: params.seed,
-    cache: params.cache,
-  };
-
-  function account(result: AIToolEnabledGenerateResult<T>) {
+  for (let round = 1; round <= maxRounds; round++) {
+    const result = await ai.generateWithUsage<T>({
+      prompt: params.prompt,
+      input: params.input,
+      messages,
+      tools: params.tools,
+      toolChoice: params.toolChoice,
+      toolExecution: params.toolExecution,
+      outputValidation: 'none',
+      signal: params.signal,
+      costContext: params.costContext,
+      seed: params.seed,
+      cache: params.cache,
+    });
     addUsage(aggregatedUsage, result.usage);
     aggregatedCost += result.cost ?? 0;
     aggregatedCostAvailable =
       aggregatedCostAvailable && result.costAvailable !== false && result.cost != null;
-  }
 
-  function finish(final: AIFinalGenerateResult<T>, rounds: number): RunToolLoopResult<T> {
-    account(final);
-    return { final, messages, rounds, aggregatedUsage, aggregatedCost, aggregatedCostAvailable };
-  }
-
-  for (let round = 1; round <= maxRounds; round++) {
-    const result = await ai.generateWithUsage<T>({
-      ...request,
-      tools: params.tools,
-      toolChoice: params.toolChoice,
-      toolExecution: params.toolExecution,
-    });
-    if (result.finishReason !== 'tool_calls') return finish(result, round);
-    account(result);
+    if (result.finishReason !== 'tool_calls') {
+      return {
+        final: result,
+        messages,
+        rounds: round,
+        aggregatedUsage,
+        aggregatedCost,
+        aggregatedCostAvailable,
+      };
+    }
 
     // Append the assistant turn carrying the tool calls, then one tool
     // observation per call, in provider order.
@@ -412,5 +416,27 @@ export async function runToolLoop<T extends Record<string, any> = Record<string,
   }
 
   // Rounds exhausted → ONE final request OMITTING BOTH tools and toolChoice (C2).
-  return finish(await ai.generateWithUsage<T>(request), maxRounds);
+  const final = await ai.generateWithUsage<T>({
+    prompt: params.prompt,
+    input: params.input,
+    messages,
+    outputValidation: 'none',
+    signal: params.signal,
+    costContext: params.costContext,
+    seed: params.seed,
+    cache: params.cache,
+  });
+  addUsage(aggregatedUsage, final.usage);
+  aggregatedCost += final.cost ?? 0;
+  aggregatedCostAvailable =
+    aggregatedCostAvailable && final.costAvailable !== false && final.cost != null;
+
+  return {
+    final,
+    messages,
+    rounds: maxRounds,
+    aggregatedUsage,
+    aggregatedCost,
+    aggregatedCostAvailable,
+  };
 }

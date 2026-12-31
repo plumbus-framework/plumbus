@@ -1,29 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { startFakeOidcProvider } from '../fake-oidc-provider.js';
 
-async function exchange(issuer: string, authorize: Response) {
-  expect(authorize.status).toBe(302);
-  const location = new URL(authorize.headers.get('location') ?? '');
-  const code = location.searchParams.get('code');
-  expect(code).toBeTruthy();
-
-  const tokenRes = await fetch(`${issuer}/token`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      code: code ?? '',
-      client_id: 'test-client',
-      grant_type: 'authorization_code',
-    }),
-  });
-  expect(tokenRes.status).toBe(200);
-  const tokens = (await tokenRes.json()) as { id_token: string; access_token: string };
-  const payload = JSON.parse(
-    Buffer.from(tokens.id_token.split('.')[1] ?? '', 'base64url').toString('utf8'),
-  ) as { sub: string };
-  return { payload, accessToken: tokens.access_token };
-}
-
 describe('fake OIDC provider', () => {
   let fake: Awaited<ReturnType<typeof startFakeOidcProvider>> | undefined;
 
@@ -39,11 +16,29 @@ describe('fake OIDC provider', () => {
       `${fake.issuer}/authorize?redirect_uri=${encodeURIComponent(redirectUri)}&state=s1&nonce=n1&fake_sub=user-b`,
       { redirect: 'manual' },
     );
-    const { payload, accessToken } = await exchange(fake.issuer, authorize);
+    expect(authorize.status).toBe(302);
+    const location = new URL(authorize.headers.get('location') ?? '');
+    const code = location.searchParams.get('code');
+    expect(code).toBeTruthy();
+
+    const tokenRes = await fetch(`${fake.issuer}/token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        code: code ?? '',
+        client_id: 'test-client',
+        grant_type: 'authorization_code',
+      }),
+    });
+    expect(tokenRes.status).toBe(200);
+    const tokens = (await tokenRes.json()) as { id_token: string; access_token: string };
+    const payload = JSON.parse(
+      Buffer.from(tokens.id_token.split('.')[1] ?? '', 'base64url').toString('utf8'),
+    ) as { sub: string };
     expect(payload.sub).toBe('user-b');
 
     const userinfo = await fetch(`${fake.issuer}/userinfo`, {
-      headers: { authorization: `Bearer ${accessToken}` },
+      headers: { authorization: `Bearer ${tokens.access_token}` },
     });
     expect(userinfo.status).toBe(200);
     expect(await userinfo.json()).toMatchObject({ sub: 'user-b' });
@@ -63,7 +58,23 @@ describe('fake OIDC provider', () => {
         fake_sub: 'from-body',
       }),
     });
-    const { payload } = await exchange(fake.issuer, authorize);
+    expect(authorize.status).toBe(302);
+    const location = new URL(authorize.headers.get('location') ?? '');
+    const code = location.searchParams.get('code');
+
+    const tokenRes = await fetch(`${fake.issuer}/token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        code: code ?? '',
+        client_id: 'test-client',
+        grant_type: 'authorization_code',
+      }),
+    });
+    const tokens = (await tokenRes.json()) as { id_token: string };
+    const payload = JSON.parse(
+      Buffer.from(tokens.id_token.split('.')[1] ?? '', 'base64url').toString('utf8'),
+    ) as { sub: string };
     expect(payload.sub).toBe('from-body');
   });
 
@@ -74,7 +85,21 @@ describe('fake OIDC provider', () => {
       `${fake.issuer}/authorize?redirect_uri=${encodeURIComponent(redirectUri)}&state=s3`,
       { redirect: 'manual' },
     );
-    const { payload } = await exchange(fake.issuer, authorize);
+    const location = new URL(authorize.headers.get('location') ?? '');
+    const code = location.searchParams.get('code');
+    const tokenRes = await fetch(`${fake.issuer}/token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        code: code ?? '',
+        client_id: 'test-client',
+        grant_type: 'authorization_code',
+      }),
+    });
+    const tokens = (await tokenRes.json()) as { id_token: string };
+    const payload = JSON.parse(
+      Buffer.from(tokens.id_token.split('.')[1] ?? '', 'base64url').toString('utf8'),
+    ) as { sub: string };
     expect(payload.sub).toBe('startup-user');
   });
 });

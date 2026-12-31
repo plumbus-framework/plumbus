@@ -8,6 +8,8 @@ class FakeSonioxSession {
   readonly handlers: Record<string, Handler[]> = {};
   readonly audioChunks: Uint8Array[] = [];
   connected = false;
+  finalizeCount = 0;
+  closed = false;
 
   on(event: string, handler: Handler): this {
     const list = this.handlers[event] ?? [];
@@ -26,9 +28,13 @@ class FakeSonioxSession {
   sendAudio(data: Uint8Array): void {
     this.audioChunks.push(data);
   }
-  finalize(): void {}
+  finalize(): void {
+    this.finalizeCount += 1;
+  }
   async finish(): Promise<void> {}
-  close(): void {}
+  close(): void {
+    this.closed = true;
+  }
 }
 
 function makeFactory(session: FakeSonioxSession, captured: { config?: Record<string, unknown> }) {
@@ -152,25 +158,59 @@ describe('Soniox STT via @soniox/node SDK', () => {
     });
   });
 
-  it.each([
-    { languages: ['he'], options: {}, strict: true },
-    { languages: ['he', 'en'], options: {}, strict: undefined },
-    { languages: ['he', 'en'], options: { languageHintsStrict: true }, strict: true },
-    { languages: ['he'], options: { languageHintsStrict: false }, strict: undefined },
-  ])('sets language_hints_strict for $languages with $options', async ({
-    languages,
-    options,
-    strict,
-  }) => {
+  it('sends language_hints_strict when a single language is hinted (vendor accuracy default)', async () => {
+    const session = new FakeSonioxSession();
     const captured: { config?: Record<string, unknown> } = {};
-    const provider = createSonioxProvider(new FakeSonioxSession(), captured, options, languages);
-    await provider.connect({ sessionId: 'soniox-strict' });
+    const provider = createSonioxProvider(session, captured, {}, ['he']);
+
+    await provider.connect?.({ sessionId: 'soniox-strict' });
     await provider.sendAudio?.({
       chunk: Uint8Array.from([1, 2, 3, 4]),
       contentType: 'pcm16;rate=16000;channels=1',
     });
-    expect(captured.config?.language_hints).toEqual(languages);
-    expect(captured.config?.language_hints_strict).toBe(strict);
+
+    expect(captured.config?.language_hints).toEqual(['he']);
+    expect(captured.config?.language_hints_strict).toBe(true);
+  });
+
+  it('omits language_hints_strict for multi-language hints unless explicitly enabled', async () => {
+    const session = new FakeSonioxSession();
+    const capturedDefault: { config?: Record<string, unknown> } = {};
+    const multi = createSonioxProvider(session, capturedDefault);
+    await multi.connect?.({ sessionId: 'soniox-multi' });
+    await multi.sendAudio?.({
+      chunk: Uint8Array.from([1, 2, 3, 4]),
+      contentType: 'pcm16;rate=16000;channels=1',
+    });
+    expect(capturedDefault.config?.language_hints_strict).toBeUndefined();
+
+    const sessionStrict = new FakeSonioxSession();
+    const capturedStrict: { config?: Record<string, unknown> } = {};
+    const forced = createSonioxProvider(sessionStrict, capturedStrict, {
+      languageHintsStrict: true,
+    });
+    await forced.connect?.({ sessionId: 'soniox-multi-strict' });
+    await forced.sendAudio?.({
+      chunk: Uint8Array.from([1, 2, 3, 4]),
+      contentType: 'pcm16;rate=16000;channels=1',
+    });
+    expect(capturedStrict.config?.language_hints_strict).toBe(true);
+  });
+
+  it('an explicit languageHintsStrict: false overrides the single-language default', async () => {
+    const session = new FakeSonioxSession();
+    const captured: { config?: Record<string, unknown> } = {};
+    const provider = createSonioxProvider(session, captured, { languageHintsStrict: false }, [
+      'he',
+    ]);
+
+    await provider.connect?.({ sessionId: 'soniox-strict-off' });
+    await provider.sendAudio?.({
+      chunk: Uint8Array.from([1, 2, 3, 4]),
+      contentType: 'pcm16;rate=16000;channels=1',
+    });
+
+    expect(captured.config?.language_hints_strict).toBeUndefined();
   });
 
   it('maps endpointSensitivity to endpoint_sensitivity in the Soniox config', async () => {

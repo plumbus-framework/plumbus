@@ -39,6 +39,7 @@ interface ModelPrice {
   inputPerMTok: number;
   outputPerMTok: number;
   cachedInputPerMTok?: number;
+  longContextThreshold?: number;
 }
 
 interface DiffEntry {

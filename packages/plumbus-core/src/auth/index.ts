@@ -31,4 +31,4 @@ export type {
   ScimUserResource,
 } from './scim.js';
 
-export { isJwtSecretPlaceholder, isValidJwtSecret } from './jwt-policy.js';
+export { isValidJwtSecret } from './jwt-policy.js';

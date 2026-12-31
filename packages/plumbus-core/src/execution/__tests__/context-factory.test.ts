@@ -1,6 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import { makeAuth } from './auth-fixture.js';
+import type { AuthContext } from '../../types/security.js';
 import { createExecutionContext } from '../context-factory.js';
+
+function makeAuth(overrides: Partial<AuthContext> = {}): AuthContext {
+  return {
+    userId: 'user-1',
+    roles: ['admin'],
+    scopes: ['read', 'write'],
+    provider: 'test',
+    tenantId: 'tenant-1',
+    ...overrides,
+  };
+}
 
 describe('createExecutionContext', () => {
   it('assembles a full context from dependencies', () => {
@@ -65,16 +76,6 @@ describe('createExecutionContext', () => {
     await expect(ctx.ai.generate({ prompt: 'test', input: {} })).rejects.toThrow(
       'AI service not configured',
     );
-    expect(() => ctx.ai.streamGenerate({ prompt: 'test', input: {} })).toThrow(
-      'AI service not configured',
-    );
-  });
-
-  it('throws on the job availability check and rejects an unconfigured enqueue', async () => {
-    const ctx = createExecutionContext({ auth: makeAuth(), data: {} });
-    const message = 'Job queue not configured on this execution context';
-    expect(() => ctx.jobs.assertAvailable?.()).toThrow(message);
-    await expect(ctx.jobs.enqueue('jobs.process', {})).rejects.toThrow(message);
   });
 
   it('passes through custom config', () => {

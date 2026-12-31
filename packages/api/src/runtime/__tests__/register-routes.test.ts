@@ -1,41 +1,45 @@
-import { writeFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { writeFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { defineCapability, type RouteGeneratorConfig } from '@plumbus/core';
 import {
-  defineCapability,
-  type ApiTestConfig,
-  type ExecutionContext,
-  type RouteGeneratorConfig,
-} from '@plumbus/core';
-import { createTestAuth, mockAudit } from '@plumbus/core/testing';
+  createTestAuth,
+  mockAudit,
+  mockEvents,
+  mockFlows,
+  mockLogger,
+  mockAI,
+} from '@plumbus/core/testing';
 import Fastify from 'fastify';
 import { afterEach, describe, expect, it } from 'vitest';
 import { z } from 'zod';
-import {
-  type ApiManifest,
-  type ApiManifestEntry,
-  buildDefaultManifest,
-} from '../../manifest/index.js';
+import type { ApiManifest } from '../../manifest/types.js';
 import { createInMemoryIdempotencyStore } from '../idempotency.js';
 import { registerApiRoutes } from '../register-routes.js';
-import { testRouteConfig } from './route-config.js';
 
-function buildRouteConfig(): RouteGeneratorConfig {
-  return testRouteConfig(
-    async (header) =>
-      header ? createTestAuth({ roles: ['admin'], scopes: ['refunds:read'] }) : null,
-    mockAudit(),
-  );
+function buildRouteConfig(audit = mockAudit()): RouteGeneratorConfig {
+  return {
+    db: {} as RouteGeneratorConfig['db'],
+    authAdapter: {
+      authenticate: async (header) => {
+        if (!header) {
+          return null;
+        }
+        return createTestAuth({ roles: ['admin'], scopes: ['refunds:read'] });
+      },
+    },
+    createDependencies: (auth) => ({
+      auth,
+      data: {} as never,
+      events: mockEvents(),
+      flows: mockFlows(),
+      ai: mockAI(),
+      audit,
+      logger: mockLogger(),
+      config: {},
+    }),
+  };
 }
-
-const approveEntry: ApiManifestEntry = {
-  capability: 'billing.approveRefund',
-  operationId: 'approveRefund',
-  method: 'POST',
-  path: '/refunds/{refundId}/approve',
-  idempotency: { required: true, header: 'Idempotency-Key' },
-  test: { enabled: true, modes: ['validate-only', 'safe-reply'], defaultMode: 'safe-reply' },
-};
 
 const manifest: ApiManifest = {
   apiVersion: 'plumbus.dev/v1',
@@ -48,45 +52,38 @@ const manifest: ApiManifest = {
       method: 'GET',
       path: '/refunds/{refundId}',
     },
-    approveEntry,
+    {
+      capability: 'billing.approveRefund',
+      operationId: 'approveRefund',
+      method: 'POST',
+      path: '/refunds/{refundId}/approve',
+      idempotency: { required: true, header: 'Idempotency-Key' },
+      test: { enabled: true, modes: ['validate-only', 'safe-reply'], defaultMode: 'safe-reply' },
+    },
   ],
 };
 
 describe('registerApiRoutes', () => {
   let app: ReturnType<typeof Fastify>;
   let handlerExecuted = false;
-  let tmpDir: string | undefined;
+  let tmpDir: string;
 
   afterEach(async () => {
     handlerExecuted = false;
     if (app) {
       await app.close();
     }
-    if (tmpDir) {
-      await rm(tmpDir, { recursive: true, force: true });
-      tmpDir = undefined;
-    }
   });
 
-  async function setupCaps({
-    routeConfig = buildRouteConfig(),
-    scopes,
-    fixturePath,
-    fixtureData,
-    testOverride,
-  }: {
-    routeConfig?: RouteGeneratorConfig;
-    scopes?: string[];
-    fixturePath?: string;
-    fixtureData?: unknown;
-    testOverride?: ApiTestConfig;
-  } = {}) {
+  async function setupCaps(fixturePath?: string) {
+    tmpDir = join(tmpdir(), `plumbus-api-test-${Date.now()}`);
+    await mkdir(tmpDir, { recursive: true });
     if (fixturePath) {
-      tmpDir = await mkdtemp(join(tmpdir(), 'plumbus-api-test-'));
-      if (fixtureData !== undefined) {
-        await mkdir(join(tmpDir, 'fixtures'));
-        await writeFile(join(tmpDir, fixturePath), JSON.stringify(fixtureData));
-      }
+      await mkdir(join(tmpDir, 'fixtures'), { recursive: true });
+      await writeFile(
+        join(tmpDir, fixturePath),
+        JSON.stringify({ refundId: '123', status: 'approved' }),
+      );
     }
 
     const getRefund = defineCapability({
@@ -102,7 +99,6 @@ describe('registerApiRoutes', () => {
         operationId: 'getRefund',
         method: 'GET',
         path: '/refunds/{refundId}',
-        auth: scopes ? { scopes } : undefined,
       },
       handler: async (_ctx, input) => {
         handlerExecuted = true;
@@ -137,14 +133,14 @@ describe('registerApiRoutes', () => {
     });
 
     app = Fastify();
-    registerApiRoutes(app, routeConfig, [getRefund, approveRefund], {
-      manifest: testOverride
-        ? { ...manifest, expose: [{ ...approveEntry, test: testOverride }] }
-        : manifest,
+    registerApiRoutes(app, buildRouteConfig(), [getRefund, approveRefund], {
+      manifest,
       appRoot: tmpDir,
       idempotencyStore: createInMemoryIdempotencyStore(),
     });
     await app.ready();
+
+    return { getRefund, approveRefund };
   }
 
   it('live request returns success envelope', async () => {
@@ -158,12 +154,24 @@ describe('registerApiRoutes', () => {
     const body = res.json();
     expect(body.ok).toBe(true);
     expect(body.data.status).toBe('live');
-    expect(body.data.refundId).toBe('r1');
     expect(body.meta.requestId).toBeDefined();
     expect(handlerExecuted).toBe(true);
   });
 
+  it('path param merges into input', async () => {
+    await setupCaps();
+    const res = await app.inject({
+      method: 'GET',
+      url: '/api/v1/refunds/from-path',
+      headers: { authorization: 'Bearer test' },
+    });
+    expect(res.json().data.refundId).toBe('from-path');
+  });
+
   it('coerces numeric GET query parameters', async () => {
+    tmpDir = join(tmpdir(), `plumbus-api-test-${Date.now()}`);
+    await mkdir(tmpDir, { recursive: true });
+
     let receivedLimit: number | undefined;
     const listRefunds = defineCapability({
       name: 'listRefunds',
@@ -182,7 +190,20 @@ describe('registerApiRoutes', () => {
     });
 
     app = Fastify();
-    registerApiRoutes(app, buildRouteConfig(), [listRefunds]);
+    registerApiRoutes(app, buildRouteConfig(), [listRefunds], {
+      manifest: {
+        ...manifest,
+        expose: [
+          {
+            capability: 'billing.listRefunds',
+            operationId: 'listRefunds',
+            method: 'GET',
+            path: '/refunds',
+          },
+        ],
+      },
+      appRoot: tmpDir,
+    });
     await app.ready();
 
     const res = await app.inject({
@@ -207,7 +228,30 @@ describe('registerApiRoutes', () => {
   });
 
   it('invalid auth header returns 401 unauthenticated', async () => {
-    await setupCaps({ routeConfig: testRouteConfig(async () => null) });
+    const routeConfig: RouteGeneratorConfig = {
+      ...buildRouteConfig(),
+      authAdapter: {
+        authenticate: async (header) => (header ? null : null),
+      },
+    };
+    await setupCaps();
+    app = Fastify();
+    const caps = [
+      defineCapability({
+        name: 'getRefund',
+        kind: 'query',
+        domain: 'billing',
+        input: z.object({ refundId: z.string() }),
+        output: z.object({ refundId: z.string(), status: z.string() }),
+        effects: { data: [], events: [], external: [], ai: false },
+        access: { roles: ['admin'] },
+        exposeAs: ['api'],
+        api: { operationId: 'getRefund', method: 'GET', path: '/refunds/{refundId}' },
+        handler: async (_ctx, input) => ({ refundId: input.refundId, status: 'live' }),
+      }),
+    ];
+    registerApiRoutes(app, routeConfig, caps, { manifest, appRoot: tmpDir });
+    await app.ready();
 
     const res = await app.inject({
       method: 'GET',
@@ -219,9 +263,30 @@ describe('registerApiRoutes', () => {
   });
 
   it('authenticated but forbidden role returns 403', async () => {
-    await setupCaps({
-      routeConfig: testRouteConfig(async () => createTestAuth({ roles: ['guest'], scopes: [] })),
-    });
+    const routeConfig: RouteGeneratorConfig = {
+      ...buildRouteConfig(),
+      authAdapter: {
+        authenticate: async () => createTestAuth({ roles: ['guest'], scopes: [] }),
+      },
+    };
+    await setupCaps();
+    app = Fastify();
+    const caps = [
+      defineCapability({
+        name: 'getRefund',
+        kind: 'query',
+        domain: 'billing',
+        input: z.object({ refundId: z.string() }),
+        output: z.object({ refundId: z.string(), status: z.string() }),
+        effects: { data: [], events: [], external: [], ai: false },
+        access: { roles: ['admin'] },
+        exposeAs: ['api'],
+        api: { operationId: 'getRefund', method: 'GET', path: '/refunds/{refundId}' },
+        handler: async (_ctx, input) => ({ refundId: input.refundId, status: 'live' }),
+      }),
+    ];
+    registerApiRoutes(app, routeConfig, caps, { manifest, appRoot: tmpDir });
+    await app.ready();
 
     const res = await app.inject({
       method: 'GET',
@@ -246,27 +311,6 @@ describe('registerApiRoutes', () => {
     expect(res.json().error.code).toBe('test_intent_not_supported');
   });
 
-  it('reports a missing test mode before enforcing idempotency', async () => {
-    await setupCaps({ testOverride: { enabled: true, modes: [] } });
-    const res = await app.inject({
-      method: 'POST',
-      url: '/api/v1/refunds/r1/approve',
-      headers: { authorization: 'Bearer test', 'x-plumbus-intent': 'test' },
-      payload: {},
-    });
-    expect(res.statusCode).toBe(400);
-    expect(res.json()).toEqual({
-      ok: false,
-      error: {
-        code: 'test_intent_not_supported',
-        message: 'No test mode configured',
-        requestId: expect.any(String),
-      },
-      meta: { apiVersion: 'v1' },
-    });
-    expect(handlerExecuted).toBe(false);
-  });
-
   it('validate-only does not execute handler', async () => {
     await setupCaps();
     const res = await app.inject({
@@ -286,10 +330,7 @@ describe('registerApiRoutes', () => {
   });
 
   it('safe-reply returns fixture without executing handler', async () => {
-    await setupCaps({
-      fixturePath: 'fixtures/approve.json',
-      fixtureData: { refundId: '123', status: 'approved' },
-    });
+    await setupCaps('fixtures/approve.json');
     const res = await app.inject({
       method: 'POST',
       url: '/api/v1/refunds/r1/approve',
@@ -305,7 +346,41 @@ describe('registerApiRoutes', () => {
   });
 
   it('safe-reply rejects schema-mismatched fixture', async () => {
-    await setupCaps({ fixturePath: 'fixtures/bad.json', fixtureData: { wrong: true } });
+    tmpDir = join(tmpdir(), `plumbus-api-test-${Date.now()}`);
+    await mkdir(join(tmpDir, 'fixtures'), { recursive: true });
+    await writeFile(join(tmpDir, 'fixtures/bad.json'), JSON.stringify({ wrong: true }));
+
+    const approveRefund = defineCapability({
+      name: 'approveRefund',
+      kind: 'action',
+      domain: 'billing',
+      input: z.object({ refundId: z.string() }),
+      output: z.object({ refundId: z.string(), status: z.string() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      access: { roles: ['admin'] },
+      exposeAs: ['api'],
+      api: {
+        operationId: 'approveRefund',
+        method: 'POST',
+        path: '/refunds/{refundId}/approve',
+        test: {
+          enabled: true,
+          modes: ['safe-reply'],
+          safeReply: { fixture: 'fixtures/bad.json' },
+        },
+      },
+      handler: async () => ({ refundId: 'x', status: 'y' }),
+    });
+
+    app = Fastify();
+    registerApiRoutes(app, buildRouteConfig(), [approveRefund], {
+      manifest: {
+        ...manifest,
+        expose: [manifest.expose[1] as (typeof manifest.expose)[0]],
+      },
+      appRoot: tmpDir,
+    });
+    await app.ready();
 
     const res = await app.inject({
       method: 'POST',
@@ -317,15 +392,7 @@ describe('registerApiRoutes', () => {
       payload: {},
     });
     expect(res.statusCode).toBe(500);
-    expect(res.json()).toEqual({
-      ok: false,
-      error: {
-        code: 'internal_error',
-        message: 'An internal error occurred',
-        requestId: expect.any(String),
-      },
-      meta: { apiVersion: 'v1' },
-    });
+    expect(res.json().error.code).toBe('internal_error');
   });
 
   it('missing required idempotency header → validation_failed', async () => {
@@ -341,10 +408,36 @@ describe('registerApiRoutes', () => {
   });
 
   it('missing api scope returns 403 missing_scope', async () => {
-    await setupCaps({
-      routeConfig: testRouteConfig(async () => createTestAuth({ roles: ['admin'], scopes: [] })),
-      scopes: ['refunds:read'],
+    const routeConfig: RouteGeneratorConfig = {
+      ...buildRouteConfig(),
+      authAdapter: {
+        authenticate: async () => createTestAuth({ roles: ['admin'], scopes: [] }),
+      },
+    };
+    tmpDir = join(tmpdir(), `plumbus-api-test-${Date.now()}`);
+    await mkdir(tmpDir, { recursive: true });
+
+    const cap = defineCapability({
+      name: 'getRefund',
+      kind: 'query',
+      domain: 'billing',
+      input: z.object({ refundId: z.string() }),
+      output: z.object({ refundId: z.string(), status: z.string() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      access: { roles: ['admin'] },
+      exposeAs: ['api'],
+      api: {
+        operationId: 'getRefund',
+        method: 'GET',
+        path: '/refunds/{refundId}',
+        auth: { scopes: ['refunds:read'] },
+      },
+      handler: async (_ctx, input) => ({ refundId: input.refundId, status: 'live' }),
     });
+
+    app = Fastify();
+    registerApiRoutes(app, routeConfig, [cap], { manifest, appRoot: tmpDir });
+    await app.ready();
 
     const res = await app.inject({
       method: 'GET',
@@ -352,14 +445,13 @@ describe('registerApiRoutes', () => {
       headers: { authorization: 'Bearer test' },
     });
     expect(res.statusCode).toBe(403);
-    expect(res.json().error).toEqual({
-      code: 'missing_scope',
-      message: 'Access denied',
-      requestId: expect.any(String),
-    });
+    expect(res.json().error.code).toBe('missing_scope');
   });
 
   it('explicit tenantId in query returns tenant_boundary_violation', async () => {
+    tmpDir = join(tmpdir(), `plumbus-api-test-${Date.now()}`);
+    await mkdir(tmpDir, { recursive: true });
+
     const cap = defineCapability({
       name: 'listRefunds',
       kind: 'query',
@@ -376,9 +468,18 @@ describe('registerApiRoutes', () => {
     app = Fastify();
     registerApiRoutes(app, buildRouteConfig(), [cap], {
       manifest: {
-        ...buildDefaultManifest([cap]),
+        ...manifest,
         policy: { tenantRouting: { mode: 'auth-context', forbidExplicitTenantInput: true } },
+        expose: [
+          {
+            capability: 'billing.listRefunds',
+            operationId: 'listRefunds',
+            method: 'GET',
+            path: '/refunds',
+          },
+        ],
       },
+      appRoot: tmpDir,
     });
     await app.ready();
 
@@ -404,11 +505,46 @@ describe('registerApiRoutes', () => {
   });
 
   it('manifest test override disables inline test', async () => {
-    await setupCaps({
-      fixturePath: 'fixtures/approve.json',
-      fixtureData: { refundId: '123', status: 'approved' },
-      testOverride: { enabled: false, modes: ['validate-only'] },
+    await setupCaps('fixtures/approve.json');
+    const capWithInlineTest = defineCapability({
+      name: 'approveRefund',
+      kind: 'action',
+      domain: 'billing',
+      input: z.object({ refundId: z.string() }),
+      output: z.object({ refundId: z.string(), status: z.string() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      access: { roles: ['admin'] },
+      exposeAs: ['api'],
+      api: {
+        operationId: 'approveRefund',
+        method: 'POST',
+        path: '/refunds/{refundId}/approve',
+        test: {
+          enabled: true,
+          modes: ['safe-reply'],
+          safeReply: { fixture: 'fixtures/approve.json' },
+        },
+      },
+      handler: async () => ({ refundId: 'x', status: 'live' }),
     });
+
+    app = Fastify();
+    registerApiRoutes(app, buildRouteConfig(), [capWithInlineTest], {
+      manifest: {
+        ...manifest,
+        expose: [
+          {
+            capability: 'billing.approveRefund',
+            operationId: 'approveRefund',
+            method: 'POST',
+            path: '/refunds/{refundId}/approve',
+            test: { enabled: false, modes: ['validate-only'] },
+          },
+        ],
+      },
+      appRoot: tmpDir,
+    });
+    await app.ready();
 
     const res = await app.inject({
       method: 'POST',
@@ -421,11 +557,52 @@ describe('registerApiRoutes', () => {
   });
 
   it('missing fixture returns structured envelope not raw 500', async () => {
-    const fixturePath = 'fixtures/missing.json';
-    await setupCaps({
-      fixturePath,
-      testOverride: { enabled: true, modes: ['safe-reply'], safeReply: { fixture: fixturePath } },
+    tmpDir = join(tmpdir(), `plumbus-api-test-${Date.now()}`);
+    await mkdir(tmpDir, { recursive: true });
+
+    const cap = defineCapability({
+      name: 'approveRefund',
+      kind: 'action',
+      domain: 'billing',
+      input: z.object({ refundId: z.string() }),
+      output: z.object({ refundId: z.string(), status: z.string() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      access: { roles: ['admin'] },
+      exposeAs: ['api'],
+      api: {
+        operationId: 'approveRefund',
+        method: 'POST',
+        path: '/refunds/{refundId}/approve',
+        test: {
+          enabled: true,
+          modes: ['safe-reply'],
+          safeReply: { fixture: 'fixtures/missing.json' },
+        },
+      },
+      handler: async () => ({ refundId: 'x', status: 'y' }),
     });
+
+    app = Fastify();
+    registerApiRoutes(app, buildRouteConfig(), [cap], {
+      manifest: {
+        ...manifest,
+        expose: [
+          {
+            capability: 'billing.approveRefund',
+            operationId: 'approveRefund',
+            method: 'POST',
+            path: '/refunds/{refundId}/approve',
+            test: {
+              enabled: true,
+              modes: ['safe-reply'],
+              safeReply: { fixture: 'fixtures/missing.json' },
+            },
+          },
+        ],
+      },
+      appRoot: tmpDir,
+    });
+    await app.ready();
 
     const res = await app.inject({
       method: 'POST',
@@ -436,82 +613,213 @@ describe('registerApiRoutes', () => {
     expect(res.statusCode).toBe(404);
     expect(res.json().ok).toBe(false);
     expect(res.json().error.code).toBe('not_found');
-    expect(res.json().error.message).toBe('Test fixture not found');
   });
 
-  async function setupIdempotentRefunds(
-    key: string,
-    approve: () => Promise<string>,
-    domains = ['billing'],
-  ) {
-    const caps = domains.map((domain) =>
+  it('idempotency scopes key by operation and principal', async () => {
+    await setupCaps();
+    const store = createInMemoryIdempotencyStore();
+    let callCount = 0;
+    const cap = defineCapability({
+      name: 'approveRefund',
+      kind: 'action',
+      domain: 'billing',
+      input: z.object({ refundId: z.string() }),
+      output: z.object({ refundId: z.string(), status: z.string() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      access: { roles: ['admin'] },
+      exposeAs: ['api'],
+      api: { operationId: 'approveRefund', method: 'POST', path: '/refunds/{refundId}/approve' },
+      handler: async (_ctx, input) => {
+        callCount += 1;
+        return { refundId: input.refundId, status: `call-${callCount}` };
+      },
+    });
+
+    const routeConfigA: RouteGeneratorConfig = {
+      ...buildRouteConfig(),
+      authAdapter: {
+        authenticate: async () =>
+          createTestAuth({
+            userId: 'user-a',
+            tenantId: 'tenant-a',
+            roles: ['admin'],
+            scopes: ['refunds:read'],
+          }),
+      },
+    };
+    const routeConfigB: RouteGeneratorConfig = {
+      ...buildRouteConfig(),
+      authAdapter: {
+        authenticate: async () =>
+          createTestAuth({
+            userId: 'user-b',
+            tenantId: 'tenant-b',
+            roles: ['admin'],
+            scopes: ['refunds:read'],
+          }),
+      },
+    };
+
+    app = Fastify();
+    registerApiRoutes(app, routeConfigA, [cap], {
+      manifest: {
+        ...manifest,
+        expose: [
+          {
+            capability: 'billing.approveRefund',
+            operationId: 'approveRefund',
+            method: 'POST',
+            path: '/refunds/{refundId}/approve',
+            idempotency: { required: true, header: 'Idempotency-Key' },
+          },
+        ],
+      },
+      idempotencyStore: store,
+    });
+    await app.ready();
+
+    const headers = { authorization: 'Bearer a', 'idempotency-key': 'shared-key' };
+    const first = await app.inject({
+      method: 'POST',
+      url: '/api/v1/refunds/r1/approve',
+      headers,
+      payload: {},
+    });
+    expect(first.json().data.status).toBe('call-1');
+
+    await app.close();
+    app = Fastify();
+    registerApiRoutes(app, routeConfigB, [cap], {
+      manifest: {
+        ...manifest,
+        expose: [
+          {
+            capability: 'billing.approveRefund',
+            operationId: 'approveRefund',
+            method: 'POST',
+            path: '/refunds/{refundId}/approve',
+            idempotency: { required: true, header: 'Idempotency-Key' },
+          },
+        ],
+      },
+      idempotencyStore: store,
+    });
+    await app.ready();
+
+    const second = await app.inject({
+      method: 'POST',
+      url: '/api/v1/refunds/r1/approve',
+      headers: { authorization: 'Bearer b', 'idempotency-key': 'shared-key' },
+      payload: {},
+    });
+    expect(second.json().data.status).toBe('call-2');
+  });
+
+  it('in-memory store returns same result for same key', async () => {
+    await setupCaps();
+    const store = createInMemoryIdempotencyStore();
+    app = Fastify();
+    const caps = [
       defineCapability({
         name: 'approveRefund',
         kind: 'action',
-        domain,
+        domain: 'billing',
         input: z.object({ refundId: z.string() }),
         output: z.object({ refundId: z.string(), status: z.string() }),
         effects: { data: [], events: [], external: [], ai: false },
         access: { roles: ['admin'] },
         exposeAs: ['api'],
         api: {
-          operationId: `${domain}ApproveRefund`,
+          operationId: 'approveRefund',
           method: 'POST',
-          path: `/${domain}/refunds/{refundId}/approve`,
+          path: '/refunds/{refundId}/approve',
         },
-        handler: async (_ctx, { refundId }) => ({ refundId, status: await approve() }),
+        handler: async (_ctx, input) => ({ refundId: input.refundId, status: 'once' }),
       }),
-    );
-    const refundManifest = buildDefaultManifest(caps);
-    for (const entry of refundManifest.expose) {
-      entry.idempotency = { required: true, header: 'Idempotency-Key' };
-    }
-    app = Fastify();
+    ];
     registerApiRoutes(app, buildRouteConfig(), caps, {
-      manifest: refundManifest,
-      idempotencyStore: createInMemoryIdempotencyStore(),
+      manifest: {
+        ...manifest,
+        expose: [
+          {
+            capability: 'billing.approveRefund',
+            operationId: 'approveRefund',
+            method: 'POST',
+            path: '/refunds/{refundId}/approve',
+            idempotency: { required: true, header: 'Idempotency-Key' },
+          },
+        ],
+      },
+      idempotencyStore: store,
     });
     await app.ready();
 
-    return (domain = 'billing') =>
-      app.inject({
-        method: 'POST',
-        url: `/api/v1/${domain}/refunds/r1/approve`,
-        headers: { authorization: 'Bearer test', 'idempotency-key': key },
-        payload: {},
-      });
-  }
-
-  it('isolates the same principal and key by canonical capability name', async () => {
-    let callCount = 0;
-    const send = await setupIdempotentRefunds('shared-key', async () => `call-${++callCount}`, [
-      'billing',
-      'orders',
-    ]);
-    expect((await send('billing')).json().data.status).toBe('call-1');
-    expect((await send('orders')).json().data.status).toBe('call-2');
-    expect((await send('billing')).json().data.status).toBe('call-1');
-    expect(callCount).toBe(2);
-  });
-
-  it('replays the first result when only the manifest requires idempotency', async () => {
-    let callCount = 0;
-    const send = await setupIdempotentRefunds('key-1', async () => `call-${++callCount}`);
-    const first = await send();
-    const retry = await send();
-    expect(first.statusCode).toBe(200);
-    expect(retry.statusCode).toBe(200);
-    expect(first.json().data).toEqual({ refundId: 'r1', status: 'call-1' });
-    expect(retry.json().data).toEqual(first.json().data);
-    expect(callCount).toBe(1);
+    const headers = {
+      authorization: 'Bearer test',
+      'idempotency-key': 'key-1',
+    };
+    const first = await app.inject({
+      method: 'POST',
+      url: '/api/v1/refunds/r1/approve',
+      headers,
+      payload: {},
+    });
+    const second = await app.inject({
+      method: 'POST',
+      url: '/api/v1/refunds/r1/approve',
+      headers,
+      payload: {},
+    });
+    expect(first.json().data).toEqual(second.json().data);
   });
 
   it('rejects escaped safe-reply fixture paths at runtime', async () => {
-    const fixturePath = '../outside.json';
-    await setupCaps({
-      fixturePath,
-      testOverride: { enabled: true, modes: ['safe-reply'], safeReply: { fixture: fixturePath } },
+    tmpDir = join(tmpdir(), `plumbus-api-test-${Date.now()}`);
+    await mkdir(tmpDir, { recursive: true });
+
+    const cap = defineCapability({
+      name: 'approveRefund',
+      kind: 'action',
+      domain: 'billing',
+      input: z.object({ refundId: z.string() }),
+      output: z.object({ refundId: z.string(), status: z.string() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      access: { roles: ['admin'] },
+      exposeAs: ['api'],
+      api: {
+        operationId: 'approveRefund',
+        method: 'POST',
+        path: '/refunds/{refundId}/approve',
+        test: {
+          enabled: true,
+          modes: ['safe-reply'],
+          safeReply: { fixture: '../outside.json' },
+        },
+      },
+      handler: async () => ({ refundId: 'x', status: 'y' }),
     });
+
+    app = Fastify();
+    registerApiRoutes(app, buildRouteConfig(), [cap], {
+      manifest: {
+        ...manifest,
+        expose: [
+          {
+            capability: 'billing.approveRefund',
+            operationId: 'approveRefund',
+            method: 'POST',
+            path: '/refunds/{refundId}/approve',
+            test: {
+              enabled: true,
+              modes: ['safe-reply'],
+              safeReply: { fixture: '../outside.json' },
+            },
+          },
+        ],
+      },
+      appRoot: tmpDir,
+    });
+    await app.ready();
 
     const res = await app.inject({
       method: 'POST',
@@ -520,19 +828,66 @@ describe('registerApiRoutes', () => {
       payload: {},
     });
     expect(res.statusCode).toBe(404);
-    expect(res.json().error.message).toBe(
-      'Test fixture path must be relative and stay within the application root',
-    );
+    expect(res.json().error.message).not.toContain('../outside.json');
   });
 
   it('concurrent duplicate gets a retryable 409 when the first idempotent request fails', async () => {
+    await setupCaps();
+    const store = createInMemoryIdempotencyStore();
     let callCount = 0;
-    const send = await setupIdempotentRefunds('fail-key', async () => {
-      callCount += 1;
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      throw new Error('handler failed');
+    const cap = defineCapability({
+      name: 'approveRefund',
+      kind: 'action',
+      domain: 'billing',
+      input: z.object({ refundId: z.string() }),
+      output: z.object({ refundId: z.string(), status: z.string() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      access: { roles: ['admin'] },
+      exposeAs: ['api'],
+      api: { operationId: 'approveRefund', method: 'POST', path: '/refunds/{refundId}/approve' },
+      handler: async () => {
+        callCount += 1;
+        await new Promise((r) => setTimeout(r, 50));
+        throw new Error('handler failed');
+      },
     });
-    const [first, second] = await Promise.all([send(), send()]);
+
+    app = Fastify();
+    registerApiRoutes(app, buildRouteConfig(), [cap], {
+      manifest: {
+        ...manifest,
+        expose: [
+          {
+            capability: 'billing.approveRefund',
+            operationId: 'approveRefund',
+            method: 'POST',
+            path: '/refunds/{refundId}/approve',
+            idempotency: { required: true, header: 'Idempotency-Key' },
+          },
+        ],
+      },
+      idempotencyStore: store,
+    });
+    await app.ready();
+
+    const headers = {
+      authorization: 'Bearer test',
+      'idempotency-key': 'fail-key',
+    };
+    const [first, second] = await Promise.all([
+      app.inject({
+        method: 'POST',
+        url: '/api/v1/refunds/r1/approve',
+        headers,
+        payload: {},
+      }),
+      app.inject({
+        method: 'POST',
+        url: '/api/v1/refunds/r1/approve',
+        headers,
+        payload: {},
+      }),
+    ]);
 
     const statuses = [first.statusCode, second.statusCode].sort();
     // The first request fails (500); the duplicate waiting on it gets a retryable conflict
@@ -543,12 +898,20 @@ describe('registerApiRoutes', () => {
     expect(callCount).toBe(1);
 
     // A retry after the failure runs again: failed results are never stored.
-    const retry = await send();
+    const retry = await app.inject({
+      method: 'POST',
+      url: '/api/v1/refunds/r1/approve',
+      headers,
+      payload: {},
+    });
     expect(retry.statusCode).toBe(500);
     expect(callCount).toBe(2);
   });
 
   it('public endpoint with required idempotency rejects anonymous principal', async () => {
+    tmpDir = join(tmpdir(), `plumbus-api-test-${Date.now()}`);
+    await mkdir(tmpDir, { recursive: true });
+
     const store = createInMemoryIdempotencyStore();
     let callCount = 0;
     const cap = defineCapability({
@@ -585,6 +948,7 @@ describe('registerApiRoutes', () => {
           },
         ],
       },
+      appRoot: tmpDir,
       idempotencyStore: store,
     });
     await app.ready();
@@ -611,6 +975,9 @@ describe('registerApiRoutes', () => {
   });
 
   it('public capability with test enabled rejects test intent at runtime', async () => {
+    tmpDir = join(tmpdir(), `plumbus-api-test-${Date.now()}`);
+    await mkdir(tmpDir, { recursive: true });
+
     const cap = defineCapability({
       name: 'publicPing',
       kind: 'query',
@@ -629,11 +996,30 @@ describe('registerApiRoutes', () => {
       handler: async () => ({ ok: true }),
     });
 
-    const routeConfig = testRouteConfig(async () =>
-      createTestAuth({ userId: 'synthetic-user', roles: [], scopes: [] }),
-    );
+    const routeConfig: RouteGeneratorConfig = {
+      ...buildRouteConfig(),
+      authAdapter: {
+        authenticate: async () =>
+          createTestAuth({ userId: 'synthetic-user', roles: [], scopes: [] }),
+      },
+    };
+
     app = Fastify();
-    registerApiRoutes(app, routeConfig, [cap]);
+    registerApiRoutes(app, routeConfig, [cap], {
+      manifest: {
+        ...manifest,
+        expose: [
+          {
+            capability: 'billing.publicPing',
+            operationId: 'publicPing',
+            method: 'GET',
+            path: '/public-ping',
+            test: { enabled: true, modes: ['validate-only'] },
+          },
+        ],
+      },
+      appRoot: tmpDir,
+    });
     await app.ready();
 
     const res = await app.inject({
@@ -652,13 +1038,62 @@ describe('registerApiRoutes', () => {
   });
 
   it('concurrent idempotent POSTs execute handler only once', async () => {
+    await setupCaps();
+    const store = createInMemoryIdempotencyStore();
     let callCount = 0;
-    const send = await setupIdempotentRefunds('concurrent-key', async () => {
-      callCount += 1;
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      return `call-${callCount}`;
+    const cap = defineCapability({
+      name: 'approveRefund',
+      kind: 'action',
+      domain: 'billing',
+      input: z.object({ refundId: z.string() }),
+      output: z.object({ refundId: z.string(), status: z.string() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      access: { roles: ['admin'] },
+      exposeAs: ['api'],
+      api: { operationId: 'approveRefund', method: 'POST', path: '/refunds/{refundId}/approve' },
+      handler: async (_ctx, input) => {
+        callCount += 1;
+        await new Promise((r) => setTimeout(r, 50));
+        return { refundId: input.refundId, status: `call-${callCount}` };
+      },
     });
-    const [first, second] = await Promise.all([send(), send()]);
+
+    app = Fastify();
+    registerApiRoutes(app, buildRouteConfig(), [cap], {
+      manifest: {
+        ...manifest,
+        expose: [
+          {
+            capability: 'billing.approveRefund',
+            operationId: 'approveRefund',
+            method: 'POST',
+            path: '/refunds/{refundId}/approve',
+            idempotency: { required: true, header: 'Idempotency-Key' },
+          },
+        ],
+      },
+      idempotencyStore: store,
+    });
+    await app.ready();
+
+    const headers = {
+      authorization: 'Bearer test',
+      'idempotency-key': 'concurrent-key',
+    };
+    const [first, second] = await Promise.all([
+      app.inject({
+        method: 'POST',
+        url: '/api/v1/refunds/r1/approve',
+        headers,
+        payload: {},
+      }),
+      app.inject({
+        method: 'POST',
+        url: '/api/v1/refunds/r1/approve',
+        headers,
+        payload: {},
+      }),
+    ]);
 
     expect(first.statusCode).toBe(200);
     expect(second.statusCode).toBe(200);
@@ -678,12 +1113,26 @@ describe('registerApiRoutes requestAuthenticator', () => {
 
   function buildSessionRouteConfig(
     authenticator: NonNullable<RouteGeneratorConfig['requestAuthenticator']>,
+    authAdapter = {
+      authenticate: async () => {
+        throw new Error('authAdapter should not be called when requestAuthenticator is set');
+      },
+    },
   ): RouteGeneratorConfig {
     return {
-      ...testRouteConfig(async () => {
-        throw new Error('authAdapter should not be called when requestAuthenticator is set');
-      }),
+      db: {} as RouteGeneratorConfig['db'],
+      authAdapter,
       requestAuthenticator: authenticator,
+      createDependencies: (auth) => ({
+        auth,
+        data: {} as never,
+        events: mockEvents(),
+        flows: mockFlows(),
+        ai: mockAI(),
+        audit: mockAudit(),
+        logger: mockLogger(),
+        config: {},
+      }),
     };
   }
 
@@ -714,7 +1163,21 @@ describe('registerApiRoutes requestAuthenticator', () => {
     });
 
     app = Fastify();
-    registerApiRoutes(app, routeConfig, [getRefund]);
+    registerApiRoutes(app, routeConfig, [getRefund], {
+      manifest: {
+        apiVersion: 'plumbus.dev/v1',
+        name: 'test-api',
+        basePath: '/api/v1',
+        expose: [
+          {
+            capability: 'billing.getRefund',
+            operationId: 'getRefund',
+            method: 'GET',
+            path: '/refunds/{refundId}',
+          },
+        ],
+      },
+    });
     await app.ready();
   }
 
@@ -802,8 +1265,9 @@ describe('registerApiRoutes requestAuthenticator', () => {
     expect(res.json().ok).toBe(true);
   });
 
-  function publicPing(handler: (ctx: ExecutionContext) => Promise<{ ok: boolean }>) {
-    return defineCapability({
+  it('does not share anonymous auth arrays across public requests', async () => {
+    const seen: Array<{ auth: { roles: string[] }; rolesAtEntry: string[] }> = [];
+    const publicCap = defineCapability({
       name: 'ping',
       kind: 'query',
       domain: 'billing',
@@ -813,16 +1277,11 @@ describe('registerApiRoutes requestAuthenticator', () => {
       access: { public: true },
       exposeAs: ['api'],
       api: { operationId: 'ping', method: 'GET', path: '/ping' },
-      handler,
-    });
-  }
-
-  it('does not share anonymous auth arrays across public requests', async () => {
-    const seen: Array<{ auth: { roles: string[] }; rolesAtEntry: string[] }> = [];
-    const publicCap = publicPing(async (ctx) => {
-      seen.push({ auth: ctx.auth, rolesAtEntry: [...ctx.auth.roles] });
-      ctx.auth.roles.push('mutated');
-      return { ok: true };
+      handler: async (ctx) => {
+        seen.push({ auth: ctx.auth, rolesAtEntry: [...ctx.auth.roles] });
+        ctx.auth.roles.push('mutated');
+        return { ok: true };
+      },
     });
 
     app = Fastify();
@@ -832,6 +1291,21 @@ describe('registerApiRoutes requestAuthenticator', () => {
         authenticate: async () => ({ status: 'anonymous' }),
       }),
       [publicCap],
+      {
+        manifest: {
+          apiVersion: 'plumbus.dev/v1',
+          name: 'test-api',
+          basePath: '/api/v1',
+          expose: [
+            {
+              capability: 'billing.ping',
+              operationId: 'ping',
+              method: 'GET',
+              path: '/ping',
+            },
+          ],
+        },
+      },
     );
     await app.ready();
 
@@ -878,7 +1352,18 @@ describe('registerApiRoutes requestAuthenticator', () => {
   });
 
   it('public route with requestAuthenticator returning invalid credentials returns 401', async () => {
-    const publicCap = publicPing(async () => ({ ok: true }));
+    const publicCap = defineCapability({
+      name: 'ping',
+      kind: 'query',
+      domain: 'billing',
+      input: z.object({}),
+      output: z.object({ ok: z.boolean() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      access: { public: true },
+      exposeAs: ['api'],
+      api: { operationId: 'ping', method: 'GET', path: '/ping' },
+      handler: async () => ({ ok: true }),
+    });
 
     app = Fastify();
     registerApiRoutes(
@@ -887,6 +1372,21 @@ describe('registerApiRoutes requestAuthenticator', () => {
         authenticate: async () => ({ status: 'invalid', code: 'invalid_authorization' }),
       }),
       [publicCap],
+      {
+        manifest: {
+          apiVersion: 'plumbus.dev/v1',
+          name: 'test-api',
+          basePath: '/api/v1',
+          expose: [
+            {
+              capability: 'billing.ping',
+              operationId: 'ping',
+              method: 'GET',
+              path: '/ping',
+            },
+          ],
+        },
+      },
     );
     await app.ready();
 

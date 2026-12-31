@@ -1,9 +1,9 @@
 import { ErrorCode, PlumbusError } from '@plumbus/core';
+import { createProviderRegistry, createTTSProvider } from '@plumbus/voice';
 import type { DeliveryTone } from '@plumbus/voice/provider-kit';
 import { describe, expect, it, vi } from 'vitest';
 import { resolveCredentialsFromEnv } from '../credentials.js';
 import { MINIMAX_TTS_REGISTRATION } from '../minimax-tts.js';
-import { createMiniMaxProvider } from './minimax-provider.js';
 
 const tone: DeliveryTone = {
   pace: 'fast',
@@ -12,17 +12,30 @@ const tone: DeliveryTone = {
   emotion: 'calm',
 };
 
-function captureHttpBodies(options: Record<string, unknown> = {}) {
-  const bodies: Record<string, unknown>[] = [];
-  const fetch = async (_url: string, init: { body: string }) => {
-    bodies.push(JSON.parse(init.body));
-    return new Response('');
-  };
-  const provider = createMiniMaxProvider(
-    { options: { streamingMode: 'http', ...options } },
-    { fetch },
-  );
-  return { provider, bodies };
+function createMiniMaxProvider(voiceSlice: {
+  model?: string;
+  voiceId?: string;
+  locale?: string;
+  options?: Record<string, unknown>;
+}) {
+  const registry = createProviderRegistry({
+    tts: { minimax: MINIMAX_TTS_REGISTRATION },
+  });
+  return createTTSProvider({
+    registry,
+    providers: {
+      providers: {
+        minimax: { apiKey: 'minimax-key', baseUrl: 'https://api.minimax.test' },
+      },
+    },
+    voiceSlice: {
+      provider: 'minimax',
+      model: voiceSlice.model ?? 'speech-2.8-turbo',
+      voiceId: voiceSlice.voiceId ?? 'voice-1',
+      locale: voiceSlice.locale,
+      options: voiceSlice.options,
+    },
+  });
 }
 
 describe('MiniMax TTS adapter', () => {
@@ -51,10 +64,57 @@ describe('MiniMax TTS adapter', () => {
   });
 
   it('clamps and rounds pitch in the wire voice_setting', async () => {
-    const { provider, bodies } = captureHttpBodies();
+    const bodies: Record<string, unknown>[] = [];
+    const fetcher = vi.fn(async (_url: string, init?: { body?: string }) => {
+      bodies.push(JSON.parse(init?.body ?? '{}') as Record<string, unknown>);
+      return {
+        ok: true,
+        status: 200,
+        async text() {
+          return '';
+        },
+        async json() {
+          return {};
+        },
+        body: {
+          async *[Symbol.asyncIterator]() {},
+        },
+      };
+    });
 
-    for (const pitch of [7.6, -99]) {
-      await Array.fromAsync(provider.synthesizeStream('hi', { pitch, voiceId: 'voice-1' }));
+    const registry = createProviderRegistry({
+      tts: { minimax: MINIMAX_TTS_REGISTRATION },
+    });
+    const provider = createTTSProvider({
+      registry,
+      providers: {
+        providers: {
+          minimax: {
+            apiKey: 'minimax-key',
+            baseUrl: 'https://api.minimax.test',
+            options: { fetch: fetcher },
+          },
+        },
+      },
+      voiceSlice: {
+        provider: 'minimax',
+        model: 'speech-2.8-turbo',
+        voiceId: 'voice-1',
+        options: { streamingMode: 'http' },
+      },
+    });
+
+    for await (const _chunk of provider.synthesizeStream('hi', {
+      pitch: 7.6,
+      voiceId: 'voice-1',
+    })) {
+      // drain
+    }
+    for await (const _chunk of provider.synthesizeStream('hi', {
+      pitch: -99,
+      voiceId: 'voice-1',
+    })) {
+      // drain
     }
 
     const pitches = bodies.map((body) => {
@@ -192,21 +252,61 @@ describe('MiniMax TTS adapter', () => {
   });
 
   it('passes textNormalization, forceCbr, and voiceModify on the wire', async () => {
-    const { provider, bodies } = captureHttpBodies({
-      textNormalization: true,
-      forceCbr: true,
-      format: 'mp3',
-      bitrate: 128_000,
-      voiceModify: {
-        pitch: 1,
-        intensity: 2,
-        timbre: 3,
-        soundEffects: 'robotic',
-        sound_effects: 'invalid',
+    const bodies: Record<string, unknown>[] = [];
+    const fetcher = vi.fn(async (_url: string, init?: { body?: string }) => {
+      bodies.push(JSON.parse(init?.body ?? '{}') as Record<string, unknown>);
+      return {
+        ok: true,
+        status: 200,
+        async text() {
+          return '';
+        },
+        async json() {
+          return {};
+        },
+        body: {
+          async *[Symbol.asyncIterator]() {},
+        },
+      };
+    });
+
+    const registry = createProviderRegistry({
+      tts: { minimax: MINIMAX_TTS_REGISTRATION },
+    });
+    const provider = createTTSProvider({
+      registry,
+      providers: {
+        providers: {
+          minimax: {
+            apiKey: 'minimax-key',
+            baseUrl: 'https://api.minimax.test',
+            options: { fetch: fetcher },
+          },
+        },
+      },
+      voiceSlice: {
+        provider: 'minimax',
+        model: 'speech-2.8-turbo',
+        voiceId: 'voice-1',
+        options: {
+          streamingMode: 'http',
+          textNormalization: true,
+          forceCbr: true,
+          format: 'mp3',
+          bitrate: 128_000,
+          voiceModify: {
+            pitch: 1,
+            intensity: 2,
+            timbre: 3,
+            soundEffects: 'robotic',
+          },
+        },
       },
     });
 
-    await Array.fromAsync(provider.synthesizeStream('hi', provider.mapDeliveryTone({})));
+    for await (const _chunk of provider.synthesizeStream('hi', provider.mapDeliveryTone({}))) {
+      // drain
+    }
 
     expect(bodies[0]).toMatchObject({
       voice_setting: expect.objectContaining({ text_normalization: true }),
@@ -224,26 +324,57 @@ describe('MiniMax TTS adapter', () => {
     });
   });
 
-  it('uses snake case effects as a fallback and rejects an empty override before sending', async () => {
-    const { provider, bodies } = captureHttpBodies({ voiceModify: { sound_effects: 'robotic' } });
-    await Array.fromAsync(provider.synthesizeStream('hi', {}));
-    expect(bodies[0]?.voice_modify).toEqual({ sound_effects: 'robotic' });
-
-    const invalid = captureHttpBodies({
-      voiceModify: { soundEffects: '', sound_effects: 'robotic' },
-    });
-    await expect(
-      Array.fromAsync(invalid.provider.synthesizeStream('hi', {})),
-    ).rejects.toMatchObject({ code: ErrorCode.Validation });
-    expect(invalid.bodies).toHaveLength(0);
-  });
-
   it('defaults audio_setting to mono PCM at transport sample rate', async () => {
-    const { provider, bodies } = captureHttpBodies();
+    const fetcher = vi.fn(async (_url: string, init?: { body?: string }) => {
+      const body = JSON.parse(init?.body ?? '{}') as {
+        audio_setting?: Record<string, unknown>;
+      };
+      expect(body.audio_setting).toEqual({
+        sample_rate: 16_000,
+        format: 'pcm',
+        channel: 1,
+      });
+      expect(body.audio_setting).not.toHaveProperty('bitrate');
+      return {
+        ok: true,
+        status: 200,
+        async text() {
+          return '';
+        },
+        async json() {
+          return {};
+        },
+        body: {
+          async *[Symbol.asyncIterator]() {},
+        },
+      };
+    });
 
-    await Array.fromAsync(provider.synthesizeStream('hi', provider.mapDeliveryTone({})));
-    expect(bodies).toHaveLength(1);
-    expect(bodies[0]?.audio_setting).toEqual({ sample_rate: 16_000, format: 'pcm', channel: 1 });
-    expect(bodies[0]?.audio_setting).not.toHaveProperty('bitrate');
+    const registry = createProviderRegistry({
+      tts: { minimax: MINIMAX_TTS_REGISTRATION },
+    });
+    const provider = createTTSProvider({
+      registry,
+      providers: {
+        providers: {
+          minimax: {
+            apiKey: 'minimax-key',
+            baseUrl: 'https://api.minimax.test',
+            options: { fetch: fetcher },
+          },
+        },
+      },
+      voiceSlice: {
+        provider: 'minimax',
+        model: 'speech-2.8-turbo',
+        voiceId: 'voice-1',
+        options: { streamingMode: 'http' },
+      },
+    });
+
+    for await (const _chunk of provider.synthesizeStream('hi', provider.mapDeliveryTone({}))) {
+      // drain
+    }
+    expect(fetcher).toHaveBeenCalled();
   });
 });

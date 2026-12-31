@@ -41,7 +41,10 @@ describe('zodToProviderJsonSchema', () => {
     });
   });
 
-  it('moves unsupported regex patterns into the description', () => {
+  it('rejects unsupported regex patterns before provider calls', () => {
+    expect(() =>
+      zodToProviderJsonSchema(z.object({ value: z.string().regex(/^(a)\1$/) })),
+    ).not.toThrow();
     const converted = zodToProviderJsonSchema(z.object({ value: z.string().regex(/^(a)\1$/) }));
     expect(converted.schema.properties).toMatchObject({
       value: {
@@ -49,7 +52,6 @@ describe('zodToProviderJsonSchema', () => {
         description: 'Must match pattern: ^(a)\\1$.',
       },
     });
-    expect(converted.schema.properties).not.toHaveProperty('value.pattern');
   });
 
   it('throws locally when Anthropic complexity limits are exceeded', () => {

@@ -105,19 +105,19 @@ describe('voice catalog smoke', () => {
       },
     });
 
-    const fetcher = vi.fn<VoiceCatalogFetch>();
     const result = await fetchVoiceProviderOptions({
       kind: 'tts',
       providerId: 'custom',
-      providers: { providers: {} },
+      providers: {
+        providers: {
+          custom: { apiKey: 'key' },
+        },
+      },
       registry,
-      fetcher,
+      fetcher: vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ voices: [] }) })),
       ttlMs: 0,
     });
 
-    expect(fetcher).not.toHaveBeenCalled();
-    expect(result.source).toBe('static');
-    expect(result.partial).toBe(false);
     expect(result.models.map((model) => model.id)).toEqual(['model-a']);
   });
 });

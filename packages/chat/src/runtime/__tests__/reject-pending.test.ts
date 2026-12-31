@@ -1,25 +1,54 @@
-import { createTestContext } from '@plumbus/core/testing';
 import { describe, expect, it } from 'vitest';
-import { chatPendingActionRepo } from '../../internal/chat-repos.js';
-import {
-  pendingRow as makePendingRow,
-  minimalResume,
-} from '../../session/__tests__/pending-fixtures.js';
-import type { ChatPendingActionV2 } from '../../session/pending-action-v2.js';
-import { createSession } from '../../session/service.js';
+import { createTestContext } from '@plumbus/core/testing';
 import { rejectPending } from '../pending-actions.js';
+import { chatPendingActionRepo } from '../../internal/chat-repos.js';
+import { createSession } from '../../session/service.js';
+import type {
+  ChatPendingActionV2,
+  ChatToolResumePayloadV1,
+} from '../../session/pending-action-v2.js';
 
-function pending(sessionId: string, overrides: Partial<ChatPendingActionV2> = {}) {
-  return makePendingRow(sessionId, {
+function minimalResume(): ChatToolResumePayloadV1 {
+  return {
+    version: 1,
+    chatName: 'help',
+    logicalTurnId: 'lt-1',
+    proposalAssistantTurnId: 'lt-1',
+    toolCallId: 'tc-1',
+    toolName: 'test',
+    messages: [{ role: 'user', content: 'x' }],
+    counters: {
+      toolRoundsUsed: 0,
+      flowStartsUsed: 0,
+      flowAwaitMsUsed: 0,
+      inputTokensUsed: 0,
+      outputTokensUsed: 0,
+      costUsed: 0,
+    },
+    toolsExecuted: [],
+    sourceRefs: [],
+  };
+}
+
+function pending(
+  sessionId: string,
+  overrides: Partial<ChatPendingActionV2> = {},
+): ChatPendingActionV2 {
+  return {
+    version: 2,
     id: '00000000-0000-4000-8000-000000000020',
+    sessionId,
+    expectedSessionRevision: 0,
     capabilityName: 'testAction',
     input: {},
     inputSchemaHash: 'legacy',
     toolBindingHash: 'legacy',
     confirmationMessage: 'confirm?',
-    resumePayload: minimalResume({ toolName: 'test', messages: [{ role: 'user', content: 'x' }] }),
+    status: 'pending',
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    resumePayload: minimalResume(),
     ...overrides,
-  });
+  };
 }
 
 describe('rejectPending idempotency', () => {

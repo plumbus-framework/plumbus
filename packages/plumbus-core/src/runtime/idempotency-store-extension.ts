@@ -11,5 +11,6 @@ export function resolveIdempotencyStoreExtension(
   extension: IdempotencyStoreExtension | undefined,
   db: PostgresJsDatabase,
 ): IdempotencyStore | undefined {
+  if (extension === undefined) return undefined;
   return typeof extension === 'function' ? extension(db) : extension;
 }

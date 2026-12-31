@@ -29,10 +29,22 @@ export function createVoiceExecutionContext(
   routeConfigOrArgs: RouteGeneratorConfig | CreateVoiceExecutionContextArgs,
   maybeArgs?: CreateVoiceExecutionContextFromRouteArgs,
 ): ExecutionContext {
-  const identity = maybeArgs ?? (routeConfigOrArgs as CreateVoiceExecutionContextArgs);
-  const deps = routeConfigOrArgs.createDependencies({
-    userId: maybeArgs ? maybeArgs.userId : (identity.userId ?? 'voice-user'),
-    tenantId: identity.tenantId,
+  if (maybeArgs) {
+    const routeConfig = routeConfigOrArgs as RouteGeneratorConfig;
+    const deps = routeConfig.createDependencies({
+      userId: maybeArgs.userId,
+      tenantId: maybeArgs.tenantId,
+      roles: ['user'],
+      scopes: [],
+      provider: 'voice',
+    });
+    return createExecutionContext(deps);
+  }
+
+  const args = routeConfigOrArgs as CreateVoiceExecutionContextArgs;
+  const deps = args.createDependencies({
+    userId: args.userId ?? 'voice-user',
+    tenantId: args.tenantId,
     roles: ['user'],
     scopes: [],
     provider: 'voice',

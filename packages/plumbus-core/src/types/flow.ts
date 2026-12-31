@@ -1,6 +1,6 @@
 import type { RetryPolicy } from '../config/index.js';
 import type { z } from 'zod';
-import type { FlowStepType } from './enums.js';
+import type { BackoffStrategy, FlowStepType } from './enums.js';
 import type { RegisteredCapabilityName, RegisteredEventName } from './registry.js';
 
 // ── Flow Steps ──
@@ -53,6 +53,7 @@ export type FlowStep =
 export interface FlowRetryPolicy extends RetryPolicy {
   /** @deprecated Legacy retry count, excluding the first call. Use maxAttempts. */
   attempts?: number;
+  backoff?: BackoffStrategy;
 }
 
 // ── Flow Trigger ──

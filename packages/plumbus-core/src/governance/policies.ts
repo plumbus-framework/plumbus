@@ -68,26 +68,6 @@ const ruleAuditLogging: PolicyProfileRule = {
   },
 };
 
-function requireFieldFlag(
-  flag: 'encrypted' | 'maskedInLogs',
-  ...classifications: FieldClassification[]
-): PolicyProfileRule['evaluate'] {
-  return (inventory) => {
-    for (const entity of inventory.entities) {
-      for (const { options } of Object.values(entity.fields)) {
-        if (
-          options.classification &&
-          classifications.includes(options.classification) &&
-          !options[flag]
-        ) {
-          return RuleStatus.Fail;
-        }
-      }
-    }
-    return RuleStatus.Pass;
-  };
-}
-
 // ── PCI DSS ──
 
 const pciEncryptionRequired: PolicyProfileRule = {
@@ -95,11 +75,20 @@ const pciEncryptionRequired: PolicyProfileRule = {
   severity: GovernanceSeverity.High,
   description: 'Sensitive and highly_sensitive fields must be encrypted',
   remediation: 'Add encrypted: true to all sensitive/highly_sensitive fields',
-  evaluate: requireFieldFlag(
-    'encrypted',
-    FieldClassification.Sensitive,
-    FieldClassification.HighlySensitive,
-  ),
+  evaluate(inventory) {
+    for (const entity of inventory.entities) {
+      for (const field of Object.values(entity.fields)) {
+        const cls = field.options.classification;
+        if (
+          (cls === FieldClassification.Sensitive || cls === FieldClassification.HighlySensitive) &&
+          !field.options.encrypted
+        ) {
+          return RuleStatus.Fail;
+        }
+      }
+    }
+    return RuleStatus.Pass;
+  },
 };
 
 // ── GDPR ──
@@ -182,12 +171,25 @@ const hipaaPhiEncryption: PolicyProfileRule = {
   severity: GovernanceSeverity.High,
   description: 'All personal and sensitive fields must be encrypted (PHI protection)',
   remediation: 'Encrypt all fields classified as personal, sensitive, or highly_sensitive',
-  evaluate: requireFieldFlag(
-    'encrypted',
-    FieldClassification.Personal,
-    FieldClassification.Sensitive,
-    FieldClassification.HighlySensitive,
-  ),
+  evaluate(inventory) {
+    const protectedClassifications: FieldClassification[] = [
+      FieldClassification.Personal,
+      FieldClassification.Sensitive,
+      FieldClassification.HighlySensitive,
+    ];
+    for (const entity of inventory.entities) {
+      for (const field of Object.values(entity.fields)) {
+        if (
+          field.options.classification &&
+          protectedClassifications.includes(field.options.classification) &&
+          !field.options.encrypted
+        ) {
+          return RuleStatus.Fail;
+        }
+      }
+    }
+    return RuleStatus.Pass;
+  },
 };
 
 const hipaaFieldMasking: PolicyProfileRule = {
@@ -195,11 +197,20 @@ const hipaaFieldMasking: PolicyProfileRule = {
   severity: GovernanceSeverity.High,
   description: 'Sensitive fields must be masked in logs',
   remediation: 'Add maskedInLogs: true to sensitive fields',
-  evaluate: requireFieldFlag(
-    'maskedInLogs',
-    FieldClassification.Sensitive,
-    FieldClassification.HighlySensitive,
-  ),
+  evaluate(inventory) {
+    for (const entity of inventory.entities) {
+      for (const field of Object.values(entity.fields)) {
+        const cls = field.options.classification;
+        if (
+          (cls === FieldClassification.Sensitive || cls === FieldClassification.HighlySensitive) &&
+          !field.options.maskedInLogs
+        ) {
+          return RuleStatus.Fail;
+        }
+      }
+    }
+    return RuleStatus.Pass;
+  },
 };
 
 const hipaaAccessControls: PolicyProfileRule = {
@@ -223,7 +234,19 @@ const internalFieldEncryption: PolicyProfileRule = {
   severity: GovernanceSeverity.Warning,
   description: 'Highly sensitive fields should be encrypted',
   remediation: 'Add encrypted: true to highly_sensitive fields',
-  evaluate: requireFieldFlag('encrypted', FieldClassification.HighlySensitive),
+  evaluate(inventory) {
+    for (const entity of inventory.entities) {
+      for (const field of Object.values(entity.fields)) {
+        if (
+          field.options.classification === FieldClassification.HighlySensitive &&
+          !field.options.encrypted
+        ) {
+          return RuleStatus.Fail;
+        }
+      }
+    }
+    return RuleStatus.Pass;
+  },
 };
 
 // ── Built-in Profile Definitions ──

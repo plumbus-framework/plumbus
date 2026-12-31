@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
+import { createTestContext, mockAI } from '@plumbus/core/testing';
 import { defineVoice } from '../../define/defineVoice.js';
 import { runVoiceTurn } from '../run-turn.js';
 import {
-  createVoiceTestContext,
   createMockSTTProvider,
   createMockTTSProvider,
   createMockTransportProvider,
@@ -10,8 +10,29 @@ import {
 
 describe('runVoiceTurn smoke', () => {
   it('completes one mocked turn and records transcribe + synthesize usage', async () => {
-    const { ctx, recordedCosts } = createVoiceTestContext({
+    const recordedCosts: Array<{
+      operation: string;
+      provider: string;
+      model?: string;
+      costContext?: Record<string, unknown>;
+    }> = [];
+    const ai = {
+      ...mockAI(),
+      async recordProviderCost(
+        entry: { operation: string; provider: string; model?: string },
+        costContext?: Record<string, unknown>,
+      ) {
+        recordedCosts.push({
+          operation: entry.operation,
+          provider: entry.provider,
+          model: entry.model,
+          costContext,
+        });
+      },
+    };
+    const ctx = createTestContext({
       auth: { userId: 'user-1', roles: ['user'], scopes: [], provider: 'test' },
+      ai,
     });
 
     const voice = defineVoice({
@@ -62,14 +83,16 @@ describe('runVoiceTurn smoke', () => {
     expect(events.some((event) => event.type === 'agent.tone')).toBe(true);
     expect(recordedCosts).toEqual([
       expect.objectContaining({
-        record: expect.objectContaining({ operation: 'transcribe', provider: 'mock-stt' }),
+        operation: 'transcribe',
+        provider: 'mock-stt',
         costContext: expect.objectContaining({
           projectId: '00000000-0000-4000-a000-000000000001',
           operationName: 'voice.transcribe',
         }),
       }),
       expect.objectContaining({
-        record: expect.objectContaining({ operation: 'synthesize', provider: 'mock-tts' }),
+        operation: 'synthesize',
+        provider: 'mock-tts',
         costContext: expect.objectContaining({
           projectId: '00000000-0000-4000-a000-000000000001',
           operationName: 'voice.synthesize',

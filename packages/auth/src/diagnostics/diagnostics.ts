@@ -23,6 +23,22 @@ export function runAuthDiagnostics(config: AuthRuntimeConfig): AuthDiagnosticsRe
           'applicationBaseUrl and externalBaseUrl are cross-site; cookie sessions require same-site deployment or bearer transport',
       });
     }
+    if (normalized.environment === 'production') {
+      if (normalized.externalBaseUrl.protocol !== 'https:') {
+        findings.push({
+          level: 'error',
+          code: 'non_https_external',
+          message: 'externalBaseUrl must use HTTPS in production',
+        });
+      }
+      if (!normalized.session.cookieName.startsWith('__Host-')) {
+        findings.push({
+          level: 'error',
+          code: 'cookie_prefix',
+          message: 'session cookie must use __Host- prefix in production',
+        });
+      }
+    }
     for (const [id, provider] of Object.entries(normalized.providers)) {
       const extraScopes = provider.scopes.filter(
         (s) => !['openid', 'profile', 'email'].includes(s),

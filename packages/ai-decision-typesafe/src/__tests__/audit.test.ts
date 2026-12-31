@@ -1,6 +1,7 @@
+import { createServer, type RequestListener } from 'node:http';
+import { once } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import { createTypeSafeDecisionAdapter } from '../index.js';
-import { withServer } from './with-server.js';
 
 const request = {
   state: 'שלום',
@@ -19,6 +20,19 @@ const wire = () => ({
 });
 const client = (fetch: typeof globalThis.fetch, extra = {}) =>
   createTypeSafeDecisionAdapter({ apiKey: 'key', fetch, ...extra });
+async function withServer(handler: RequestListener, run: (baseUrl: string) => Promise<void>) {
+  const server = createServer(handler);
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  if (!address || typeof address === 'string') return expect.fail();
+  try {
+    await run(`http://127.0.0.1:${address.port}/proxy/v1`);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}
 
 describe('TypeSafe API audit', () => {
   it('[T01] rejects whitespace-corrupted keys rather than silently changing credentials', () => {

@@ -4,7 +4,6 @@
 // filtering, and response formatting.
 
 import { timingSafeEqual } from 'node:crypto';
-import { z } from 'zod';
 
 export interface ScimServiceConfig {
   /** Bearer token for authenticating SCIM requests from the IdP */
@@ -83,20 +82,6 @@ const SCIM_USER_SCHEMA = 'urn:ietf:params:scim:schemas:core:2.0:User';
 const SCIM_LIST_SCHEMA = 'urn:ietf:params:scim:api:messages:2.0:ListResponse';
 const SCIM_ERROR_SCHEMA = 'urn:ietf:params:scim:api:messages:2.0:Error';
 
-const userStatus = z.object({ active: z.boolean().optional() });
-const replaceOp = z.string().regex(/^replace$/i);
-const patchOperation = z.discriminatedUnion('path', [
-  z.object({ op: replaceOp, path: z.literal('active'), value: z.boolean() }),
-  z.object({ op: replaceOp, path: z.literal('displayName'), value: z.string() }),
-  z.object({ op: replaceOp, path: z.literal('userName'), value: z.string().min(1) }),
-  z.object({
-    op: replaceOp,
-    path: z.undefined(),
-    value: z.object({ active: z.boolean() }).strict(),
-  }),
-]);
-const patchRequest = z.object({ Operations: z.array(patchOperation).min(1) });
-
 /**
  * Create a SCIM 2.0 service that handles user provisioning operations.
  * The service validates the bearer token, processes SCIM requests, and
@@ -158,13 +143,10 @@ export function createScimService(config: ScimServiceConfig, repository: ScimUse
         return scimError(401, 'Unauthorized');
       }
 
-      const status = userStatus.safeParse(body);
-      if (!status.success) return scimError(400, 'active must be a boolean');
-
       const externalId = String(body.externalId ?? '');
       const userName = String(body.userName ?? '');
       const displayName = String(body.displayName ?? '');
-      const active = status.data.active ?? true;
+      const active = body.active !== false;
 
       if (!userName) {
         return scimError(400, 'userName is required');
@@ -225,15 +207,12 @@ export function createScimService(config: ScimServiceConfig, repository: ScimUse
         return scimError(404, 'User not found');
       }
 
-      const status = userStatus.safeParse(body);
-      if (!status.success) return scimError(400, 'active must be a boolean');
-
       const updated = await repository.update(id, {
         externalId: String(body.externalId ?? existing.externalId),
         userName: String(body.userName ?? existing.userName),
         displayName: String(body.displayName ?? existing.displayName),
         emails: parseEmails(body.emails) ?? existing.emails,
-        active: status.data.active ?? existing.active,
+        active: body.active !== undefined ? body.active !== false : existing.active,
       });
 
       return { status: 200, body: toScimResource(updated) };
@@ -257,19 +236,28 @@ export function createScimService(config: ScimServiceConfig, repository: ScimUse
         return scimError(404, 'User not found');
       }
 
-      // Validate the entire batch before any operation can deactivate a user.
-      const patch = patchRequest.safeParse(body);
-      if (!patch.success) {
-        return scimError(400, 'Operations must contain one or more valid replace operations');
+      const operations = body.Operations as
+        | Array<{ op: string; path?: string; value?: unknown }>
+        | undefined;
+      if (!operations || !Array.isArray(operations)) {
+        return scimError(400, 'Operations array is required');
       }
 
       const updates: Partial<Omit<ScimUser, 'id'>> = {};
-      for (const op of patch.data.Operations) {
-        if (op.path === 'displayName' || op.path === 'userName') {
-          updates[op.path] = op.value;
-        } else {
-          updates.active = op.path === 'active' ? op.value : op.value.active;
-          if (!updates.active) {
+
+      for (const op of operations) {
+        if (op.op !== 'replace') continue;
+
+        if (
+          op.path === 'active' ||
+          (!op.path && typeof op.value === 'object' && op.value !== null && 'active' in op.value)
+        ) {
+          const active =
+            op.path === 'active' ? op.value : (op.value as Record<string, unknown>).active;
+          updates.active = active !== false;
+
+          // Deactivation
+          if (updates.active === false) {
             await repository.deactivate(id);
             const deactivated = await repository.findById(id);
             return {
@@ -277,6 +265,14 @@ export function createScimService(config: ScimServiceConfig, repository: ScimUse
               body: toScimResource(deactivated ?? { ...existing, active: false }),
             };
           }
+        }
+
+        if (op.path === 'displayName') {
+          updates.displayName = String(op.value);
+        }
+
+        if (op.path === 'userName') {
+          updates.userName = String(op.value);
         }
       }
 

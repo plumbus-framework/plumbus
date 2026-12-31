@@ -4,6 +4,7 @@
  */
 import { loadConfig } from '../src/config/loader.js';
 import { dispatchQueuedJob } from '../src/jobs/dispatch.js';
+import { createInMemoryQueue } from '../src/events/queue.js';
 import {
   needsJobQueuePublish,
   needsWorkerPool,

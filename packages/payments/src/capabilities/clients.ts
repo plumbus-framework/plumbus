@@ -18,7 +18,7 @@ import {
   stableUuid,
 } from '../runtime/repos.js';
 import {
-  requireReadyMerchant,
+  canTakePayments,
   clientView,
   fillUrl,
   ownerMetadata,
@@ -145,7 +145,13 @@ export function createClientCapabilities(runtime: PaymentsRuntime) {
         effects: { data: [PaymentEntityName.Client], events: [], external, ai: false },
         audit: { event: 'payments.client.save_method' },
         async handler(ctx, input) {
-          const { owner, merchant } = await requireReadyMerchant(ctx, runtime);
+          const { owner, merchant } = await requireOwnMerchant(ctx, runtime);
+          if (!canTakePayments(runtime, merchant)) {
+            throw ctx.errors.conflict('This payment account cannot take payments yet', {
+              reason: 'payments_charges_disabled',
+              status: merchant.status,
+            });
+          }
           const client = await ensureClient(
             ctx,
             runtime,

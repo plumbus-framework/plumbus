@@ -3,9 +3,6 @@ import {
   estimateModelCost,
   runToolLoop,
   type AIService,
-  type AIProviderSlotConfig,
-  type PlumbusConfig,
-  type CostTracker,
   type RAGPipelineConfig,
   type RunToolLoopParams,
 } from '@plumbus/core';
@@ -25,28 +22,3 @@ export const legacyEmbeddingCallback: RAGPipelineConfig['onEmbeddingCost'] = (in
 
 // @ts-expect-error Unknown-aware estimates cannot be treated as definitely priced.
 export const uncheckedEstimate: number = estimateModelCost(1, 1, 'local');
-
-export function legacyKeys(config: PlumbusConfig) {
-  const keys: string[] = Object.values(config.aiProviders?.providers ?? {}).map(
-    (slot) => slot.apiKey,
-  );
-  if (config.ai) keys.push(config.ai.apiKey);
-  return keys;
-}
-
-export const keyless: AIProviderSlotConfig = { provider: 'bedrock', region: 'us-east-1' };
-
-const tracker: CostTracker = {
-  record() {},
-  checkBudget: () => ({ allowed: true }),
-  getDailyUsage: () => ({ totalTokens: 0, totalCost: 0, costAvailable: false, requestCount: 0 }),
-  getRecords: () => [],
-};
-tracker.record({
-  model: 'm',
-  provider: 'p',
-  operation: 'generate',
-  cost: null,
-  latencyMs: 0,
-  usage: { inputTokens: 1, outputTokens: 2, totalTokens: 3 },
-});

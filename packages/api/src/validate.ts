@@ -1,13 +1,9 @@
 import { isApiExposed, type CapabilityContract } from '@plumbus/core';
-import {
-  indexCapabilities,
-  resolveExposure,
-  validateManifest,
-  validateSecurityConfig,
-  type ApiManifest,
-  type ApiManifestFinding,
-} from './manifest/index.js';
+import type { ApiManifest, ApiManifestFinding } from './manifest/types.js';
+import { validateManifest } from './manifest/validate-against-registry.js';
 import { validatePathParams } from './manifest/path-params.js';
+import { validateSecurityConfig } from './manifest/validate-security.js';
+import { resolveExposure } from './manifest/resolve.js';
 import { validatePolicy } from './policy/validate-policy.js';
 import type { ApiPolicyFinding } from './policy/finding.js';
 import { validateTestFixtures } from './runtime/validate-fixtures.js';
@@ -30,7 +26,7 @@ export async function validateApiContract(
   const policyFindings = validatePolicy(manifest, capabilities);
   const securityFindings = validateSecurityConfig(manifest);
   const pathParamFindings: ApiManifestFinding[] = [];
-  const capMap = indexCapabilities(capabilities);
+  const capMap = new Map(capabilities.map((c) => [`${c.domain}.${c.name}`, c]));
 
   for (const entry of manifest.expose) {
     const cap = capMap.get(entry.capability);

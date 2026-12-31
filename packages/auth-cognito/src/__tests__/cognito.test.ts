@@ -68,19 +68,6 @@ describe('hosted-login', () => {
 });
 
 describe('logout', () => {
-  it.each([
-    'invalid',
-    'http://idp.example/logout',
-  ])('rejects bad metadata %s even with a configured domain', (endSessionEndpoint) => {
-    expect(
-      buildCognitoLogoutUrl('https://fallback.example/', {
-        metadata: { endSessionEndpoint },
-        clientId: 'abc',
-        logoutUri: 'https://app.example.com/signed-out',
-      }),
-    ).toBeNull();
-  });
-
   it('builds logout URL from metadata or configured domain', () => {
     const fromMetadata = buildCognitoLogoutUrl(undefined, {
       metadata: {

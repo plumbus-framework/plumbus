@@ -1,11 +1,11 @@
 import { PlumbusError, ErrorCode } from '@plumbus/core/errors';
-import { z } from '@plumbus/core/zod';
 import type {
   NoiseCancellationEngine,
   NoiseCancellationModel,
   NoiseCancellationPlacement,
   ResolvedNoiseCancellation,
   SerializedNoiseCancellation,
+  VoiceNoiseCancellationConfig,
 } from '../../types/noise-cancellation.js';
 import {
   NoiseCancellationEngine as Engine,
@@ -13,33 +13,64 @@ import {
   NoiseCancellationPlacement as Placement,
 } from '../../types/noise-cancellation.js';
 
-function enumParser<T extends Record<string, string>>(field: string, values: T) {
-  const schema = z.nativeEnum(values);
-  return (value: unknown) => {
-    const result = schema.safeParse(value);
-    if (!result.success) {
-      throw new PlumbusError(
-        ErrorCode.Validation,
-        `noiseCancellation.${field} must be one of: ${Object.values(values).join(', ')}`,
-      );
-    }
-    return result.data;
-  };
-}
-
-const parsePlacement = enumParser('placement', Placement);
-const parseEngine = enumParser('engine', Engine);
-const parseModel = enumParser('model', Model);
+const PLACEMENTS = new Set<string>(Object.values(Placement));
+const ENGINES = new Set<string>(Object.values(Engine));
+const MODELS = new Set<string>(Object.values(Model));
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function parsePlacement(value: unknown): NoiseCancellationPlacement {
+  if (typeof value !== 'string' || !PLACEMENTS.has(value)) {
+    throw new PlumbusError(
+      ErrorCode.Validation,
+      `noiseCancellation.placement must be one of: ${[...PLACEMENTS].join(', ')}`,
+    );
+  }
+  return value as NoiseCancellationPlacement;
+}
+
+function parseEngine(value: unknown): NoiseCancellationEngine | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || !ENGINES.has(value)) {
+    throw new PlumbusError(
+      ErrorCode.Validation,
+      `noiseCancellation.engine must be one of: ${[...ENGINES].join(', ')}`,
+    );
+  }
+  return value as NoiseCancellationEngine;
+}
+
+function parseModel(value: unknown): NoiseCancellationModel | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || !MODELS.has(value)) {
+    throw new PlumbusError(
+      ErrorCode.Validation,
+      `noiseCancellation.model must be one of: ${[...MODELS].join(', ')}`,
+    );
+  }
+  return value as NoiseCancellationModel;
+}
+
+function defaultEngine(placement: NoiseCancellationPlacement): NoiseCancellationEngine | 'none' {
+  if (placement === Placement.Off) return 'none';
+  return Engine.Krisp;
+}
+
+function defaultModel(engine: NoiseCancellationEngine | 'none'): NoiseCancellationModel | null {
+  if (engine === 'none') return null;
+  if (engine === Engine.Krisp) return Model.Bvc;
+  return Model.Standard;
+}
+
 function validateEnginePlacement(
-  placement: Exclude<NoiseCancellationPlacement, 'off'>,
-  engine: NoiseCancellationEngine,
-  model: NoiseCancellationModel,
+  placement: NoiseCancellationPlacement,
+  engine: NoiseCancellationEngine | 'none',
+  model: NoiseCancellationModel | null,
 ): void {
+  if (placement === Placement.Off || engine === 'none') return;
+
   if (engine === Engine.Dtln && placement === Placement.Client) {
     throw new PlumbusError(
       ErrorCode.Validation,
@@ -54,7 +85,7 @@ function validateEnginePlacement(
     );
   }
 
-  if (engine === Engine.Dtln && model !== Model.Standard) {
+  if (engine === Engine.Dtln && model !== null && model !== Model.Standard) {
     throw new PlumbusError(
       ErrorCode.Validation,
       'noiseCancellation.engine "dtln" only supports model "standard"',
@@ -87,9 +118,8 @@ export function parseNoiseCancellation(raw: unknown): ResolvedNoiseCancellation 
     };
   }
 
-  const engine = raw.engine === undefined ? Engine.Krisp : parseEngine(raw.engine);
-  const defaultModel = engine === Engine.Krisp ? Model.Bvc : Model.Standard;
-  const model = raw.model === undefined ? defaultModel : parseModel(raw.model);
+  const engine = parseEngine(raw.engine) ?? defaultEngine(placement);
+  const model = parseModel(raw.model) ?? defaultModel(engine);
 
   validateEnginePlacement(placement, engine, model);
 
@@ -103,14 +133,17 @@ export function parseNoiseCancellation(raw: unknown): ResolvedNoiseCancellation 
     engine,
     model,
     dtlnModelDir,
-    active: true,
+    active: engine !== 'none',
   };
 }
 
 export function readNoiseCancellationFromTransportOptions(
   options?: Record<string, unknown>,
 ): ResolvedNoiseCancellation {
-  return parseNoiseCancellation(options?.noiseCancellation);
+  if (!options) {
+    return parseNoiseCancellation(undefined);
+  }
+  return parseNoiseCancellation(options.noiseCancellation);
 }
 
 export function serializeNoiseCancellation(
@@ -143,4 +176,16 @@ export function assertExclusiveNoiseCancellation(
       'noiseCancellation client placement does not support engine "dtln"',
     );
   }
+}
+
+export function toVoiceNoiseCancellationConfig(
+  resolved: ResolvedNoiseCancellation,
+): VoiceNoiseCancellationConfig | undefined {
+  if (!resolved.active) return undefined;
+  return {
+    placement: resolved.placement,
+    engine: resolved.engine === 'none' ? undefined : resolved.engine,
+    model: resolved.model ?? undefined,
+    dtlnModelDir: resolved.dtlnModelDir,
+  };
 }

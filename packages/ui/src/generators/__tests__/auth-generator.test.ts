@@ -1131,9 +1131,9 @@ describe('session transport loadSession/logout generation guards', () => {
       }
       if (target.endsWith('/auth/logout')) {
         logoutHeaders.push((init?.headers as Record<string, string>) ?? {});
-        return Response.json({ loggedOut: true });
+        return new Response('{}', { status: 200 });
       }
-      return Response.json({ loggedOut: true });
+      return new Response('{}', { status: 200 });
     }) as typeof fetch);
 
     // Seed an existing CSRF token so we also verify logout sends it and clears it
@@ -1179,7 +1179,7 @@ describe('session transport loadSession/logout generation guards', () => {
         sessionFetches++;
         return sessionFetches === 1 ? firstSession.promise : secondSession.promise;
       }
-      return Response.json({ loggedOut: true });
+      return new Response('{}', { status: 200 });
     }) as typeof fetch);
 
     const p1 = mod.loadSession?.() as Promise<{ userId: string } | null>;
@@ -1239,7 +1239,7 @@ describe('session transport loadSession/logout generation guards', () => {
           { status: 200 },
         );
       }
-      return Response.json({ loggedOut: true });
+      return new Response('{}', { status: 200 });
     }) as typeof fetch);
 
     mod.setCsrfToken?.('initial-csrf');
@@ -1252,7 +1252,7 @@ describe('session transport loadSession/logout generation guards', () => {
     expect(sessionFetches).toBe(0);
     expect(mod.getCsrfToken?.()).toBeNull();
 
-    logoutDeferred.resolve(Response.json({ loggedOut: true }));
+    logoutDeferred.resolve(new Response('{}', { status: 200 }));
     await logoutPromise;
 
     expect(sessionFetches).toBe(0);
@@ -1276,7 +1276,7 @@ describe('session transport loadSession/logout generation guards', () => {
         sessionFetches += 1;
         return mountSession.promise;
       }
-      return Response.json({ loggedOut: true });
+      return new Response('{}', { status: 200 });
     }) as typeof fetch);
 
     mountUseAuth();

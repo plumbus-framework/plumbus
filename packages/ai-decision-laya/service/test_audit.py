@@ -1,6 +1,8 @@
 """Adversarial HTTP and inference-boundary regressions; fake models only."""
 
+import http.client
 import json
+import socket
 import threading
 import unittest
 from types import SimpleNamespace
@@ -10,7 +12,36 @@ import test_server as fixtures
 from server import LayaBackend, RequestError, check_token_budget, create_server, validate_body
 
 
-class HttpAudit(fixtures.ServiceTestCase):
+class HttpAudit(unittest.TestCase):
+    def setUp(self):
+        self.backend = fixtures.FakeBackend()
+        self.server = create_server(("127.0.0.1", 0), self.backend, "test-key")
+        self.thread = threading.Thread(target=lambda: self.server.serve_forever(poll_interval=0.01), daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join()
+
+    def send(self, data=None, extra=(), content_type="application/json", length=None, incomplete=False):
+        data = json.dumps(fixtures.request_body()).encode() if data is None else data
+        conn = http.client.HTTPConnection(*self.server.server_address, timeout=2)
+        try:
+            conn.putrequest("POST", "/v1/systemone")
+            conn.putheader("Authorization", "Bearer test-key")
+            conn.putheader("Content-Type", content_type)
+            conn.putheader("Content-Length", str(len(data) if length is None else length))
+            for k, v in extra:
+                conn.putheader(k, v)
+            conn.endheaders(data)
+            if incomplete:
+                conn.sock.shutdown(socket.SHUT_WR)
+            response = conn.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            conn.close()
+
     def test_L01_numeric_overflow_cannot_enter_inference(self):
         data = b'{"state":{"value":1e999},"questions":{"p":{"type":"noul","instructions":"?"}}}'
         self.assertEqual(self.send(data)[0], 422)

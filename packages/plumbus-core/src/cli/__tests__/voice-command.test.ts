@@ -69,5 +69,7 @@ describe('plumbus voice worker command routing', () => {
     expect(voiceCommandSource).not.toContain('createRegistryForVoices');
     expect(voiceCommandSource).toContain('startVoiceAgentWorker');
     expect(voiceCommandSource).toContain('joinVoiceRoomSession');
+    expect(resolveVoiceWorkerBranch({})).toBe('agent-dispatch');
+    expect(resolveVoiceWorkerBranch({ room: 'room-1' })).toBe('join-room');
   }, 15_000);
 });

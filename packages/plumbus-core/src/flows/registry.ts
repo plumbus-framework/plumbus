@@ -3,7 +3,6 @@ import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isFrozenDataObject } from '../schema/static-schema-cache.js';
 import type { FlowDefinition } from '../types/flow.js';
-import { validateFlowSteps } from './step-validation.js';
 
 /**
  * Registry that holds all discovered/registered flow definitions,
@@ -21,7 +20,6 @@ export class FlowRegistry {
     if (this.flows.has(flow.name)) {
       throw new Error(`Flow "${flow.name}" is already registered`);
     }
-    validateFlowSteps(flow);
     this.flows.set(flow.name, flow);
     if (!this.hasUnfrozenFlows) {
       if (!isFrozenDataObject(flow) || !isFrozenDataObject(flow.trigger)) {

@@ -1,9 +1,5 @@
 # @plumbus/ai-bedrock
 
-## Unreleased
-
-- Blank model names use the adapter defaults for chat, streaming and embeddings.
-
 ## 0.3.3 — 2026-12-30
 
 ### Fixed

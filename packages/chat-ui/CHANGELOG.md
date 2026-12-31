@@ -1,9 +1,5 @@
 # Changelog
 
-## Unreleased
-
-- Client-managed history includes only prior messages. Pass the conversation before the new message to `buildTurnRequestBody`. The server appends the current message once.
-
 ## 0.3.2 — 2026-12-30
 
 ### Added

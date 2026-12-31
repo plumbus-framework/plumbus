@@ -1,9 +1,5 @@
 # Changelog
 
-## Unreleased
-
-- Record measured usage on interrupted or failed speech and empty transcripts. Custom providers can declare incremental or cumulative usage. Backchannels and hearing repairs respect the session budget.
-
 ## 0.6.5 — 2026-12-30
 
 ### Performance

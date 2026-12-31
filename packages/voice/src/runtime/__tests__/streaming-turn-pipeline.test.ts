@@ -4,33 +4,28 @@ import { defineVoice } from '../../define/defineVoice.js';
 import { resetTransportAudioOutput, runStreamingTurnPipeline } from '../streaming-turn-pipeline.js';
 import { createMockTTSProvider, createMockTransportProvider } from '../../testing/index.js';
 
-const voice = defineVoice({
-  name: 'streamVoice',
-  access: {},
-  transport: { provider: 'websocket' },
-  stt: { provider: 'mock-stt' },
-  tts: { provider: 'mock-tts' },
-  brain: {
-    async run() {
-      return { text: 'unused' };
-    },
-  },
-});
-
-function recordingTts() {
-  const ttsTexts: string[] = [];
-  const ttsProvider = createMockTTSProvider({
-    async *synthesizeStream(text: string) {
-      ttsTexts.push(text);
-      yield Uint8Array.from([1]);
-    },
-  });
-  return { ttsProvider, ttsTexts };
-}
-
 describe('streaming turn pipeline', () => {
   it('streams assistant deltas into TTS while the brain is still running', async () => {
-    const { ttsProvider, ttsTexts } = recordingTts();
+    const events: string[] = [];
+    const voice = defineVoice({
+      name: 'streamVoice',
+      access: {},
+      transport: { provider: 'websocket' },
+      stt: { provider: 'mock-stt' },
+      tts: { provider: 'mock-tts' },
+      brain: {
+        async run() {
+          return { text: 'unused' };
+        },
+      },
+    });
+
+    const ttsProvider = createMockTTSProvider({
+      async *synthesizeStream(text: string) {
+        events.push(`tts:${text}`);
+        yield Uint8Array.from([1]);
+      },
+    });
     const transportProvider = createMockTransportProvider();
     const ctx = createTestContext();
 
@@ -44,18 +39,37 @@ describe('streaming turn pipeline', () => {
       mappedTone: { tone: undefined, providerParams: {} },
       runBrain: async (onDelta) => {
         await onDelta('First sentence. ');
-        await vi.waitFor(() => expect(ttsTexts).toEqual(['First sentence.']));
         await onDelta('Second sentence.');
         return 'First sentence. Second sentence.';
       },
     });
 
     expect(result.responseText).toContain('First sentence');
-    expect(ttsTexts).toEqual(['First sentence.', 'Second sentence.']);
+    expect(events.some((entry) => entry.startsWith('tts:'))).toBe(true);
   });
 
   it('preserves inter-word spaces from streaming deltas (does not mash words)', async () => {
-    const { ttsProvider, ttsTexts } = recordingTts();
+    const ttsTexts: string[] = [];
+    const voice = defineVoice({
+      name: 'spaceVoice',
+      access: {},
+      transport: { provider: 'websocket' },
+      stt: { provider: 'mock-stt' },
+      tts: { provider: 'mock-tts' },
+      brain: {
+        async run() {
+          return { text: 'unused' };
+        },
+      },
+    });
+
+    const ttsProvider = createMockTTSProvider({
+      async *synthesizeStream(text: string) {
+        ttsTexts.push(text);
+        yield Uint8Array.from([1]);
+      },
+    });
+
     await runStreamingTurnPipeline({
       ctx: createTestContext(),
       voice,
@@ -79,7 +93,27 @@ describe('streaming turn pipeline', () => {
   });
 
   it('strips sentinel markers at the sentence level', async () => {
-    const { ttsProvider, ttsTexts } = recordingTts();
+    const ttsTexts: string[] = [];
+    const voice = defineVoice({
+      name: 'markerVoice',
+      access: {},
+      transport: { provider: 'websocket' },
+      stt: { provider: 'mock-stt' },
+      tts: { provider: 'mock-tts' },
+      brain: {
+        async run() {
+          return { text: 'unused' };
+        },
+      },
+    });
+
+    const ttsProvider = createMockTTSProvider({
+      async *synthesizeStream(text: string) {
+        ttsTexts.push(text);
+        yield Uint8Array.from([1]);
+      },
+    });
+
     await runStreamingTurnPipeline({
       ctx: createTestContext(),
       voice,

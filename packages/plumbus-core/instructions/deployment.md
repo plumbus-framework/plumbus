@@ -332,7 +332,7 @@ After a standalone build, copy static files alongside the server:
 
 - `NEXT_PUBLIC_*` — inlined at **build time**. Set before `next build`, not at runtime.
 - `API_BASE_URL` — set at **runtime**. Internal Docker network address (e.g., `http://backend:3000`).
-- Keep `AUTH_SECRET` on the backend. The generated frontend does not sign tokens or need the signing key.
+- `AUTH_SECRET` — required for cookie signing.
 
 ---
 
@@ -369,6 +369,7 @@ After a standalone build, copy static files alongside the server:
 |----------|---------------|-------------|
 | `NEXT_PUBLIC_API_BASE_URL` | Build | Public API URL (empty string if using server-side proxy) |
 | `API_BASE_URL` | Runtime | Backend URL for server-side proxy (e.g., `http://backend:3000`) |
+| `AUTH_SECRET` | Runtime | Cookie signing secret |
 | `AUTH_COOKIE_SECURE` | Runtime | Set to `"true"` for TLS, `"false"` for HTTP-only deployments |
 
 ---

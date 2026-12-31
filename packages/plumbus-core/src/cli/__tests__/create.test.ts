@@ -25,13 +25,10 @@ describe('plumbus create', () => {
     expect(files.has('app/prompts/.gitkeep')).toBe(true);
   });
 
-  it.each([
-    ['MyAwesomeApp', 'my-awesome-app'],
-    ['my-app', 'my-app'],
-  ])('uses kebab-case for %s in package.json', (name, expected) => {
-    const files = generateProjectStructure(name, {});
+  it('uses kebab-case for app name in package.json', () => {
+    const files = generateProjectStructure('MyAwesomeApp', {});
     const pkg = JSON.parse(files.get('package.json') ?? '{}');
-    expect(pkg.name).toBe(expected);
+    expect(pkg.name).toBe('my-awesome-app');
   });
 
   it('includes AI provider config when specified', () => {
@@ -73,6 +70,12 @@ describe('plumbus create', () => {
     expect(biome.files.includes).toContain('!**/node_modules');
   });
 
+  it('includes @biomejs/biome in devDependencies', () => {
+    const files = generateProjectStructure('MyApp', {});
+    const pkg = JSON.parse(files.get('package.json') ?? '{}');
+    expect(pkg.devDependencies['@biomejs/biome']).toBeDefined();
+  });
+
   it('includes lint and format scripts', () => {
     const files = generateProjectStructure('MyApp', {});
     const pkg = JSON.parse(files.get('package.json') ?? '{}');
@@ -90,6 +93,7 @@ describe('plumbus create', () => {
 
   it('flat mode is unchanged when monorepo is not set', () => {
     const files = generateProjectStructure('MyApp', {});
+    expect(files.has('app/capabilities/.gitkeep')).toBe(true);
     expect(files.has('pnpm-workspace.yaml')).toBe(false);
     expect(files.has('backend/package.json')).toBe(false);
     expect(files.has('.github/workflows/ci.yml')).toBe(false);
@@ -211,6 +215,7 @@ describe('plumbus create --monorepo', () => {
   it('includes common root files', () => {
     const files = generateProjectStructure('MyApp', { monorepo: true });
     expect(files.has('.gitignore')).toBe(true);
+    expect(files.has('backend/.env.example')).toBe(true);
     expect(files.has('biome.json')).toBe(true);
     expect(files.has('README.md')).toBe(true);
     expect(files.has('.vscode/settings.json')).toBe(true);

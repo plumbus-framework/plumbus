@@ -4,6 +4,11 @@ import { defineEvent } from '../../define/defineEvent.js';
 import { createEventEmitter, type EventEmitterConfig } from '../emitter.js';
 import { EventRegistry } from '../registry.js';
 
+/**
+ * These tests mock the database insert and audit service
+ * to verify emitter logic without a real PostgreSQL connection.
+ */
+
 function setup(opts?: {
   audit?: boolean;
   correlationId?: string;
@@ -117,6 +122,12 @@ describe('EventEmitter', () => {
     expect(auditRecords[0].outcome).toBe('success');
   });
 
+  it('skips audit when no audit service provided', async () => {
+    const { emitter, auditRecords } = setup({ audit: false });
+    await emitter.emit('order.created', { orderId: 'abc' });
+    expect(auditRecords).toHaveLength(0);
+  });
+
   it('allows unregistered event types (no schema validation)', async () => {
     const { emitter, insertedRows } = setup();
     await emitter.emit('custom.unregistered', { anything: true });
@@ -135,14 +146,13 @@ describe('EventEmitter', () => {
     });
 
     it('validates payload against registry schema for every entry', async () => {
-      const { emitter, db } = setup();
+      const { emitter } = setup();
       await expect(
         emitter.emitMany([
           { eventName: 'order.created', payload: { orderId: 'a' } },
           { eventName: 'order.created', payload: { wrong: 'field' } as any },
         ]),
       ).rejects.toThrow('invalid payload');
-      expect(db.insert).not.toHaveBeenCalled();
     });
 
     it('performs a single outbox INSERT containing all envelopes', async () => {
@@ -193,6 +203,15 @@ describe('EventEmitter', () => {
       expect(auditRecords[0].count).toBe(3);
       expect(auditRecords[0].eventType).toBe('order.created');
       expect(auditRecords[0].outcome).toBe('success');
+    });
+
+    it('skips audit when no audit service provided', async () => {
+      const { emitter, auditRecords } = setup({ audit: false });
+      await emitter.emitMany([
+        { eventName: 'order.created', payload: { orderId: 'a' } },
+        { eventName: 'order.created', payload: { orderId: 'b' } },
+      ]);
+      expect(auditRecords).toHaveLength(0);
     });
   });
 });

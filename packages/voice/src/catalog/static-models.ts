@@ -1,5 +1,9 @@
 import type { VoiceModelOption } from '../types/provider.js';
 
+export const WEB_SPEECH_STT_MODELS: readonly VoiceModelOption[] = [];
+
+export const BROWSER_TTS_MODELS: readonly VoiceModelOption[] = [];
+
 export function getVoiceModelOption(
   models: readonly VoiceModelOption[],
   modelId: string | undefined,

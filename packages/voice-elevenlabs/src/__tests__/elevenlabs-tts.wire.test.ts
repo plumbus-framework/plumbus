@@ -1,7 +1,7 @@
 import { createRequire } from 'node:module';
+import { createProviderRegistry, createTTSProvider } from '@plumbus/voice';
 import { describe, expect, it, vi } from 'vitest';
 import { ELEVENLABS_TTS_REGISTRATION } from '../elevenlabs-tts.js';
-import { createElevenProvider } from './elevenlabs-provider.js';
 
 interface CapturedStream {
   voiceId: string;
@@ -63,17 +63,43 @@ function makeFakeElevenLabsFactory(
   };
 }
 
+function createElevenProvider(
+  elevenLabsClientFactory: unknown,
+  voiceSlice: {
+    model: string;
+    voiceId: string;
+    locale: string;
+  },
+) {
+  const registry = createProviderRegistry({
+    tts: { elevenlabs: ELEVENLABS_TTS_REGISTRATION },
+  });
+  return createTTSProvider({
+    registry,
+    providers: {
+      providers: {
+        elevenlabs: {
+          apiKey: 'eleven-key',
+          baseUrl: 'https://api.elevenlabs.test',
+          options: { elevenLabsClientFactory },
+        },
+      },
+    },
+    voiceSlice: {
+      provider: 'elevenlabs',
+      ...voiceSlice,
+    },
+  });
+}
+
 describe('ElevenLabs TTS via @elevenlabs/elevenlabs-js SDK', () => {
   it('streams v3 through client.textToSpeech.stream with delivery tags in text', async () => {
     const captured = { streams: [] as CapturedStream[], searches: 0, constructed: 0 };
-    const provider = createElevenProvider(
-      {
-        model: 'eleven_v3',
-        voiceId: 'voice-v3',
-        locale: 'he-IL',
-      },
-      makeFakeElevenLabsFactory(captured),
-    );
+    const provider = createElevenProvider(makeFakeElevenLabsFactory(captured), {
+      model: 'eleven_v3',
+      voiceId: 'voice-v3',
+      locale: 'he-IL',
+    });
 
     const text = provider.applyDeliveryToText?.('Shalom', {
       pace: 'slow',
@@ -97,20 +123,15 @@ describe('ElevenLabs TTS via @elevenlabs/elevenlabs-js SDK', () => {
     expect(captured.streams[0]?.request.modelId).toBe('eleven_v3');
     expect(captured.streams[0]?.request.languageCode).toBe('heb');
     expect(captured.streams[0]?.request.voiceSettings).toBeUndefined();
-    expect(captured.streams[0]?.request.outputFormat).toBe('mp3_44100_128');
   });
 
   it('streams flash with voiceSettings from mapDeliveryTone', async () => {
     const captured = { streams: [] as CapturedStream[], searches: 0, constructed: 0 };
-    const provider = createElevenProvider(
-      {
-        model: 'eleven_flash_v2_5',
-        voiceId: 'voice-flash',
-        locale: 'en-US',
-        options: { outputFormat: 'pcm_24000' },
-      },
-      makeFakeElevenLabsFactory(captured),
-    );
+    const provider = createElevenProvider(makeFakeElevenLabsFactory(captured), {
+      model: 'eleven_flash_v2_5',
+      voiceId: 'voice-flash',
+      locale: 'en-US',
+    });
 
     const tone = provider.mapDeliveryTone({
       pace: 'fast',
@@ -125,7 +146,6 @@ describe('ElevenLabs TTS via @elevenlabs/elevenlabs-js SDK', () => {
     expect(captured.streams[0]?.request).toMatchObject({
       text: 'Hello',
       modelId: 'eleven_flash_v2_5',
-      outputFormat: 'pcm_24000',
       languageCode: 'eng',
       voiceSettings: {
         speed: 1.15,
@@ -153,14 +173,11 @@ describe('ElevenLabs TTS via @elevenlabs/elevenlabs-js SDK', () => {
 
   it('rejects Hebrew + flash before calling the SDK', async () => {
     const captured = { streams: [] as CapturedStream[], searches: 0, constructed: 0 };
-    const provider = createElevenProvider(
-      {
-        model: 'eleven_flash_v2_5',
-        voiceId: 'voice-flash',
-        locale: 'he-IL',
-      },
-      makeFakeElevenLabsFactory(captured),
-    );
+    const provider = createElevenProvider(makeFakeElevenLabsFactory(captured), {
+      model: 'eleven_flash_v2_5',
+      voiceId: 'voice-flash',
+      locale: 'he-IL',
+    });
 
     await expect(
       (async () => {
@@ -179,10 +196,22 @@ describe('ElevenLabs TTS via @elevenlabs/elevenlabs-js SDK', () => {
     const sdkEntry = require.resolve('@elevenlabs/elevenlabs-js');
     delete require.cache[sdkEntry];
 
-    const provider = createElevenProvider({
-      model: 'eleven_v3',
-      voiceId: 'voice-v3',
-      locale: 'he-IL',
+    const registry = createProviderRegistry({
+      tts: { elevenlabs: ELEVENLABS_TTS_REGISTRATION },
+    });
+    const provider = createTTSProvider({
+      registry,
+      providers: {
+        providers: {
+          elevenlabs: { apiKey: 'eleven-key' },
+        },
+      },
+      voiceSlice: {
+        provider: 'elevenlabs',
+        model: 'eleven_v3',
+        voiceId: 'voice-v3',
+        locale: 'he-IL',
+      },
     });
 
     expect(provider.capabilities.id).toBe('elevenlabs');
@@ -213,14 +242,11 @@ describe('ElevenLabs TTS via @elevenlabs/elevenlabs-js SDK', () => {
       },
     });
 
-    const provider = createElevenProvider(
-      {
-        model: 'eleven_v3',
-        voiceId: 'voice-v3',
-        locale: 'en-US',
-      },
-      factory,
-    );
+    const provider = createElevenProvider(factory, {
+      model: 'eleven_v3',
+      voiceId: 'voice-v3',
+      locale: 'en-US',
+    });
 
     const abortController = new AbortController();
     const chunks: Uint8Array[] = [];

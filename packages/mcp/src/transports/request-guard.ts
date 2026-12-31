@@ -285,11 +285,15 @@ export function createMcpRequestGuard(raw: McpRequestGuardOptions = {}): McpRequ
     const loopbackSocket = local !== undefined && isLoopbackIp(local);
 
     // ── Explicit Host policy: enforced for every request ──
-    if (allowedHosts !== undefined && (!host || !matches(allowedHosts, host)))
-      return HOST_FORBIDDEN;
+    if (allowedHosts !== undefined) {
+      if (!host || !matches(allowedHosts, host)) return HOST_FORBIDDEN;
+    } else if (strict) {
+      if (!host || !isRecognizedHost(host, local, true)) {
+        return { status: 403, message: MCP_HOST_NOT_CONFIGURED_MESSAGE };
+      }
+    }
     const hostTrusted =
       allowedHosts !== undefined || (host !== undefined && isRecognizedHost(host, local, strict));
-    if (strict && !hostTrusted) return { status: 403, message: MCP_HOST_NOT_CONFIGURED_MESSAGE };
 
     // ── Origin ──
     const originHeader = request.headers.origin;

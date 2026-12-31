@@ -1,5 +1,4 @@
 import type { ExecutionContext } from '@plumbus/core';
-import { newSessionRow, sessionMatches } from './service.js';
 import type { ChatSessionRow, ChatTurnRow } from '../types/session.js';
 import type {
   ChatBudgetAggregate,
@@ -40,6 +39,30 @@ export function createInMemoryChatSessionStore(seed?: {
   const turnsFor = (sessionId: string): ChatTurnRow[] =>
     turns.filter((t) => t.sessionId === sessionId).sort((a, b) => a.ordinal - b.ordinal);
 
+  const newSession = (
+    ctx: ExecutionContext,
+    id: string,
+    args: CreateChatSessionArgs,
+  ): ChatSessionRow => {
+    const now = ctx.time.now();
+    return {
+      id,
+      chatName: args.chatName,
+      userId: args.userId,
+      tenantId: args.tenantId,
+      audience: args.audience,
+      locale: args.locale,
+      startedAt: now,
+      lastTurnAt: now,
+      status: 'active',
+      behavioralState: {},
+      summaryTurnCount: 0,
+      revision: 0,
+      leaseToken: null,
+      leaseExpiresAt: null,
+    };
+  };
+
   const defaultAppendTurn: ChatSessionStore['appendTurn'] = async (
     ctx: ExecutionContext,
     turn: Omit<ChatTurnRow, 'id'>,
@@ -75,12 +98,12 @@ export function createInMemoryChatSessionStore(seed?: {
       if (existing) {
         // Ownership: a guessed session id must not read another user's conversation,
         // and a session belongs to the chat it was created for.
-        if (!sessionMatches(existing, args)) {
+        if (existing.userId !== args.userId || existing.chatName !== args.chatName) {
           throw ctx.errors.notFound('Session not found', { sessionId: args.sessionId });
         }
         return existing;
       }
-      const row = newSessionRow(args.sessionId, args, ctx.time.now());
+      const row = newSession(ctx, args.sessionId, args);
       sessions.set(row.id, row);
       return row;
     },
@@ -89,7 +112,7 @@ export function createInMemoryChatSessionStore(seed?: {
       ctx: ExecutionContext,
       args: CreateChatSessionArgs,
     ): Promise<ChatSessionRow> {
-      const row = newSessionRow(crypto.randomUUID(), args, ctx.time.now());
+      const row = newSession(ctx, crypto.randomUUID(), args);
       sessions.set(row.id, row);
       return row;
     },

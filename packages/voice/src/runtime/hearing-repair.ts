@@ -81,7 +81,6 @@ export async function speakDirectUtterance(args: {
     await args.onEvent?.({ type: 'tts.speak', text: args.text });
   }
 
-  if (args.abortSignal?.aborted) return;
   if (!args.ttsProvider.synthesizeStream) {
     if (announcePlaying) {
       await args.onEvent?.(createAgentStateEvent('Playing'));
@@ -102,9 +101,7 @@ export async function speakDirectUtterance(args: {
       await args.onEvent?.(createAgentStateEvent('Playing'));
       playingEmitted = true;
     }
-    if (args.abortSignal?.aborted) return;
     await args.onAudioChunk?.(audioChunk);
-    if (args.abortSignal?.aborted) return;
     await args.transportProvider.publishAudio?.(audioChunk);
   }
 }

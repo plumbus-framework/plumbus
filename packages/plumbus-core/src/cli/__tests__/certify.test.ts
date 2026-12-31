@@ -1,7 +1,33 @@
-import { mockCap, mockEntity } from '../../governance/__tests__/inventory.js';
 import { describe, expect, it } from 'vitest';
+import { z } from 'zod';
+import type { CapabilityContract } from '../../types/capability.js';
+import type { EntityDefinition } from '../../types/entity.js';
 import { FieldClassification, PolicyProfile, RuleStatus } from '../../types/enums.js';
 import { evaluatePolicy } from '../commands/certify.js';
+
+function mockCap(overrides?: Partial<CapabilityContract>): CapabilityContract {
+  return {
+    name: 'test',
+    kind: 'action',
+    domain: 'test',
+    input: z.object({}),
+    output: z.object({}),
+    effects: { data: [], events: [], external: [], ai: false },
+    handler: async () => ({}),
+    ...overrides,
+  };
+}
+
+function mockEntity(overrides?: Partial<EntityDefinition>): EntityDefinition {
+  return {
+    name: 'TestEntity',
+    tenantScoped: true,
+    fields: {
+      id: { type: 'id', options: {} },
+    },
+    ...overrides,
+  };
+}
 
 describe('plumbus certify policy', () => {
   it('returns 100% score for empty system', () => {
@@ -16,7 +42,6 @@ describe('plumbus certify policy', () => {
       [mockCap({ access: { roles: ['admin'] } })],
       [
         mockEntity({
-          tenantScoped: true,
           fields: {
             ssn: { type: 'string', options: { classification: FieldClassification.Sensitive } },
           },
@@ -34,7 +59,6 @@ describe('plumbus certify policy', () => {
       [mockCap({ access: { roles: ['admin'] } })],
       [
         mockEntity({
-          tenantScoped: true,
           fields: {
             name: { type: 'string', options: {} },
           },
@@ -88,7 +112,6 @@ describe('plumbus certify policy', () => {
       [mockCap({ access: { roles: ['admin'] } })],
       [
         mockEntity({
-          tenantScoped: true,
           fields: {
             diagnosis: {
               type: 'string',

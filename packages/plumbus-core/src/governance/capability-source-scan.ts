@@ -15,6 +15,9 @@ const EXECUTE_CAPABILITY = /\bexecuteCapability\s*\(/;
  */
 export function scanCapabilityDirectImports(appRoot: string = process.cwd()): GovernanceSignal[] {
   const capDir = path.join(appRoot, 'app', 'capabilities');
+  if (!fs.existsSync(capDir)) {
+    return [];
+  }
 
   const signals: GovernanceSignal[] = [];
   const files = listCapabilitySourceFiles(capDir);

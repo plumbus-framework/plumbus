@@ -88,6 +88,8 @@ class OpenAIWhisperSTTProvider implements STTProvider {
     this.#contentType = audio.contentType ?? this.#contentType;
   }
 
+  onClientTranscript(_event: STTProviderTranscriptEvent): void {}
+
   async finalize(): Promise<STTProviderTranscriptEvent | undefined> {
     if (this.#audioChunks.length === 0) {
       return this.#finalizedTranscript;

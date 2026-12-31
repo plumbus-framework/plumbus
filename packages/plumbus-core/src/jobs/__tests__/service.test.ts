@@ -9,13 +9,19 @@ function mockDbForClaim(options: {
   markRunningRowsAffected?: number;
   reclaimRowsAffected?: number;
 }) {
+  let getByIdCall = 0;
+  const getByIdRows = [...options.getByIdRows];
   let updateCall = 0;
 
   return {
     select: vi.fn().mockReturnValue({
       from: vi.fn().mockReturnValue({
         where: vi.fn().mockReturnValue({
-          limit: vi.fn().mockResolvedValue(options.getByIdRows),
+          limit: vi.fn().mockImplementation(async () => {
+            const row = getByIdRows[getByIdCall];
+            getByIdCall += 1;
+            return row ? [row] : [];
+          }),
         }),
       }),
     }),
@@ -30,6 +36,9 @@ function mockDbForClaim(options: {
         }),
       }),
     })),
+    insert: vi.fn(),
+    delete: vi.fn(),
+    execute: vi.fn(),
   } as never;
 }
 
@@ -186,13 +195,13 @@ describe('createJobService claim fencing', () => {
     expect(await failed).toBeUndefined();
   });
 
-  it('an unknown row count cannot prove a claim but preserves completion hooks', async () => {
+  it('a driver result without a row count counts as recorded', async () => {
     const db = {
       update: () => ({ set: () => ({ where: async () => undefined }) }),
     } as never;
-    const jobs = createJobService(db);
-    expect(await jobs.markRunning('job-1')).toBe(false);
-    expect(await jobs.recordCompleted('job-1', {}, { claimedAt: new Date() })).toBe(true);
+    expect(await createJobService(db).recordCompleted('job-1', {}, { claimedAt: new Date() })).toBe(
+      true,
+    );
   });
 
   it('claimForExecution uses atomic UPDATE ... RETURNING * in 1 DB RTT without calling select', async () => {

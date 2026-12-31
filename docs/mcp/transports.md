@@ -9,7 +9,6 @@ CLI startup resolves `PLUMBUS_ENV`, then `NODE_ENV`, defaulting to `development`
 **Command:** `plumbus mcp serve` (default when `--http` is omitted) or `plumbus mcp serve --stdio`
 
 - Uses the MCP SDK `StdioServerTransport`.
-- Stdout carries JSON-RPC messages. The CLI sends startup diagnostics, authentication warnings and `ctx.logger` output to stderr. Keep direct writes to stdout (including `console.log`) out of app modules and hooks, and keep stderr separate when launching the server.
 - Typical for Claude Desktop, Cursor, and local agent runners that spawn a child process.
 - **Auth:** with an application-wired agent-map adapter, set `PLUMBUS_MCP_TOKEN` to a configured agent key (see [agent-authentication.md](./agent-authentication.md)). CLI JWT authentication requires the runner to forward an Authorization header in request metadata.
 
@@ -191,7 +190,7 @@ const config: McpServerConfig = {
 };
 ```
 
-Optional. Holds claims and results for tools whose capability declares an `idempotency` policy (key from `_meta["dev.plumbus/idempotency-key"]` or the injected `idempotencyKey` argument — see [expose-a-capability.md](./expose-a-capability.md#idempotent-tools-safe-retries)). Without an explicit store, HTTP requests and sessions that share the same live configuration object reuse one in-memory store. Replacing the configuration object creates a separate store even if its fields are identical. The in-memory store is lost on restart and not shared between instances; in production (`PLUMBUS_ENV`/`NODE_ENV` = `production`) `createMcpServer` warns once when idempotent tools exist and the store is missing or in memory. `plumbus mcp serve` passes the `idempotencyStore` export of `app/server.ts` (a store, or `(db) => store`). Share one durable store with `@plumbus/api` so a key used over HTTP replays over MCP.
+Optional. Holds claims and results for tools whose capability declares an `idempotency` policy (key from `_meta["dev.plumbus/idempotency-key"]` or the injected `idempotencyKey` argument — see [expose-a-capability.md](./expose-a-capability.md#idempotent-tools-safe-retries)). Without it, the server uses one in-memory store per config object. `registerMcpOnFastify` / `startHttpServer` resolve that store once at registration (`withResolvedIdempotencyStore`), so every request in stateless mode (which builds a fresh server per request) and every session in stateful mode share it, and a retried key replays instead of running twice. The in-memory store is lost on restart and not shared between instances; in production (`PLUMBUS_ENV`/`NODE_ENV` = `production`) `createMcpServer` warns once when idempotent tools exist and the store is missing or in memory. `plumbus mcp serve` passes the `idempotencyStore` export of `app/server.ts` (a store, or `(db) => store`). Share one durable store with `@plumbus/api` so a key used over HTTP replays over MCP.
 
 ## Per-request execution
 
@@ -335,7 +334,7 @@ Framework apps should prefer `plumbus mcp serve`; the package API is for advance
 
 ## Capabilities advertisement (with tasks)
 
-A server running jobs in process advertises the following capabilities. With `jobQueue`, it omits `tasks.cancel` because the worker cannot be stopped through MCP. See [Cancellation](./tasks-and-jobs.md#cancellation).
+The server now advertises:
 
 ```ts
 {

@@ -2,12 +2,31 @@ import { PgDialect } from 'drizzle-orm/pg-core';
 import { describe, expect, it, vi } from 'vitest';
 import {
   type DriftReport,
-  type ColumnDrift,
+  extractCreateTableNames,
   extractUnconditionalCreateTableNames,
-  formatDriftReport,
   FRAMEWORK_TABLE_NAMES,
+  formatDriftReport,
   inspectFrameworkDrift,
 } from '../drift-inspector.js';
+
+describe('FRAMEWORK_TABLE_NAMES', () => {
+  it('contains all 11 framework table names', () => {
+    expect(FRAMEWORK_TABLE_NAMES).toHaveLength(11);
+  });
+
+  it('includes expected table names', () => {
+    expect(FRAMEWORK_TABLE_NAMES).toContain('audit_records');
+    expect(FRAMEWORK_TABLE_NAMES).toContain('job_executions');
+    expect(FRAMEWORK_TABLE_NAMES).toContain('event_outbox');
+    expect(FRAMEWORK_TABLE_NAMES).toContain('event_idempotency');
+    expect(FRAMEWORK_TABLE_NAMES).toContain('event_dead_letter');
+    expect(FRAMEWORK_TABLE_NAMES).toContain('flow_executions');
+    expect(FRAMEWORK_TABLE_NAMES).toContain('flow_dead_letter');
+    expect(FRAMEWORK_TABLE_NAMES).toContain('flow_schedules');
+    expect(FRAMEWORK_TABLE_NAMES).toContain('documents');
+    expect(FRAMEWORK_TABLE_NAMES).toContain('document_chunks');
+  });
+});
 
 describe('extractUnconditionalCreateTableNames', () => {
   it('ignores CREATE TABLE IF NOT EXISTS, which cannot conflict', () => {
@@ -15,15 +34,17 @@ describe('extractUnconditionalCreateTableNames', () => {
       'CREATE TABLE IF NOT EXISTS "event_outbox" (id uuid);\nCREATE TABLE "documents" (id uuid);';
     expect(extractUnconditionalCreateTableNames(sql)).toEqual(['documents']);
   });
+});
 
+describe('extractCreateTableNames', () => {
   it('extracts quoted table names', () => {
     const sql = 'CREATE TABLE "event_outbox" ("id" uuid PRIMARY KEY);';
-    expect(extractUnconditionalCreateTableNames(sql)).toEqual(['event_outbox']);
+    expect(extractCreateTableNames(sql)).toEqual(['event_outbox']);
   });
 
   it('extracts unquoted table names', () => {
     const sql = 'CREATE TABLE flow_executions (id uuid PRIMARY KEY);';
-    expect(extractUnconditionalCreateTableNames(sql)).toEqual(['flow_executions']);
+    expect(extractCreateTableNames(sql)).toEqual(['flow_executions']);
   });
 
   it('extracts multiple CREATE TABLE statements', () => {
@@ -32,35 +53,31 @@ describe('extractUnconditionalCreateTableNames', () => {
       '--> statement-breakpoint',
       'CREATE TABLE "flow_executions" ("id" uuid PRIMARY KEY);',
     ].join('\n');
-    expect(extractUnconditionalCreateTableNames(sql)).toEqual(['event_outbox', 'flow_executions']);
+    expect(extractCreateTableNames(sql)).toEqual(['event_outbox', 'flow_executions']);
+  });
+
+  it('handles IF NOT EXISTS syntax', () => {
+    const sql = 'CREATE TABLE IF NOT EXISTS "audit_records" ("id" uuid PRIMARY KEY);';
+    expect(extractCreateTableNames(sql)).toEqual(['audit_records']);
   });
 
   it('returns empty for SQL without CREATE TABLE', () => {
     const sql = 'ALTER TABLE "event_outbox" ADD COLUMN "new_col" text;';
-    expect(extractUnconditionalCreateTableNames(sql)).toEqual([]);
+    expect(extractCreateTableNames(sql)).toEqual([]);
   });
 
   it('handles mixed case CREATE TABLE keywords', () => {
     const sql = 'create table "documents" ("id" varchar PRIMARY KEY);';
-    expect(extractUnconditionalCreateTableNames(sql)).toEqual(['documents']);
+    expect(extractCreateTableNames(sql)).toEqual(['documents']);
   });
 
   it('handles extra whitespace in CREATE TABLE', () => {
     const sql = 'CREATE   TABLE   "event_outbox"  ("id" uuid);';
-    expect(extractUnconditionalCreateTableNames(sql)).toEqual(['event_outbox']);
+    expect(extractCreateTableNames(sql)).toEqual(['event_outbox']);
   });
 });
 
 describe('formatDriftReport', () => {
-  function formatTable(tableName: string, columnDrifts: ColumnDrift[]) {
-    return formatDriftReport({
-      hasDrift: true,
-      existingFrameworkTables: [tableName],
-      missingFrameworkTables: [],
-      tables: [{ tableName, exists: true, columnDrifts }],
-    }).join('\n');
-  }
-
   it('lists pre-existing framework tables', () => {
     const report: DriftReport = {
       hasDrift: false,
@@ -77,22 +94,44 @@ describe('formatDriftReport', () => {
   });
 
   it('reports missing columns', () => {
-    const output = formatTable('event_outbox', [
-      { column: 'correlation_id', kind: 'missing_in_db', expected: 'text' },
-    ]);
+    const report: DriftReport = {
+      hasDrift: true,
+      existingFrameworkTables: ['event_outbox'],
+      missingFrameworkTables: [],
+      tables: [
+        {
+          tableName: 'event_outbox',
+          exists: true,
+          columnDrifts: [{ column: 'correlation_id', kind: 'missing_in_db', expected: 'text' }],
+        },
+      ],
+    };
+    const output = formatDriftReport(report).join('\n');
     expect(output).toContain('correlation_id');
     expect(output).toContain('missing');
   });
 
   it('reports type mismatches', () => {
-    const output = formatTable('event_outbox', [
-      {
-        column: 'retry_count',
-        kind: 'type_mismatch',
-        expected: 'text',
-        actual: 'integer',
-      },
-    ]);
+    const report: DriftReport = {
+      hasDrift: true,
+      existingFrameworkTables: ['event_outbox'],
+      missingFrameworkTables: [],
+      tables: [
+        {
+          tableName: 'event_outbox',
+          exists: true,
+          columnDrifts: [
+            {
+              column: 'retry_count',
+              kind: 'type_mismatch',
+              expected: 'text',
+              actual: 'integer',
+            },
+          ],
+        },
+      ],
+    };
+    const output = formatDriftReport(report).join('\n');
     expect(output).toContain('retry_count');
     expect(output).toContain('type mismatch');
     expect(output).toContain('text');
@@ -100,30 +139,62 @@ describe('formatDriftReport', () => {
   });
 
   it('reports extra columns in DB', () => {
-    const output = formatTable('event_outbox', [
-      { column: 'extra_col', kind: 'extra_in_db', actual: 'text' },
-    ]);
+    const report: DriftReport = {
+      hasDrift: true,
+      existingFrameworkTables: ['event_outbox'],
+      missingFrameworkTables: [],
+      tables: [
+        {
+          tableName: 'event_outbox',
+          exists: true,
+          columnDrifts: [{ column: 'extra_col', kind: 'extra_in_db', actual: 'text' }],
+        },
+      ],
+    };
+    const output = formatDriftReport(report).join('\n');
     expect(output).toContain('extra_col');
     expect(output).toContain('exists in DB but not in schema');
   });
 
   it('includes recovery instructions', () => {
-    const output = formatTable('event_outbox', [
-      { column: 'x', kind: 'missing_in_db', expected: 'text' },
-    ]);
+    const report: DriftReport = {
+      hasDrift: true,
+      existingFrameworkTables: ['event_outbox'],
+      missingFrameworkTables: [],
+      tables: [
+        {
+          tableName: 'event_outbox',
+          exists: true,
+          columnDrifts: [{ column: 'x', kind: 'missing_in_db', expected: 'text' }],
+        },
+      ],
+    };
+    const output = formatDriftReport(report).join('\n');
     expect(output).toContain('Recovery');
     expect(output).toContain('plumbus migrate reconcile');
   });
 
   it('reports nullability mismatch', () => {
-    const output = formatTable('flow_executions', [
-      {
-        column: 'status',
-        kind: 'nullability_mismatch',
-        expected: 'not null',
-        actual: 'nullable',
-      },
-    ]);
+    const report: DriftReport = {
+      hasDrift: true,
+      existingFrameworkTables: ['flow_executions'],
+      missingFrameworkTables: [],
+      tables: [
+        {
+          tableName: 'flow_executions',
+          exists: true,
+          columnDrifts: [
+            {
+              column: 'status',
+              kind: 'nullability_mismatch',
+              expected: 'not null',
+              actual: 'nullable',
+            },
+          ],
+        },
+      ],
+    };
+    const output = formatDriftReport(report).join('\n');
     expect(output).toContain('status');
     expect(output).toContain('nullability');
   });

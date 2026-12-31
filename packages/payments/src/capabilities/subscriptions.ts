@@ -8,13 +8,12 @@ import type { ExecutionContext } from '@plumbus/core';
 import { defineCapability } from '@plumbus/core';
 import { z } from '@plumbus/core/zod';
 import { PaymentEntityName } from '../entities/index.js';
-import { subscriptionEvents } from '../events/index.js';
+import { PaymentEventName } from '../events/index.js';
 import { checkoutOptions } from '../runtime/charge-engine.js';
 import { ensureClient } from '../runtime/clients.js';
 import { invoices, subscriptions } from '../runtime/repos.js';
 import {
-  requireReadyMerchant,
-  requireCurrency,
+  canTakePayments,
   computeSubscriptionFee,
   feeMerchant,
   invoiceView,
@@ -37,17 +36,13 @@ import type { PaymentMerchantAccountRow, PaymentSubscriptionRow } from '../types
 import { clientInputSchema } from './charges.js';
 import {
   amountSchema,
-  checkoutOptionsSchema,
   currencySchema,
   intervalSchema,
   invoiceViewSchema,
   metadataSchema,
-  subscriptionCheckoutSchema,
   subscriptionStatusSchema,
   subscriptionViewSchema,
 } from './schemas.js';
-
-const { allowPromotionCodes, automaticTax, locale } = checkoutOptionsSchema.shape;
 
 const subscriptionItemInput = z.object({
   name: z.string().min(1).max(250),
@@ -60,6 +55,11 @@ const subscriptionItemInput = z.object({
 export function createSubscriptionCapabilities(runtime: PaymentsRuntime) {
   const { config, provider } = runtime;
   const external = [`payments:${provider.id}`];
+  const subscriptionEvents = [
+    PaymentEventName.SubscriptionStarted,
+    PaymentEventName.SubscriptionUpdated,
+    PaymentEventName.SubscriptionEnded,
+  ];
 
   async function requireOwnSubscription(
     ctx: ExecutionContext,
@@ -91,11 +91,17 @@ export function createSubscriptionCapabilities(runtime: PaymentsRuntime) {
       items: z.array(subscriptionItemInput).min(1).max(20),
       trialDays: z.number().int().min(1).max(730).optional(),
       ui: z.enum(['hosted', 'embedded']).optional(),
-      options: z.object({ allowPromotionCodes, automaticTax, locale }).optional(),
+      options: z
+        .object({
+          allowPromotionCodes: z.boolean().optional(),
+          automaticTax: z.boolean().optional(),
+          locale: z.string().min(2).max(10).optional(),
+        })
+        .optional(),
       metadata: metadataSchema.optional(),
       requestId: z.string().min(1).max(100).optional(),
     }),
-    output: subscriptionCheckoutSchema,
+    output: z.object({ subscription: subscriptionViewSchema, created: z.boolean() }),
     access: config.access.sellers,
     effects: {
       data: [PaymentEntityName.Subscription, PaymentEntityName.Client],
@@ -109,18 +115,31 @@ export function createSubscriptionCapabilities(runtime: PaymentsRuntime) {
       includeOutput: ['created'],
     },
     async handler(ctx, input) {
-      const { owner, merchant } = await requireReadyMerchant(ctx, runtime);
-      requireCurrency(ctx, config, input.currency);
+      const { owner, merchant } = await requireOwnMerchant(ctx, runtime);
+      if (!canTakePayments(runtime, merchant)) {
+        throw ctx.errors.conflict('This payment account cannot take payments yet', {
+          reason: 'payments_charges_disabled',
+          status: merchant.status,
+        });
+      }
+      if (config.currencies && !config.currencies.includes(input.currency)) {
+        throw ctx.errors.validation(`Charges in ${input.currency} are not supported`, {
+          reason: 'payments_currency_not_allowed',
+        });
+      }
       const routing = sellerRouting(runtime, merchant);
       const party: SubscriptionParty = {
         tenantId: owner.tenantId,
         payee: 'seller',
         merchantAccountId: merchant.id,
         billingCustomerId: null,
+        owner,
         routing,
       };
-      const request = await subscriptionForRequest(ctx, runtime, party, input);
-      if (request.result) return request.result;
+      if (input.requestId) {
+        const existing = await subscriptionForRequest(ctx, party, input.requestId);
+        if (existing) return { subscription: subscriptionView(existing), created: false };
+      }
       const ui = input.ui ?? config.checkout.ui;
       const client = await ensureClient(
         ctx,
@@ -133,7 +152,7 @@ export function createSubscriptionCapabilities(runtime: PaymentsRuntime) {
         flow: routing.flow,
         merchant: feeMerchant(merchant),
       });
-      return startSubscription(ctx, runtime, party, request, {
+      const row = await startSubscription(ctx, runtime, party, {
         client,
         providerCustomerId: client.providerClientId,
         currency: input.currency,
@@ -168,6 +187,7 @@ export function createSubscriptionCapabilities(runtime: PaymentsRuntime) {
           return: ui === 'embedded' ? requireUrl(ctx, runtime, 'checkoutReturn') : '',
         },
         options: checkoutOptions(runtime, input.options),
+        requestId: input.requestId ?? null,
         metadata: input.metadata ?? null,
         providerMetadata: ownerMetadata(runtime, owner, {
           plumbus_merchant_account_id: merchant.id,
@@ -175,6 +195,7 @@ export function createSubscriptionCapabilities(runtime: PaymentsRuntime) {
         }),
         createdBy: ctx.auth.userId ?? null,
       });
+      return { subscription: subscriptionView(row), created: true };
     },
   });
 

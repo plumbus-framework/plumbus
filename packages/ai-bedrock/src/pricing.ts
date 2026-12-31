@@ -75,10 +75,17 @@ export function normalizeBedrockModelId(modelId: string): string {
   return id;
 }
 
+function looksLikeSdkModelId(value: string): boolean {
+  const v = value.trim();
+  if (!v || /\s/.test(v)) return false;
+  return SDK_MODEL_ID_SHAPE.test(v);
+}
+
 function stripPricingSuffixFromId(raw: string): string {
   let id = raw;
   id = id.replace(/-(?:mantle-)?(?:input|output)[_-]tokens.*$/i, '');
   id = id.replace(/-(?:Input|Output|Response)TokenCount.*$/i, '');
+  id = id.replace(/-(?:input|output)_tokens_.*$/i, '');
   return id;
 }
 
@@ -95,9 +102,8 @@ export function extractModelIdFromOfferAttrs(attrs: {
   usagetype?: string;
 }): string | null {
   for (const candidate of [attrs.modelId, attrs.model]) {
-    const id = candidate?.trim();
-    if (id !== undefined && SDK_MODEL_ID_SHAPE.test(id)) {
-      return normalizeBedrockModelId(stripPricingSuffixFromId(id));
+    if (candidate && looksLikeSdkModelId(candidate)) {
+      return normalizeBedrockModelId(stripPricingSuffixFromId(candidate.trim()));
     }
   }
   const usage = attrs.usagetype ?? '';
@@ -406,11 +412,32 @@ export function parsePricingFile(raw: unknown): Map<string, BedrockModelRate> {
         `Invalid rate for model "${id}": rates must be finite nonnegative numbers`,
       );
     }
-    const parsedRate = parsed.data;
+    const data = parsed.data;
+    const parsedRate: BedrockModelRate = {
+      inputPerMTok: data.inputPerMTok,
+      outputPerMTok: data.outputPerMTok,
+      kind: data.kind,
+    };
+    // Optional refinements — omitted keys fall back to multipliers / regional.
+    if (typeof data.cacheReadPerMTok === 'number') {
+      parsedRate.cacheReadPerMTok = data.cacheReadPerMTok;
+    }
+    if (typeof data.cacheWritePerMTok === 'number') {
+      parsedRate.cacheWritePerMTok = data.cacheWritePerMTok;
+    }
+    if (typeof data.globalInputPerMTok === 'number') {
+      parsedRate.globalInputPerMTok = data.globalInputPerMTok;
+    }
+    if (typeof data.globalOutputPerMTok === 'number') {
+      parsedRate.globalOutputPerMTok = data.globalOutputPerMTok;
+    }
     rates.set(id, parsedRate);
     // Also index by normalized family so versioned ids resolve.
     const family = normalizeBedrockModelId(id);
-    if (family !== id && !rates.has(family)) rates.set(family, parsedRate);
+    const copied = rates.get(id);
+    if (family !== id && copied != null && !rates.has(family)) {
+      rates.set(family, copied);
+    }
   }
   return rates;
 }

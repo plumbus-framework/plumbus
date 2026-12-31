@@ -41,18 +41,6 @@ export interface VoiceProviderRegistry {
   transport: ReadonlyMap<string, TransportProviderRegistration>;
 }
 
-export function createRegistryResolver(opts: {
-  registry?: VoiceProviderRegistry;
-  resolveRegistry?: () => Promise<VoiceProviderRegistry>;
-}) {
-  let registry = opts.registry;
-  return async () => {
-    if (opts.resolveRegistry) return opts.resolveRegistry();
-    registry ??= createProviderRegistry();
-    return registry;
-  };
-}
-
 export function createProviderRegistry(
   options: CreateProviderRegistryOptions = {},
 ): VoiceProviderRegistry {

@@ -1,38 +1,21 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import type { AIProviderAdapter, ProviderResponse } from '../provider.js';
 import { AIIncompleteOutputError } from '../refusal.js';
 import { AIValidationError, generateWithValidation } from '../validation.js';
-import { createMockProvider } from './mock-provider.js';
-
-afterEach(() => {
-  vi.unstubAllGlobals();
-});
-
-function reply(
-  content: string,
-  inputTokens = 10,
-  outputTokens = 10,
-  model = 'mock',
-): ProviderResponse {
-  return {
-    content,
-    model,
-    finishReason: 'stop',
-    usage: { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens },
-  };
-}
-
-function respondingWith(response: ProviderResponse, name = 'mock') {
-  const complete = vi.fn<AIProviderAdapter['complete']>().mockResolvedValue(response);
-  return createMockProvider({ name, complete });
-}
+import { createMockProvider } from './provider.test.js';
 
 describe('generateWithValidation', () => {
   const schema = z.object({ name: z.string(), age: z.number() });
 
   it('returns validated data on first try', async () => {
-    const provider = respondingWith(reply('{"name":"Alice","age":30}', 10, 20));
+    const provider = createMockProvider({
+      complete: vi.fn(async () => ({
+        content: '{"name":"Alice","age":30}',
+        model: 'mock',
+        usage: { inputTokens: 10, outputTokens: 20, totalTokens: 30 },
+        finishReason: 'stop',
+      })),
+    });
 
     const result = await generateWithValidation(provider, { prompt: 'test' }, schema);
 
@@ -42,11 +25,25 @@ describe('generateWithValidation', () => {
   });
 
   it('retries on invalid JSON and succeeds', async () => {
+    let callCount = 0;
     const provider = createMockProvider({
-      complete: vi
-        .fn<AIProviderAdapter['complete']>()
-        .mockResolvedValueOnce(reply('not json', 10, 5))
-        .mockResolvedValueOnce(reply('{"name":"Bob","age":25}', 15, 20)),
+      complete: vi.fn(async () => {
+        callCount++;
+        if (callCount === 1) {
+          return {
+            content: 'not json',
+            model: 'mock',
+            usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+            finishReason: 'stop',
+          };
+        }
+        return {
+          content: '{"name":"Bob","age":25}',
+          model: 'mock',
+          usage: { inputTokens: 15, outputTokens: 20, totalTokens: 35 },
+          finishReason: 'stop',
+        };
+      }),
     });
 
     const result = await generateWithValidation(provider, { prompt: 'test' }, schema);
@@ -57,7 +54,14 @@ describe('generateWithValidation', () => {
   });
 
   it('accepts JSON wrapped in markdown fences', async () => {
-    const provider = respondingWith(reply('```json\n{"name":"Dana","age":29}\n```', 10, 12));
+    const provider = createMockProvider({
+      complete: vi.fn(async () => ({
+        content: '```json\n{"name":"Dana","age":29}\n```',
+        model: 'mock',
+        usage: { inputTokens: 10, outputTokens: 12, totalTokens: 22 },
+        finishReason: 'stop',
+      })),
+    });
 
     const result = await generateWithValidation(provider, { prompt: 'test' }, schema);
 
@@ -67,7 +71,14 @@ describe('generateWithValidation', () => {
 
   it('accepts JSON with raw newlines inside string fields', async () => {
     const multilineSchema = z.object({ content: z.string(), language: z.string() });
-    const provider = respondingWith(reply('{"content":"Line 1\nLine 2","language":"en"}', 10, 16));
+    const provider = createMockProvider({
+      complete: vi.fn(async () => ({
+        content: '{"content":"Line 1\nLine 2","language":"en"}',
+        model: 'mock',
+        usage: { inputTokens: 10, outputTokens: 16, totalTokens: 26 },
+        finishReason: 'stop',
+      })),
+    });
 
     const result = await generateWithValidation(provider, { prompt: 'test json' }, multilineSchema);
 
@@ -97,7 +108,14 @@ describe('generateWithValidation', () => {
   });
 
   it('throws after max retries exhausted', async () => {
-    const provider = respondingWith(reply('{"wrong":"schema"}'));
+    const provider = createMockProvider({
+      complete: vi.fn(async () => ({
+        content: '{"wrong":"schema"}',
+        model: 'mock',
+        usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+        finishReason: 'stop',
+      })),
+    });
 
     await expect(
       generateWithValidation(provider, { prompt: 'test' }, schema, { maxRetries: 1 }),
@@ -105,7 +123,14 @@ describe('generateWithValidation', () => {
   });
 
   it('does not retry incomplete provider outputs', async () => {
-    const provider = respondingWith({ ...reply('{"name":"Alice"'), finishReason: 'length' });
+    const provider = createMockProvider({
+      complete: vi.fn(async () => ({
+        content: '{"name":"Alice"',
+        model: 'mock',
+        usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+        finishReason: 'length',
+      })),
+    });
 
     await expect(generateWithValidation(provider, { prompt: 'test json' }, schema)).rejects.toThrow(
       AIIncompleteOutputError,
@@ -113,10 +138,32 @@ describe('generateWithValidation', () => {
     expect(provider.complete).toHaveBeenCalledTimes(1);
   });
 
+  it('does not silently repair truncated JSON', async () => {
+    const provider = createMockProvider({
+      complete: vi.fn(async () => ({
+        content: '{"name":"Alice","age":30',
+        model: 'mock',
+        usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+        finishReason: 'stop',
+      })),
+    });
+
+    await expect(
+      generateWithValidation(provider, { prompt: 'test json' }, schema, { maxRetries: 0 }),
+    ).rejects.toThrow('AI output validation failed after 1 attempts');
+  });
+
   it('does not phone home to a debug ingest endpoint on structured parse failure', async () => {
     const mockFetch = vi.fn().mockResolvedValue({ ok: true });
     vi.stubGlobal('fetch', mockFetch);
-    const provider = respondingWith(reply('{"name":"Alice","age":30', 10, 10, 'mock-model'));
+    const provider = createMockProvider({
+      complete: vi.fn(async () => ({
+        content: '{"name":"Alice","age":30',
+        model: 'mock-model',
+        usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+        finishReason: 'stop',
+      })),
+    });
 
     await expect(
       generateWithValidation(
@@ -133,54 +180,106 @@ describe('generateWithValidation', () => {
 
     const ingestCall = mockFetch.mock.calls.find(([url]) => String(url).includes('/ingest/'));
     expect(ingestCall).toBeUndefined();
+
+    vi.unstubAllGlobals();
   });
 
   it('preserves the last raw output on validation failure', async () => {
-    const provider = respondingWith(reply('{"name":"Alice","age":30'));
+    const provider = createMockProvider({
+      complete: vi.fn(async () => ({
+        content: '{"name":"Alice","age":30',
+        model: 'mock',
+        usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+        finishReason: 'stop',
+      })),
+    });
 
-    const result = generateWithValidation(provider, { prompt: 'test json' }, schema, {
-      maxRetries: 0,
-    });
-    await expect(result).rejects.toBeInstanceOf(AIValidationError);
-    await expect(result).rejects.toMatchObject({
-      message: expect.stringContaining('AI output validation failed after 1 attempts'),
-      attempts: 1,
-      rawOutput: '{"name":"Alice","age":30',
-    });
+    let caught: unknown;
+    try {
+      await generateWithValidation(provider, { prompt: 'test json' }, schema, { maxRetries: 0 });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(AIValidationError);
+    expect((caught as AIValidationError).attempts).toBe(1);
+    expect((caught as AIValidationError).rawOutput).toBe('{"name":"Alice","age":30');
   });
 
   it('AIValidationError carries accumulated usage, model, and provider', async () => {
-    const provider = respondingWith(reply('{"bad":"shape"}', 7, 8));
+    const provider = createMockProvider({
+      complete: vi.fn(async () => ({
+        content: '{"bad":"shape"}',
+        model: 'mock',
+        usage: { inputTokens: 7, outputTokens: 8, totalTokens: 15 },
+        finishReason: 'stop',
+      })),
+    });
 
-    const result = generateWithValidation(provider, { prompt: 'test json' }, schema, {
-      maxRetries: 1,
-      feedbackOnError: false,
-      model: 'grok-4-fast-non-reasoning',
-      provider: 'xai',
-    });
-    await expect(result).rejects.toBeInstanceOf(AIValidationError);
-    await expect(result).rejects.toMatchObject({
-      usage: { totalTokens: 30, inputTokens: 14, outputTokens: 16 },
-      model: 'grok-4-fast-non-reasoning',
-      provider: 'xai',
-    });
+    let caught: unknown;
+    try {
+      await generateWithValidation(provider, { prompt: 'test json' }, schema, {
+        maxRetries: 1,
+        feedbackOnError: false,
+        model: 'grok-4-fast-non-reasoning',
+        provider: 'xai',
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(AIValidationError);
+    const err = caught as AIValidationError;
+    // Two attempts × 15 tokens = 30 accumulated
+    expect(err.usage.totalTokens).toBe(30);
+    expect(err.usage.inputTokens).toBe(14);
+    expect(err.usage.outputTokens).toBe(16);
+    expect(err.model).toBe('grok-4-fast-non-reasoning');
+    expect(err.provider).toBe('xai');
   });
 
   it('AIValidationError defaults to provider.name when no explicit provider is threaded', async () => {
-    const provider = respondingWith(reply('{"bad":"shape"}', 1, 1), 'named-mock');
+    const provider = createMockProvider({
+      name: 'named-mock',
+      complete: vi.fn(async () => ({
+        content: '{"bad":"shape"}',
+        model: 'mock',
+        usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+        finishReason: 'stop',
+      })),
+    });
 
-    await expect(
-      generateWithValidation(provider, { prompt: 'x json' }, schema, { maxRetries: 0 }),
-    ).rejects.toMatchObject({ provider: 'named-mock', model: '' });
+    let caught: unknown;
+    try {
+      await generateWithValidation(provider, { prompt: 'x json' }, schema, { maxRetries: 0 });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect((caught as AIValidationError).provider).toBe('named-mock');
+    expect((caught as AIValidationError).model).toBe('');
   });
 
   it('accumulates token usage across retries', async () => {
+    let callCount = 0;
     const provider = createMockProvider({
-      complete: vi
-        .fn<AIProviderAdapter['complete']>()
-        .mockResolvedValueOnce(reply('{}'))
-        .mockResolvedValueOnce(reply('{}'))
-        .mockResolvedValueOnce(reply('{"name":"Carl","age":40}')),
+      complete: vi.fn(async () => {
+        callCount++;
+        if (callCount <= 2) {
+          return {
+            content: '{}',
+            model: 'mock',
+            usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+            finishReason: 'stop',
+          };
+        }
+        return {
+          content: '{"name":"Carl","age":40}',
+          model: 'mock',
+          usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+          finishReason: 'stop',
+        };
+      }),
     });
 
     const result = await generateWithValidation(provider, { prompt: 'test' }, schema, {
@@ -195,14 +294,19 @@ describe('generateWithValidation', () => {
   describe('per-attempt cost', () => {
     // Each 60K-token attempt stays under Claude Haiku 5.5's 100K tier ($0.10 / $0.50
     // per MTok, so $0.0065); the 120K sum alone would price at $0.50 / $2.50 ($0.065).
-    const haikuReply = (content: string) => reply(content, 60_000, 1_000, 'claude-haiku-5-5');
+    const reply = (content: string) => ({
+      content,
+      model: 'claude-haiku-5-5',
+      usage: { inputTokens: 60_000, outputTokens: 1_000, totalTokens: 61_000 },
+      finishReason: 'stop',
+    });
 
     it('prices each attempt on its own usage', async () => {
       const provider = createMockProvider({
         complete: vi
-          .fn<AIProviderAdapter['complete']>()
-          .mockResolvedValueOnce(haikuReply('not json'))
-          .mockResolvedValueOnce(haikuReply('{"name":"Bob","age":25}')),
+          .fn()
+          .mockResolvedValueOnce(reply('not json'))
+          .mockResolvedValueOnce(reply('{"name":"Bob","age":25}')),
       });
 
       const result = await generateWithValidation(provider, { prompt: 'test' }, schema);
@@ -214,7 +318,7 @@ describe('generateWithValidation', () => {
     it('carries the per-attempt cost on AIValidationError, and none for unknown models', async () => {
       const failing = (model?: string) =>
         generateWithValidation(
-          respondingWith(haikuReply('{"bad":"shape"}')),
+          createMockProvider({ complete: vi.fn(async () => reply('{"bad":"shape"}')) }),
           { prompt: 'test json' },
           schema,
           { maxRetries: 1, model },
@@ -226,11 +330,25 @@ describe('generateWithValidation', () => {
   });
 
   it('appends error feedback when feedbackOnError is true', async () => {
+    const calls: string[] = [];
     const provider = createMockProvider({
-      complete: vi
-        .fn<AIProviderAdapter['complete']>()
-        .mockResolvedValueOnce(reply('{}'))
-        .mockResolvedValueOnce(reply('{"name":"D","age":1}')),
+      complete: vi.fn(async (req) => {
+        calls.push(req.prompt);
+        if (calls.length === 1) {
+          return {
+            content: '{}',
+            model: 'mock',
+            usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+            finishReason: 'stop',
+          };
+        }
+        return {
+          content: '{"name":"D","age":1}',
+          model: 'mock',
+          usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+          finishReason: 'stop',
+        };
+      }),
     });
 
     await generateWithValidation(provider, { prompt: 'original' }, schema, {
@@ -238,37 +356,63 @@ describe('generateWithValidation', () => {
       feedbackOnError: true,
     });
 
-    expect(vi.mocked(provider.complete).mock.calls[1]?.[0].prompt).toContain(
-      'previous response was invalid',
-    );
+    expect(calls[1]).toContain('previous response was invalid');
   });
 
   it('auto-injects JSON instruction when prompt lacks "json"', async () => {
-    const provider = respondingWith(reply('{"name":"E","age":2}'));
+    const prompts: string[] = [];
+    const provider = createMockProvider({
+      complete: vi.fn(async (req) => {
+        prompts.push(req.prompt);
+        return {
+          content: '{"name":"E","age":2}',
+          model: 'mock',
+          usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+          finishReason: 'stop',
+        };
+      }),
+    });
 
     await generateWithValidation(provider, { prompt: 'Tell me about Alice' }, schema);
 
-    const request = vi.mocked(provider.complete).mock.calls[0]?.[0];
-    expect(request?.responseFormat).toBe('json');
-    expect(request?.prompt).toContain('Respond with a valid JSON object.');
+    expect(prompts[0]).toContain('Respond with a valid JSON object.');
   });
 
   it('does not inject JSON instruction when prompt already mentions json', async () => {
-    const provider = respondingWith(reply('{"name":"F","age":3}'));
+    const prompts: string[] = [];
+    const provider = createMockProvider({
+      complete: vi.fn(async (req) => {
+        prompts.push(req.prompt);
+        return {
+          content: '{"name":"F","age":3}',
+          model: 'mock',
+          usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+          finishReason: 'stop',
+        };
+      }),
+    });
 
     await generateWithValidation(provider, { prompt: 'Return the answer as json' }, schema);
 
-    expect(vi.mocked(provider.complete).mock.calls[0]?.[0].prompt).toBe(
-      'Return the answer as json',
-    );
+    expect(prompts[0]).toBe('Return the answer as json');
+    expect(prompts[0]).not.toContain('Respond with a valid JSON object.');
   });
 
   describe('with z.string() output schema', () => {
     it('uses responseFormat="text" and passes raw content through unwrapped', async () => {
       const stringSchema = z.string();
-      const provider = respondingWith(
-        reply('E|Childhood|1930|0.87||A description|||||||self|', 10, 20),
-      );
+      const observed: Record<string, unknown>[] = [];
+      const provider = createMockProvider({
+        complete: vi.fn(async (req) => {
+          observed.push(req as unknown as Record<string, unknown>);
+          return {
+            content: 'E|Childhood|1930|0.87||A description|||||||self|',
+            model: 'mock',
+            usage: { inputTokens: 10, outputTokens: 20, totalTokens: 30 },
+            finishReason: 'stop',
+          };
+        }),
+      });
 
       const result = await generateWithValidation(
         provider,
@@ -278,10 +422,28 @@ describe('generateWithValidation', () => {
 
       expect(result.data).toBe('E|Childhood|1930|0.87||A description|||||||self|');
       expect(result.attempts).toBe(1);
-      expect(vi.mocked(provider.complete).mock.calls[0]?.[0]).toMatchObject({
-        prompt: 'Return pipe rows',
-        responseFormat: 'text',
+      expect(observed[0]?.responseFormat).toBe('text');
+    });
+
+    it('does NOT inject the "Respond with a valid JSON object" hint when the schema is z.string()', async () => {
+      const stringSchema = z.string();
+      const prompts: string[] = [];
+      const provider = createMockProvider({
+        complete: vi.fn(async (req) => {
+          prompts.push(req.prompt);
+          return {
+            content: 'some text',
+            model: 'mock',
+            usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+            finishReason: 'stop',
+          };
+        }),
       });
+
+      await generateWithValidation(provider, { prompt: 'Say hi' }, stringSchema);
+
+      expect(prompts[0]).toBe('Say hi');
+      expect(prompts[0]).not.toContain('Respond with a valid JSON object.');
     });
 
     it('passes a raw pipe payload through even when it contains JSON-like braces', async () => {
@@ -289,9 +451,14 @@ describe('generateWithValidation', () => {
       // so a pipe row containing `{}` would have thrown before reaching the
       // schema. With text mode we pass the raw string straight through.
       const stringSchema = z.string();
-      const provider = respondingWith(
-        reply('E|Event with {braces}|1950|0.5||{partial json} description|||||||self|', 5, 5),
-      );
+      const provider = createMockProvider({
+        complete: vi.fn(async () => ({
+          content: 'E|Event with {braces}|1950|0.5||{partial json} description|||||||self|',
+          model: 'mock',
+          usage: { inputTokens: 5, outputTokens: 5, totalTokens: 10 },
+          finishReason: 'stop',
+        })),
+      });
 
       const result = await generateWithValidation(
         provider,
@@ -303,14 +470,50 @@ describe('generateWithValidation', () => {
       expect(result.data).toContain('{partial json}');
     });
 
+    it('still forces JSON mode for object schemas (backward compat)', async () => {
+      // Ensures the string-output path is strictly additive: any non-string
+      // schema (the common case) still gets responseFormat='json' and the
+      // JSON auto-hint.
+      const prompts: string[] = [];
+      const observed: Record<string, unknown>[] = [];
+      const provider = createMockProvider({
+        complete: vi.fn(async (req) => {
+          prompts.push(req.prompt);
+          observed.push(req as unknown as Record<string, unknown>);
+          return {
+            content: '{"name":"Hi","age":1}',
+            model: 'mock',
+            usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+            finishReason: 'stop',
+          };
+        }),
+      });
+
+      await generateWithValidation(provider, { prompt: 'Tell me' }, schema);
+
+      expect(observed[0]?.responseFormat).toBe('json');
+      expect(prompts[0]).toContain('Respond with a valid JSON object.');
+    });
+
     it('unwraps z.string().optional() and still uses text mode', async () => {
       const optionalString = z.string().optional();
-      const provider = respondingWith(reply('raw text payload', 5, 5));
+      const observed: Record<string, unknown>[] = [];
+      const provider = createMockProvider({
+        complete: vi.fn(async (req) => {
+          observed.push(req as unknown as Record<string, unknown>);
+          return {
+            content: 'raw text payload',
+            model: 'mock',
+            usage: { inputTokens: 5, outputTokens: 5, totalTokens: 10 },
+            finishReason: 'stop',
+          };
+        }),
+      });
 
       const result = await generateWithValidation(provider, { prompt: 'Say hi' }, optionalString);
 
       expect(result.data).toBe('raw text payload');
-      expect(vi.mocked(provider.complete).mock.calls[0]?.[0]?.responseFormat).toBe('text');
+      expect(observed[0]?.responseFormat).toBe('text');
     });
   });
 });

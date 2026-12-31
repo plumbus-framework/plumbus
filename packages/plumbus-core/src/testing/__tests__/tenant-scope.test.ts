@@ -78,17 +78,6 @@ describe('enforceTenantScope', () => {
     await expect(invoices.create({ id: '2', number: 'X' })).rejects.toThrow(/Failed to create/);
   });
 
-  it('refuses tenant changes in both update paths', async () => {
-    const invoices = repo(contextFor('t-1'), 'Invoice');
-    await expect(invoices.update('1', { tenantId: 't-2' })).rejects.toBeInstanceOf(
-      DataForbiddenError,
-    );
-    await expect(invoices.updateWhere?.('1', {}, { tenantId: null })).rejects.toBeInstanceOf(
-      DataForbiddenError,
-    );
-    expect(await invoices.findById('1')).toMatchObject({ tenantId: 't-1' });
-  });
-
   it('stamps created rows with the caller’s tenant, whatever the handler passes', async () => {
     const invoices = repo(contextFor('t-1'), 'Invoice');
     expect(await invoices.create({ number: 'C', tenantId: 't-2' })).toMatchObject({

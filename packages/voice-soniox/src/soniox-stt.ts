@@ -14,7 +14,6 @@ import {
   type VoiceSttConfig,
 } from '@plumbus/voice/provider-kit';
 import { SONIOX_STT_DESCRIPTOR } from './descriptor.js';
-import { loadSonioxClientFactory } from './soniox-client.js';
 import { SONIOX_VOICE_PRICING } from './pricing.js';
 
 /** Soniox in-stream control token marking end-of-speech. */
@@ -106,6 +105,8 @@ class SonioxSTTProvider implements STTProvider {
     this.#audioInputSeconds += estimateAudioSeconds(audio);
     session.sendAudio(audio.chunk);
   }
+
+  onClientTranscript(_event: STTProviderTranscriptEvent): void {}
 
   async finalize(): Promise<STTProviderTranscriptEvent | undefined> {
     const session = await this.#ensureSession();
@@ -433,9 +434,21 @@ export const SONIOX_STT_REGISTRATION: STTProviderRegistration = {
 async function resolveSonioxClientFactory(
   credentials: VoiceProviderCredentials,
 ): Promise<SonioxClientFactory> {
-  const injected = credentials.options?.sonioxClientFactory;
+  const injected = (credentials.options as Record<string, unknown> | undefined)
+    ?.sonioxClientFactory;
   if (typeof injected === 'function') {
     return injected as SonioxClientFactory;
   }
-  return loadSonioxClientFactory();
+  const imported = (await import('@soniox/node')) as {
+    SonioxNodeClient?: new (options: { api_key: string }) => SonioxClientLike;
+    default?: { SonioxNodeClient?: new (options: { api_key: string }) => SonioxClientLike };
+  };
+  const ClientCtor = imported.SonioxNodeClient ?? imported.default?.SonioxNodeClient;
+  if (typeof ClientCtor !== 'function') {
+    throw new PlumbusError(
+      ErrorCode.DependencyViolation,
+      'Unable to load SonioxNodeClient from @soniox/node',
+    );
+  }
+  return (apiKey) => new ClientCtor({ api_key: apiKey });
 }

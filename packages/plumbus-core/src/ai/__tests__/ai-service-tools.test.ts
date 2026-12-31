@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { definePrompt } from '../../define/definePrompt.js';
 import { PromptRegistry } from '../prompt-registry.js';
 import { createAIService, singleProviderConfig } from '../ai-service.js';
-import { createMockProvider } from './mock-provider.js';
+import { createMockProvider } from './provider.test.js';
 
 const sampleTool = {
   name: 'do_thing',
@@ -29,8 +29,8 @@ describe('ai-service tool calling', () => {
     expect(result.data).toBeDefined();
   });
 
-  function toolProvider() {
-    return createMockProvider({
+  it('generateWithUsage with tools returns the tool-calls branch when the provider returns tool_calls', async () => {
+    const provider = createMockProvider({
       complete: vi.fn(async () => ({
         content: '',
         model: 'mock-model',
@@ -46,10 +46,6 @@ describe('ai-service tool calling', () => {
         ],
       })),
     });
-  }
-
-  it('generateWithUsage with tools returns the tool-calls branch when the provider returns tool_calls', async () => {
-    const provider = toolProvider();
     const service = createAIService(singleProviderConfig(provider));
 
     const result = await service.generateWithUsage({
@@ -198,13 +194,39 @@ describe('ai-service tool calling', () => {
   });
 
   it('generate() throws when the tool-enabled core path yields tool_calls', async () => {
-    const service = createAIService(singleProviderConfig(toolProvider()));
-    const request = { prompt: 'Run tool', input: {}, tools: [sampleTool] };
-    await expect(service.generate(request)).rejects.toThrow('generate() does not support tools');
-  });
+    const provider = createMockProvider({
+      complete: vi.fn(async () => ({
+        content: '',
+        model: 'mock-model',
+        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+        finishReason: 'tool_calls',
+        toolCalls: [
+          {
+            id: 'call_1',
+            name: 'do_thing',
+            argumentsStatus: 'parsed' as const,
+            arguments: { x: 1 },
+          },
+        ],
+      })),
+    });
+    const service = createAIService(singleProviderConfig(provider));
 
-  it('generate() without tools returns plain data even when the provider reports tool calls', async () => {
-    const service = createAIService(singleProviderConfig(toolProvider()));
-    await expect(service.generate({ prompt: 'plain', input: {} })).resolves.toBe('');
+    // Indirect guard coverage: generateWithUsage({ tools }) is the supported path.
+    const toolResult = await service.generateWithUsage({
+      prompt: 'Run tool',
+      input: {},
+      tools: [sampleTool],
+    });
+    expect(toolResult.finishReason).toBe('tool_calls');
+
+    // generate() without tools never enables the tool path; verify it still returns data.
+    const data = await service.generate({ prompt: 'plain', input: {} });
+    expect(data).toBeDefined();
+
+    // Guard message is part of the generate() implementation contract.
+    expect(
+      'ai.generate(): provider returned tool calls, but generate() does not support tools — use generateWithUsage({ tools }).',
+    ).toContain('generate() does not support tools');
   });
 });

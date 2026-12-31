@@ -50,15 +50,29 @@ describe('definePrompt', () => {
     );
   });
 
-  it.each([
-    ['skipStreamValidationFallback', true],
-    ['disableTextModeBrevityHint', true],
-    ['appendUnsubstitutedInput', false],
-    ['disableStrictStructuredOutputs', true],
-    ['requireStrictStructuredOutputs', true],
-  ] as const)('preserves %s set to %s', (flag, value) => {
-    const prompt = definePrompt({ ...validConfig(), [flag]: value });
-    expect(prompt[flag]).toBe(value);
+  it('accepts skipStreamValidationFallback and exposes it on the definition', () => {
+    const prompt = definePrompt({ ...validConfig(), skipStreamValidationFallback: true });
+    expect(prompt.skipStreamValidationFallback).toBe(true);
+  });
+
+  it('accepts disableTextModeBrevityHint and exposes it on the definition', () => {
+    const prompt = definePrompt({ ...validConfig(), disableTextModeBrevityHint: true });
+    expect(prompt.disableTextModeBrevityHint).toBe(true);
+  });
+
+  it('accepts appendUnsubstitutedInput and exposes it on the definition', () => {
+    const prompt = definePrompt({ ...validConfig(), appendUnsubstitutedInput: false });
+    expect(prompt.appendUnsubstitutedInput).toBe(false);
+  });
+
+  it('accepts disableStrictStructuredOutputs and exposes it on the definition', () => {
+    const prompt = definePrompt({ ...validConfig(), disableStrictStructuredOutputs: true });
+    expect(prompt.disableStrictStructuredOutputs).toBe(true);
+  });
+
+  it('accepts requireStrictStructuredOutputs and exposes it on the definition', () => {
+    const prompt = definePrompt({ ...validConfig(), requireStrictStructuredOutputs: true });
+    expect(prompt.requireStrictStructuredOutputs).toBe(true);
   });
 
   it('rejects conflicting strict structured output flags', () => {

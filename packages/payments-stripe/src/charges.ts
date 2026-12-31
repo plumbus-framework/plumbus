@@ -52,8 +52,8 @@ export function clip(text: string, max: number): string {
   return /[\uD800-\uDBFF]$/.test(cut) ? cut.slice(0, -1) : cut;
 }
 
-export function checkoutExpiry(requested: Date, requestedAt?: Date): number {
-  const now = Math.floor((requestedAt?.getTime() ?? Date.now()) / 1000);
+export function checkoutExpiry(requested: Date): number {
+  const now = Math.floor(Date.now() / 1000);
   const wanted = Math.floor(requested.getTime() / 1000);
   return Math.min(Math.max(wanted, now + CHECKOUT_MIN_SECONDS), now + CHECKOUT_MAX_SECONDS);
 }
@@ -136,8 +136,11 @@ export function checkoutOptionParams(
   };
 }
 
-export function lineItemFor(currency: string, item: ChargeItem) {
-  return {
+export function lineItemsFor(
+  currency: string,
+  items: readonly ChargeItem[],
+): Stripe.Checkout.SessionCreateParams.LineItem[] {
+  return items.map((item) => ({
     quantity: item.quantity,
     price_data: {
       currency,
@@ -147,18 +150,17 @@ export function lineItemFor(currency: string, item: ChargeItem) {
         ...(item.description ? { description: item.description } : {}),
       },
     },
-  };
+  }));
 }
 
-/** Checkout and payment links both require a saved Price for a client-chosen amount. */
-export async function customAmountLine(
+/** A price whose amount the client chooses (Checkout takes it only as a saved Price). */
+export async function customAmountPrice(
   stripe: Stripe,
-  input: Pick<CreateChargeInput, 'currency' | 'items'>,
-  { minimum, maximum, preset }: CustomAmount,
-  fallbackName: string,
-  options: Stripe.RequestOptions & { idempotencyKey: string },
-) {
-  const price = await stripe.prices.create(
+  input: { currency: string; name: string; customAmount: CustomAmount },
+  options: Stripe.RequestOptions,
+): Promise<Stripe.Price> {
+  const { minimum, maximum, preset } = input.customAmount;
+  return stripe.prices.create(
     {
       currency: input.currency,
       custom_unit_amount: {
@@ -167,21 +169,36 @@ export async function customAmountLine(
         ...(maximum !== undefined ? { maximum } : {}),
         ...(preset !== undefined ? { preset } : {}),
       },
-      product_data: { name: clip(input.items[0]?.name ?? fallbackName, PRODUCT_NAME_MAX) },
+      product_data: { name: clip(input.name, PRODUCT_NAME_MAX) },
     },
-    { ...options, idempotencyKey: `${options.idempotencyKey}:price` },
+    options,
   );
-  return { quantity: 1, price: price.id };
 }
 
 export async function createCheckoutCharge(
   stripe: Stripe,
   input: CreateChargeInput,
 ): Promise<ProviderCharge> {
-  const options = { ...onAccount(chargeAccount(input)), idempotencyKey: input.idempotencyKey };
+  const account = chargeAccount(input);
+  const onIt = onAccount(account);
   const lineItems = input.customAmount
-    ? [await customAmountLine(stripe, input, input.customAmount, input.description, options)]
-    : input.items.map((item) => lineItemFor(input.currency, item));
+    ? [
+        {
+          quantity: 1,
+          price: (
+            await customAmountPrice(
+              stripe,
+              {
+                currency: input.currency,
+                name: input.items[0]?.name ?? input.description,
+                customAmount: input.customAmount,
+              },
+              { ...onIt, idempotencyKey: `${input.idempotencyKey}:price` },
+            )
+          ).id,
+        },
+      ]
+    : lineItemsFor(input.currency, input.items);
   const hasCustomer = Boolean(input.clientId);
   const session = await stripe.checkout.sessions.create(
     {
@@ -207,17 +224,15 @@ export async function createCheckoutCharge(
       ...(input.ui === 'embedded'
         ? { return_url: input.returnUrl }
         : { success_url: input.successUrl, cancel_url: input.cancelUrl }),
-      expires_at: input.expiryPrepared
-        ? Math.floor(input.expiresAt.getTime() / 1000)
-        : checkoutExpiry(input.expiresAt),
+      expires_at: checkoutExpiry(input.expiresAt),
       ...checkoutOptionParams(input.options, 'payment', hasCustomer),
     },
-    options,
+    { ...onIt, idempotencyKey: input.idempotencyKey },
   );
   return mapSession(session as unknown as StripeSessionLike);
 }
 
-export async function retrieveInvoice(
+async function retrieveInvoice(
   stripe: Stripe,
   invoiceId: string,
   options: Stripe.RequestOptions,
@@ -227,57 +242,6 @@ export async function retrieveInvoice(
     { expand: ['payments'] },
     options,
   )) as unknown as StripeInvoiceLike;
-}
-
-function invoiceItemDescription(item: ChargeItem): string {
-  return item.description ? `${item.name} — ${item.description}` : item.name;
-}
-
-function draftMismatch(invoice: Stripe.Invoice): PlumbusError {
-  return new PlumbusError(ErrorCode.Conflict, 'Stripe invoice draft does not match the charge', {
-    reason: 'stripe_invoice_draft_mismatch',
-    invoiceId: invoice.id,
-  });
-}
-
-/** Match indexed items first so an identical legacy line cannot take their place. */
-async function missingInvoiceItems(
-  stripe: Stripe,
-  invoice: Stripe.Invoice,
-  input: CreateInvoiceChargeInput,
-  onIt: Stripe.RequestOptions,
-) {
-  const missing = new Map(input.items.entries());
-  const legacy: Stripe.InvoiceLineItem[] = [];
-  const lines =
-    invoice.lines && !invoice.lines.has_more
-      ? invoice.lines.data
-      : stripe.invoices.listLineItems(invoice.id, { limit: 100 }, onIt);
-  const matches = (line: Stripe.InvoiceLineItem, item: ChargeItem) =>
-    line.currency === input.currency &&
-    line.amount === item.unitAmount * item.quantity &&
-    line.quantity === item.quantity &&
-    line.description === invoiceItemDescription(item);
-
-  for await (const line of lines) {
-    if (line.metadata?.plumbus_charge_id !== input.reference) throw draftMismatch(invoice);
-    const key = line.metadata.plumbus_item_index;
-    if (key === undefined) {
-      // Older versions stamped only the charge id. Match these one-to-one by value.
-      legacy.push(line);
-      continue;
-    }
-    const index = Number(key);
-    const item = missing.get(index);
-    if (!item || String(index) !== key || !matches(line, item)) throw draftMismatch(invoice);
-    missing.delete(index);
-  }
-  for (const line of legacy) {
-    const match = [...missing].find(([, item]) => matches(line, item));
-    if (!match) throw draftMismatch(invoice);
-    missing.delete(match[0]);
-  }
-  return missing;
 }
 
 /**
@@ -290,26 +254,12 @@ export async function createInvoiceCharge(
   input: CreateInvoiceChargeInput,
 ): Promise<ProviderCharge> {
   const onIt = onAccount(chargeAccount(input));
-  // A pending charge can be retried with a different attempt key, even while the
-  // first attempt is still adding items. Both must target the same Stripe objects.
-  const chargeKey = `plumbus-charge:${input.reference}:invoice`;
-  const recent = await stripe.invoices.list({ customer: input.clientId, limit: 20 }, onIt);
-  let earlier = recent.data.find(
+  const earlier = (
+    await stripe.invoices.list({ customer: input.clientId, limit: 20 }, onIt)
+  ).data.find(
     (invoice) =>
       invoice.metadata?.plumbus_charge_id === input.reference && invoice.status !== 'void',
   );
-  if (!earlier && recent.has_more) {
-    // A long interruption can push the draft out of the recent invoices.
-    for await (const draft of stripe.invoices.list(
-      { customer: input.clientId, status: 'draft', limit: 100 },
-      onIt,
-    )) {
-      if (draft.metadata?.plumbus_charge_id === input.reference) {
-        earlier = draft;
-        break;
-      }
-    }
-  }
   const { transfer_group: _group, ...money } = moneyRouting(input, input.platformFeeAmount);
   let invoice =
     earlier ??
@@ -326,48 +276,35 @@ export async function createInvoiceCharge(
         ...money,
         ...(input.automaticTax ? { automatic_tax: { enabled: true } } : {}),
       },
-      { ...onIt, idempotencyKey: chargeKey },
+      { ...onIt, idempotencyKey: `${input.idempotencyKey}:invoice` },
     ));
   if (invoice.status === 'draft') {
-    const invoiceKey = `${chargeKey}:${invoice.id}`;
-    const missing = await missingInvoiceItems(stripe, invoice, input, onIt);
-    // Keep writes sequential to preserve line order and avoid Stripe draft locks.
-    for (const [index, item] of missing) {
-      await stripe.invoiceItems.create(
-        {
-          customer: input.clientId,
-          invoice: invoice.id,
-          currency: input.currency,
-          description: invoiceItemDescription(item),
-          quantity: item.quantity,
-          unit_amount_decimal: Stripe.Decimal.from(item.unitAmount),
-          metadata: { plumbus_charge_id: input.reference, plumbus_item_index: String(index) },
-        },
-        { ...onIt, idempotencyKey: `${invoiceKey}:item:${index}` },
-      );
+    if ((invoice.lines?.data.length ?? 0) === 0 && input.items.length > 0) {
+      // Create invoice items sequentially to preserve deterministic line-item
+      // ordering on customer-facing invoices and avoid Stripe draft-invoice locks.
+      for (const [index, item] of input.items.entries()) {
+        await stripe.invoiceItems.create(
+          {
+            customer: input.clientId,
+            invoice: invoice.id,
+            currency: input.currency,
+            description: item.description ? `${item.name} — ${item.description}` : item.name,
+            quantity: item.quantity,
+            unit_amount_decimal: Stripe.Decimal.from(item.unitAmount),
+            metadata: { plumbus_charge_id: input.reference },
+          },
+          { ...onIt, idempotencyKey: `${input.idempotencyKey}:item:${index}` },
+        );
+      }
     }
-    // An idempotent POST can replay an old success even if the line was deleted.
-    if (missing.size) {
-      invoice = await stripe.invoices.retrieve(invoice.id, {}, onIt);
-      if ((await missingInvoiceItems(stripe, invoice, input, onIt)).size)
-        throw draftMismatch(invoice);
-    }
-    const subtotal = input.items.reduce((sum, item) => sum + item.unitAmount * item.quantity, 0);
-    if (!input.items.length || invoice.subtotal !== subtotal) throw draftMismatch(invoice);
-    if (invoice.status === 'draft') {
-      invoice = await stripe.invoices.finalizeInvoice(
-        invoice.id,
-        { auto_advance: false },
-        { ...onIt, idempotencyKey: `${invoiceKey}:finalize` },
-      );
-    }
-    if (invoice.status === 'open') {
-      await stripe.invoices.sendInvoice(
-        invoice.id,
-        {},
-        { ...onIt, idempotencyKey: `${invoiceKey}:send` },
-      );
-    }
+    invoice = await stripe.invoices.finalizeInvoice(invoice.id, { auto_advance: false }, onIt);
+  }
+  if (invoice.status === 'open' && !earlier) {
+    await stripe.invoices.sendInvoice(
+      invoice.id,
+      {},
+      { ...onIt, idempotencyKey: `${input.idempotencyKey}:send` },
+    );
   }
   return mapInvoiceCharge(await retrieveInvoice(stripe, invoice.id, onIt));
 }

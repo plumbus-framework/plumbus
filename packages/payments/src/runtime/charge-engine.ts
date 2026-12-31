@@ -17,7 +17,6 @@ import type {
   ChargeStatus,
   CheckoutOptions,
   CheckoutUi,
-  CreateChargeInput,
   CreateRefundInput,
   CustomAmount,
   ProviderCharge,
@@ -29,8 +28,6 @@ import type {
   PaymentMethodRow,
   PaymentRefundRow,
 } from '../types/records.js';
-import { canonicalJson } from './clients.js';
-import { runPendingCreation } from './pending-creation.js';
 import {
   charges,
   findOne,
@@ -191,31 +188,22 @@ export async function emitChargeCreated(
   });
 }
 
-export function checkoutDeadline(runtime: PaymentsRuntime, now: Date): Date {
-  const requested = new Date(now.getTime() + runtime.config.checkout.expiresAfterMinutes * 60_000);
-  return runtime.provider.checkoutExpiry?.(requested, now) ?? requested;
-}
-
-/** Prepare a charge with a durable reference before sending it. */
-async function buildChargeRow(
+/** Save a charge before calling the provider: webhooks that race the call find this row. */
+export async function insertCharge(
   ctx: ExecutionContext,
   runtime: PaymentsRuntime,
   party: ChargeParty,
   request: ChargeRequest,
+  chargeId: string = randomUUID(),
 ): Promise<PaymentChargeRow> {
-  // The platform has a null merchant, so its unique merchant/requestId
-  // index alone cannot serialize two simultaneous inserts.
-  const chargeId = request.requestId
-    ? stableUuid(
-        `plumbus-charge:${JSON.stringify([party.tenantId, party.merchant?.id, request.requestId])}`,
-      )
-    : randomUUID();
   const expiresAt =
-    request.collection === 'checkout' ? checkoutDeadline(runtime, ctx.time.now()) : null;
+    request.collection === 'checkout'
+      ? new Date(ctx.time.now().getTime() + runtime.config.checkout.expiresAfterMinutes * 60_000)
+      : null;
   const amount = request.customAmount
     ? (request.customAmount.preset ?? request.customAmount.minimum ?? 0)
     : itemsTotal(request.items);
-  return {
+  return charges(ctx).create({
     id: chargeId,
     tenantId: party.tenantId,
     merchantAccountId: party.merchant?.id ?? null,
@@ -256,7 +244,7 @@ async function buildChargeRow(
     metadata: request.metadata,
     livemode: await runtime.provider.resolveLivemode(),
     syncedAt: null,
-  };
+  });
 }
 
 function providerMetadata(
@@ -283,8 +271,8 @@ function checkoutUrls(runtime: PaymentsRuntime, row: PaymentChargeRow) {
   };
 }
 
-/** Build a hosted or embedded payment page request for a saved charge. */
-function checkoutInput(
+/** Open a hosted or embedded payment page for a saved charge. */
+async function openCheckout(
   runtime: PaymentsRuntime,
   party: ChargeParty,
   row: PaymentChargeRow,
@@ -294,8 +282,8 @@ function checkoutInput(
   >,
   idempotencyKey: string,
   expiresAt: Date,
-): CreateChargeInput {
-  return {
+): Promise<ProviderCharge> {
+  return runtime.provider.createCharge({
     ...party.routing,
     reference: row.id,
     currency: row.currency,
@@ -319,10 +307,10 @@ function checkoutInput(
     options: request.options,
     metadata: providerMetadata(runtime, party, row),
     idempotencyKey,
-  };
+  });
 }
 
-export function unsupported(runtime: PaymentsRuntime, feature: string): PlumbusError {
+function unsupported(runtime: PaymentsRuntime, feature: string): PlumbusError {
   return new PlumbusError(
     ErrorCode.Validation,
     `${runtime.provider.displayName} does not support ${feature}`,
@@ -330,136 +318,42 @@ export function unsupported(runtime: PaymentsRuntime, feature: string): PlumbusE
   );
 }
 
-export async function findChargeRequest(
-  ctx: ExecutionContext,
-  party: ChargeParty,
-  requestId?: string | null,
-) {
-  return requestId
-    ? findOne(charges(ctx), {
-        tenantId: party.tenantId,
-        merchantAccountId: party.merchant?.id ?? null,
-        requestId,
-      })
-    : null;
-}
-
-/** Compare persisted terms before returning a result or resuming an earlier attempt. */
-export function checkChargeRequest(
-  ctx: ExecutionContext,
-  party: ChargeParty,
-  row: PaymentChargeRow,
-  request: Pick<
-    ChargeRequest,
-    | 'items'
-    | 'currency'
-    | 'description'
-    | 'collection'
-    | 'capture'
-    | 'saveMethod'
-    | 'customAmount'
-    | 'metadata'
-    | 'ui'
-  >,
-  clientId: string | null,
-) {
-  const itemsKey = (items: ChargeItem[]) =>
-    JSON.stringify(
-      items.map((item) => [item.name, item.description ?? null, item.unitAmount, item.quantity]),
-    );
-  if (
-    itemsKey(row.items ?? []) !== itemsKey(request.items) ||
-    row.currency !== request.currency ||
-    row.description !== request.description ||
-    (row.collection ?? 'checkout') !== request.collection ||
-    (row.capture ?? 'automatic') !== request.capture ||
-    (row.saveMethod ?? false) !== request.saveMethod ||
-    (row.customAmount ?? false) !== (request.customAmount !== null) ||
-    (row.ui ?? null) !== request.ui ||
-    (row.clientId ?? null) !== clientId ||
-    (row.billingCustomerId ?? null) !== party.billingCustomerId ||
-    (row.transferGroup ?? null) !== party.routing.transferGroup ||
-    (row.flow ?? 'direct') !== party.routing.flow ||
-    canonicalJson(row.metadata ?? {}) !== canonicalJson(request.metadata ?? {})
-  ) {
-    throw ctx.errors.conflict('requestId was already used for a different charge', {
-      reason: 'payments_request_id_reused',
-    });
-  }
-}
-
-export async function createOrResumeCharge(
-  ctx: ExecutionContext,
-  runtime: PaymentsRuntime,
-  party: ChargeParty,
-  request: ChargeRequest,
-  existing: PaymentChargeRow | null,
-) {
-  const row = existing ?? (await buildChargeRow(ctx, runtime, party, request));
-  const sent = await sendCharge(ctx, runtime, party, row, request, !existing);
-  await emitChargeCreated(ctx, sent.row, party.merchant);
-  if (sent.matched) await emitChargeStatus(ctx, sent.row, 'open', party.merchant);
-  return { charge: sent.row, created: !existing };
-}
-
-async function sendCharge(
+/**
+ * Send a saved charge to the provider and record the result. Returns the row and
+ * whether this call wrote the provider's answer (false when a webhook already
+ * applied newer state).
+ */
+export async function sendCharge(
   ctx: ExecutionContext,
   runtime: PaymentsRuntime,
   party: ChargeParty,
   row: PaymentChargeRow,
   request: ChargeRequest,
-  insert: boolean,
+  idempotencyKey: string,
 ): Promise<{ row: PaymentChargeRow; matched: boolean }> {
-  const idempotencyKey = `plumbus-charge:${row.id}`;
   const { provider } = runtime;
   // Stamped before the call, so webhook state read after it is never taken for older.
   const startedAt = ctx.time.now();
-  const attempt = <Input>(
-    input: Input,
-    send: (input: Input) => Promise<ProviderCharge>,
-    renewal?: { previousInput: Input; updates: Pick<PaymentChargeRow, 'expiresAt'> },
-  ) =>
-    runPendingCreation(ctx, charges, row, {
-      provider,
-      insert,
-      placeholder: row.providerChargeId,
-      renewal,
-      setId: (providerChargeId) => ({ providerChargeId }),
-      input,
-      send: () => send(input),
-      kind: request.collection,
-      complete: (result, basis) =>
-        completeCharge(
-          ctx,
-          renewal ? { ...row, ...renewal.updates } : row,
-          startedAt,
-          result,
-          basis,
-        ),
-    });
-  let outcome: { row: PaymentChargeRow; matched: boolean };
+  let result: ProviderCharge;
   if (request.collection === 'invoice') {
     if (!provider.createInvoiceCharge) throw unsupported(runtime, 'invoices');
     const invoiceCustomer = request.client?.providerClientId ?? request.providerCustomerId;
     if (!invoiceCustomer) {
       throw ctx.errors.validation('Invoices need a client', { reason: 'payments_client_required' });
     }
-    outcome = await attempt(
-      {
-        ...party.routing,
-        reference: row.id,
-        currency: row.currency,
-        items: row.items ?? [],
-        description: row.description,
-        platformFeeAmount: row.platformFeeAmount ?? 0,
-        clientId: invoiceCustomer,
-        dueInDays: request.dueInDays ?? runtime.config.invoices.daysUntilDue,
-        automaticTax: request.options.automaticTax ?? false,
-        metadata: providerMetadata(runtime, party, row),
-        idempotencyKey,
-      },
-      provider.createInvoiceCharge.bind(provider),
-    );
+    result = await provider.createInvoiceCharge({
+      ...party.routing,
+      reference: row.id,
+      currency: row.currency,
+      items: row.items ?? [],
+      description: row.description,
+      platformFeeAmount: row.platformFeeAmount ?? 0,
+      clientId: invoiceCustomer,
+      dueInDays: request.dueInDays ?? runtime.config.invoices.daysUntilDue,
+      automaticTax: request.options.automaticTax ?? false,
+      metadata: providerMetadata(runtime, party, row),
+      idempotencyKey,
+    });
   } else if (request.collection === 'saved_method') {
     if (!provider.chargeSavedMethod) throw unsupported(runtime, 'saved payment methods');
     if (!request.client || !request.paymentMethod) {
@@ -467,77 +361,37 @@ async function sendCharge(
         reason: 'payments_payment_method_required',
       });
     }
-    outcome = await attempt(
-      {
-        ...party.routing,
-        reference: row.id,
-        amount: row.amount,
-        currency: row.currency,
-        description: row.description,
-        platformFeeAmount: row.platformFeeAmount ?? 0,
-        clientId: request.client.providerClientId,
-        methodId: request.paymentMethod.providerMethodId,
-        capture: request.capture,
-        ...(request.options.statementDescriptorSuffix
-          ? { statementDescriptorSuffix: request.options.statementDescriptorSuffix }
-          : {}),
-        metadata: providerMetadata(runtime, party, row),
-        idempotencyKey,
-      },
-      provider.chargeSavedMethod.bind(provider),
-    );
+    result = await provider.chargeSavedMethod({
+      ...party.routing,
+      reference: row.id,
+      amount: row.amount,
+      currency: row.currency,
+      description: row.description,
+      platformFeeAmount: row.platformFeeAmount ?? 0,
+      clientId: request.client.providerClientId,
+      methodId: request.paymentMethod.providerMethodId,
+      capture: request.capture,
+      ...(request.options.statementDescriptorSuffix
+        ? { statementDescriptorSuffix: request.options.statementDescriptorSuffix }
+        : {}),
+      metadata: providerMetadata(runtime, party, row),
+      idempotencyKey,
+    });
   } else {
-    const expiresAt = row.expiresAt ? new Date(row.expiresAt) : startedAt;
-    const input = checkoutInput(runtime, party, row, request, idempotencyKey, expiresAt);
-    const renew = row.providerChargeId.startsWith('rejected:') && expiresAt <= startedAt;
-    if (provider.checkoutExpiry) {
-      // A legacy placeholder predates the saved provider deadline. Re-clamping
-      // it or extending an expired checkout would change the idempotent request.
-      const legacy = row.providerChargeId === `${PENDING_PROVIDER_ID}${row.id}`;
-      if (!insert && !renew && (legacy || expiresAt <= startedAt)) {
-        throw ctx.errors.conflict('Reconcile this checkout with the provider before retrying', {
-          reason: 'payments_reconciliation_required',
-        });
-      }
-      input.expiryPrepared = true;
-    }
-    const send = provider.createCharge.bind(provider);
-    if (renew) {
-      const next = checkoutDeadline(runtime, startedAt);
-      outcome = await attempt({ ...input, expiresAt: next }, send, {
-        previousInput: input,
-        updates: { expiresAt: next },
-      });
-    } else {
-      outcome = await attempt(input, send);
-    }
+    result = await openCheckout(
+      runtime,
+      party,
+      row,
+      request,
+      idempotencyKey,
+      row.expiresAt ? new Date(row.expiresAt) : startedAt,
+    );
   }
 
-  // A saved method that needs the client: give them a payment page for the same charge.
-  if (
-    outcome.matched &&
-    outcome.row.status === 'requires_action' &&
-    request.collection === 'saved_method'
-  ) {
-    return {
-      row: await openRecoveryPage(ctx, runtime, party, outcome.row, request),
-      matched: true,
-    };
-  }
-  return outcome;
-}
-
-async function completeCharge(
-  ctx: ExecutionContext,
-  row: PaymentChargeRow,
-  startedAt: Date,
-  result: ProviderCharge,
-  basis: Partial<PaymentChargeRow>,
-) {
-  return completeCreation(
+  const outcome = await completeCreation(
     charges(ctx),
     row.id,
-    basis,
+    { providerChargeId: row.providerChargeId },
     {
       providerChargeId: result.id,
       providerPaymentId: result.paymentId,
@@ -559,6 +413,19 @@ async function completeCharge(
       expiresAt: result.expiresAt ?? row.expiresAt ?? null,
     },
   );
+
+  // A saved method that needs the client: give them a payment page for the same charge.
+  if (
+    outcome.matched &&
+    outcome.row.status === 'requires_action' &&
+    request.collection === 'saved_method'
+  ) {
+    return {
+      row: await openRecoveryPage(ctx, runtime, party, outcome.row, request),
+      matched: true,
+    };
+  }
+  return outcome;
 }
 
 async function openRecoveryPage(
@@ -573,15 +440,13 @@ async function openRecoveryPage(
   const expiresAt = new Date(
     ctx.time.now().getTime() + runtime.config.checkout.expiresAfterMinutes * 60_000,
   );
-  const page = await runtime.provider.createCharge(
-    checkoutInput(
-      runtime,
-      party,
-      row,
-      { ...request, ui: 'hosted', saveMethod: true },
-      `plumbus-recovery:${row.id}`,
-      expiresAt,
-    ),
+  const page = await openCheckout(
+    runtime,
+    party,
+    row,
+    { ...request, ui: 'hosted', saveMethod: true },
+    `plumbus-recovery:${row.id}`,
+    expiresAt,
   );
   return charges(ctx).update(row.id, {
     providerChargeId: page.id,
@@ -612,19 +477,6 @@ export async function completeCreation<T extends { id: string }>(
         `Row ${id} disappeared while completing creation`,
         { reason: 'payments_row_missing' },
       );
-    }
-    // A newer sender may have reclaimed an expired lease. Only merge
-    // missing fields into a resolved object, never into another pending attempt.
-    if (
-      Object.entries(placeholder).some(([key, value]) => {
-        const actual = (current as Record<string, unknown>)[key];
-        return isPendingProviderId(value) && value !== actual && isPendingProviderId(actual);
-      })
-    ) {
-      throw new PlumbusError(ErrorCode.Conflict, 'Another sender is completing the payment', {
-        reason: 'payments_request_in_progress',
-        retryable: true,
-      });
     }
     const missing = Object.fromEntries(
       Object.entries(onlyIfMissing).filter(

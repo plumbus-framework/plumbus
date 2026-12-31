@@ -1,31 +1,6 @@
 import { createProviderRegistry, createSTTProvider } from '@plumbus/voice';
-import type { VoiceSttConfig } from '@plumbus/voice/provider-kit';
 import { describe, expect, it, vi } from 'vitest';
 import { OPENAI_WHISPER_STT_REGISTRATION } from '../openai-whisper-stt.js';
-
-function createWhisper(
-  create: (body: Record<string, unknown> & { file: Blob }) => Promise<{ text: string }>,
-  voice: Omit<VoiceSttConfig, 'provider'>,
-  baseUrl?: string,
-) {
-  const clientFactory = vi.fn(() => ({ audio: { transcriptions: { create } } }));
-  const provider = createSTTProvider({
-    registry: createProviderRegistry({
-      stt: { 'openai-whisper': OPENAI_WHISPER_STT_REGISTRATION },
-    }),
-    providers: {
-      providers: {
-        'openai-whisper': {
-          apiKey: 'openai-key',
-          baseUrl,
-          options: { openaiClientFactory: clientFactory },
-        },
-      },
-    },
-    voiceSlice: { provider: 'openai-whisper', ...voice },
-  });
-  return { provider, clientFactory };
-}
 
 describe('OpenAI Whisper STT via openai SDK', () => {
   it('calls audio.transcriptions.create with custom baseURL and upload file', async () => {
@@ -36,11 +11,41 @@ describe('OpenAI Whisper STT via openai SDK', () => {
       expect(body.file).toBeTruthy();
       return { text: 'batch transcript' };
     });
-    const { provider, clientFactory } = createWhisper(
-      create,
-      { model: 'whisper-1', languages: ['en'] },
-      'https://api.openai.test/v1',
-    );
+    const clientFactory = vi.fn(({ apiKey, baseURL }: { apiKey: string; baseURL?: string }) => {
+      expect(apiKey).toBe('openai-key');
+      expect(baseURL).toBe('https://api.openai.test/v1');
+      return {
+        audio: {
+          transcriptions: { create },
+          speech: {
+            create: async () => {
+              throw new Error('unused');
+            },
+          },
+        },
+      };
+    });
+
+    const registry = createProviderRegistry({
+      stt: { 'openai-whisper': OPENAI_WHISPER_STT_REGISTRATION },
+    });
+    const provider = createSTTProvider({
+      registry,
+      providers: {
+        providers: {
+          'openai-whisper': {
+            apiKey: 'openai-key',
+            baseUrl: 'https://api.openai.test/v1',
+            options: { openaiClientFactory: clientFactory },
+          },
+        },
+      },
+      voiceSlice: {
+        provider: 'openai-whisper',
+        model: 'whisper-1',
+        languages: ['en'],
+      },
+    });
 
     const transcripts: Array<{ final: boolean; text: string }> = [];
     await provider.connect({
@@ -57,10 +62,6 @@ describe('OpenAI Whisper STT via openai SDK', () => {
     const finalized = await provider.finalize?.();
 
     expect(clientFactory).toHaveBeenCalledTimes(1);
-    expect(clientFactory).toHaveBeenCalledWith({
-      apiKey: 'openai-key',
-      baseURL: 'https://api.openai.test/v1',
-    });
     expect(create).toHaveBeenCalledTimes(1);
     expect(finalized).toMatchObject({ final: true, text: 'batch transcript' });
     expect(transcripts).toContainEqual({ final: true, text: 'batch transcript' });
@@ -74,7 +75,35 @@ describe('OpenAI Whisper STT via openai SDK', () => {
       uploadedSizes.push(body.file.size);
       return { text: `turn-${callNum}` };
     });
-    const { provider } = createWhisper(create, { options: { maxAudioBytes: 16 } });
+    const clientFactory = vi.fn(() => ({
+      audio: {
+        transcriptions: { create },
+        speech: {
+          create: async () => {
+            throw new Error('unused');
+          },
+        },
+      },
+    }));
+
+    const registry = createProviderRegistry({
+      stt: { 'openai-whisper': OPENAI_WHISPER_STT_REGISTRATION },
+    });
+    const provider = createSTTProvider({
+      registry,
+      providers: {
+        providers: {
+          'openai-whisper': {
+            apiKey: 'openai-key',
+            options: { openaiClientFactory: clientFactory },
+          },
+        },
+      },
+      voiceSlice: {
+        provider: 'openai-whisper',
+        options: { maxAudioBytes: 16 },
+      },
+    });
 
     await provider.connect({ sessionId: 's1' });
     provider.sendAudio?.({ chunk: new Uint8Array(10), contentType: 'audio/webm' });

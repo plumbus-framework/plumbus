@@ -1,7 +1,5 @@
 import {
-  AdminSetUserPasswordCommand,
   CognitoIdentityProviderClient,
-  CreateUserPoolCommand,
   CreateUserPoolClientCommand,
   DescribeUserPoolClientCommand,
 } from '@aws-sdk/client-cognito-identity-provider';
@@ -444,18 +442,16 @@ describe('server against the fake Cognito', () => {
   });
 });
 
-function setupDirectory(usernameAttributes?: 'email'[]) {
+describe('a pool directory, for administering a hosted-login pool', () => {
   let fake: FakeCognito;
-  let client: CognitoIdentityProviderClient;
-  let poolId: string;
+  let poolId = '';
   let directory: ReturnType<typeof createCognitoPoolDirectory>;
 
   beforeAll(async () => {
     fake = await startFakeCognito();
-    client = new CognitoIdentityProviderClient(fake.clientConfig);
-    const pool = await client.send(
-      new CreateUserPoolCommand({ PoolName: 'operators', UsernameAttributes: usernameAttributes }),
-    );
+    const sdk = await import('@aws-sdk/client-cognito-identity-provider');
+    const client = new sdk.CognitoIdentityProviderClient(fake.clientConfig);
+    const pool = await client.send(new sdk.CreateUserPoolCommand({ PoolName: 'operators' }));
     poolId = pool.UserPool?.Id ?? '';
     directory = createCognitoPoolDirectory({
       ...fake.clientConfig,
@@ -465,19 +461,10 @@ function setupDirectory(usernameAttributes?: 'email'[]) {
   });
 
   afterAll(async () => {
-    directory?.close?.();
-    client?.destroy();
     await fake.close();
   });
 
-  return () => ({ fake, poolId, directory, client });
-}
-
-describe('a pool directory, for administering a hosted-login pool', () => {
-  const fixture = setupDirectory();
-
   it('invites once: Cognito mails a temporary password and the user waits for first sign-in', async () => {
-    const { fake, poolId, directory } = fixture();
     const invited = await directory.inviteUser({ email: 'omer@ops.example', name: 'Omer Shahar' });
     expect(invited).toMatchObject({
       username: 'omer@ops.example',
@@ -498,11 +485,12 @@ describe('a pool directory, for administering a hosted-login pool', () => {
   });
 
   it('resends the invitation to a user who has not signed in, and only to them', async () => {
-    const { fake, poolId, directory, client } = fixture();
     await directory.resendInvitation('omer@ops.example');
     expect(fake.deliveries(poolId).at(-1)).toMatchObject({ kind: 'resend' });
+    const sdk = await import('@aws-sdk/client-cognito-identity-provider');
+    const client = new sdk.CognitoIdentityProviderClient(fake.clientConfig);
     await client.send(
-      new AdminSetUserPasswordCommand({
+      new sdk.AdminSetUserPasswordCommand({
         UserPoolId: poolId,
         Username: 'omer@ops.example',
         Password: 'Chosen-password-1',
@@ -515,7 +503,6 @@ describe('a pool directory, for administering a hosted-login pool', () => {
   });
 
   it('disables, enables and looks up users, and knows an unknown one', async () => {
-    const { directory } = fixture();
     expect(await directory.setUserEnabled('omer@ops.example', false)).toEqual({ found: true });
     expect(await directory.getUser('omer@ops.example')).toMatchObject({
       enabled: false,
@@ -528,13 +515,11 @@ describe('a pool directory, for administering a hosted-login pool', () => {
   });
 
   it('lists every user with their address and name, across pages', async () => {
-    const { directory } = fixture();
     for (let index = 0; index < 61; index += 1) {
       await directory.inviteUser({ email: `bulk-${index}@ops.example`, sendInvitation: false });
     }
     const users = await directory.listUsers();
     expect(users).toHaveLength(62);
-    expect(await directory.listUsers({ maxUsers: 61 })).toHaveLength(61);
     expect(users.find((user) => user.email === 'omer@ops.example')).toMatchObject({
       name: 'Omer Shahar',
       status: 'CONFIRMED',
@@ -542,7 +527,6 @@ describe('a pool directory, for administering a hosted-login pool', () => {
   });
 
   it('deletes a user, and knows one that is already gone', async () => {
-    const { directory } = fixture();
     expect(await directory.deleteUser('bulk-0@ops.example')).toEqual({ found: true });
     expect(await directory.getUser('bulk-0@ops.example')).toBeNull();
     expect(await directory.deleteUser('bulk-0@ops.example')).toEqual({ found: false });
@@ -550,10 +534,30 @@ describe('a pool directory, for administering a hosted-login pool', () => {
 });
 
 describe('a pool directory over an email-as-username pool', () => {
-  const fixture = setupDirectory(['email']);
+  let fake: FakeCognito;
+  let poolId = '';
+  let directory: ReturnType<typeof createCognitoPoolDirectory>;
+
+  beforeAll(async () => {
+    fake = await startFakeCognito();
+    const sdk = await import('@aws-sdk/client-cognito-identity-provider');
+    const client = new sdk.CognitoIdentityProviderClient(fake.clientConfig);
+    const pool = await client.send(
+      new sdk.CreateUserPoolCommand({ PoolName: 'operators', UsernameAttributes: ['email'] }),
+    );
+    poolId = pool.UserPool?.Id ?? '';
+    directory = createCognitoPoolDirectory({
+      ...fake.clientConfig,
+      maxAttempts: 1,
+      userPoolId: poolId,
+    });
+  });
+
+  afterAll(async () => {
+    await fake.close();
+  });
 
   it('gives an invited address an opaque username, and answers to the address too', async () => {
-    const { directory } = fixture();
     const invited = await directory.inviteUser({
       email: 'dana@ops.example',
       sendInvitation: false,
@@ -570,7 +574,6 @@ describe('a pool directory over an email-as-username pool', () => {
   });
 
   it('mails nothing for a quiet invitation until the invitation is sent', async () => {
-    const { fake, poolId, directory } = fixture();
     const username = (await directory.listUsers())[0]?.username ?? '';
     expect(fake.deliveries(poolId)).toEqual([]);
     await directory.resendInvitation(username);

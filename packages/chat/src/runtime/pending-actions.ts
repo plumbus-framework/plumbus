@@ -1,5 +1,5 @@
-import type { ExecutionContext } from '@plumbus/core';
-import { chatPendingActionRepo, chatSessionRepo } from '../internal/chat-repos.js';
+import type { ConditionalUpdateResult, ExecutionContext, QueryOptions } from '@plumbus/core';
+import { chatSessionRepo } from '../internal/chat-repos.js';
 import { runWithConcurrency } from '../internal/concurrency.js';
 import type { ChatPendingActionV2 } from '../session/pending-action-v2.js';
 import {
@@ -9,6 +9,23 @@ import {
   shouldReapConfirming,
   terminalStatusForStaleConfirming,
 } from './confirming-reaper.js';
+
+type PendingRepo = {
+  findById(id: string): Promise<ChatPendingActionV2 | null>;
+  findMany(
+    query?: Partial<ChatPendingActionV2>,
+    options?: QueryOptions,
+  ): Promise<ChatPendingActionV2[]>;
+  updateWhere(
+    id: string,
+    predicate: Partial<ChatPendingActionV2>,
+    updates: Partial<ChatPendingActionV2>,
+  ): Promise<ConditionalUpdateResult<ChatPendingActionV2>>;
+};
+
+function pendingRepo(ctx: ExecutionContext): PendingRepo {
+  return (ctx.data as Record<string, unknown>).ChatPendingAction as PendingRepo;
+}
 
 export type LivePendingCheck =
   | { blocked: false }
@@ -47,7 +64,7 @@ export async function checkLivePending(
       return { blocked: false };
     }
   }
-  const repo = chatPendingActionRepo(ctx);
+  const repo = pendingRepo(ctx);
   const fetched = await repo.findMany({ sessionId }, { in: { status: ['confirming', 'pending'] } });
   // Partition in memory so confirming rows always take priority over pending rows
   // and custom mock repositories that ignore `options.in` still behave identically.
@@ -138,7 +155,7 @@ export async function terminalizeConfirmingRow(
     completedAt: string;
   },
 ): Promise<void> {
-  const repo = chatPendingActionRepo(ctx);
+  const repo = pendingRepo(ctx);
   const predicate: Partial<ChatPendingActionV2> = args.attemptId
     ? { status: 'confirming', attemptId: args.attemptId }
     : { status: 'confirming' };
@@ -160,7 +177,7 @@ export async function rejectPending(
   ctx: ExecutionContext,
   args: { actionId: string; ownerUserId: string; sessionUserId: string | null },
 ): Promise<RejectPendingResult> {
-  const repo = chatPendingActionRepo(ctx);
+  const repo = pendingRepo(ctx);
   const row = await repo.findById(args.actionId);
   if (!row) return { rejected: false, reason: 'not_found' };
   if (args.sessionUserId == null || args.sessionUserId !== args.ownerUserId) {

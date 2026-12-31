@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
- * Compile-time regressions for definitions and the unaugmented registry.
+ * Compile-time regression for defineTranslation SameKeyMessages.
  *
- * - positive.ts, contracts.ts and registry.ts must typecheck clean
+ * - positive.ts must typecheck clean
  * - negative.ts must fail with the expected TS2741 / TS2739 diagnostics
  *
  * Requires a prior `pnpm build` so fixtures can import from dist/.

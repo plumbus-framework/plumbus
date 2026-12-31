@@ -1,6 +1,32 @@
 // ── CLI Commands Barrel ──
 // All CLI subcommand registration functions.
 // Each register*Command(program) adds a subcommand to the Commander program.
+//
+// Available commands:
+//   agent      — Generate AI agent briefs for resources
+//   api        — External API contract validate, generate, diff
+//   capability — Scaffold a new capability
+//   certify    — Run compliance profile assessment
+//   create     — Scaffold a new Plumbus application
+//   dev        — Start development server with hot reload
+//   doctor     — Check environment readiness
+//   e2e        — Run end-to-end browser tests with server lifecycle
+//   entity     — Scaffold a new entity
+//   event      — Scaffold a new event
+//   flow       — Scaffold a new flow
+//   generate   — Generate API clients, hooks, OpenAPI specs
+//   init       — Generate AI agent wiring files
+//   db         — Database lifecycle management (create, reset)
+//   migrate    — Database migration commands
+//   prompt     — Scaffold a new prompt
+//   rag        — RAG document ingestion
+//   run        — Run app command scripts from app/commands/
+//   seed       — Run seed files to populate the database
+//   start      — Start production server
+//   test       — Run unit tests using vitest
+//   ui         — Generate frontend source files and scaffolds
+//   upgrade    — Migrate legacy artifacts after framework upgrades
+//   verify     — Run governance rules
 
 export { registerAgentCommand } from './agent.js';
 export { registerApiCommand } from './api.js';

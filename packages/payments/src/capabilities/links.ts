@@ -12,8 +12,7 @@ import { PaymentEntityName } from '../entities/index.js';
 import { checkoutOptions, itemsTotal } from '../runtime/charge-engine.js';
 import { links, PENDING_PROVIDER_ID } from '../runtime/repos.js';
 import {
-  requireReadyMerchant,
-  requireCurrency,
+  canTakePayments,
   computePlatformFee,
   feeMerchant,
   linkView,
@@ -82,8 +81,18 @@ export function createLinkCapabilities(runtime: PaymentsRuntime) {
     effects: { data: [PaymentEntityName.Link], events: [], external, ai: false },
     audit: { event: 'payments.link.create', includeInput: ['currency', 'amount'] },
     async handler(ctx, input) {
-      const { owner, merchant } = await requireReadyMerchant(ctx, runtime);
-      requireCurrency(ctx, config, input.currency);
+      const { owner, merchant } = await requireOwnMerchant(ctx, runtime);
+      if (!canTakePayments(runtime, merchant)) {
+        throw ctx.errors.conflict('This payment account cannot take payments yet', {
+          reason: 'payments_charges_disabled',
+          status: merchant.status,
+        });
+      }
+      if (config.currencies && !config.currencies.includes(input.currency)) {
+        throw ctx.errors.validation(`Charges in ${input.currency} are not supported`, {
+          reason: 'payments_currency_not_allowed',
+        });
+      }
       const given = [input.amount, input.items, input.customAmount].filter((v) => v !== undefined);
       if (given.length !== 1) {
         throw ctx.errors.validation('Give exactly one of amount, items, or customAmount', {

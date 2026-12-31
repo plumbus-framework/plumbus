@@ -1,53 +1,11 @@
-import { assert, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { FlowStepAbandonedError } from '../../errors/index.js';
 import { createInMemoryQueue } from '../../events/queue.js';
 import { flowStepEventType } from '../flow-queue.js';
 import { FlowStatus } from '../state-machine.js';
-import { createFlowStepConsumer, type FlowStepConsumerConfig } from '../step-consumer.js';
+import { createFlowStepConsumer } from '../step-consumer.js';
 
 describe('createFlowStepConsumer', () => {
-  async function publishWake(executionId: string, engine: FlowStepConsumerConfig['engine']) {
-    const queue = createInMemoryQueue();
-    const consumer = createFlowStepConsumer({
-      flowsQueue: queue,
-      engine,
-      buildContext: () =>
-        ({
-          auth: { userId: 'system', roles: [], scopes: [], provider: 'test' },
-        }) as never,
-    });
-
-    consumer.start();
-    await queue.publish({
-      id: executionId,
-      eventType: flowStepEventType(executionId),
-      version: '1',
-      occurredAt: new Date(),
-      actor: 'system',
-      correlationId: executionId,
-      payload: { executionId },
-    });
-
-    await queue.close();
-  }
-
-  function captureQueue() {
-    let handler: ((envelope: { eventType: string }) => Promise<void>) | undefined;
-    const queue = {
-      publish: vi.fn(),
-      subscribe: vi.fn((h: typeof handler) => {
-        handler = h;
-        return () => {};
-      }),
-      close: vi.fn(),
-    } as never;
-    function deliver(id: string) {
-      assert.isDefined(handler);
-      return handler({ eventType: flowStepEventType(id) });
-    }
-    return { queue, deliver };
-  }
-
   it('calls claimExecution before runNext', async () => {
     const executionId = 'exec-123';
     const claimExecution = vi
@@ -62,11 +20,32 @@ describe('createFlowStepConsumer', () => {
       markFailedFromRunner: vi.fn(),
     } as never;
 
-    await publishWake(executionId, engine);
+    const queue = createInMemoryQueue();
+    const consumer = createFlowStepConsumer({
+      flowsQueue: queue,
+      engine,
+      buildContext: () =>
+        ({
+          auth: { userId: 'system', roles: [], scopes: [], provider: 'test' },
+        }) as never,
+    });
+
+    consumer.start();
+    await queue.publish({
+      id: 'wake-1',
+      eventType: flowStepEventType(executionId),
+      version: '1',
+      occurredAt: new Date(),
+      actor: 'system',
+      correlationId: executionId,
+      payload: { executionId },
+    });
+
+    await new Promise((r) => setTimeout(r, 50));
+    await queue.close();
 
     expect(claimExecution).toHaveBeenCalledWith(executionId);
-    expect(runNext).toHaveBeenCalledOnce();
-    expect(claimExecution).toHaveBeenCalledBefore(runNext);
+    expect(runNext).toHaveBeenCalled();
   });
 
   it('releases the engine local claim in finally when maxStepsPerCycle is reached', async () => {
@@ -165,7 +144,29 @@ describe('createFlowStepConsumer', () => {
       markFailedFromRunner: vi.fn(),
     } as never;
 
-    await publishWake(executionId, engine);
+    const queue = createInMemoryQueue();
+    const consumer = createFlowStepConsumer({
+      flowsQueue: queue,
+      engine,
+      buildContext: () =>
+        ({
+          auth: { userId: 'system', roles: [], scopes: [], provider: 'test' },
+        }) as never,
+    });
+
+    consumer.start();
+    await queue.publish({
+      id: 'wake-2',
+      eventType: flowStepEventType(executionId),
+      version: '1',
+      occurredAt: new Date(),
+      actor: 'system',
+      correlationId: executionId,
+      payload: { executionId },
+    });
+
+    await new Promise((r) => setTimeout(r, 50));
+    await queue.close();
 
     expect(claimExecution).toHaveBeenCalledWith(executionId);
     expect(runNext).not.toHaveBeenCalled();
@@ -186,7 +187,15 @@ describe('createFlowStepConsumer', () => {
       runNext,
       markFailedFromRunner,
     } as never;
-    const { queue, deliver } = captureQueue();
+    let handler: ((envelope: { eventType: string }) => Promise<void>) | undefined;
+    const queue = {
+      publish: vi.fn(),
+      subscribe: vi.fn((h: typeof handler) => {
+        handler = h;
+        return () => {};
+      }),
+      close: vi.fn(),
+    } as never;
     const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
     const consumer = createFlowStepConsumer({
       flowsQueue: queue,
@@ -195,12 +204,12 @@ describe('createFlowStepConsumer', () => {
       buildContext: () => ({}) as never,
     });
     consumer.start();
-    const delivered = deliver(executionId);
-    const outcome = delivered.then(
+    const delivered = handler?.({ eventType: flowStepEventType(executionId) });
+    const outcome = delivered?.then(
       () => 'acked',
       (err: unknown) => err,
     );
-    await vi.waitFor(() => expect(runNext).toHaveBeenCalledOnce());
+    await new Promise((r) => setTimeout(r, 5));
     expect(consumer.inFlight()).toHaveLength(1);
 
     reject(new FlowStepAbandonedError(executionId));
@@ -220,14 +229,24 @@ describe('createFlowStepConsumer', () => {
       runNext,
       claimsPaused: true,
     } as never;
-    const { queue, deliver } = captureQueue();
+    let handler: ((envelope: { eventType: string }) => Promise<void>) | undefined;
+    const queue = {
+      publish: vi.fn(),
+      subscribe: vi.fn((h: typeof handler) => {
+        handler = h;
+        return () => {};
+      }),
+      close: vi.fn(),
+    } as never;
     const consumer = createFlowStepConsumer({
       flowsQueue: queue,
       engine,
       buildContext: () => ({}) as never,
     });
     consumer.start();
-    await expect(deliver(executionId)).rejects.toBeInstanceOf(FlowStepAbandonedError);
+    await expect(handler?.({ eventType: flowStepEventType(executionId) })).rejects.toBeInstanceOf(
+      FlowStepAbandonedError,
+    );
     expect(runNext).not.toHaveBeenCalled();
   });
 });

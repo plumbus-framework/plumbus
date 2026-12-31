@@ -1,4 +1,4 @@
-import { hkdfSync } from 'node:crypto';
+import { createHash, hkdfSync } from 'node:crypto';
 import { z } from '@plumbus/core/zod';
 import { resolveSecretSource, type SecretSource } from './secret-source.js';
 
@@ -214,4 +214,14 @@ export function deriveSubkey(keyring: Keyring, keyId: string, purpose: KeyPurpos
   return Buffer.from(
     hkdfSync('sha256', root, keyring.applicationId, `plumbus-auth:${purpose}:v1`, 32),
   );
+}
+
+export function sha256CanonicalJson(value: Record<string, unknown>): string {
+  const sorted = Object.keys(value)
+    .sort()
+    .reduce<Record<string, unknown>>((acc, key) => {
+      acc[key] = value[key];
+      return acc;
+    }, {});
+  return createHash('sha256').update(JSON.stringify(sorted)).digest('hex');
 }

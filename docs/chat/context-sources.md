@@ -63,7 +63,7 @@ Once registered, multiple chats can reference the same corpus, and the same corp
 
 ```ts
 // In your app's bootstrap, register a corpus from /docs:
-//   plumbus rag ingest ./docs/guide.md --corpus product-docs
+//   plumbus rag ingest --corpus product-docs --source ./docs
 
 // Then in a chat config:
 import { ragContext } from '@plumbus/chat';

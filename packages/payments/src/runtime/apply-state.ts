@@ -55,7 +55,6 @@ import {
   notifyUsageBridgeCaches,
   type PaymentsRuntime,
   requiredCapabilities,
-  transferPayload,
 } from './runtime.js';
 
 export interface ApplyResult {
@@ -72,16 +71,6 @@ interface ApplyScope {
   result: ApplyResult;
 }
 
-function applyScope(ctx: ExecutionContext, runtime: PaymentsRuntime, observedAt: Date): ApplyScope {
-  return {
-    ctx,
-    runtime,
-    provider: runtime.provider.id,
-    observedAt,
-    result: { applied: 0, skipped: 0, events: 0 },
-  };
-}
-
 type Change<K extends SerializedStateChange['kind']> = Extract<SerializedStateChange, { kind: K }>;
 
 const CHARGE_RANK: Record<ChargeStatus, number> = {
@@ -95,7 +84,7 @@ const CHARGE_RANK: Record<ChargeStatus, number> = {
   canceled: 3,
 };
 
-export const ACTIVE_SUBSCRIPTION: ReadonlySet<SubscriptionStatus> = new Set([
+const ACTIVE_SUBSCRIPTION: ReadonlySet<SubscriptionStatus> = new Set([
   'trialing',
   'active',
   'past_due',
@@ -173,7 +162,13 @@ export async function applyStateChanges(
   observedAt: Date,
   changes: SerializedStateChange[],
 ): Promise<ApplyResult> {
-  const scope = applyScope(ctx, runtime, observedAt);
+  const scope: ApplyScope = {
+    ctx,
+    runtime,
+    provider: runtime.provider.id,
+    observedAt,
+    result: { applied: 0, skipped: 0, events: 0 },
+  };
   for (const change of changes) {
     switch (change.kind) {
       case 'merchant':
@@ -475,11 +470,7 @@ async function applyCharge(scope: ApplyScope, change: Change<'charge'>): Promise
     const written = await writeIfUnchanged(
       repo,
       row.id,
-      {
-        status: row.status,
-        amountRefunded: row.amountRefunded ?? null,
-        providerChargeId: row.providerChargeId,
-      },
+      { status: row.status, amountRefunded: row.amountRefunded ?? null },
       updates,
     );
     if (!written) continue;
@@ -853,7 +844,7 @@ async function emitSubscriptionTransition(
 
 /**
  * Write a fresh provider read of a subscription to its row (compare-and-set on
- * status and provider id) and emit its transition. Returns false when another writer changed the
+ * status) and emit its transition. Returns false when another writer changed the
  * row first; callers re-read and retry.
  */
 export async function recordSubscription(
@@ -880,22 +871,20 @@ export async function recordSubscription(
     applicationFeePercent: subscription.applicationFeePercent,
     ...(plan ? { plan: plan.plan, planPrice: plan.price } : {}),
     ...(subscription.status !== 'incomplete' ? { checkoutUrl: null } : {}),
-    clientSecret: null,
     syncedAt: observedAt,
   };
   const repo = subscriptions(ctx);
-  if (
-    !(await writeIfUnchanged(
-      repo,
-      row.id,
-      { status: row.status, providerSubscriptionId: row.providerSubscriptionId },
-      updates,
-    ))
-  ) {
+  if (!(await writeIfUnchanged(repo, row.id, { status: row.status }, updates))) {
     return { written: false, row, events: 0 };
   }
   const after = { ...row, ...updates } as PaymentSubscriptionRow;
-  const scope = applyScope(ctx, runtime, observedAt);
+  const scope: ApplyScope = {
+    ctx,
+    runtime,
+    provider: runtime.provider.id,
+    observedAt,
+    result: { applied: 0, skipped: 0, events: 0 },
+  };
   await emitSubscriptionTransition(scope, row, after);
   return { written: true, row: after, events: scope.result.events };
 }
@@ -937,17 +926,18 @@ export async function expireSubscriptionCheckout(
   observedAt: Date,
 ): Promise<{ written: boolean; row: PaymentSubscriptionRow; events: number }> {
   if (row.status !== 'incomplete') return { written: false, row, events: 0 };
-  const updates = {
-    status: 'incomplete_expired' as const,
-    checkoutUrl: null,
-    clientSecret: null,
-    endedAt: observedAt,
-  };
+  const updates = { status: 'incomplete_expired' as const, checkoutUrl: null, endedAt: observedAt };
   if (!(await writeIfUnchanged(subscriptions(ctx), row.id, { status: row.status }, updates))) {
     return { written: false, row, events: 0 };
   }
   const after = { ...row, ...updates };
-  const scope = applyScope(ctx, runtime, observedAt);
+  const scope: ApplyScope = {
+    ctx,
+    runtime,
+    provider: runtime.provider.id,
+    observedAt,
+    result: { applied: 0, skipped: 0, events: 0 },
+  };
   await emitSubscriptionTransition(scope, row, after);
   return { written: true, row: after, events: scope.result.events };
 }
@@ -1073,7 +1063,7 @@ async function applyTransfer(scope: ApplyScope, change: Change<'transfer'>): Pro
   const written = await writeIfUnchanged(
     repo,
     row.id,
-    { amountReversed: row.amountReversed ?? null, providerTransferId: row.providerTransferId },
+    { amountReversed: row.amountReversed ?? null },
     {
       providerTransferId: transfer.id,
       amountReversed: transfer.amountReversed,
@@ -1083,11 +1073,17 @@ async function applyTransfer(scope: ApplyScope, change: Change<'transfer'>): Pro
   if (!written) throw writeConflict('A transfer');
   scope.result.applied += 1;
   if (transfer.amountReversed > previous) {
-    await emit(
-      scope,
-      PaymentEventName.TransferReversed,
-      transferPayload({ ...row, amountReversed: transfer.amountReversed }, merchant),
-    );
+    await emit(scope, PaymentEventName.TransferReversed, {
+      merchantAccountId: merchant.id,
+      ownerType: merchant.ownerType,
+      ownerId: merchant.ownerId,
+      transferId: row.id,
+      chargeId: row.chargeId ?? null,
+      amount: row.amount,
+      amountReversed: transfer.amountReversed,
+      currency: row.currency,
+      transferGroup: row.transferGroup ?? null,
+    });
   }
 }
 

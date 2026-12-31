@@ -51,14 +51,11 @@ Exit codes:
 `diffOpenApi(baseline, current)` walks operations by `operationId` and compares:
 
 - HTTP method and path
-- Request body and query parameters, including the first query parameter on an empty or path-only GET
+- Request schema (body + query parameters)
 - Response `data` schema inside the success envelope
 - OAuth scopes per operation
 - Error response shape (presence of standard status codes)
-- Required idempotency headers from `x-plumbus-idempotency`
 - `x-plumbus-test` vendor extension (removing test behavior is breaking)
-
-The diff follows inline object properties and array items in generated schemas. Messages use dots for fields and `[]` for each array level. For example, `orders[].address.country` refers to the country on each order. Adding an optional parent object remains optional even if it has required children.
 
 Operations are keyed by `operationId` from the OpenAPI document. Renaming an operation ID appears as remove + add.
 
@@ -73,8 +70,6 @@ These require a major version bump or partner communication:
 | `removed-operation` | `getRefund` no longer in spec |
 | `changed-method` | `getRefund` was `GET`, now `POST` |
 | `changed-path` | Path changed from `/refunds/{id}` to `/refunds/{refundId}` |
-| `added-required-idempotency-key` | Calls that previously omitted a key now require one |
-| `changed-idempotency-header` | The required header changed from `Idempotency-Key` to `X-Retry` |
 | `removed-test-behavior` | `x-plumbus-test` removed from operation |
 | `removed-response-field` | `amount` removed from response `data` |
 | `changed-response-type` | `amount` changed from `number` to `string` |
@@ -202,10 +197,6 @@ On breaking changes, bump `basePath` (e.g. `/api/v2`), update `published/openapi
 ---
 
 ## Limitations
-
-The diff compares required header names case-insensitively and treats a missing or empty header name as `Idempotency-Key`. It does not flag changes to TTL or optional headers. Coordinate those changes with partners who rely on retries.
-
-The diff handles the generated success envelope and inline fields. It does not resolve arbitrary schema references or compare every branch of a union or intersection.
 
 The diff compares OpenAPI schema structure — not handler behavior. A change that preserves schemas but alters business logic is invisible to diff. Keep Vitest coverage on capability handlers.
 

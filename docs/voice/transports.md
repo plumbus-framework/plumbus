@@ -30,17 +30,7 @@ The default voice websocket protocol is intentionally small:
 - control frames like `stt.final`, `ptt.up`, `agent.state`, `tts.speak`
 - optional binary audio chunks
 
-Push-to-talk is the default mental model for v1. The WebSocket route processes
-input frames in order through turn admission. After `ptt.up` or a continuous
-client `stt.final` starts a turn, the route can receive audio and `barge.in`
-while the brain or speech synthesis runs. A subsequent turn waits for the
-previous turn to finish using the session's providers. Disconnecting cancels
-the active turn.
-
-A successful reply emits `turn.completed`. An empty reply emits
-`turn.failed` with `voice.empty_response`. After a barge-in the interrupted
-turn does not emit a completion event, even if a streaming brain returns
-partial text.
+Push-to-talk is the default mental model for v1.
 
 ## LiveKit
 
@@ -50,7 +40,7 @@ Choose `livekit` when:
 - multi-party or media-room semantics matter
 - you want LiveKit's room/grant model more than raw app-owned websocket simplicity
 
-Server workers publish assistant audio as PCM16 on the `agent-voice` track by default (override with `transport.options.agentAudioTrackName`). The [track rate](./livekit-continuous-voice.md#streaming-brain--tts) can differ from the microphone rate. Browser clients should use `createLiveKitVoiceSession()` from `@plumbus/voice-livekit/client`, which resamples captured agent audio to 16 kHz mono PCM before `onAudioChunk`.
+Server workers publish assistant audio as `pcm16;rate=16000;channels=1` on the `agent-voice` track by default (override with `transport.options.agentAudioTrackName`). Browser clients should use `createLiveKitVoiceSession()` from `@plumbus/voice-livekit/client`, which resamples captured agent audio to the same 16 kHz mono PCM format before `onAudioChunk`.
 
 Push-to-talk over LiveKit uses reliable data messages (`ptt.down` / `ptt.up`) via `session.ptt` on the client helper or raw `publishData` control frames on custom clients.
 

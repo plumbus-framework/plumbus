@@ -30,12 +30,12 @@ function textProvider(name: string): AIProviderAdapter {
     },
   };
 }
-function setup(overrides: Partial<AIServiceConfig> = {}, responseModel = 'actual-native-model') {
+function setup(overrides: Partial<AIServiceConfig> = {}) {
   const text = textProvider('text');
   const other = textProvider('other');
   const invoke = vi.fn(async (request: DecisionRequest) => ({
     provider: 'native',
-    model: responseModel,
+    model: 'actual-native-model',
     usage,
     cost: null,
     costAvailable: false,
@@ -109,7 +109,13 @@ describe('classification provider routing', () => {
   });
 
   it('keeps unknown decision cost unknown even for a name in the text pricing catalog', async () => {
-    const { ai, invoke, tracker } = setup({}, 'gpt-6-sol');
+    const { ai, invoke, tracker } = setup();
+    const base = await invoke({
+      state: 'x',
+      questions: { label_0: { type: 'probability', instructions: '?' } },
+    });
+    invoke.mockClear();
+    invoke.mockResolvedValueOnce({ ...base, model: 'gpt-6-sol' });
     expect(
       await ai.classify({
         text: 'x',

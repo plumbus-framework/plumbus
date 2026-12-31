@@ -46,15 +46,6 @@ const realSetInterval = globalThis.setInterval;
 const realClearInterval = globalThis.clearInterval;
 const quiet = { warn: vi.fn() };
 
-function within<T>(promise: Promise<T>, ms: number): Promise<T> {
-  return Promise.race([
-    promise,
-    new Promise<never>((_resolve, reject) => {
-      setTimeout(() => reject(new Error(`hung for ${ms}ms`)), ms).unref();
-    }),
-  ]);
-}
-
 describe('createPostgresIdempotencyStore', () => {
   it('claims, completes and replays a result', async () => {
     const store = createPostgresIdempotencyStore(pg.db, { logger: quiet });
@@ -133,6 +124,7 @@ describe('createPostgresIdempotencyStore', () => {
       // The waiter notices the expired lease instead of hanging.
       await expect(before.wait).rejects.toBeInstanceOf(IdempotencyAbortedError);
     }
+    await new Promise((resolve) => setTimeout(resolve, 120));
     expect((await survivor.claim('k6', 'h', principal)).status).toBe('new');
     await survivor.complete('k6', { recovered: true });
     // The crashed holder's late completion no longer owns the row.
@@ -436,6 +428,15 @@ describe('nested keyed calls on a one-connection pool', () => {
     return { checkout, ctx, runs, storeKey };
   }
 
+  function within<T>(promise: Promise<T>, ms: number): Promise<T> {
+    return Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        setTimeout(() => reject(new Error(`hung for ${ms}ms`)), ms).unref();
+      }),
+    ]);
+  }
+
   it('a child sharing the parent transaction claims on its connection and completes', async () => {
     const { checkout, ctx, runs, storeKey } = setup({ external: false });
     const first = await within(executeCapability(checkout, ctx, { key: 'pool-1' }), 5_000);
@@ -478,7 +479,7 @@ describe('nested keyed calls on a one-connection pool', () => {
 });
 
 describe('executeIdempotent with the Postgres store', () => {
-  function chargeFixture(delayMs = 0) {
+  it('the same key twice inside one transactional parent replays without waiting on the store', async () => {
     let runs = 0;
     const cap = defineCapability({
       name: 'charge',
@@ -491,22 +492,14 @@ describe('executeIdempotent with the Postgres store', () => {
       effects: { data: [], events: [], external: [], ai: false },
       handler: async () => {
         runs += 1;
-        if (delayMs) await new Promise((resolve) => setTimeout(resolve, delayMs));
         return { runs };
       },
     });
-    const context = () =>
-      createTestContext({
-        auth: { userId: 'ada', tenantId: 't1', roles: ['admin'] },
-        audit: mockAudit(),
-      });
-    return { cap, context, runs: () => runs };
-  }
-
-  it('the same key twice inside one transactional parent replays without waiting on the store', async () => {
-    const { cap, context, runs } = chargeFixture();
-    const ctx = context();
     const store = createPostgresIdempotencyStore(pg.db, { pollIntervalMs: 10, logger: quiet });
+    const ctx = createTestContext({
+      auth: { userId: 'ada', tenantId: 't1', roles: ['admin'] },
+      audit: mockAudit(),
+    });
     const postCommit: Array<() => Promise<void>> = [];
     // Shares a parent's transaction scope, as a nested invoke inside a transactional action does.
     ctx.__runtime = {
@@ -516,14 +509,19 @@ describe('executeIdempotent with the Postgres store', () => {
       deferredRollback: [],
     };
     const call = (amount: number) =>
-      within(executeIdempotent(cap, ctx, { amount }, { key: 'tx-twice', store }), 2_000);
+      Promise.race([
+        executeIdempotent(cap, ctx, { amount }, { key: 'tx-twice', store }),
+        new Promise<never>((_resolve, reject) => {
+          setTimeout(() => reject(new Error('hung')), 2_000).unref();
+        }),
+      ]);
     const first = await call(1);
     const second = await call(1);
     const other = await call(2);
     expect(first).toMatchObject({ success: true, replayed: false, data: { runs: 1 } });
     expect(second).toMatchObject({ success: true, replayed: true, data: { runs: 1 } });
     expect(other.success === false && other.error.code).toBe('idempotency_conflict');
-    expect(runs()).toBe(1);
+    expect(runs).toBe(1);
     // Commit stores the result once; afterwards the store itself replays it.
     for (const callback of postCommit) await callback();
     const replay = await store.claim(
@@ -535,14 +533,34 @@ describe('executeIdempotent with the Postgres store', () => {
   });
 
   it('runs two concurrent calls from different instances once', async () => {
-    const { cap, context: ctx, runs } = chargeFixture(80);
+    let runs = 0;
+    const cap = defineCapability({
+      name: 'charge',
+      domain: 'billing',
+      kind: 'action',
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'required' },
+      input: z.object({ amount: z.number() }),
+      output: z.object({ runs: z.number() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      handler: async () => {
+        runs += 1;
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        return { runs };
+      },
+    });
+    const ctx = () =>
+      createTestContext({
+        auth: { userId: 'ada', tenantId: 't1', roles: ['admin'] },
+        audit: mockAudit(),
+      });
     const instanceA = createPostgresIdempotencyStore(pg.db, { logger: quiet });
     const instanceB = createPostgresIdempotencyStore(pg.db, { pollIntervalMs: 10, logger: quiet });
     const [a, b] = await Promise.all([
       executeIdempotent(cap, ctx(), { amount: 1 }, { key: 'pay-1', store: instanceA }),
       executeIdempotent(cap, ctx(), { amount: 1 }, { key: 'pay-1', store: instanceB }),
     ]);
-    expect(runs()).toBe(1);
+    expect(runs).toBe(1);
     expect(a.success && b.success).toBe(true);
     if (a.success && b.success) {
       expect(a.data).toEqual(b.data);
@@ -568,7 +586,26 @@ describe('executeIdempotent with the Postgres store', () => {
       'ALTER TABLE plumbus_idempotency_key ALTER COLUMN payload_hash TYPE char(64)',
     );
     try {
-      const { cap, context: ctx, runs } = chargeFixture();
+      let runs = 0;
+      const cap = defineCapability({
+        name: 'charge',
+        domain: 'billing',
+        kind: 'action',
+        access: { roles: ['admin'] },
+        idempotency: { mode: 'required' },
+        input: z.object({ amount: z.number() }),
+        output: z.object({ runs: z.number() }),
+        effects: { data: [], events: [], external: [], ai: false },
+        handler: async () => {
+          runs += 1;
+          return { runs };
+        },
+      });
+      const ctx = () =>
+        createTestContext({
+          auth: { userId: 'ada', tenantId: 't1', roles: ['admin'] },
+          audit: mockAudit(),
+        });
       const store = createPostgresIdempotencyStore(pg.db, { logger: quiet });
       const first = await executeIdempotent(cap, ctx(), { amount: 1 }, { key: 'w', store });
       const again = await executeIdempotent(cap, ctx(), { amount: 1 }, { key: 'w', store });
@@ -592,7 +629,7 @@ describe('executeIdempotent with the Postgres store', () => {
       expect(legacy).toMatchObject({ success: true, replayed: true, data: { runs: 99 } });
       const conflict = await executeIdempotent(cap, ctx(), { amount: 3 }, { key: 'legacy', store });
       expect(conflict.success === false && conflict.error.code).toBe('idempotency_conflict');
-      expect(runs()).toBe(1);
+      expect(runs).toBe(1);
     } finally {
       await pg.sql.unsafe('TRUNCATE plumbus_idempotency_key');
       await pg.sql.unsafe(

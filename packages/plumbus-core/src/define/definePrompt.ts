@@ -1,11 +1,51 @@
 import type { z } from 'zod';
-import type { PromptDefinition } from '../types/prompt.js';
+import type { ModelConfig, PromptDefinition } from '../types/prompt.js';
 import { deepFreeze } from '../types/deep-freeze.js';
 import { throwDefineValidationError } from './validation-error.js';
-import { isZodSchema } from './is-zod-schema.js';
+
+function isZodSchema(value: unknown): value is z.ZodTypeAny {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    '_def' in value &&
+    'safeParse' in value &&
+    typeof (value as Record<string, unknown>).safeParse === 'function'
+  );
+}
+
+interface DefinePromptInput<TInput extends z.ZodTypeAny, TOutput extends z.ZodTypeAny> {
+  name: string;
+  system?: string;
+  description?: string;
+  domain?: string;
+  tags?: string[];
+  owner?: string;
+
+  input: TInput;
+  output: TOutput;
+  model?: ModelConfig;
+
+  /** See `PromptDefinition.skipStreamValidationFallback`. */
+  skipStreamValidationFallback?: boolean;
+
+  /** See `PromptDefinition.disableTextModeBrevityHint`. */
+  disableTextModeBrevityHint?: boolean;
+
+  /** See `PromptDefinition.appendUnsubstitutedInput`. */
+  appendUnsubstitutedInput?: boolean;
+
+  /** See `PromptDefinition.disableStrictStructuredOutputs`. */
+  disableStrictStructuredOutputs?: boolean;
+
+  /** See `PromptDefinition.requireStrictStructuredOutputs`. */
+  requireStrictStructuredOutputs?: boolean;
+
+  /** See `PromptDefinition.structuredOutputTransport`. */
+  structuredOutputTransport?: 'response_format' | 'tool';
+}
 
 export function definePrompt<TInput extends z.ZodTypeAny, TOutput extends z.ZodTypeAny>(
-  config: PromptDefinition<TInput, TOutput>,
+  config: DefinePromptInput<TInput, TOutput>,
 ): PromptDefinition<TInput, TOutput> {
   if (!config.name) {
     throwDefineValidationError('Prompt name is required', { field: 'name' });

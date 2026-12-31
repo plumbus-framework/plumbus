@@ -3,7 +3,6 @@ import { type FileHandle, lstat, open, opendir, realpath } from 'node:fs/promise
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { z } from '@plumbus/core/zod';
 import type { KnowledgeProvider } from '../types/provider.js';
-import { unsupportedTiers } from './unsupported-tiers.js';
 import type { ScoredBlock } from '../types/result.js';
 import type { KnowledgeScope } from '../types/scope.js';
 import { KnowledgeError, KnowledgeErrorCode } from '../internal/knowledge-error.js';
@@ -17,15 +16,29 @@ interface ParsedDoc {
 }
 
 const READ_CONCURRENCY = 16;
-
-// Collections had no limits before 0.3.2. Generous defaults reduce disruption to existing apps.
+/*
+ * Default load limits. Before 0.3.2 `documentCollection` had none, so the
+ * defaults are chosen so that no collection that was usable before can reach
+ * them, while a mis-pointed or hostile `root` can no longer exhaust memory:
+ * the cache is bounded by `maxTotalBytes`, and the walk reads one directory
+ * at a time up to `maxDepth`, holding at most `maxEntries` entry names. A prompt-grounding collection that
+ * reached any of them would already have been unusable (minutes to load,
+ * a gigabyte of prompt text held in memory).
+ */
 /** Default cap on markdown documents loaded (100,000). */
 export const DOCUMENT_COLLECTION_DEFAULT_MAX_FILES = 100_000;
 /** Default cap on total cached document bytes (1 GiB). */
 export const DOCUMENT_COLLECTION_DEFAULT_MAX_TOTAL_BYTES = 1024 * 1024 * 1024;
-/** Files larger than 64 MiB are skipped before reading by default. */
+/**
+ * Default per-file cap (64 MiB): a larger markdown file is skipped without
+ * being read. A single 64 MiB document cannot fit in any model context.
+ */
 export const DOCUMENT_COLLECTION_DEFAULT_MAX_FILE_BYTES = 64 * 1024 * 1024;
-/** Default cap on directories and `*.md` entries visited (1,000,000). */
+/**
+ * Default cap on walk entries (1,000,000). Only directories and `*.md`
+ * entries count, so a root that also holds many other files (a repository
+ * checkout with `node_modules` or `.git`) does not reach it.
+ */
 export const DOCUMENT_COLLECTION_DEFAULT_MAX_ENTRIES = 1_000_000;
 /** Default directory depth below `root` the walk descends to (64). */
 export const DOCUMENT_COLLECTION_DEFAULT_MAX_DEPTH = 64;
@@ -110,15 +123,57 @@ export function documentCollection(opts: {
     warned.add(message);
     warn(opts.root, message);
   };
-  const limit = (name: LimitName, fallback: number, min = 1) =>
-    resolveLimit(name, opts[name], fallback, min, warnOnce);
+  const resolved = {
+    maxFiles: resolveLimit(
+      'maxFiles',
+      opts.maxFiles,
+      DOCUMENT_COLLECTION_DEFAULT_MAX_FILES,
+      1,
+      warnOnce,
+    ),
+    maxTotalBytes: resolveLimit(
+      'maxTotalBytes',
+      opts.maxTotalBytes,
+      DOCUMENT_COLLECTION_DEFAULT_MAX_TOTAL_BYTES,
+      1,
+      warnOnce,
+    ),
+    maxFileBytes: resolveLimit(
+      'maxFileBytes',
+      opts.maxFileBytes,
+      DOCUMENT_COLLECTION_DEFAULT_MAX_FILE_BYTES,
+      1,
+      warnOnce,
+    ),
+    maxEntries: resolveLimit(
+      'maxEntries',
+      opts.maxEntries,
+      DOCUMENT_COLLECTION_DEFAULT_MAX_ENTRIES,
+      1,
+      warnOnce,
+    ),
+    maxDepth: resolveLimit(
+      'maxDepth',
+      opts.maxDepth,
+      DOCUMENT_COLLECTION_DEFAULT_MAX_DEPTH,
+      0,
+      warnOnce,
+    ),
+  };
   const limits: LoadLimits = {
-    maxFiles: limit('maxFiles', DOCUMENT_COLLECTION_DEFAULT_MAX_FILES),
-    maxTotalBytes: limit('maxTotalBytes', DOCUMENT_COLLECTION_DEFAULT_MAX_TOTAL_BYTES),
-    maxFileBytes: limit('maxFileBytes', DOCUMENT_COLLECTION_DEFAULT_MAX_FILE_BYTES),
-    maxEntries: limit('maxEntries', DOCUMENT_COLLECTION_DEFAULT_MAX_ENTRIES),
-    maxDepth: limit('maxDepth', DOCUMENT_COLLECTION_DEFAULT_MAX_DEPTH, 0),
+    maxFiles: resolved.maxFiles.value,
+    maxTotalBytes: resolved.maxTotalBytes.value,
+    maxFileBytes: resolved.maxFileBytes.value,
+    maxEntries: resolved.maxEntries.value,
+    maxDepth: resolved.maxDepth.value,
     followSymlinksOutsideRoot: opts.followSymlinksOutsideRoot === true,
+    defaulted: {
+      maxFiles: resolved.maxFiles.defaulted,
+      maxTotalBytes: resolved.maxTotalBytes.defaulted,
+      maxFileBytes: resolved.maxFileBytes.defaulted,
+      maxEntries: resolved.maxEntries.defaulted,
+      maxDepth: resolved.maxDepth.defaulted,
+    },
   };
   const ttlMs = opts.ttlMs;
   if (ttlMs !== undefined && !z.number().min(0).safeParse(ttlMs).success) {
@@ -172,12 +227,24 @@ export function documentCollection(opts: {
       const ranked = activeRanker(filtered, cloneScope(scope));
       return packBlocks(ranked, maxTokens);
     },
-    ...unsupportedTiers,
+    async getTools() {
+      throw new KnowledgeError(KnowledgeErrorCode.tierNotSupported, 'tier 2 getTools');
+    },
+    async search() {
+      throw new KnowledgeError(KnowledgeErrorCode.tierNotSupported, 'tier 3 search');
+    },
   };
 }
 
-interface LoadLimits extends Record<LimitName, ReturnType<typeof resolveLimit>> {
+interface LoadLimits {
+  maxFiles: number;
+  maxTotalBytes: number;
+  maxFileBytes: number;
+  maxEntries: number;
+  maxDepth: number;
   followSymlinksOutsideRoot: boolean;
+  /** Which limits are framework defaults (not set by the app). */
+  defaulted: Record<LimitName, boolean>;
 }
 
 const warn = (root: string, message: string) =>
@@ -185,8 +252,8 @@ const warn = (root: string, message: string) =>
 
 /** Warning text when a limit stopped or skipped loading. */
 function limitHit(limits: LoadLimits, name: LimitName, what: string): string {
-  const { value, defaulted } = limits[name];
-  if (defaulted) {
+  const value = limits[name];
+  if (limits.defaulted[name]) {
     return `${what}: the default ${name}=${value} was reached, so some documents were NOT loaded. Pass ${name} with a higher value (or Number.POSITIVE_INFINITY) to load them.`;
   }
   return `${what}: ${name}=${value} was reached. Raise ${name} if needed.`;
@@ -226,7 +293,7 @@ async function* walkMarkdown(
   // then visit them in byte order of their names, the order 0.3.1 loaded documents in
   // (libuv sorts readdir results with strcmp). Load order is the documented tie-breaker
   // and decides which documents survive maxTokens / maxFiles / maxTotalBytes.
-  const budget = limits.maxEntries.value - counters.entries;
+  const budget = limits.maxEntries - counters.entries;
   const entries: Dirent[] = [];
   let overBudget = false;
   for await (const entry of handle) {
@@ -240,14 +307,14 @@ async function* walkMarkdown(
   entries.sort((a, b) => Buffer.compare(Buffer.from(a.name), Buffer.from(b.name)));
   for (const entry of entries) {
     const isDir = entry.isDirectory();
-    if (counters.entries >= limits.maxEntries.value) {
+    if (counters.entries >= limits.maxEntries) {
       counters.entriesCapped = true;
       return;
     }
     counters.entries++;
     const path = join(dir, entry.name);
     if (isDir) {
-      if (depth >= limits.maxDepth.value) {
+      if (depth >= limits.maxDepth) {
         counters.depthCapped = true;
         continue;
       }
@@ -313,7 +380,7 @@ async function openRegular(
       warnOnce(`skipped "${path}": it changed or left the root while it was being opened.`);
       return null;
     }
-    if (st.size > limits.maxFileBytes.value) {
+    if (st.size > limits.maxFileBytes) {
       await handle.close();
       warnOnce(limitHit(limits, 'maxFileBytes', `skipped "${path}" (${st.size} bytes)`));
       return null;
@@ -357,7 +424,7 @@ async function loadMarkdown(
     limitHit(limits, 'maxTotalBytes', `stopped loading after ${docs.length} documents`);
   try {
     while (stopReason === null) {
-      const want = Math.min(READ_CONCURRENCY, limits.maxFiles.value - docs.length);
+      const want = Math.min(READ_CONCURRENCY, limits.maxFiles - docs.length);
       if (want <= 0) {
         if (!(await walk.next()).done) {
           stopReason = limitHit(
@@ -386,7 +453,7 @@ async function loadMarkdown(
         const reserved: Array<{ handle: FileHandle; size: number; path: string }> = [];
         for (const file of opened) {
           if (!file) continue;
-          if (totalBytes + file.size > limits.maxTotalBytes.value) {
+          if (totalBytes + file.size > limits.maxTotalBytes) {
             stopReason = limitHit(
               limits,
               'maxTotalBytes',
@@ -410,7 +477,7 @@ async function loadMarkdown(
           // Invalid UTF-8 decodes to wider replacement characters; keep the budget exact.
           const bytes = Buffer.byteLength(text, 'utf8');
           totalBytes += bytes - file.size;
-          if (totalBytes > limits.maxTotalBytes.value) {
+          if (totalBytes > limits.maxTotalBytes) {
             totalBytes -= bytes;
             stopReason ??= bytesHit();
             continue;

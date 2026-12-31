@@ -1,12 +1,11 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { parseCookieHeader } from '@plumbus/core';
-import { LoginStartLimitWarning } from '../runtime/metrics.js';
-import type { LoginStartLimitSettings, NormalizedAuthRuntimeConfig } from '../config/types.js';
+import type { NormalizedAuthRuntimeConfig } from '../config/types.js';
 import type { ProviderAvailabilityMap } from '../providers/availability.js';
 import type { DiscoveredProvider } from '../providers/discovery.js';
 import { splitLoginQuery, type createLoginFlow } from '../flow/login-flow.js';
 import type { SessionManager } from '../sessions/manager.js';
-import { buildClearSessionCookieHeader } from '../sessions/cookie.js';
+import { readSessionCookie, buildClearSessionCookieHeader } from '../sessions/cookie.js';
 import { errorRedirectUrl, mapCallbackError, SECURITY_HEADERS } from './responses.js';
 import { randomToken } from '../crypto/random.js';
 import { isAuthStoreCapacityError } from '../stores/errors.js';
@@ -15,7 +14,36 @@ import {
   createLoginStartLimiter,
   isLoopbackOrPrivateIp,
   loginStartClient,
+  type LoginStartLimitSettings,
 } from './login-start-limit.js';
+
+/** One-time operator warnings about the login-start limiter's client addressing. */
+export const LoginStartLimitWarning = {
+  /** Limiter enabled while Fastify `trustProxy` is not configured. */
+  TrustProxyUnset: 'trust_proxy_unset',
+  /**
+   * First login start whose `request.ip` is a loopback / private / shared (CGNAT) /
+   * link-local address (the directly connected proxy, or an inner proxy hop `trustProxy`
+   * stopped at). Such an address is usually shared by all users, so it is not limited
+   * unless `transactions.loginStartLimit.limitPrivateClients` is `true`.
+   */
+  PrivateClientNotLimited: 'private_client_not_limited',
+  /**
+   * First login start whose client address is absent or not an IP literal (a Unix-socket
+   * listener, or a trusted proxy that forwards no usable client address). Every such
+   * request would share one quota, so the limit is not applied to it, whatever `trustProxy`.
+   */
+  UnknownClientNotLimited: 'unknown_client_not_limited',
+  /**
+   * First 429 to a public peer whose request carries a forwarding header
+   * (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`) while `trustProxy` is not configured:
+   * probably a CDN or proxy on a public address that all its users share.
+   */
+  ForwardedClientLimited: 'forwarded_client_limited',
+} as const;
+
+export type LoginStartLimitWarning =
+  (typeof LoginStartLimitWarning)[keyof typeof LoginStartLimitWarning];
 
 export interface AuthRouteDeps {
   config: NormalizedAuthRuntimeConfig;
@@ -23,6 +51,7 @@ export interface AuthRouteDeps {
   getDiscovered(providerId: string): DiscoveredProvider | undefined;
   loginFlow: ReturnType<typeof createLoginFlow>;
   sessions: SessionManager;
+  resolveClientSecret(providerId: string): Promise<string>;
   emitAudit?: (event: string, metadata?: Record<string, unknown>) => void;
   /** Called when `transactions.loginStartLimit` refuses a login start. */
   onLoginRateLimited?: (providerId: string) => void;
@@ -158,16 +187,6 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthRouteDeps): v
   const { config } = deps;
   const nowFn = deps.clock ?? (() => new Date());
   const base = config.basePath;
-
-  function applicationRedirect(path: string): string {
-    const { origin } = config.applicationBaseUrl;
-    // Prefix the validated path directly. Even a legacy transaction whose normalized
-    // path starts with // must never supply the destination host.
-    return origin === config.externalBaseUrl.origin && !path.startsWith('//')
-      ? path
-      : `${origin}${path}`;
-  }
-
   // One limiter per registered runtime; never shared across applications.
   // Absent (a hand-built normalized config) means the defaults, like an absent raw option.
   const limitSettings =
@@ -217,6 +236,9 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthRouteDeps): v
     // that trustProxy stopped at. It cannot be told apart from one intranet client, so it
     // is not limited unless `limitPrivateClients` opts in.
     if (!limitSettings.limitPrivateClients && isLoopbackOrPrivateIp(req.ip)) {
+      // A directly connected private peer (no trustProxy, or trustProxy that forwarded
+      // nothing) is indistinguishable from a shared proxy: limiting it would refuse
+      // legitimate users, so it is not limited (warned once).
       warnOnce(
         LoginStartLimitWarning.PrivateClientNotLimited,
         privateClientNotLimitedMessage(req.ip),
@@ -257,7 +279,31 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthRouteDeps): v
     if (!config.defaultProvider) {
       return reply.code(404).send({ error: 'no_default_provider' });
     }
-    return startLogin(req, reply, config.defaultProvider, 'default');
+    const client = loginStartClient(req.ip);
+    if (refuseIfRateLimited(req, reply, config.defaultProvider, client)) {
+      return reply;
+    }
+    const split = splitLoginQuery(
+      req.query as Record<string, string | undefined>,
+      config.loginContext?.params ?? [],
+    );
+    try {
+      const result = await deps.loginFlow.startLogin({
+        providerId: config.defaultProvider,
+        returnTo: split.returnTo,
+        query: {},
+        contextParams: split.contextParams,
+        cookies: parseCookies(req),
+        clientBucket: client.fairnessBucket,
+      });
+      if (result.bindingCookie) {
+        reply.header('Set-Cookie', result.bindingCookie);
+      }
+      deps.emitAudit?.('auth.login.started', { providerId: config.defaultProvider });
+      return reply.redirect(result.redirectUrl);
+    } catch (error) {
+      return replyLoginStartError(reply, error);
+    }
   });
 
   app.get(`${base}/login/:provider`, async (req, reply) => {
@@ -266,15 +312,6 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthRouteDeps): v
     if (!providerId || !config.providers[providerId]) {
       return reply.code(404).send({ error: 'unknown_provider' });
     }
-    return startLogin(req, reply, providerId, 'named');
-  });
-
-  async function startLogin(
-    req: FastifyRequest,
-    reply: FastifyReply,
-    providerId: string,
-    route: 'default' | 'named',
-  ) {
     const client = loginStartClient(req.ip);
     if (refuseIfRateLimited(req, reply, providerId, client)) {
       return reply;
@@ -287,7 +324,7 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthRouteDeps): v
       const result = await deps.loginFlow.startLogin({
         providerId,
         returnTo: split.returnTo,
-        query: route === 'named' ? split.providerParams : {},
+        query: split.providerParams,
         contextParams: split.contextParams,
         cookies: parseCookies(req),
         clientBucket: client.fairnessBucket,
@@ -300,7 +337,7 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthRouteDeps): v
     } catch (error) {
       return replyLoginStartError(reply, error);
     }
-  }
+  });
 
   app.get(`${base}/callback/:provider`, async (req, reply) => {
     applySecurityHeaders(reply);
@@ -319,7 +356,7 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthRouteDeps): v
       });
       reply.header('Set-Cookie', result.setCookie);
       deps.emitAudit?.('auth.login.succeeded', { providerId, requestId });
-      return reply.redirect(applicationRedirect(result.returnTo), 303);
+      return reply.redirect(result.returnTo, 303);
     } catch (error) {
       const code = mapCallbackError(error);
       if (error instanceof Error && error.message === 'login_cancelled') {
@@ -335,22 +372,28 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthRouteDeps): v
       } else {
         deps.emitAudit?.('auth.login.failed', { providerId, requestId });
       }
-      const path = errorRedirectUrl(config.errorPath, code, requestId);
-      return reply.redirect(applicationRedirect(path), 303);
+      return reply.redirect(errorRedirectUrl(config.errorPath, code, requestId), 303);
     }
   });
 
   app.get(`${base}/session`, async (req, reply) => {
     applySecurityHeaders(reply);
-    const {
-      result: authResult,
-      csrfToken,
-      expiresAt,
-    } = await deps.sessions.inspectSession({
-      cookies: parseCookies(req),
-      method: 'GET',
-      now: nowFn(),
-    });
+    const cookies = parseCookies(req);
+    const now = nowFn();
+    const inspected = deps.sessions.inspectSession
+      ? await deps.sessions.inspectSession({
+          cookies,
+          method: 'GET',
+          now,
+        })
+      : {
+          result: await deps.sessions.authenticateSession({
+            cookies,
+            method: 'GET',
+            now,
+          }),
+        };
+    const authResult = inspected.result;
     if (authResult.status === 'unavailable') {
       return reply.code(503).send({ error: 'authentication_unavailable' });
     }
@@ -360,6 +403,15 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthRouteDeps): v
       }
       return reply.send({ authenticated: false });
     }
+    const cookieValue = cookies[config.session.cookieName];
+    const csrfToken =
+      inspected.csrfToken !== undefined
+        ? inspected.csrfToken
+        : await deps.sessions.getCsrfForCookie(cookieValue, now);
+    const expiresAt =
+      inspected.expiresAt !== undefined
+        ? inspected.expiresAt
+        : await deps.sessions.getSessionExpiry(cookieValue, now);
     return reply.send({
       authenticated: true,
       user: {
@@ -378,8 +430,9 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthRouteDeps): v
 
   app.post(`${base}/logout`, async (req, reply) => {
     applySecurityHeaders(reply);
+    const cookies = parseCookies(req);
     const logout = await deps.sessions.prepareLogout({
-      cookies: parseCookies(req),
+      cookies,
       origin: typeof req.headers.origin === 'string' ? req.headers.origin : undefined,
       csrfToken:
         typeof req.headers['x-csrf-token'] === 'string' ? req.headers['x-csrf-token'] : undefined,
@@ -389,7 +442,8 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthRouteDeps): v
       return reply.code(403).send({ error: 'csrf_failed' });
     }
 
-    await deps.sessions.deleteSession(logout.cookieValue);
+    const cookieValue = readSessionCookie(cookies, config.session.cookieName);
+    await deps.sessions.deleteSession(logout.cookieValue ?? cookieValue);
     reply.header('Set-Cookie', buildClearSessionCookieHeader(config));
     deps.emitAudit?.('auth.logout', {});
 

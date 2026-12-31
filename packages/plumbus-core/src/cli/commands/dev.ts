@@ -4,16 +4,20 @@
 
 import type { Command } from 'commander';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
+import { PromptRegistry } from '../../ai/prompt-registry.js';
+import { loadAppConfig, loadConfig, validateConfig } from '../../config/index.js';
 import {
   closeDatabaseConnection,
-  resolveDatabaseConnection,
   type DatabaseConnection,
+  resolveDatabaseConnection,
 } from '../../data/connection.js';
-import { loadAppConfig, loadConfig, validateConfig } from '../../config/index.js';
-import { createRuntimeRegistries } from '../../runtime/registries.js';
+import { EntityRegistry } from '../../data/registry.js';
+import { logHookError } from '../../errors/hook-log.js';
 import { ConsumerRegistry } from '../../events/consumer-registry.js';
-import type { PlumbusServer } from '../../server/bootstrap.js';
-import { createServer } from '../../server/bootstrap.js';
+import { EventRegistry } from '../../events/registry.js';
+import { CapabilityRegistry } from '../../execution/capability-registry.js';
+import { FlowRegistry } from '../../flows/registry.js';
+import { createPlumbusMetrics } from '../../observability/metrics.js';
 import {
   discoverRuntimeResources,
   needsJobQueuePublish,
@@ -26,9 +30,9 @@ import {
 import { loadServerExtensions } from '../../runtime/load-extensions.js';
 import { resolveRuntimeQueues } from '../../runtime/queue-factory.js';
 import { startWorkerPool } from '../../runtime/start-worker-pool.js';
-import { createPlumbusMetrics } from '../../observability/metrics.js';
+import type { PlumbusServer } from '../../server/bootstrap.js';
+import { createServer } from '../../server/bootstrap.js';
 import type { WorkerPool } from '../../worker/bootstrap.js';
-import { registerProcessLifecycle } from '../process-lifecycle.js';
 import { info, error as logError, warn } from '../utils.js';
 
 export interface DevOptions {
@@ -127,9 +131,25 @@ export async function startDevServer(
       `${resources.flows.length} flows, ${resources.events.length} events, ${resources.prompts.length} prompts`,
   );
 
-  const { capabilities, entities, events, flows, promptRegistry } =
-    createRuntimeRegistries(resources);
+  // Populate registries
+  const capabilities = new CapabilityRegistry();
+  capabilities.registerAll(resources.capabilities);
+
+  const entities = new EntityRegistry();
+  entities.registerAll(resources.entities);
+
+  const events = new EventRegistry();
+  events.registerAll(resources.events);
+
+  const flows = new FlowRegistry();
+  flows.registerAll(resources.flows);
+
   const consumers = new ConsumerRegistry();
+
+  const promptRegistry = new PromptRegistry();
+  for (const prompt of resources.prompts) {
+    promptRegistry.register(prompt);
+  }
 
   // Connect to database, load server extensions, and initialize queues concurrently
   // while preserving error-reporting priority and deterministic log order.
@@ -178,7 +198,6 @@ export async function startDevServer(
   const workerNeeded = needsWorkerPool(resources) && shouldStartWorkerPool(runtimeRole);
   const jobQueueNeeded = needsJobQueuePublish(resources);
   const metrics = workerNeeded ? createPlumbusMetrics() : undefined;
-  const idempotencyStore = resolveIdempotencyStoreExtension(extensions.idempotencyStore, db);
 
   const server = createServer({
     config,
@@ -201,7 +220,7 @@ export async function startDevServer(
     decisions: extensions.decisions,
     enableStrictStructuredOutputs: extensions.enableStrictStructuredOutputs,
     authenticationRuntime: extensions.authenticationRuntime,
-    idempotencyStore,
+    idempotencyStore: resolveIdempotencyStoreExtension(extensions.idempotencyStore, db),
     aiSpendLimiter: resolveAISpendLimiterExtension(extensions.aiSpendLimiter, db),
     jobQueue: jobQueueNeeded ? queues.jobs : undefined,
     checkQueueReadiness: queues.isDurable ? queues.pingRedis : undefined,
@@ -211,6 +230,8 @@ export async function startDevServer(
     }),
   });
 
+  // Graceful shutdown handler
+  let shuttingDown = false;
   let workerPool: WorkerPool | undefined;
 
   if (workerNeeded) {
@@ -224,28 +245,77 @@ export async function startDevServer(
       flows,
       consumers,
       promptRegistry,
-      extensions: { ...extensions, idempotencyStore },
+      extensions,
       metrics,
     });
     info('Worker pool started');
   }
 
-  const shutdown = registerProcessLifecycle({
-    onProcessError: extensions.onProcessError,
-    worker: workerPool && {
-      shutdownTimeoutMs: config.queue.shutdownTimeoutMs,
-      durable: queues.isDurable,
-    },
-    stop: async () => {
-      if (workerPool) {
-        await workerPool.stop();
-        info('Worker pool stopped');
-      }
-      await server.stop();
-      await closeDatabaseConnection(dbConnection);
-      info('Server stopped');
-    },
-  });
+  const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    info('Graceful shutdown initiated...');
+    // In-flight work can hang indefinitely (e.g. a wedged provider socket
+    // inside a flow step keeps workerPool.stop() waiting forever). Never let
+    // that turn a Ctrl+C or closed terminal into a headless zombie worker
+    // that keeps polling the shared DB: force-exit after a hard deadline.
+    const deadline = setTimeout(() => {
+      logError('Graceful shutdown timed out after 10s — forcing exit');
+      process.exit(1);
+    }, 10_000);
+    deadline.unref();
+    if (workerPool) {
+      await workerPool.stop();
+      info('Worker pool stopped');
+    }
+    await server.stop();
+    await closeDatabaseConnection(dbConnection);
+    clearTimeout(deadline);
+    info('Server stopped');
+  };
+
+  const onSignal = () => {
+    if (shuttingDown) {
+      logError('Second signal received during shutdown — forcing exit');
+      process.exit(130);
+    }
+    void shutdown();
+  };
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
+
+  // Process-level error handlers — catch crashes that bypass capability/flow hooks
+  if (extensions.onProcessError) {
+    const errorHook = extensions.onProcessError;
+    process.on('uncaughtException', (err) => {
+      logError(`Uncaught exception: ${err.message}`);
+      Promise.resolve(
+        errorHook({
+          source: 'uncaughtException',
+          message: err.message,
+          stack: err.stack,
+        }),
+      ).catch((hookErr) => {
+        logHookError('onProcessError', hookErr);
+      });
+    });
+    process.on('unhandledRejection', (reason) => {
+      const message =
+        reason instanceof Error ? reason.message : String(reason ?? 'Unknown rejection');
+      const stack = reason instanceof Error ? reason.stack : undefined;
+      logError(`Unhandled rejection: ${message}`);
+      Promise.resolve(
+        errorHook({
+          source: 'unhandledRejection',
+          message,
+          stack,
+        }),
+      ).catch((hookErr) => {
+        logHookError('onProcessError', hookErr);
+      });
+    });
+    info('Process-level error handlers registered');
+  }
 
   // Start listening
   const address = await server.start();

@@ -48,15 +48,6 @@ The `plumbus voice` CLI shares its base runtime bootstrap with `plumbus mcp serv
 - Avoid putting the token in the URL.
 - Rotate rather than reusing long-lived browser-visible secrets.
 
-## Push-to-talk input
-
-The controller treats `ptt.up.input` as untrusted. It reserves `projectId`,
-`sessionId`, `tenantId` and `userId` for the server even when those values are
-absent. Supply project attribution through server-side `brainInput`. All
-server-provided fields take precedence over client fields with the same
-name, including `language`. Validate any extra client fields in the app
-before using them in a capability.
-
 ## `web-speech` trust rule
 
 `web-speech` is attractive because it removes vendor keys, but it is still a trust downgrade compared to server STT. Use it when speed and simplicity matter more than transcript authority.

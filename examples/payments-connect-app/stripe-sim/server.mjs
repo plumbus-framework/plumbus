@@ -357,6 +357,7 @@ export function createStripeSimulator({ Fastify, baseUrl, log = () => {} }) {
       if (destination) requireTransfers(destination);
       if (data.on_behalf_of) requireCards(data.on_behalf_of);
     }
+    if (account && fee > 0 && state.accounts.get(account) === undefined) throw missing('account', account);
     return {
       application_fee_amount: fee || null,
       transfer_data: destination ? { destination } : null,
@@ -1565,7 +1566,7 @@ export function createStripeSimulator({ Fastify, baseUrl, log = () => {} }) {
     if (inv.customer !== body.customer) throw invalid('The invoice belongs to another customer.');
     const quantity = int(body.quantity, 1);
     const unit = Number(body.unit_amount_decimal ?? body.amount ?? 0);
-    const line = { id: id('il'), amount: Math.round(unit * quantity), quantity, description: body.description ?? null, currency: body.currency ?? inv.currency, metadata: body.metadata ?? {} };
+    const line = { id: id('il'), amount: Math.round(unit * quantity), quantity, description: body.description ?? null };
     inv.lines.push(line);
     inv.subtotal += line.amount;
     return { id: id('ii'), object: 'invoiceitem', invoice: inv.id, amount: line.amount, quantity, description: line.description };
@@ -1900,7 +1901,10 @@ export function createStripeSimulator({ Fastify, baseUrl, log = () => {} }) {
     }
 
     if (session.mode === 'subscription') {
-      const sub = newSubscription(account, customer, session.items, session.sub);
+      const sub = newSubscription(account, customer, session.items, {
+        ...session.sub,
+        metadata: session.sub.metadata,
+      });
       session.subscription = sub.id;
       Object.assign(session, { status: 'complete', payment_status: sub.status === 'trialing' ? 'no_payment_required' : 'paid' });
       const inv = billSubscription(sub, { paid: true, reason: 'subscription_create' });
@@ -1935,14 +1939,24 @@ export function createStripeSimulator({ Fastify, baseUrl, log = () => {} }) {
       capture_method: session.pi.capture_method === 'manual' ? 'manual' : 'automatic',
     });
     if ((pi.application_fee_amount ?? 0) > total) throw invalid('The application fee cannot exceed the amount paid.');
-    const delayed = truthy(input.async);
-    if (delayed) {
+    if (truthy(input.async)) {
       // A bank debit: Checkout completes unpaid while the payment is processing;
       // /_sim/payments/:pi/settle later succeeds or fails it (async_payment_* events).
       pi.status = 'processing';
-    } else {
-      succeed(pi);
+      Object.assign(session, {
+        status: 'complete',
+        payment_status: 'unpaid',
+        payment_intent: pi.id,
+        amount_subtotal: subtotal,
+        amount_discount: discount,
+        amount_tax: tax,
+        amount_total: total,
+      });
+      await emit('checkout.session.completed', account, sessionView(session));
+      await emit('payment_intent.processing', account, intentView(pi));
+      return session;
     }
+    succeed(pi);
     Object.assign(session, {
       status: 'complete',
       payment_status: pi.status === 'succeeded' ? 'paid' : 'unpaid',
@@ -1953,8 +1967,7 @@ export function createStripeSimulator({ Fastify, baseUrl, log = () => {} }) {
       amount_total: total,
     });
     await emit('checkout.session.completed', account, sessionView(session));
-    if (delayed) await emit('payment_intent.processing', account, intentView(pi));
-    else if (pi.status === 'requires_capture') await emit('payment_intent.amount_capturable_updated', account, intentView(pi));
+    if (pi.status === 'requires_capture') await emit('payment_intent.amount_capturable_updated', account, intentView(pi));
     return session;
   }
 

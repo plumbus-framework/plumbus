@@ -29,15 +29,6 @@ export interface CreateOptions {
 
 function generateCiWorkflow(monorepo: boolean): string {
   const verifyCmd = monorepo ? 'pnpm --filter "./backend" run verify --json' : 'pnpm verify --json';
-  const setup = `      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 10.32.0
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile`;
   return `name: CI
 
 on:
@@ -53,7 +44,15 @@ jobs:
   checks:
     runs-on: ubuntu-latest
     steps:
-${setup}
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.32.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
       - run: pnpm lint
       - run: pnpm format:check
       - run: pnpm typecheck
@@ -62,7 +61,15 @@ ${setup}
   test:
     runs-on: ubuntu-latest
     steps:
-${setup}
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.32.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
       - run: pnpm test
 `;
 }
@@ -86,107 +93,86 @@ function validateCreateInputs(appName: string, options: CreateOptions): void {
   }
 }
 
-const biomeConfig = JSON.stringify(
-  {
-    $schema: 'https://biomejs.dev/schemas/2.4.6/schema.json',
-    linter: { enabled: true, rules: { recommended: true } },
-    formatter: { enabled: true, indentStyle: 'space', indentWidth: 2, lineWidth: 100 },
-    files: {
-      includes: ['**', '!**/node_modules', '!**/dist', '!**/.plumbus/generated'],
-    },
-  },
-  null,
-  2,
-);
-const editorSettings = JSON.stringify(
-  {
-    'editor.defaultFormatter': 'biomejs.biome',
-    'editor.formatOnSave': true,
-    'editor.codeActionsOnSave': { 'quickfix.biome': 'explicit' },
-  },
-  null,
-  2,
-);
+/** Generate the repository directory structure for a new Plumbus app */
+export function generateProjectStructure(
+  appName: string,
+  options: CreateOptions,
+): Map<string, string> {
+  validateCreateInputs(appName, options);
+  if (options.monorepo) {
+    return generateMonorepoStructure(appName, options);
+  }
 
-function envExample(kebab: string): string {
-  return `DB_HOST=localhost
-DB_PORT=5432
-DB_NAME=${kebab}
-DB_USER=postgres
-DB_PASSWORD=
-QUEUE_HOST=localhost
-QUEUE_PORT=6379
-AI_API_KEY=
-`;
-}
+  const files = new Map<string, string>();
 
-function backendPackage(kebab: string, monorepo: boolean): string {
-  return JSON.stringify(
-    {
-      name: monorepo ? `@${kebab}/backend` : kebab,
-      version: '0.1.0',
-      type: 'module',
-      scripts: {
-        dev: 'plumbus dev',
-        build: 'tsc -b',
-        test: 'plumbus test',
-        typecheck: 'tsc --noEmit',
-        lint: 'biome lint ./app',
-        format: 'biome format --write ./app',
-        'format:check': 'biome format ./app',
-        'migrate:generate': 'plumbus migrate generate',
-        'migrate:apply': 'plumbus migrate apply',
-        verify: 'plumbus verify',
+  // package.json
+  files.set(
+    'package.json',
+    JSON.stringify(
+      {
+        name: toKebabCase(appName),
+        version: '0.1.0',
+        type: 'module',
+        scripts: {
+          dev: 'plumbus dev',
+          build: 'tsc -b',
+          test: 'plumbus test',
+          typecheck: 'tsc --noEmit',
+          lint: 'biome lint ./app',
+          format: 'biome format --write ./app',
+          'format:check': 'biome format ./app',
+          'migrate:generate': 'plumbus migrate generate',
+          'migrate:apply': 'plumbus migrate apply',
+          verify: 'plumbus verify',
+        },
+        dependencies: {
+          '@plumbus/core': `^${cliVersion()}`,
+        },
+        devDependencies: {
+          '@biomejs/biome': '^2.4.6',
+          typescript: '^5.7.0',
+          '@types/node': '^22.0.0',
+        },
       },
-      dependencies: {
-        '@plumbus/core': `^${cliVersion()}`,
-        ...(monorepo ? { [`@${kebab}/shared`]: 'workspace:*' } : {}),
-      },
-      devDependencies: {
-        '@biomejs/biome': '^2.4.6',
-        typescript: '^5.7.0',
-        '@types/node': '^22.0.0',
-      },
-    },
-    null,
-    2,
+      null,
+      2,
+    ),
   );
-}
 
-function baseTsConfig(monorepo: boolean): string {
-  return JSON.stringify(
-    {
-      compilerOptions: {
-        target: 'ES2022',
-        module: 'Node16',
-        moduleResolution: 'Node16',
-        strict: true,
-        esModuleInterop: true,
-        ...(!monorepo && { outDir: 'dist' }),
-        declaration: true,
-        declarationMap: true,
-        sourceMap: true,
-        noUnusedLocals: true,
-        noUnusedParameters: true,
-        noUncheckedIndexedAccess: true,
+  // tsconfig
+  files.set(
+    'tsconfig.json',
+    JSON.stringify(
+      {
+        compilerOptions: {
+          target: 'ES2022',
+          module: 'Node16',
+          moduleResolution: 'Node16',
+          strict: true,
+          esModuleInterop: true,
+          outDir: 'dist',
+          declaration: true,
+          declarationMap: true,
+          sourceMap: true,
+          noUnusedLocals: true,
+          noUnusedParameters: true,
+          noUncheckedIndexedAccess: true,
+        },
+        include: ['app', 'config'],
+        exclude: ['node_modules', 'dist'],
       },
-      ...(!monorepo && { include: ['app', 'config'] }),
-      exclude: ['node_modules', 'dist'],
-    },
-    null,
-    2,
+      null,
+      2,
+    ),
   );
-}
 
-function addAppFiles(files: Map<string, string>, kebab: string, options: CreateOptions): void {
-  const prefix = options.monorepo ? 'backend/' : '';
   // App config
   const complianceArr = options.compliance
     ? options.compliance.split(',').map((c) => `"${c.trim()}"`)
     : [];
 
   files.set(
-    `${prefix}config/app.config.ts`,
+    'config/app.config.ts',
     `import type { PlumbusConfig } from "@plumbus/core";
 
 export const config: PlumbusConfig = {
@@ -194,7 +180,7 @@ export const config: PlumbusConfig = {
   database: {
     host: process.env["DB_HOST"] ?? "localhost",
     port: Number(process.env["DB_PORT"] ?? 5432),
-    database: process.env["DB_NAME"] ?? "${kebab}",
+    database: process.env["DB_NAME"] ?? "${toKebabCase(appName)}",
     user: process.env["DB_USER"] ?? "postgres",
     password: process.env["DB_PASSWORD"] ?? "",
   },
@@ -211,7 +197,7 @@ export const config: PlumbusConfig = {
 
   // AI config
   files.set(
-    `${prefix}config/ai.config.ts`,
+    'config/ai.config.ts',
     `// AI provider configuration
 export const aiConfig = {
   provider: "${options.ai ?? 'openai'}",
@@ -222,30 +208,12 @@ export const aiConfig = {
   );
 
   // Directory stubs
-  files.set(`${prefix}app/capabilities/.gitkeep`, '');
-  files.set(`${prefix}app/entities/.gitkeep`, '');
-  files.set(`${prefix}app/flows/.gitkeep`, '');
-  files.set(`${prefix}app/events/.gitkeep`, '');
-  files.set(`${prefix}app/prompts/.gitkeep`, '');
-  files.set(`${prefix}app/compliance/overrides/.gitkeep`, '');
-}
-
-/** Generate the repository directory structure for a new Plumbus app */
-export function generateProjectStructure(
-  appName: string,
-  options: CreateOptions,
-): Map<string, string> {
-  validateCreateInputs(appName, options);
-  if (options.monorepo) {
-    return generateMonorepoStructure(appName, options);
-  }
-
-  const files = new Map<string, string>();
-
-  const kebab = toKebabCase(appName);
-  files.set('package.json', backendPackage(kebab, false));
-  files.set('tsconfig.json', baseTsConfig(false));
-  addAppFiles(files, kebab, options);
+  files.set('app/capabilities/.gitkeep', '');
+  files.set('app/entities/.gitkeep', '');
+  files.set('app/flows/.gitkeep', '');
+  files.set('app/events/.gitkeep', '');
+  files.set('app/prompts/.gitkeep', '');
+  files.set('app/compliance/overrides/.gitkeep', '');
 
   // .gitignore
   files.set(
@@ -258,9 +226,62 @@ dist/
 `,
   );
 
-  files.set('biome.json', biomeConfig);
-  files.set('.vscode/settings.json', editorSettings);
-  files.set('.env.example', envExample(kebab));
+  // biome.json
+  files.set(
+    'biome.json',
+    JSON.stringify(
+      {
+        $schema: 'https://biomejs.dev/schemas/2.4.6/schema.json',
+        linter: {
+          enabled: true,
+          rules: {
+            recommended: true,
+          },
+        },
+        formatter: {
+          enabled: true,
+          indentStyle: 'space',
+          indentWidth: 2,
+          lineWidth: 100,
+        },
+        files: {
+          includes: ['**', '!**/node_modules', '!**/dist', '!**/.plumbus/generated'],
+        },
+      },
+      null,
+      2,
+    ),
+  );
+
+  // .vscode/settings.json
+  files.set(
+    '.vscode/settings.json',
+    JSON.stringify(
+      {
+        'editor.defaultFormatter': 'biomejs.biome',
+        'editor.formatOnSave': true,
+        'editor.codeActionsOnSave': {
+          'quickfix.biome': 'explicit',
+        },
+      },
+      null,
+      2,
+    ),
+  );
+
+  // .env.example
+  files.set(
+    '.env.example',
+    `DB_HOST=localhost
+DB_PORT=5432
+DB_NAME=${toKebabCase(appName)}
+DB_USER=postgres
+DB_PASSWORD=
+QUEUE_HOST=localhost
+QUEUE_PORT=6379
+AI_API_KEY=
+`,
+  );
 
   // README
   files.set(
@@ -332,9 +353,40 @@ function generateMonorepoStructure(appName: string, options: CreateOptions): Map
     ),
   );
 
-  files.set('tsconfig.base.json', baseTsConfig(true));
+  const tsconfigBase = {
+    compilerOptions: {
+      target: 'ES2022',
+      module: 'Node16',
+      moduleResolution: 'Node16',
+      strict: true,
+      esModuleInterop: true,
+      declaration: true,
+      declarationMap: true,
+      sourceMap: true,
+      noUnusedLocals: true,
+      noUnusedParameters: true,
+      noUncheckedIndexedAccess: true,
+    },
+    exclude: ['node_modules', 'dist'],
+  };
 
-  files.set('biome.json', biomeConfig);
+  files.set('tsconfig.base.json', JSON.stringify(tsconfigBase, null, 2));
+
+  files.set(
+    'biome.json',
+    JSON.stringify(
+      {
+        $schema: 'https://biomejs.dev/schemas/2.4.6/schema.json',
+        linter: { enabled: true, rules: { recommended: true } },
+        formatter: { enabled: true, indentStyle: 'space', indentWidth: 2, lineWidth: 100 },
+        files: {
+          includes: ['**', '!**/node_modules', '!**/dist', '!**/.plumbus/generated'],
+        },
+      },
+      null,
+      2,
+    ),
+  );
 
   files.set(
     '.gitignore',
@@ -346,9 +398,31 @@ dist/
 `,
   );
 
-  files.set('backend/.env.example', envExample(kebab));
+  files.set(
+    'backend/.env.example',
+    `DB_HOST=localhost
+DB_PORT=5432
+DB_NAME=${kebab}
+DB_USER=postgres
+DB_PASSWORD=
+QUEUE_HOST=localhost
+QUEUE_PORT=6379
+AI_API_KEY=
+`,
+  );
 
-  files.set('.vscode/settings.json', editorSettings);
+  files.set(
+    '.vscode/settings.json',
+    JSON.stringify(
+      {
+        'editor.defaultFormatter': 'biomejs.biome',
+        'editor.formatOnSave': true,
+        'editor.codeActionsOnSave': { 'quickfix.biome': 'explicit' },
+      },
+      null,
+      2,
+    ),
+  );
 
   files.set(
     'README.md',
@@ -377,7 +451,39 @@ libs/shared/      # Shared type definitions (generated by plumbus generate)
 
   // ── Backend package ──
 
-  files.set('backend/package.json', backendPackage(kebab, true));
+  files.set(
+    'backend/package.json',
+    JSON.stringify(
+      {
+        name: `@${kebab}/backend`,
+        version: '0.1.0',
+        type: 'module',
+        scripts: {
+          dev: 'plumbus dev',
+          build: 'tsc -b',
+          test: 'plumbus test',
+          typecheck: 'tsc --noEmit',
+          lint: 'biome lint ./app',
+          format: 'biome format --write ./app',
+          'format:check': 'biome format ./app',
+          'migrate:generate': 'plumbus migrate generate',
+          'migrate:apply': 'plumbus migrate apply',
+          verify: 'plumbus verify',
+        },
+        dependencies: {
+          '@plumbus/core': `^${cliVersion()}`,
+          [`@${kebab}/shared`]: 'workspace:*',
+        },
+        devDependencies: {
+          '@biomejs/biome': '^2.4.6',
+          typescript: '^5.7.0',
+          '@types/node': '^22.0.0',
+        },
+      },
+      null,
+      2,
+    ),
+  );
 
   files.set(
     'backend/tsconfig.json',
@@ -392,7 +498,53 @@ libs/shared/      # Shared type definitions (generated by plumbus generate)
     ),
   );
 
-  addAppFiles(files, kebab, options);
+  // App config
+  const complianceArr = options.compliance
+    ? options.compliance.split(',').map((c) => `"${c.trim()}"`)
+    : [];
+
+  files.set(
+    'backend/config/app.config.ts',
+    `import type { PlumbusConfig } from "@plumbus/core";
+
+export const config: PlumbusConfig = {
+  environment: "development",
+  database: {
+    host: process.env["DB_HOST"] ?? "localhost",
+    port: Number(process.env["DB_PORT"] ?? 5432),
+    database: process.env["DB_NAME"] ?? "${kebab}",
+    user: process.env["DB_USER"] ?? "postgres",
+    password: process.env["DB_PASSWORD"] ?? "",
+  },
+  queue: {
+    host: process.env["QUEUE_HOST"] ?? "localhost",
+    port: Number(process.env["QUEUE_PORT"] ?? 6379),
+  },
+  auth: {
+    provider: "${options.auth ?? 'jwt'}",
+  },${options.ai ? `\n  ai: {\n    provider: "${options.ai}",\n    apiKey: process.env["AI_API_KEY"] ?? "",\n  },` : ''}${complianceArr.length > 0 ? `\n  complianceProfiles: [${complianceArr.join(', ')}],` : ''}
+};
+`,
+  );
+
+  files.set(
+    'backend/config/ai.config.ts',
+    `// AI provider configuration
+export const aiConfig = {
+  provider: "${options.ai ?? 'openai'}",
+  defaultModel: "gpt-4o-mini",
+  embeddingModel: "text-embedding-3-small",
+};
+`,
+  );
+
+  // Backend directory stubs
+  files.set('backend/app/capabilities/.gitkeep', '');
+  files.set('backend/app/entities/.gitkeep', '');
+  files.set('backend/app/flows/.gitkeep', '');
+  files.set('backend/app/events/.gitkeep', '');
+  files.set('backend/app/prompts/.gitkeep', '');
+  files.set('backend/app/compliance/overrides/.gitkeep', '');
 
   // ── Frontend package ──
 

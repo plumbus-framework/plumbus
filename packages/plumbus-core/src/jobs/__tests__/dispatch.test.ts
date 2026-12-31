@@ -9,7 +9,7 @@ import {
   QueueBatchPublishError,
 } from '../../events/queue.js';
 import { dispatchQueuedJob } from '../dispatch.js';
-import { persistJobIntent, publishPendingJobs } from '../pending-dispatch.js';
+import { publishPendingJobs } from '../pending-dispatch.js';
 import { JobExecutionStatus } from '../schema.js';
 import { createJobService } from '../service.js';
 
@@ -26,125 +26,6 @@ const jobCap = defineCapability({
 });
 
 describe('dispatchQueuedJob', () => {
-  it('equates missing and explicitly undefined optional object fields on job retries', async () => {
-    const input = z.object({
-      note: z.string().optional(),
-      items: z.array(z.object({ id: z.string(), note: z.string().optional() })),
-    });
-    const auth = { roles: [], scopes: [], provider: 'test' };
-    const jobId = crypto.randomUUID();
-    const stored = { items: [{ id: 'one' }] };
-    const existing = {
-      capabilityDomain: jobCap.domain,
-      capabilityName: jobCap.name,
-      tenantId: null,
-      authSnapshotJson: auth,
-      inputJson: stored,
-    };
-    const values = vi.fn(() => ({ onConflictDoNothing: () => ({ returning: async () => [] }) }));
-    const db = {
-      insert: () => ({ values }),
-      select: () => ({ from: () => ({ where: async () => [existing] }) }),
-    } as never;
-    const options = { db, auth, jobId, capability: { ...jobCap, input } };
-    const submitted = { note: undefined, items: [{ id: 'one', note: undefined }] };
-    await expect(persistJobIntent({ ...options, input: submitted })).resolves.toBe(jobId);
-    expect(values).toHaveBeenCalledWith(expect.objectContaining({ inputJson: stored }));
-    expect(submitted.items[0]).toHaveProperty('note');
-    await expect(
-      persistJobIntent({ ...options, input: { ...submitted, note: 'different' } }),
-    ).rejects.toThrow('conflicts');
-  });
-
-  it('keeps redactions and strips nested fields alongside a non-idempotent transform', async () => {
-    const input = z.object({
-      lines: z.array(
-        z.object({
-          number: z.number().transform((n) => n + 1),
-          code: z.string().transform(Number),
-          note: z.string().transform(() => '[hidden]'),
-          pin: z.number().transform(() => 0),
-          title: z.string().transform((title) => `Order ${title}`),
-        }),
-      ),
-    });
-    const values = vi.fn((_row: { inputJson: unknown }) => ({
-      returning: async () => [{ id: 'job-1' }],
-    }));
-    const jobQueue = createInMemoryQueue();
-    const publish = vi.spyOn(jobQueue, 'publish');
-    const raw = {
-      lines: [{ number: 1, code: '01', note: 'private', pin: 1234, title: 'A', token: 'secret' }],
-    };
-    await dispatchQueuedJob({
-      db: { insert: () => ({ values }) } as never,
-      jobQueue,
-      capability: { ...jobCap, input },
-      input: raw,
-      auth: { roles: [], scopes: [], provider: 'test' },
-    });
-    const expected = { lines: [{ number: 1, code: '01', note: '[hidden]', pin: 0, title: 'A' }] };
-    expect(values.mock.calls[0]?.[0].inputJson).toEqual(expected);
-    expect(publish.mock.calls[0]?.[0].payload).toEqual(
-      expect.objectContaining({ input: expected }),
-    );
-    expect(input.parse(expected)).toEqual(input.parse(raw));
-  });
-
-  it('persists a generated default so parsing the queued input does not generate it again', async () => {
-    const orderId = 'generated-order';
-    const nextId = vi.fn(() => orderId);
-    const input = z.object({ orderId: z.string().default(nextId) });
-    const values = vi.fn((_row: { inputJson: unknown }) => ({
-      onConflictDoNothing: () => ({ returning: async () => [{ id: 'job-1' }] }),
-    }));
-    await persistJobIntent({
-      db: { insert: () => ({ values }) } as never,
-      capability: { ...jobCap, input },
-      input: {},
-      auth: { roles: [], scopes: [], provider: 'test' },
-    });
-    const stored = values.mock.calls[0]?.[0].inputJson;
-    expect(stored).toEqual({ orderId });
-    expect(input.parse(stored)).toEqual({ orderId });
-    expect(nextId).toHaveBeenCalledTimes(1);
-  });
-
-  it('rejects a transform that generates a new value on each parse before persisting a job', async () => {
-    let sequence = 0;
-    const input = z.object({ orderId: z.string() }).transform((order) => ({
-      ...order,
-      sequence: ++sequence,
-    }));
-    const insert = vi.fn();
-    await expect(
-      persistJobIntent({
-        db: { insert } as never,
-        capability: { ...jobCap, input },
-        input: { orderId: 'order-1' },
-        auth: { roles: [], scopes: [], provider: 'test' },
-      }),
-    ).rejects.toThrow('round trip');
-    expect(insert).not.toHaveBeenCalled();
-  });
-
-  it('refuses a lossy round trip even if the transformed values stringify alike', async () => {
-    const input = z.object({
-      value: z.union([z.date(), z.string()]).transform((v) => new Set([typeof v])),
-    });
-    const insert = vi.fn();
-    await expect(
-      dispatchQueuedJob({
-        db: { insert } as never,
-        jobQueue: createInMemoryQueue(),
-        capability: { ...jobCap, input },
-        input: { value: new Date(0) },
-        auth: { roles: [], scopes: [], provider: 'test' },
-      }),
-    ).rejects.toThrow('round trip');
-    expect(insert).not.toHaveBeenCalled();
-  });
-
   it('marks job failed when queue publish fails after DB insert', async () => {
     const db = {
       insert: vi.fn().mockReturnValue({

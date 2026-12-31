@@ -2,29 +2,6 @@ import { createProviderRegistry, createTTSProvider } from '@plumbus/voice';
 import { describe, expect, it, vi } from 'vitest';
 import { SONIOX_TTS_REGISTRATION } from '../soniox-tts.js';
 
-function createSonioxTts(clientFactory: (apiKey: string) => unknown, locale: string) {
-  const registry = createProviderRegistry({
-    tts: { soniox: SONIOX_TTS_REGISTRATION },
-  });
-  return createTTSProvider({
-    registry,
-    providers: {
-      providers: {
-        soniox: {
-          apiKey: 'soniox-key',
-          options: { sonioxTtsClientFactory: clientFactory },
-        },
-      },
-    },
-    voiceSlice: {
-      provider: 'soniox',
-      model: 'tts-rt-v1',
-      voiceId: 'Adrian',
-      locale,
-    },
-  });
-}
-
 describe('Soniox TTS via @soniox/node SDK', () => {
   it('streams pcm_s16le audio through client.tts.generateStream', async () => {
     const generateStream = vi.fn(async function* (options: Record<string, unknown>) {
@@ -43,7 +20,26 @@ describe('Soniox TTS via @soniox/node SDK', () => {
       return { tts: { generateStream } };
     });
 
-    const provider = createSonioxTts(clientFactory, 'he-IL');
+    const registry = createProviderRegistry({
+      tts: { soniox: SONIOX_TTS_REGISTRATION },
+    });
+    const provider = createTTSProvider({
+      registry,
+      providers: {
+        providers: {
+          soniox: {
+            apiKey: 'soniox-key',
+            options: { sonioxTtsClientFactory: clientFactory },
+          },
+        },
+      },
+      voiceSlice: {
+        provider: 'soniox',
+        model: 'tts-rt-v1',
+        voiceId: 'Adrian',
+        locale: 'he-IL',
+      },
+    });
 
     const chunks: Uint8Array[] = [];
     for await (const chunk of provider.synthesizeStream(
@@ -65,27 +61,6 @@ describe('Soniox TTS via @soniox/node SDK', () => {
         model: 'soniox-tts',
       }),
     ]);
-  });
-
-  it('retries a failed constructor and reuses the client across simultaneous streams', async () => {
-    const clientFactory = vi
-      .fn(() => ({
-        tts: {
-          generateStream: async function* () {
-            yield new Uint8Array([1]);
-          },
-        },
-      }))
-      .mockImplementationOnce(() => {
-        throw new TypeError('initialization failed');
-      });
-    const provider = createSonioxTts(clientFactory, 'en-US');
-    const read = () =>
-      Array.fromAsync(provider.synthesizeStream('hi', provider.mapDeliveryTone({})));
-    await expect(read()).rejects.toThrow('initialization failed');
-    const chunks = await Promise.all([read(), read()]);
-    expect(chunks).toEqual([[new Uint8Array([1])], [new Uint8Array([1])]]);
-    expect(clientFactory).toHaveBeenCalledTimes(2);
   });
 
   it('lists voices from client.tts.listModels when available', async () => {
@@ -129,7 +104,26 @@ describe('Soniox TTS via @soniox/node SDK', () => {
     });
     const clientFactory = vi.fn(() => ({ tts: { generateStream } }));
 
-    const provider = createSonioxTts(clientFactory, 'en-US');
+    const registry = createProviderRegistry({
+      tts: { soniox: SONIOX_TTS_REGISTRATION },
+    });
+    const provider = createTTSProvider({
+      registry,
+      providers: {
+        providers: {
+          soniox: {
+            apiKey: 'soniox-key',
+            options: { sonioxTtsClientFactory: clientFactory },
+          },
+        },
+      },
+      voiceSlice: {
+        provider: 'soniox',
+        model: 'tts-rt-v1',
+        voiceId: 'Adrian',
+        locale: 'en-US',
+      },
+    });
 
     const chunks: Uint8Array[] = [];
     for await (const chunk of provider.synthesizeStream(

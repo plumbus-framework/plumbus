@@ -24,6 +24,21 @@ describe('Cost Tracker', () => {
       expect(records[0]?.timestamp).toBeInstanceOf(Date);
     });
 
+    it('records entries with actual cost from usage API', () => {
+      const tracker = createCostTracker();
+      tracker.record({
+        model: 'gpt-4o',
+        provider: 'openai',
+        operation: 'generate',
+        usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150 },
+        cost: 0.001,
+        latencyMs: 500,
+      });
+
+      const records = tracker.getRecords();
+      expect(records[0]?.cost).toBe(0.001);
+    });
+
     it('enforces limits changed on the budget object after creation', () => {
       const budget = { maxTokensPerRequest: 100 };
       const tracker = createCostTracker(budget);
@@ -62,7 +77,6 @@ describe('Cost Tracker', () => {
         cost: 0.001,
         latencyMs: 500,
       });
-      expect(tracker.getRecords()[0]?.cost).toBe(0.001);
       tracker.record({
         model: 'gpt-4o',
         provider: 'openai',

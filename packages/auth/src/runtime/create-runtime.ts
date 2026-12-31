@@ -62,6 +62,8 @@ export function createAuthRuntime(
   // Owned by this runtime: cached configurations embed this runtime's client credentials.
   const discoveryCache = createDiscoveryCache();
   let lifecycleAbort = new AbortController();
+  const clientSecrets = new Map<string, string>();
+  let protection: Awaited<ReturnType<typeof createStorageProtection>> | undefined;
   let sweepTimer: ReturnType<typeof setInterval> | undefined;
   const clock = opts?.clock ?? (() => new Date());
   const metrics = opts?.metrics ?? noopAuthMetrics;
@@ -92,14 +94,17 @@ export function createAuthRuntime(
     authenticator,
 
     async initialize() {
-      const protection = await createStorageProtection(normalized.storageProtection, {
+      protection = await createStorageProtection(normalized.storageProtection, {
         applicationId: normalized.applicationId,
         environment: normalized.environment,
       });
 
-      const clientSecrets = new Map<string, string>();
       for (const [id, provider] of Object.entries(normalized.providers)) {
-        clientSecrets.set(id, await resolveClientSecret(provider.clientSecret));
+        const secret = await resolveClientSecret(provider.clientSecret);
+        if (!secret) {
+          throw new Error(`Provider "${id}" client secret is empty`);
+        }
+        clientSecrets.set(id, secret);
       }
 
       assertSameSiteDeployment(normalized.applicationBaseUrl, normalized.externalBaseUrl, {
@@ -110,6 +115,7 @@ export function createAuthRuntime(
         config: normalized,
         store: normalized.sessionStore,
         protection,
+        clock,
         onSessionEvicted: (count) => {
           for (let i = 0; i < count; i++) {
             void audit.emit('auth.session.replaced', { reason: 'session_cap' });
@@ -133,6 +139,7 @@ export function createAuthRuntime(
         transactions,
         sessions,
         getDiscovered: (providerId) => discovered.get(providerId),
+        resolveClientSecret: async (providerId) => clientSecrets.get(providerId) ?? '',
         clock,
       });
 
@@ -156,6 +163,9 @@ export function createAuthRuntime(
             },
           });
           metrics.onDiscoveryProbe?.(id, Boolean(result), Date.now() - start);
+          if (result) {
+            discovered.set(id, result);
+          }
         }),
       );
 
@@ -200,6 +210,7 @@ export function createAuthRuntime(
         getDiscovered: (providerId) => discovered.get(providerId),
         loginFlow,
         sessions,
+        resolveClientSecret: async (providerId) => clientSecrets.get(providerId) ?? '',
         emitAudit: (event, metadata) => audit.emit(event, metadata),
         onLoginRateLimited: (providerId) => metrics.onLoginRateLimited?.(providerId),
         onLoginStartLimitWarning: (warning) => metrics.onLoginStartLimitWarning?.(warning),

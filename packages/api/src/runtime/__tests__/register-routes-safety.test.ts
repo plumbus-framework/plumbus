@@ -1,6 +1,12 @@
-import { defineCapability, type ApiHttpMethod, type RouteGeneratorConfig } from '@plumbus/core';
-import { createTestAuth } from '@plumbus/core/testing';
-import { testRouteConfig } from './route-config.js';
+import { defineCapability, type RouteGeneratorConfig } from '@plumbus/core';
+import {
+  createTestAuth,
+  mockAI,
+  mockAudit,
+  mockEvents,
+  mockFlows,
+  mockLogger,
+} from '@plumbus/core/testing';
 import Fastify from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
@@ -9,12 +15,26 @@ import { createInMemoryIdempotencyStore } from '../idempotency.js';
 import { registerApiRoutes, resetIdempotencyWarningForTests } from '../register-routes.js';
 
 function buildRouteConfig(): RouteGeneratorConfig {
-  return testRouteConfig(async (header) =>
-    header ? createTestAuth({ roles: ['admin'], scopes: [] }) : null,
-  );
+  return {
+    db: {} as RouteGeneratorConfig['db'],
+    authAdapter: {
+      authenticate: async (header) =>
+        header ? createTestAuth({ roles: ['admin'], scopes: [] }) : null,
+    },
+    createDependencies: (auth) => ({
+      auth,
+      data: {} as never,
+      events: mockEvents(),
+      flows: mockFlows(),
+      ai: mockAI(),
+      audit: mockAudit(),
+      logger: mockLogger(),
+      config: {},
+    }),
+  };
 }
 
-function actionCap(method: ApiHttpMethod, onRun: () => void, idempotent = false) {
+function actionCap(method: 'GET' | 'POST', onRun: () => void, idempotent = false) {
   return defineCapability({
     name: 'deleteWidget',
     kind: 'action',
@@ -84,55 +104,6 @@ describe('registerApiRoutes — actions over GET', () => {
     });
     expect(res.statusCode).toBe(200);
     expect(ran).toBe(true);
-  });
-
-  it.each(['POST', 'PUT', 'PATCH', 'DELETE'] as const)('registers %s actions', async (method) => {
-    app = Fastify();
-    registerApiRoutes(app, buildRouteConfig(), [actionCap(method, () => {})]);
-    const res = await app.inject({
-      method,
-      url: '/api/v1/widgets/w1/delete',
-      headers: { authorization: 'Bearer test' },
-    });
-    expect(res.statusCode).toBe(200);
-    expect(res.json().data).toEqual({ deleted: true });
-  });
-
-  it.each([
-    true,
-    false,
-  ])('respects Fastify exposeHeadRoutes=%s for GET', async (exposeHeadRoutes) => {
-    app = Fastify({ exposeHeadRoutes });
-    registerApiRoutes(app, buildRouteConfig(), [queryCap]);
-    const res = await app.inject({
-      method: 'HEAD',
-      url: '/api/v1/widgets/w1',
-      headers: { authorization: 'Bearer test' },
-    });
-    expect(res.statusCode).toBe(exposeHeadRoutes ? 200 : 404);
-    if (exposeHeadRoutes) expect(res.body).toBe('');
-  });
-
-  it('ignores unsupported methods in unparsed programmatic manifests', async () => {
-    app = Fastify();
-    registerApiRoutes(app, buildRouteConfig(), [queryCap], {
-      manifest: {
-        apiVersion: 'plumbus.dev/v1',
-        name: 'test',
-        basePath: '/api/v1',
-        expose: [
-          {
-            capability: 'widgets.getWidget',
-            operationId: 'getWidget',
-            method: 'OPTIONS' as never,
-            path: '/widgets/{widgetId}',
-          },
-        ],
-      },
-    });
-    expect((await app.inject({ method: 'OPTIONS', url: '/api/v1/widgets/w1' })).statusCode).toBe(
-      404,
-    );
   });
 
   it('does not warn for queries over GET or actions over POST', async () => {

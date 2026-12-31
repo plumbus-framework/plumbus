@@ -24,19 +24,17 @@ export interface OverrideStore {
   serialize(): OverrideEntry[];
 }
 
-function decodeOverride(entry: OverrideEntry) {
-  return {
-    rule: entry.rule,
-    justification: entry.justification,
-    author: entry.author,
-    timestamp: new Date(entry.timestamp),
-    scope: entry.scope,
-    expiresAt: entry.expiresAt ? new Date(entry.expiresAt) : undefined,
-  };
-}
-
 export function createOverrideStore(entries: OverrideEntry[] = []): OverrideStore {
-  const overrides = entries.map(decodeOverride);
+  const overrides: Array<GovernanceOverride & { scope?: string; expiresAt?: Date }> = entries.map(
+    (e) => ({
+      rule: e.rule,
+      justification: e.justification,
+      author: e.author,
+      timestamp: new Date(e.timestamp),
+      scope: e.scope,
+      expiresAt: e.expiresAt ? new Date(e.expiresAt) : undefined,
+    }),
+  );
 
   return {
     getOverrides() {
@@ -45,7 +43,14 @@ export function createOverrideStore(entries: OverrideEntry[] = []): OverrideStor
     },
 
     addOverride(entry) {
-      const override = decodeOverride(entry);
+      const override: GovernanceOverride & { scope?: string; expiresAt?: Date } = {
+        rule: entry.rule,
+        justification: entry.justification,
+        author: entry.author,
+        timestamp: new Date(entry.timestamp),
+        scope: entry.scope,
+        expiresAt: entry.expiresAt ? new Date(entry.expiresAt) : undefined,
+      };
       overrides.push(override);
       return override;
     },

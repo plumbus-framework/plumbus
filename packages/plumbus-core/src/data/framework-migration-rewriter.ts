@@ -27,8 +27,8 @@
 //     • CREATE INDEX / CREATE UNIQUE INDEX statements are wrapped with
 //       IF NOT EXISTS so re-running on a partially migrated DB doesn't trip
 //       on indexes that already exist (Postgres ≥ 9.5).
-//     • DROP INDEX and ALTER TABLE … ADD COLUMN also receive existence guards,
-//       including for entity tables and migrations with an empty drift report.
+//     • Everything else (entity tables, ALTERs to entity tables, constraints,
+//       etc.) passes through unchanged.
 //
 // Limitations (future work):
 //   • IF NOT EXISTS only suppresses the duplicate-name error on relations
@@ -44,7 +44,16 @@
 //     not added to a table that exists, with a warning — Postgres has no
 //     ADD CONSTRAINT IF NOT EXISTS, so we can't safely re-add idempotently.
 
-import type { DriftReport, FrameworkTableName } from './drift-inspector.js';
+import type { PgTableWithColumns } from 'drizzle-orm/pg-core';
+import {
+  type DriftReport,
+  FRAMEWORK_TABLE_NAMES,
+  type FrameworkTableName,
+} from './drift-inspector.js';
+
+const STATEMENT_BREAKPOINT = '--> statement-breakpoint';
+
+const FRAMEWORK_TABLE_SET = new Set<string>(FRAMEWORK_TABLE_NAMES as readonly string[]);
 
 export interface RewriteSummary {
   /** Framework tables for which we emitted ALTER TABLE ADD COLUMN. */
@@ -86,10 +95,14 @@ export interface RewriteResult {
  * statements) along with a structured summary for logging.
  *
  * Pure function — no IO, no DB access.
+ *
+ * If the report contains no `existingFrameworkTables`, the input is returned
+ * unchanged apart from index IF NOT EXISTS wrapping, which is always safe.
  */
 export function rewriteFrameworkDriftMigration(
   inputStatements: string[],
   driftReport: DriftReport,
+  _schemas?: Record<string, PgTableWithColumns<any>>,
 ): RewriteResult {
   const summary: RewriteSummary = {
     alteredTables: [],
@@ -207,6 +220,12 @@ export function rewriteFrameworkDriftMigration(
 }
 
 // ── Internals ──
+
+/**
+ * Re-exported for callers that want to render rewritten statements with the
+ * same separator drizzle-kit uses internally for breakpoint-aware tooling.
+ */
+export const STATEMENT_BREAKPOINT_MARKER = STATEMENT_BREAKPOINT;
 
 const CREATE_TABLE_HEAD_RE =
   /^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"([^"]+)"|([a-zA-Z_]\w*))/i;
@@ -469,3 +488,6 @@ export function rewriteHadEffect(summary: RewriteSummary): boolean {
     summary.warnings.length > 0
   );
 }
+
+// Re-export so callers can keep a single import surface.
+export { FRAMEWORK_TABLE_SET };

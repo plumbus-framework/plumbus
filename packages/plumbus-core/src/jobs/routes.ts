@@ -61,6 +61,10 @@ export function registerJobStatusRoute(app: FastifyInstance, config: JobStatusRo
     if (!config.requestAuthenticator) {
       const authHeader = request.headers.authorization;
       auth = await config.authAdapter.authenticate(authHeader);
+      if (!auth?.userId) {
+        reply.status(401);
+        return { error: { code: 'unauthorized', message: 'Authentication required' } };
+      }
     } else {
       const authResult = await config.requestAuthenticator.authenticate(
         buildAuthenticationRequest(request),
@@ -84,10 +88,11 @@ export function registerJobStatusRoute(app: FastifyInstance, config: JobStatusRo
         }
         return httpFailure.body;
       }
-    }
-    if (!auth?.userId) {
-      reply.status(401);
-      return { error: { code: 'unauthorized', message: 'Authentication required' } };
+
+      if (!auth.userId) {
+        reply.status(401);
+        return { error: { code: 'unauthorized', message: 'Authentication required' } };
+      }
     }
 
     const { jobId } = request.params as { jobId: string };

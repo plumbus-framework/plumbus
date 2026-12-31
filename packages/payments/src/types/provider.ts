@@ -518,8 +518,6 @@ export interface CreateChargeInput extends ChargeRouting {
   /** Embedded pages: where the client lands after paying. */
   returnUrl: string;
   expiresAt: Date;
-  /** The runtime has already applied checkoutExpiry and persisted this exact deadline. */
-  expiryPrepared?: boolean;
   capture: CaptureMode;
   /** Keep the payment method on the client for later charges without them. */
   saveMethod: boolean;
@@ -604,8 +602,6 @@ export interface CreateSubscriptionCheckoutInput extends ChargeRouting {
   cancelUrl: string;
   returnUrl: string;
   expiresAt: Date;
-  /** The runtime has already applied checkoutExpiry and persisted this exact deadline. */
-  expiryPrepared?: boolean;
   options: CheckoutOptions;
   metadata: Record<string, string>;
   idempotencyKey: string;
@@ -770,8 +766,6 @@ export interface PaymentProvider {
 
   // Charges
   createClient(input: CreateClientInput): Promise<{ clientId: string }>;
-  /** Adjust a new checkout deadline once, before saving the pending charge or subscription. */
-  checkoutExpiry?(requested: Date, now: Date): Date;
   createCharge(input: CreateChargeInput): Promise<ProviderCharge>;
   createRefund(input: CreateRefundInput): Promise<ProviderRefund>;
   /**

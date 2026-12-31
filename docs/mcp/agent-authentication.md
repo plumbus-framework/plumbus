@@ -18,9 +18,15 @@ Each configured agent token resolves to an `AuthContext`:
 
 ## Access policies (unchanged)
 
-After authentication, core evaluates the capability's access policy. A missing policy denies access. A public policy grants access. Otherwise the caller must be authenticated.
+After authentication, `evaluateAccess()` runs as for HTTP:
 
-A match between `auth.userId` and `access.serviceAccounts` grants access immediately. Other authenticated callers continue through the tenant, role and scope checks. To restrict a tool to specific agents, enforce that restriction in `isToolAvailable` as well. Tenant-scoped repositories still enforce their own data isolation.
+1. `public: true` → allow (discouraged for destructive MCP tools)
+2. Caller must have a required **role** if `access.roles` is set
+3. Caller must have required **scopes** if `access.scopes` is set
+4. Caller `serviceAccountId` must appear in `access.serviceAccounts` when that list is set
+5. If `access.tenantScoped: true`, tenant isolation applies (see below)
+
+Deny-by-default: no matching policy → 403 at `tools/call`.
 
 The same evaluation filters `tools/list` and the authenticated discovery document: each caller sees only the tools its policy allows (and that `isToolAvailable` keeps). An agent without a tenant does not see tenant-scoped tools. `tools/call` still rechecks every call. See [transports.md → Per-caller tool lists](./transports.md#per-caller-tool-lists).
 

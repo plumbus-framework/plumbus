@@ -14,7 +14,6 @@
       "persistent": true
     },
     "test": {
-      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/scripts/vitest-suites.ts"],
       "dependsOn": [
         "^build",
         "build"

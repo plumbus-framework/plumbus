@@ -8,9 +8,11 @@ const SP_ENTITY_ID = 'https://app.example.com';
 
 // Generate a test RSA key pair for signing assertions
 const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
-// The adapter accepts an SPKI public key in place of an X.509 certificate.
 const certPem = publicKey.export({ type: 'spki', format: 'pem' }) as string;
 const privateKeyPem = privateKey.export({ type: 'pkcs1', format: 'pem' }) as string;
+
+// Use SPKI public key format (real certs would be X.509, but crypto.createPublicKey accepts SPKI too)
+const certForAdapter = certPem;
 
 function futureISO(minutes: number): string {
   return new Date(Date.now() + minutes * 60 * 1000).toISOString();
@@ -31,48 +33,38 @@ function buildSamlResponse(opts: {
   skipSignature?: boolean;
   includeConditions?: boolean;
 }): string {
-  const assertionBody = buildAssertionBody(opts);
+  const issuer = opts.issuer ?? IDP_ENTITY_ID;
+  const audience = opts.audience ?? SP_ENTITY_ID;
+  const nameId = opts.nameId ?? 'user@example.com';
+  const notBefore = opts.notBefore ?? pastISO(1);
+  const notOnOrAfter = opts.notOnOrAfter ?? futureISO(10);
+
+  const assertionBody = buildAssertionBody({
+    issuer,
+    audience,
+    nameId,
+    attributes: opts.attributes,
+    notBefore,
+    notOnOrAfter,
+    includeConditions: opts.includeConditions,
+  });
+
   if (opts.skipSignature) {
     return `<samlp:Response Destination="${SP_ENTITY_ID}" InResponseTo="_request" xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">
 <saml:Assertion>${assertionBody}</saml:Assertion>
 </samlp:Response>`;
   }
 
+  // Sign the assertion content
   return signSamlResponse(assertionBody);
 }
 
-const fixtureKeys = { privateKey: privateKeyPem, publicCert: certPem };
-
-/** Sign the element with `ID=referenceId` in `xml`, inserting the signature where IdPs do. */
-function signXml(
-  xml: string,
-  referenceId: string,
-  location: { reference: string; action: 'append' | 'after' },
-  keys = fixtureKeys,
-): string {
-  const sig = new SignedXml(keys);
-  sig.signatureAlgorithm = 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha256';
-  sig.canonicalizationAlgorithm = 'http://www.w3.org/2001/10/xml-exc-c14n#';
-  sig.addReference({
-    xpath: `//*[@ID='${referenceId}']`,
-    transforms: [
-      'http://www.w3.org/2000/09/xmldsig#enveloped-signature',
-      'http://www.w3.org/2001/10/xml-exc-c14n#',
-    ],
-    digestAlgorithm: 'http://www.w3.org/2001/04/xmlenc#sha256',
-    uri: `#${referenceId}`,
-  });
-  sig.computeSignature(xml, { location });
-  return sig.getSignedXml();
-}
-
-function signSamlResponse(
+/** Sign a SAML response with arbitrary key material (for KeyInfo-override tests). */
+function signSamlResponseWithKey(
   assertionBody: string,
-  {
-    id = `_${randomUUID().replace(/-/g, '')}`,
-    keys = fixtureKeys,
-  }: { id?: string; keys?: typeof fixtureKeys } = {},
+  opts: { privateKeyPem: string; publicCertPem: string; assertionId?: string },
 ): string {
+  const id = opts.assertionId ?? `_${randomUUID().replace(/-/g, '')}`;
   const issueInstant = new Date().toISOString();
   const unsignedXml = `<samlp:Response Destination="${SP_ENTITY_ID}" InResponseTo="_request" xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">
 <saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="${id}" Version="2.0" IssueInstant="${issueInstant}">
@@ -80,7 +72,35 @@ ${assertionBody}
 </saml:Assertion>
 </samlp:Response>`;
 
-  return signXml(unsignedXml, id, { reference: `//*[@ID='${id}']`, action: 'append' }, keys);
+  const sig = new SignedXml({
+    privateKey: opts.privateKeyPem,
+    publicCert: opts.publicCertPem,
+  });
+  sig.signatureAlgorithm = 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha256';
+  sig.canonicalizationAlgorithm = 'http://www.w3.org/2001/10/xml-exc-c14n#';
+  sig.addReference({
+    xpath: `//*[@ID='${id}']`,
+    transforms: [
+      'http://www.w3.org/2000/09/xmldsig#enveloped-signature',
+      'http://www.w3.org/2001/10/xml-exc-c14n#',
+    ],
+    digestAlgorithm: 'http://www.w3.org/2001/04/xmlenc#sha256',
+    uri: `#${id}`,
+  });
+  sig.computeSignature(unsignedXml, {
+    location: { reference: `//*[@ID='${id}']`, action: 'append' },
+  });
+  return sig.getSignedXml();
+}
+
+/** Sign a SAML response using xml-crypto (enveloped RSA-SHA256). */
+function signSamlResponse(assertionBody: string, assertionId?: string): string {
+  const id = assertionId ?? `_${randomUUID().replace(/-/g, '')}`;
+  return signSamlResponseWithKey(assertionBody, {
+    privateKeyPem,
+    publicCertPem: certForAdapter,
+    assertionId: id,
+  });
 }
 
 const BEARER = 'urn:oasis:names:tc:SAML:2.0:cm:bearer';
@@ -117,7 +137,8 @@ function buildAssertionBody(opts: {
   const notOnOrAfter = opts.notOnOrAfter ?? futureISO(10);
   const includeConditions = opts.includeConditions ?? true;
   const subjectConfirmations =
-    opts.subjectConfirmations ?? subjectConfirmation({ method: BEARER, notOnOrAfter });
+    opts.subjectConfirmations ??
+    subjectConfirmation({ method: BEARER, notOnOrAfter: opts.notOnOrAfter });
 
   let attributeStatements = '';
   if (opts.attributes) {
@@ -148,18 +169,10 @@ function toBase64(xml: string): string {
   return Buffer.from(xml).toString('base64');
 }
 
-function adapterFor() {
-  return createSamlAdapter({
-    idpCertificate: certPem,
-    issuer: IDP_ENTITY_ID,
-    audience: SP_ENTITY_ID,
-  });
-}
-
 describe('createSamlAdapter', () => {
   const adapter = createSamlAdapter({
     allowUnsolicited: true,
-    idpCertificate: certPem,
+    idpCertificate: certForAdapter,
     issuer: IDP_ENTITY_ID,
     audience: SP_ENTITY_ID,
   });
@@ -316,8 +329,9 @@ describe('createSamlAdapter', () => {
           'http://schemas.microsoft.com/ws/2008/06/identity/claims/role': ['admin'],
         },
       });
-      const xml = signSamlResponse(body, {
-        keys: { privateKey: attackerPrivate, publicCert: attackerCert },
+      const xml = signSamlResponseWithKey(body, {
+        privateKeyPem: attackerPrivate,
+        publicCertPem: attackerCert,
       });
       expect(adapter.processSamlResponse(toBase64(xml))).toBeNull();
     });
@@ -327,7 +341,7 @@ describe('createSamlAdapter', () => {
     it('maps attributes using custom configuration', () => {
       const customAdapter = createSamlAdapter({
         allowUnsolicited: true,
-        idpCertificate: certPem,
+        idpCertificate: certForAdapter,
         issuer: IDP_ENTITY_ID,
         audience: SP_ENTITY_ID,
         attributeMapping: {
@@ -354,7 +368,11 @@ describe('createSamlAdapter', () => {
 });
 
 it('requires request correlation by default and consumes assertions once', () => {
-  const adapter = adapterFor();
+  const adapter = createSamlAdapter({
+    idpCertificate: certForAdapter,
+    issuer: IDP_ENTITY_ID,
+    audience: SP_ENTITY_ID,
+  });
   const encoded = toBase64(buildSamlResponse({}));
   expect(adapter.processSamlResponse(encoded)).toBeNull();
   expect(adapter.processSamlResponse(encoded, '_wrong')).toBeNull();
@@ -370,12 +388,23 @@ it('rejects malformed expiry and wrong recipient/destination', () => {
       'Destination="https://evil.example.com"',
     ),
   ]) {
-    const adapter = adapterFor();
+    const adapter = createSamlAdapter({
+      idpCertificate: certForAdapter,
+      issuer: IDP_ENTITY_ID,
+      audience: SP_ENTITY_ID,
+    });
     expect(adapter.processSamlResponse(toBase64(xml), '_request')).toBeNull();
   }
 });
 
 describe('SubjectConfirmation method', () => {
+  function adapterFor() {
+    return createSamlAdapter({
+      idpCertificate: certForAdapter,
+      issuer: IDP_ENTITY_ID,
+      audience: SP_ENTITY_ID,
+    });
+  }
   function signedWith(subjectConfirmations: string): string {
     return toBase64(signSamlResponse(buildAssertionBody({ subjectConfirmations })));
   }
@@ -525,6 +554,36 @@ describe('SubjectConfirmation method', () => {
 describe('real IdP-shaped assertions still pass the stricter checks (upgrade compatibility)', () => {
   const ASSERTION_NS = 'urn:oasis:names:tc:SAML:2.0:assertion';
 
+  function adapterFor() {
+    return createSamlAdapter({
+      idpCertificate: certForAdapter,
+      issuer: IDP_ENTITY_ID,
+      audience: SP_ENTITY_ID,
+    });
+  }
+
+  /** Sign the element with `ID=referenceId` in `xml`, inserting the signature where IdPs do. */
+  function signXml(
+    xml: string,
+    referenceId: string,
+    location: { reference: string; action: 'append' | 'after' | 'prepend' },
+  ): string {
+    const sig = new SignedXml({ privateKey: privateKeyPem, publicCert: certForAdapter });
+    sig.signatureAlgorithm = 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha256';
+    sig.canonicalizationAlgorithm = 'http://www.w3.org/2001/10/xml-exc-c14n#';
+    sig.addReference({
+      xpath: `//*[@ID='${referenceId}']`,
+      transforms: [
+        'http://www.w3.org/2000/09/xmldsig#enveloped-signature',
+        'http://www.w3.org/2001/10/xml-exc-c14n#',
+      ],
+      digestAlgorithm: 'http://www.w3.org/2001/04/xmlenc#sha256',
+      uri: `#${referenceId}`,
+    });
+    sig.computeSignature(xml, { location });
+    return sig.getSignedXml();
+  }
+
   const now = () => new Date().toISOString();
 
   it('accepts an Azure AD / Entra-shaped response (default namespace, signature after Issuer)', () => {
@@ -573,7 +632,11 @@ describe('replay protection and namespace isolation regressions', () => {
     let now = baseTime;
     const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
     try {
-      const adapter = adapterFor();
+      const adapter = createSamlAdapter({
+        idpCertificate: certForAdapter,
+        issuer: IDP_ENTITY_ID,
+        audience: SP_ENTITY_ID,
+      });
 
       // Consume assertion X expiring at baseTime + 1_000ms and assertion A expiring at baseTime + 2_000ms
       const xmlX = signSamlResponse(
@@ -581,7 +644,7 @@ describe('replay protection and namespace isolation regressions', () => {
           notBefore: new Date(baseTime - 60_000).toISOString(),
           notOnOrAfter: new Date(baseTime + 1_000).toISOString(),
         }),
-        { id: '_id_x' },
+        '_id_x',
       );
       const xmlA1 = signSamlResponse(
         buildAssertionBody({
@@ -589,7 +652,7 @@ describe('replay protection and namespace isolation regressions', () => {
           notBefore: new Date(baseTime - 60_000).toISOString(),
           notOnOrAfter: new Date(baseTime + 2_000).toISOString(),
         }),
-        { id: '_id_reusable' },
+        '_id_reusable',
       );
       expect(adapter.processSamlResponse(toBase64(xmlX), '_request')).not.toBeNull();
       expect(adapter.processSamlResponse(toBase64(xmlA1), '_request')?.nameId).toBe(
@@ -607,7 +670,7 @@ describe('replay protection and namespace isolation regressions', () => {
           notBefore: new Date(baseTime - 60_000).toISOString(),
           notOnOrAfter: new Date(baseTime + 60_000).toISOString(),
         }),
-        { id: '_id_y' },
+        '_id_y',
       );
       expect(adapter.processSamlResponse(toBase64(xmlY), '_request')).not.toBeNull();
 
@@ -619,7 +682,7 @@ describe('replay protection and namespace isolation regressions', () => {
           notBefore: new Date(baseTime - 60_000).toISOString(),
           notOnOrAfter: new Date(baseTime + 60_000).toISOString(),
         }),
-        { id: '_id_reusable' },
+        '_id_reusable',
       );
       expect(adapter.processSamlResponse(toBase64(xmlA2), '_request')?.nameId).toBe(
         'second@example.com',
@@ -634,7 +697,11 @@ describe('replay protection and namespace isolation regressions', () => {
   });
 
   it('rejects XML namespace spoofing in Issuer, Conditions, and Subject', () => {
-    const adapter = adapterFor();
+    const adapter = createSamlAdapter({
+      idpCertificate: certForAdapter,
+      issuer: IDP_ENTITY_ID,
+      audience: SP_ENTITY_ID,
+    });
 
     const spoofedIssuer = buildAssertionBody({}).replace(
       `<saml:Issuer>${IDP_ENTITY_ID}</saml:Issuer>`,
@@ -671,7 +738,11 @@ describe('replay protection and namespace isolation regressions', () => {
   });
 
   it('ignores spoofed AttributeStatement in a foreign namespace while extracting valid SAML attributes', () => {
-    const adapter = adapterFor();
+    const adapter = createSamlAdapter({
+      idpCertificate: certForAdapter,
+      issuer: IDP_ENTITY_ID,
+      audience: SP_ENTITY_ID,
+    });
     const body =
       buildAssertionBody({
         attributes: {
@@ -697,7 +768,11 @@ describe('replay protection and namespace isolation regressions', () => {
       .spyOn(SignedXml.prototype, 'getSignedReferences')
       .mockImplementation(() => [currentXml]);
     try {
-      const adapter = adapterFor();
+      const adapter = createSamlAdapter({
+        idpCertificate: certForAdapter,
+        issuer: IDP_ENTITY_ID,
+        audience: SP_ENTITY_ID,
+      });
 
       const notBefore = new Date(baseTime - 60_000).toISOString();
       const buildUnsignedStubXml = (id: string, notOnOrAfterMs: number): string => {

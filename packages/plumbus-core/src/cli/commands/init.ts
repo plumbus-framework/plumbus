@@ -643,44 +643,86 @@ function addInstructionReferenceLines(lines: string[], inline: boolean): void {
     );
   }
 
-  for (const group of [
-    UI_INSTRUCTION_REFERENCES,
-    CHAT_INSTRUCTION_REFERENCES,
-    CHAT_UI_INSTRUCTION_REFERENCES,
-    VOICE_INSTRUCTION_REFERENCES,
-    VOICE_DEEPDUB_INSTRUCTION_REFERENCES,
-    VOICE_SONIOX_INSTRUCTION_REFERENCES,
-    VOICE_ELEVENLABS_INSTRUCTION_REFERENCES,
-    VOICE_MINIMAX_INSTRUCTION_REFERENCES,
-    VOICE_LIVEKIT_INSTRUCTION_REFERENCES,
-    VOICE_OPENAI_INSTRUCTION_REFERENCES,
-    KNOWLEDGE_BASE_INSTRUCTION_REFERENCES,
-    MCP_INSTRUCTION_REFERENCES,
-    AI_BEDROCK_INSTRUCTION_REFERENCES,
-    API_INSTRUCTION_REFERENCES,
-    BROWSER_EXTENSION_INSTRUCTION_REFERENCES,
-    AUTH_INSTRUCTION_REFERENCES,
-    AUTH_COGNITO_INSTRUCTION_REFERENCES,
-    PAYMENTS_INSTRUCTION_REFERENCES,
-    PAYMENTS_STRIPE_INSTRUCTION_REFERENCES,
-    UPGRADE_INSTRUCTION_REFERENCES,
-  ]) {
-    for (const reference of group) {
-      lines.push(`- When working on ${reference.area}, read \`${reference.path}\``);
-    }
+  for (const reference of UI_INSTRUCTION_REFERENCES) {
+    lines.push(`- When working on ${reference.area}, read \`${reference.path}\``);
+  }
+
+  for (const reference of CHAT_INSTRUCTION_REFERENCES) {
+    lines.push(`- When working on ${reference.area}, read \`${reference.path}\``);
+  }
+
+  for (const reference of CHAT_UI_INSTRUCTION_REFERENCES) {
+    lines.push(`- When working on ${reference.area}, read \`${reference.path}\``);
+  }
+
+  for (const reference of VOICE_INSTRUCTION_REFERENCES) {
+    lines.push(`- When working on ${reference.area}, read \`${reference.path}\``);
+  }
+
+  for (const reference of VOICE_DEEPDUB_INSTRUCTION_REFERENCES) {
+    lines.push(`- When working on ${reference.area}, read \`${reference.path}\``);
+  }
+
+  for (const reference of VOICE_SONIOX_INSTRUCTION_REFERENCES) {
+    lines.push(`- When working on ${reference.area}, read \`${reference.path}\``);
+  }
+
+  for (const reference of VOICE_ELEVENLABS_INSTRUCTION_REFERENCES) {
+    lines.push(`- When working on ${reference.area}, read \`${reference.path}\``);
+  }
+
+  for (const reference of VOICE_MINIMAX_INSTRUCTION_REFERENCES) {
+    lines.push(`- When working on ${reference.area}, read \`${reference.path}\``);
+  }
+
+  for (const reference of VOICE_LIVEKIT_INSTRUCTION_REFERENCES) {
+    lines.push(`- When working on ${reference.area}, read \`${reference.path}\``);
+  }
+
+  for (const reference of VOICE_OPENAI_INSTRUCTION_REFERENCES) {
+    lines.push(`- When working on ${reference.area}, read \`${reference.path}\``);
+  }
+
+  for (const reference of KNOWLEDGE_BASE_INSTRUCTION_REFERENCES) {
+    lines.push(`- When working on ${reference.area}, read \`${reference.path}\``);
+  }
+
+  for (const reference of MCP_INSTRUCTION_REFERENCES) {
+    lines.push(`- When working on ${reference.area}, read \`${reference.path}\``);
+  }
+
+  for (const reference of AI_BEDROCK_INSTRUCTION_REFERENCES) {
+    lines.push(`- When working on ${reference.area}, read \`${reference.path}\``);
+  }
+
+  for (const reference of API_INSTRUCTION_REFERENCES) {
+    lines.push(`- When working on ${reference.area}, read \`${reference.path}\``);
+  }
+
+  for (const reference of BROWSER_EXTENSION_INSTRUCTION_REFERENCES) {
+    lines.push(`- When working on ${reference.area}, read \`${reference.path}\``);
+  }
+
+  for (const reference of AUTH_INSTRUCTION_REFERENCES) {
+    lines.push(`- When working on ${reference.area}, read \`${reference.path}\``);
+  }
+
+  for (const reference of AUTH_COGNITO_INSTRUCTION_REFERENCES) {
+    lines.push(`- When working on ${reference.area}, read \`${reference.path}\``);
+  }
+
+  for (const reference of PAYMENTS_INSTRUCTION_REFERENCES) {
+    lines.push(`- When working on ${reference.area}, read \`${reference.path}\``);
+  }
+
+  for (const reference of PAYMENTS_STRIPE_INSTRUCTION_REFERENCES) {
+    lines.push(`- When working on ${reference.area}, read \`${reference.path}\``);
+  }
+
+  for (const reference of UPGRADE_INSTRUCTION_REFERENCES) {
+    lines.push(`- When working on ${reference.area}, read \`${reference.path}\``);
   }
 }
-
-const commandTable = [
-  '### Commands',
-  '| Task | Command |',
-  '|------|---------|',
-  '| Run tests | `plumbus test` |',
-  '| Watch tests | `plumbus test --watch` |',
-  '| Run e2e | `plumbus test --config frontend/e2e/vitest.config.e2e.ts` |',
-  '| Dev server | `plumbus dev` |',
-  '',
-];
 
 /** Documentation maintenance section shared across all agent file formats */
 function addDocumentationMaintenanceLines(lines: string[]): void {
@@ -777,7 +819,14 @@ export function generateCopilotInstructions(inline: boolean, monorepo = false): 
 
   lines.push(
     '',
-    ...commandTable,
+    '### Commands',
+    '| Task | Command |',
+    '|------|---------|',
+    '| Run tests | `plumbus test` |',
+    '| Watch tests | `plumbus test --watch` |',
+    '| Run e2e | `plumbus test --config frontend/e2e/vitest.config.e2e.ts` |',
+    '| Dev server | `plumbus dev` |',
+    '',
     '## CLI Scaffolding',
     '**Always run CLI commands from the project root**. Use the Plumbus CLI to scaffold new primitives and UI artifacts:',
     '```',
@@ -911,7 +960,18 @@ export function generateAgentsMd(inline: boolean, monorepo = false): string {
 
   addFrameworkDependencyLines(lines);
 
-  lines.push('', ...commandTable, '## SDK Reference');
+  lines.push(
+    '',
+    '### Commands',
+    '| Task | Command |',
+    '|------|---------|',
+    '| Run tests | `plumbus test` |',
+    '| Watch tests | `plumbus test --watch` |',
+    '| Run e2e | `plumbus test --config frontend/e2e/vitest.config.e2e.ts` |',
+    '| Dev server | `plumbus dev` |',
+    '',
+    '## SDK Reference',
+  );
 
   addInstructionReferenceLines(lines, inline);
 
@@ -946,6 +1006,12 @@ export function generateProjectBrief(): string {
 - **Events**: (run \`plumbus agent sync\` to populate)
 - **Prompts**: (run \`plumbus agent sync\` to populate)
 
+## Configuration
+
+- **Auth**: (detected at sync)
+- **AI**: (detected at sync)
+- **Compliance**: (detected at sync)
+
 ## Governance Warnings
 
 None detected. Run \`plumbus verify\` to check.
@@ -962,12 +1028,7 @@ function buildAgentFileTargets(
 ): AgentFileTarget[] {
   const targets: AgentFileTarget[] = [];
 
-  const ordered = new Set<AgentFormat>();
   for (const format of formats) {
-    if (format === 'claude') ordered.add('agents-md');
-    ordered.add(format);
-  }
-  for (const format of ordered) {
     switch (format) {
       case 'copilot': {
         targets.push({
@@ -1000,6 +1061,11 @@ function buildAgentFileTargets(
       }
       case 'claude': {
         targets.push({
+          path: path.join(projectRoot, 'AGENTS.md'),
+          content: generateAgentsMd(inline, monorepo),
+          kind: 'wiring',
+        });
+        targets.push({
           path: path.join(projectRoot, 'CLAUDE.md'),
           content: generateClaudeMd(inline, monorepo),
           kind: 'wiring',
@@ -1017,7 +1083,7 @@ function buildAgentFileTargets(
     });
   }
 
-  return targets;
+  return [...new Map(targets.map((target) => [target.path, target])).values()];
 }
 
 function relativeTargetPath(projectRoot: string, filePath: string): string {

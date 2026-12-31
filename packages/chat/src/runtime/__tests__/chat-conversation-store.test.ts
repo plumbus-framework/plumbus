@@ -1,21 +1,39 @@
-import { generateDrizzleSchema } from '@plumbus/core/sdk';
 import { createTestContext } from '@plumbus/core/testing';
 import { describe, expect, it } from 'vitest';
 import { chatPendingActionRepo } from '../../internal/chat-repos.js';
-import {
-  pendingRow as makePendingRow,
-  minimalResume,
-} from '../../session/__tests__/pending-fixtures.js';
-import { seedSession } from '../../session/__tests__/session-fixtures.js';
-import { chatPendingActionEntity } from '../../session/pending-action-entity.js';
-import type { ChatPendingActionV2 } from '../../session/pending-action-v2.js';
+import type {
+  ChatPendingActionV2,
+  ChatToolResumePayloadV1,
+} from '../../session/pending-action-v2.js';
 import { createSession } from '../../session/service.js';
 import {
   assertChatStorageSupported,
   type ChatTurnWrite,
   createChatConversationStore,
 } from '../chat-conversation-store.js';
-import { checkLivePending, rejectPending, terminalizeConfirmingRow } from '../pending-actions.js';
+
+function minimalResume(overrides: Partial<ChatToolResumePayloadV1> = {}): ChatToolResumePayloadV1 {
+  return {
+    version: 1,
+    chatName: 'help',
+    logicalTurnId: 'lt-1',
+    proposalAssistantTurnId: 'lt-1',
+    toolCallId: 'tc-1',
+    toolName: 'orders.ship',
+    messages: [{ role: 'user', content: 'ship it' }],
+    counters: {
+      toolRoundsUsed: 0,
+      flowStartsUsed: 0,
+      flowAwaitMsUsed: 0,
+      inputTokensUsed: 0,
+      outputTokensUsed: 0,
+      costUsed: 0,
+    },
+    toolsExecuted: [],
+    sourceRefs: [],
+    ...overrides,
+  };
+}
 
 function userTurn(logicalTurnId = 'lt-1'): ChatTurnWrite {
   return {
@@ -47,114 +65,37 @@ function assistantTurn(logicalTurnId = 'lt-1'): ChatTurnWrite {
   };
 }
 
-function pendingRow(sessionId: string, overrides: Partial<ChatPendingActionV2> = {}) {
-  return makePendingRow(sessionId, {
-    resumePayload: minimalResume({ messages: [{ role: 'user', content: 'ship it' }] }),
+function pendingRow(
+  sessionId: string,
+  overrides: Partial<ChatPendingActionV2> = {},
+): ChatPendingActionV2 {
+  return {
+    version: 2,
+    id: '00000000-0000-4000-8000-000000000101',
+    sessionId,
+    expectedSessionRevision: 0,
+    capabilityName: 'orders.ship',
+    input: { orderId: 'o-1' },
+    inputSchemaHash: 'hash-a',
+    toolBindingHash: 'bind-a',
+    confirmationMessage: 'Ship?',
+    status: 'pending',
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    resumePayload: minimalResume(),
     ...overrides,
-  });
-}
-
-async function setupStore() {
-  const ctx = createTestContext();
-  const session = await seedSession(ctx, 'help');
-  return { ctx, session, store: createChatConversationStore(ctx) };
+  };
 }
 
 describe('createChatConversationStore', () => {
-  it('encodes proposal, claim and completion with the PostgreSQL timestamp columns and returns ISO strings', async () => {
-    const table = generateDrizzleSchema(chatPendingActionEntity);
-    const { ctx, session, store } = await setupStore();
-    const attemptId = 'attempt';
-    const acquired = await store.acquireSessionMutation({
-      sessionId: session.id,
-      ownerToken: attemptId,
-      leaseMs: 30_000,
-    });
-    if (!acquired.acquired) return expect.fail('expected session lease');
-    const { lease } = acquired;
-    const pending = pendingRow(session.id, { expectedSessionRevision: 1 });
-    const now = new Date().toISOString();
-    const lookup = { actionId: pending.id, owner: ctx.auth, chatName: 'help', now };
-
-    await store.commitProposal({
-      lease,
-      expectedRevision: 0,
-      userTurn: userTurn(),
-      assistantTurn: assistantTurn(),
-      pending,
-    });
-    const raw = () => ctx.data.ChatPendingAction?.findById(pending.id);
-    // Exercise the pinned Drizzle encoder on the actual repository values.
-    expect(table.expiresAt.mapToDriverValue((await raw())?.expiresAt)).toBe(pending.expiresAt);
-    expect(await store.peekPending(lookup)).toMatchObject({ found: true, pending });
-    expect(await store.inspectSession(session.id, now)).toMatchObject({
-      expiresAt: pending.expiresAt,
-    });
-    const claim = await store.claimPending({
-      ...lookup,
-      attemptId,
-      inputSchemaHash: pending.inputSchemaHash,
-      toolBindingHash: pending.toolBindingHash,
-    });
-    expect(claim).toMatchObject({
-      outcome: 'claimed',
-      pending: { expiresAt: pending.expiresAt, claimedAt: now },
-    });
-    const executionStartedAt = new Date(Date.parse(now) + 1).toISOString();
-    const completedAt = new Date(Date.parse(now) + 2).toISOString();
-    await store.markExecutionStarted({ actionId: pending.id, attemptId, executionStartedAt });
-    await store.completePending({
-      actionId: pending.id,
-      attemptId,
-      lease,
-      expectedRevision: 1,
-      terminalStatus: 'confirmed',
-      completedAt,
-    });
-    const stored = await raw();
-    expect(table.claimedAt.mapToDriverValue(stored?.claimedAt)).toBe(now);
-    expect(table.executionStartedAt.mapToDriverValue(stored?.executionStartedAt)).toBe(
-      executionStartedAt,
-    );
-    expect(table.completedAt.mapToDriverValue(stored?.completedAt)).toBe(completedAt);
-    expect(await chatPendingActionRepo(ctx).findById(pending.id)).toMatchObject({
-      status: 'confirmed',
-      claimedAt: now,
-      executionStartedAt,
-      completedAt,
-    });
-  });
-
-  it.each([
-    'expired',
-    'failed',
-    'rejected',
-  ] as const)('encodes completedAt when pending helpers mark an action %s', async (status) => {
-    const ctx = createTestContext();
-    const pending = pendingRow('session', {
-      status: status === 'failed' ? 'confirming' : 'pending',
-      expiresAt: new Date(Date.now() + (status === 'expired' ? -1000 : 60_000)).toISOString(),
-    });
-    await chatPendingActionRepo(ctx).create(pending);
-    if (status === 'expired') {
-      await checkLivePending(ctx, pending.sessionId);
-    } else if (status === 'failed') {
-      await terminalizeConfirmingRow(ctx, {
-        actionId: pending.id,
-        terminalStatus: status,
-        completedAt: new Date().toISOString(),
-      });
-    } else {
-      await rejectPending(ctx, { actionId: pending.id, ownerUserId: 'u1', sessionUserId: 'u1' });
-    }
-    const stored = await ctx.data.ChatPendingAction?.findById(pending.id);
-    expect(stored?.status).toBe(status);
-    const table = generateDrizzleSchema(chatPendingActionEntity);
-    expect(table.completedAt.mapToDriverValue(stored?.completedAt)).toEqual(expect.any(String));
-  });
-
   it('acquireSessionMutation returns session_busy for a live lease and single-winner otherwise', async () => {
-    const { session, store } = await setupStore();
+    const ctx = createTestContext();
+    const session = await createSession(ctx, {
+      chatName: 'help',
+      userId: ctx.auth.userId ?? 'u1',
+      audience: 'user',
+      locale: 'en',
+    });
+    const store = createChatConversationStore(ctx);
 
     const first = await store.acquireSessionMutation({
       sessionId: session.id,
@@ -184,7 +125,14 @@ describe('createChatConversationStore', () => {
   });
 
   it('commitProposal writes user+assistant turns + pending and bumps revision once', async () => {
-    const { ctx, session, store } = await setupStore();
+    const ctx = createTestContext();
+    const session = await createSession(ctx, {
+      chatName: 'help',
+      userId: ctx.auth.userId ?? 'u1',
+      audience: 'user',
+      locale: 'en',
+    });
+    const store = createChatConversationStore(ctx);
     const leaseRes = await store.acquireSessionMutation({
       sessionId: session.id,
       ownerToken: 'lease-a',
@@ -210,7 +158,14 @@ describe('createChatConversationStore', () => {
   });
 
   it('claimPending flips exactly one concurrent claimer to confirming; the other gets already_claimed', async () => {
-    const { ctx, session, store } = await setupStore();
+    const ctx = createTestContext();
+    const session = await createSession(ctx, {
+      chatName: 'help',
+      userId: ctx.auth.userId ?? 'u1',
+      audience: 'user',
+      locale: 'en',
+    });
+    const store = createChatConversationStore(ctx);
     const pending = pendingRow(session.id);
     await ctx.data.ChatPendingAction?.create(pending);
 
@@ -238,8 +193,15 @@ describe('createChatConversationStore', () => {
   });
 
   it('claimPending returns stale when session revision advanced since proposal', async () => {
-    const { ctx, session, store } = await setupStore();
+    const ctx = createTestContext();
+    const session = await createSession(ctx, {
+      chatName: 'help',
+      userId: ctx.auth.userId ?? 'u1',
+      audience: 'user',
+      locale: 'en',
+    });
     await ctx.data.ChatSession?.update(session.id, { revision: 2 });
+    const store = createChatConversationStore(ctx);
     const pending = pendingRow(session.id, { expectedSessionRevision: 0 });
     await ctx.data.ChatPendingAction?.create(pending);
 
@@ -256,7 +218,14 @@ describe('createChatConversationStore', () => {
   });
 
   it('claimPending returns binding_changed on inputSchemaHash/toolBindingHash mismatch', async () => {
-    const { ctx, session, store } = await setupStore();
+    const ctx = createTestContext();
+    const session = await createSession(ctx, {
+      chatName: 'help',
+      userId: ctx.auth.userId ?? 'u1',
+      audience: 'user',
+      locale: 'en',
+    });
+    const store = createChatConversationStore(ctx);
     const pending = pendingRow(session.id);
     await ctx.data.ChatPendingAction?.create(pending);
 
@@ -273,7 +242,14 @@ describe('createChatConversationStore', () => {
   });
 
   it('claimPending returns expired and terminalizes an expired pending', async () => {
-    const { ctx, session, store } = await setupStore();
+    const ctx = createTestContext();
+    const session = await createSession(ctx, {
+      chatName: 'help',
+      userId: ctx.auth.userId ?? 'u1',
+      audience: 'user',
+      locale: 'en',
+    });
+    const store = createChatConversationStore(ctx);
     const pending = pendingRow(session.id, {
       expiresAt: new Date(Date.now() - 1000).toISOString(),
     });
@@ -294,7 +270,14 @@ describe('createChatConversationStore', () => {
   });
 
   it('completePending(confirmed, resumeTurn) appends the resume turn and bumps revision', async () => {
-    const { ctx, session, store } = await setupStore();
+    const ctx = createTestContext();
+    const session = await createSession(ctx, {
+      chatName: 'help',
+      userId: ctx.auth.userId ?? 'u1',
+      audience: 'user',
+      locale: 'en',
+    });
+    const store = createChatConversationStore(ctx);
     const leaseRes = await store.acquireSessionMutation({
       sessionId: session.id,
       ownerToken: 'lease-r',

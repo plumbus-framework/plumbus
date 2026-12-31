@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { defineCapability } from '@plumbus/core';
@@ -32,12 +32,12 @@ describe('resolveContainedFixturePath', () => {
 describe('fixture path containment at runtime and validate', () => {
   let tmpDir: string;
 
-  afterEach(async () => {
-    if (tmpDir) await rm(tmpDir, { recursive: true, force: true });
+  afterEach(() => {
+    tmpDir = '';
   });
 
-  async function setupApp(fixture = 'fixtures/valid.json') {
-    tmpDir = await mkdtemp(join(tmpdir(), 'plumbus-fixture-'));
+  async function setupApp() {
+    tmpDir = join(tmpdir(), `plumbus-fixture-${Date.now()}`);
     await mkdir(join(tmpDir, 'fixtures'), { recursive: true });
     await writeFile(join(tmpDir, 'fixtures/valid.json'), JSON.stringify({ id: '1', status: 'ok' }));
 
@@ -56,7 +56,7 @@ describe('fixture path containment at runtime and validate', () => {
         test: {
           enabled: true,
           modes: ['safe-reply'],
-          safeReply: { fixture },
+          safeReply: { fixture: 'fixtures/valid.json' },
         },
       },
       handler: async (_ctx, input) => ({ id: input.id, status: 'live' }),
@@ -79,7 +79,27 @@ describe('fixture path containment at runtime and validate', () => {
   });
 
   it('validateTestFixtures rejects escaped paths', async () => {
-    const capWithEscape = await setupApp('../outside.json');
+    await setupApp();
+    const capWithEscape = defineCapability({
+      name: 'getThing',
+      kind: 'query',
+      domain: 'demo',
+      input: z.object({ id: z.string() }),
+      output: z.object({ id: z.string(), status: z.string() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      exposeAs: ['api'],
+      api: {
+        operationId: 'getThing',
+        method: 'GET',
+        path: '/things/{id}',
+        test: {
+          enabled: true,
+          modes: ['safe-reply'],
+          safeReply: { fixture: '../outside.json' },
+        },
+      },
+      handler: async (_ctx, input) => ({ id: input.id, status: 'live' }),
+    });
     const findings = await validateTestFixtures([capWithEscape], tmpDir);
     expect(findings.some((f) => f.code === 'test.fixture-path-escape')).toBe(true);
   });

@@ -333,18 +333,6 @@ Days the client has to pay, 1–365, default 30. A charge can set its own `dueIn
 
 Default `false`. `true` lets sellers sell recurring plans to their clients: `createSubscription` opens a subscription page (items with `interval` month/year/week/day, optional `trialDays`); the subscription starts when the client pays, and `payments.subscription.started/updated/ended` and `payments.invoice.paid/paymentFailed` follow the renewals. Sellers can `cancelSubscription` (at the period end by default), `resumeSubscription`, and send clients to the provider's client portal (`createClientPortalSession`) to update their card or cancel. The subscription lives where the seller's charges do (their account for direct charges, your platform for destination charges).
 
-### Subscription checkout and retries
-
-Both `createSubscription` and `subscribeToPlan` accept `ui`, defaulting to `checkout.ui`. Hosted pages use `subscription.checkoutUrl`. Embedded pages return `checkoutUrl: null` and `subscription.checkout` with `clientSecret`, `publishableKey` and `accountId`. Use the same SDK setup as [embedded charges](#checkoutui). Only direct seller subscriptions set `accountId`. Keep the secret out of logs and share it only with the paying client. Subscription queries omit the embedded credentials.
-
-Use one stable `requestId` per seller account or billing customer for each checkout attempt. The same input returns the original subscription with `created: false` and, while open, its embedded credentials. Changing the client, terms, UI or other input returns `payments_request_id_reused`. Calls without a key create independent checkouts.
-
-If a response is lost, retry the **same input and key**. The pending row retains its provider key and original expiry. An overlapping call may return `payments_subscription_checkout_pending`. A crashed sender's claim expires after 15 minutes. A definite first rejection can release the reservation. Later failures leave it available for recovery or a webhook.
-
-For uncertain outcomes, automatic recovery stops at the earlier of checkout expiry or 23 hours after the first send. Only a definitive first rejection can renew an expired checkout on retry. The original terms are verified and the new deadline is saved with the claim before dispatch. For `payments_reconciliation_required`, compare the subscription id with the provider's checkout reference and redeliver any matching event. Confirm the original checkout has expired or been canceled before starting a replacement. A changed provider request also blocks replay, including a change to the account, customer or checkout settings.
-
-**Upgrade.** Drain older checkout writers and upgrade the payments runtime and provider together. Run `plumbus generate && plumbus migrate generate && plumbus migrate apply` to add two nullable fields on `PaymentSubscription`. The runtime masks `clientSecret` in logs and uses `checkoutRequestHash` to compare the original input. Existing subscription IDs need no backfill. Earlier versions discarded embedded secrets and did not store the original request fingerprint, so attempts to replay those keys require reconciliation. Existing subscriptions remain available through the read capabilities.
-
 ### `subscriptions.platformFeePercent`
 
 Your cut of each subscription payment as a percentage (at most two decimals), or a function `({ currency, flow, merchant }) => number`. Providers take subscription fees only as a percentage. Default: `platformFee.percent` when `platformFee` is a rule without a fixed part; otherwise 0, with a startup warning.

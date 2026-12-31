@@ -1,9 +1,5 @@
 # Changelog
 
-## Unreleased
-
-- Partial synthesis settings preserve the configured model and voice when a direct utterance omits tone settings.
-
 ## 0.3.3 — 2026-12-30
 
 ### Performance

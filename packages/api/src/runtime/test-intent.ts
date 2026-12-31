@@ -175,9 +175,13 @@ export function isTestIntent(
 }
 
 export function resolveTestMode(
-  test: ApiTestConfig,
+  test: ApiTestConfig | undefined,
   headers: Record<string, string | string[] | undefined>,
 ): ApiTestMode | undefined {
+  if (!test?.enabled) {
+    return undefined;
+  }
+
   const headerMode = headers[TEST_MODE_HEADER];
   if (typeof headerMode === 'string' && test.modes.includes(headerMode as ApiTestMode)) {
     return headerMode as ApiTestMode;

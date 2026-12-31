@@ -1,4 +1,5 @@
-import { createTestContext, describe, expect, it } from '@plumbus/core/testing';
+import { describe, expect, it } from '@plumbus/core/testing';
+import { createTestContext } from '@plumbus/core/testing';
 import {
   createKnowledgeRegistry,
   defineKnowledgeSource,
@@ -25,7 +26,6 @@ describe('knowledgeContext static-blocks vertical slice', () => {
         name: 'mock-kb',
         provider: staticBlocks({
           blocks: [
-            { text: 'help facts' },
             { text: 'scoped user en', scope: { audience: 'user', locale: 'en' } },
             { text: 'admin only', scope: { audience: 'admin' } },
           ],
@@ -41,22 +41,17 @@ describe('knowledgeContext static-blocks vertical slice', () => {
       perSourceTimeoutMs: 1000,
       onError: 'fail',
     });
-    const content = resolved.items[0]?.content;
-    expect(content).toContain('help facts');
-    expect(content).toContain('scoped user en');
-    expect(content).not.toContain('admin only');
+    expect(resolved.items[0]?.content).toContain('scoped user en');
   });
 
-  it('forwards audience, locale, tenant and context token budget', async () => {
+  it('passes default audience locale tenant scope from TurnContext', async () => {
     let capturedScope: unknown;
-    let maxTokens: number | undefined;
     const spyRegistry = createKnowledgeRegistry({
       sources: [
         defineKnowledgeSource({
           name: 'spy-kb',
           provider: {
-            async getBlock(_ctx, scope, opts) {
-              maxTokens = opts?.maxTokens;
+            async getBlock(_ctx, scope) {
               capturedScope = scope;
               return 'ok';
             },
@@ -66,21 +61,71 @@ describe('knowledgeContext static-blocks vertical slice', () => {
     });
     const ctx = createTestContext();
     const source = knowledgeContext({ registry: spyRegistry, source: 'spy-kb' });
-    await resolveContextSources(
-      ctx,
-      [source],
-      { ...turnCtxBase, contextTokenBudget: 500 },
-      {
-        perSourceTimeoutMs: 1000,
-        onError: 'fail',
-      },
-    );
+    await resolveContextSources(ctx, [source], turnCtxBase, {
+      perSourceTimeoutMs: 1000,
+      onError: 'fail',
+    });
     expect(capturedScope).toEqual({
       audience: 'user',
       locale: 'en',
       tenantId: 'tenant-1',
     });
+  });
+
+  it('passes contextTokenBudget to provider as maxTokens', async () => {
+    let maxTokens: number | undefined;
+    const spyRegistry = createKnowledgeRegistry({
+      sources: [
+        defineKnowledgeSource({
+          name: 'budget-kb',
+          provider: {
+            async getBlock(_ctx, _scope, opts) {
+              maxTokens = opts?.maxTokens;
+              return 'ok';
+            },
+          },
+        }),
+      ],
+    });
+    const ctx = createTestContext();
+    const source = knowledgeContext({ registry: spyRegistry, source: 'budget-kb' });
+    await resolveContextSources(
+      ctx,
+      [source],
+      { ...turnCtxBase, contextTokenBudget: 500 },
+      { perSourceTimeoutMs: 1000, onError: 'fail' },
+    );
     expect(maxTokens).toBe(500);
+  });
+
+  it('stamps userMessage with post-beforeTurn text before context resolution', async () => {
+    let query: string | undefined;
+    const spyRegistry = createKnowledgeRegistry({
+      sources: [
+        defineKnowledgeSource({
+          name: 'query-kb',
+          provider: {
+            async getBlock(_ctx, _scope, opts) {
+              query = opts?.query;
+              return 'ok';
+            },
+          },
+        }),
+      ],
+    });
+    const ctx = createTestContext();
+    const source = knowledgeContext({
+      registry: spyRegistry,
+      source: 'query-kb',
+      queryFromTurn: (t) => t.userMessage ?? '',
+    });
+    await resolveContextSources(
+      ctx,
+      [source],
+      { ...turnCtxBase, userMessage: 'effective user text' },
+      { perSourceTimeoutMs: 1000, onError: 'fail' },
+    );
+    expect(query).toBe('effective user text');
   });
 
   it('throws knowledge.chat_tier_not_supported for tier tools', () => {

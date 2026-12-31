@@ -43,8 +43,7 @@ export function resolveAgentNoiseCancellationOption(
   }
 
   if (config.engine === Engine.Rnnoise) {
-    // The WASM engine currently uses the same model for standard and lite.
-    return createRnnoiseFrameProcessor();
+    return createRnnoiseFrameProcessor({ lite: config.model === Model.Lite });
   }
 
   if (config.engine === Engine.Dtln) {

@@ -1,17 +1,77 @@
-import { resolveRetryPolicy } from '../config/index.js';
+import { resolveRetryPolicy, type RetryPolicy } from '../config/index.js';
 import { z } from 'zod';
 import {
   getCanonicalCapabilityName,
   isCanonicalCapabilityName,
 } from '../execution/canonical-name.js';
-import type { CapabilityContract } from '../types/capability.js';
+import type {
+  ApiExposureConfig,
+  CapabilityContract,
+  CapabilityIdempotencyPolicy,
+  McpExposureConfig,
+} from '../types/capability.js';
+import type { ExecutionContext } from '../types/context.js';
 import type { CapabilityKind } from '../types/enums.js';
 import { deepFreeze } from '../types/deep-freeze.js';
 import { isMcpExposed } from '../mcp/exposure.js';
 import { MCP_TOOL_NAME_PATTERN } from '../mcp/tool-name.js';
 import { parseIdempotencyTtl } from '../idempotency/store.js';
+import type { AccessPolicy } from '../types/security.js';
 import { throwDefineValidationError } from './validation-error.js';
-import { isZodSchema } from './is-zod-schema.js';
+
+/** Duck-type check for Zod schemas (works across different Zod instances) */
+function isZodSchema(value: unknown): value is z.ZodTypeAny {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    '_def' in value &&
+    'safeParse' in value &&
+    typeof (value as Record<string, unknown>).safeParse === 'function'
+  );
+}
+
+interface DefineCapabilityInput<TInput extends z.ZodTypeAny, TOutput extends z.ZodTypeAny> {
+  name: string;
+  kind: CapabilityKind;
+  domain: string;
+  description?: string;
+  tags?: string[];
+  version?: string;
+  owner?: string;
+
+  input: TInput;
+  output: TOutput;
+
+  access?: AccessPolicy;
+  effects: {
+    data: string[];
+    events: string[];
+    external: string[];
+    flows?: string[];
+    capabilities?: string[];
+    ai: boolean;
+  };
+  audit?: {
+    enabled?: boolean;
+    event: string;
+    includeInput?: string[];
+    includeOutput?: string[];
+  };
+  explanation?: {
+    enabled?: boolean;
+    summary?: string;
+  };
+  exposeAs?: readonly ('mcp' | 'api')[];
+  mcp?: McpExposureConfig;
+  api?: ApiExposureConfig;
+  trigger?: { event: string; versionConstraint?: string; retry?: RetryPolicy };
+  /** Safe-retry policy (`action` / `job` only). See docs/core-concepts/idempotency.md. */
+  idempotency?: CapabilityIdempotencyPolicy;
+  /** When `false`, opts out of transactional outbox for this capability. */
+  transactional?: boolean;
+
+  handler: (ctx: ExecutionContext, input: z.infer<TInput>) => Promise<z.infer<TOutput>>;
+}
 
 const McpToolAnnotationHintsSchema = z
   .object({
@@ -108,12 +168,11 @@ const IdempotencyPolicySchema = z
   })
   .strict();
 
-// Metadata checks never invoke the schema-specific handler.
-type CapabilityMetadata = Omit<CapabilityContract, 'handler'>;
-
 const IDEMPOTENT_KINDS: readonly CapabilityKind[] = ['action', 'job'];
 
-function validateIdempotencyPolicy(config: CapabilityMetadata): void {
+function validateIdempotencyPolicy(
+  config: DefineCapabilityInput<z.ZodTypeAny, z.ZodTypeAny>,
+): void {
   if (config.idempotency === undefined) {
     return;
   }
@@ -149,11 +208,13 @@ function validateIdempotencyPolicy(config: CapabilityMetadata): void {
   }
 }
 
-function isApiExposedDraft(config: CapabilityMetadata): boolean {
+function isApiExposedDraft(config: DefineCapabilityInput<z.ZodTypeAny, z.ZodTypeAny>): boolean {
   return config.exposeAs?.includes('api') ?? false;
 }
 
-function hasAgentFacingDescription(config: CapabilityMetadata): boolean {
+function hasAgentFacingDescription(
+  config: DefineCapabilityInput<z.ZodTypeAny, z.ZodTypeAny>,
+): boolean {
   const summary = config.explanation?.summary;
   if (typeof summary === 'string' && summary.length > 0) {
     return true;
@@ -165,8 +226,9 @@ function hasAgentFacingDescription(config: CapabilityMetadata): boolean {
   return typeof mcpDesc === 'string' && mcpDesc.length > 0;
 }
 
-function validateMcpExposure(config: CapabilityMetadata): void {
-  if (!isMcpExposed(config as CapabilityContract)) {
+function validateMcpExposure(config: DefineCapabilityInput<z.ZodTypeAny, z.ZodTypeAny>): void {
+  const draft = { exposeAs: config.exposeAs, mcp: config.mcp } as CapabilityContract;
+  if (!isMcpExposed(draft)) {
     return;
   }
 
@@ -206,7 +268,7 @@ function validateMcpExposure(config: CapabilityMetadata): void {
   }
 }
 
-function validateApiExposure(config: CapabilityMetadata): void {
+function validateApiExposure(config: DefineCapabilityInput<z.ZodTypeAny, z.ZodTypeAny>): void {
   if (config.api !== undefined && !isApiExposedDraft(config)) {
     throwDefineValidationError(
       `Capability "${config.name}": api metadata requires exposeAs: ['api']`,
@@ -242,7 +304,7 @@ function validateApiExposure(config: CapabilityMetadata): void {
 }
 
 export function defineCapability<TInput extends z.ZodTypeAny, TOutput extends z.ZodTypeAny>(
-  config: CapabilityContract<TInput, TOutput>,
+  config: DefineCapabilityInput<TInput, TOutput>,
 ): CapabilityContract<TInput, TOutput> {
   if (!config.name) {
     throwDefineValidationError('Capability name is required', { field: 'name' });
@@ -274,9 +336,9 @@ export function defineCapability<TInput extends z.ZodTypeAny, TOutput extends z.
     });
   }
 
-  validateMcpExposure(config);
-  validateApiExposure(config);
-  validateIdempotencyPolicy(config);
+  validateMcpExposure(config as unknown as DefineCapabilityInput<z.ZodTypeAny, z.ZodTypeAny>);
+  validateApiExposure(config as unknown as DefineCapabilityInput<z.ZodTypeAny, z.ZodTypeAny>);
+  validateIdempotencyPolicy(config as unknown as DefineCapabilityInput<z.ZodTypeAny, z.ZodTypeAny>);
 
   if (config.trigger?.retry)
     resolveRetryPolicy(config.trigger.retry, {
@@ -292,12 +354,16 @@ export function defineCapability<TInput extends z.ZodTypeAny, TOutput extends z.
     );
   }
 
-  validateCapabilityDependencies(config);
+  validateCapabilityDependencies(
+    config as unknown as DefineCapabilityInput<z.ZodTypeAny, z.ZodTypeAny>,
+  );
 
   return deepFreeze({ ...config });
 }
 
-function validateCapabilityDependencies(config: CapabilityMetadata): void {
+function validateCapabilityDependencies(
+  config: DefineCapabilityInput<z.ZodTypeAny, z.ZodTypeAny>,
+): void {
   const deps = config.effects.capabilities;
   if (deps === undefined) {
     return;

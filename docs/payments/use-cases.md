@@ -118,7 +118,7 @@ subscriptions: { enabled: true, platformFeePercent: 5 },
 urls: { portalReturn: 'https://app.example/account', /* … */ },
 ```
 
-`createSubscription({ client, currency, items: [{ name, unitAmount, interval: 'month' }], trialDays, requestId })` returns `subscription.checkoutUrl` for hosted checkout or `subscription.checkout` for [embedded checkout](./options.md#subscription-checkout-and-retries). Renewals arrive as `payments.invoice.paid` / `paymentFailed` and status changes as `payments.subscription.updated` (`past_due`, `canceled`). `cancelSubscription` cancels at the period end, `resumeSubscription` undoes that, and clients manage their own in the portal.
+`createSubscription({ client, currency, items: [{ name, unitAmount, interval: 'month' }], trialDays })` returns `subscription.checkoutUrl`. Renewals arrive as `payments.invoice.paid` / `paymentFailed` and status changes as `payments.subscription.updated` (`past_due`, `canceled`). `cancelSubscription` cancels at the period end, `resumeSubscription` undoes that, and clients manage their own in the portal.
 
 ## Donations, tips, and pay-what-you-want
 

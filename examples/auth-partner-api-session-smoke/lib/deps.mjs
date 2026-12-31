@@ -54,6 +54,30 @@ export const { defineCapability } = core;
 export const { z } = coreZod;
 export const { registerApiRoutes } = api;
 
+export function createTestAuth(options = {}) {
+  return {
+    userId: options.userId ?? 'test-user',
+    roles: options.roles ?? [],
+    scopes: options.scopes ?? [],
+    tenantId: options.tenantId,
+    provider: options.provider ?? 'test',
+  };
+}
+
+export function mockEvents() {
+  return { emit: async () => {}, subscribe: () => () => {} };
+}
+
+export function mockFlows() {
+  return { start: async () => ({ id: 'flow-1' }), get: async () => null };
+}
+
+export function mockAI() {
+  return {
+    generate: async () => ({ text: '', usage: { inputTokens: 0, outputTokens: 0 } }),
+  };
+}
+
 export function mockAudit() {
   return { record: async () => {} };
 }

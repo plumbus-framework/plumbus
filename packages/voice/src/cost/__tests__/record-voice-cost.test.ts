@@ -1,14 +1,12 @@
-import { mockAI } from '@plumbus/core/testing';
 import { describe, expect, it, vi } from 'vitest';
 import { recordVoiceCost } from '../record-voice-cost.js';
 
 describe('recordVoiceCost', () => {
   it('records known pricing with costContext via explicit cost override', async () => {
-    const ai = mockAI();
-    const recordProviderCost = vi.spyOn(ai, 'recordProviderCost');
+    const recordProviderCost = vi.fn(async () => {});
 
     const result = await recordVoiceCost(
-      { ai },
+      { ai: { recordProviderCost } },
       {
         operation: 'synthesize',
         provider: 'openai',
@@ -48,11 +46,10 @@ describe('recordVoiceCost', () => {
   });
 
   it('records null cost for unknown models', async () => {
-    const ai = mockAI();
-    const recordProviderCost = vi.spyOn(ai, 'recordProviderCost');
+    const recordProviderCost = vi.fn(async () => {});
 
     const result = await recordVoiceCost(
-      { ai },
+      { ai: { recordProviderCost } },
       {
         operation: 'transcribe',
         provider: 'custom-stt',
@@ -74,11 +71,10 @@ describe('recordVoiceCost', () => {
   });
 
   it('forwards failed status and errorMessage', async () => {
-    const ai = mockAI();
-    const recordProviderCost = vi.spyOn(ai, 'recordProviderCost');
+    const recordProviderCost = vi.fn(async () => {});
 
     await recordVoiceCost(
-      { ai },
+      { ai: { recordProviderCost } },
       {
         operation: 'transcribe',
         provider: 'soniox',
@@ -94,6 +90,32 @@ describe('recordVoiceCost', () => {
       expect.objectContaining({
         status: 'failed',
         errorMessage: 'upstream timeout',
+      }),
+      undefined,
+    );
+  });
+
+  it('uses an explicit cost override from add-on pricing', async () => {
+    const recordProviderCost = vi.fn(async () => {});
+
+    const result = await recordVoiceCost(
+      { ai: { recordProviderCost } },
+      {
+        operation: 'transport',
+        provider: 'livekit',
+        model: 'addon-owned-model',
+        mediaUsage: { participantMinutes: 4 },
+        latencyMs: 0,
+        cost: 0.08,
+      },
+    );
+
+    expect(result.pricingKnown).toBe(true);
+    expect(result.cost).toBe(0.08);
+    expect(recordProviderCost).toHaveBeenCalledWith(
+      expect.objectContaining({
+        model: 'addon-owned-model',
+        cost: 0.08,
       }),
       undefined,
     );

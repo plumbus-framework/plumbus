@@ -722,177 +722,8 @@ export function createFlowScheduler(config: SchedulerConfig) {
     }
     return runningIds;
   }
-  /** Keep wake IDs and deferred cursors local until the savepoint succeeds. */
-  async function advanceSchedules(
-    tx: PostgresJsDatabase,
-    due: (typeof flowSchedulesTable.$inferSelect)[],
-    now: Date,
-  ) {
-    const created: string[] = [];
-    const stillDue: string[] = [];
-    const candidates: {
-      row: typeof flowSchedulesTable.$inferSelect;
-      flow: FlowDefinition;
-      schedule: FlowSchedule;
-      nextRunAt: Date;
-      oneAtATime: boolean;
-    }[] = [];
-    const skipRows: (typeof flowSchedulesTable.$inferSelect)[] = [];
-
-    for (const row of due) {
-      const flow = registry.get(row.flowName);
-      if (!flow?.schedule) {
-        warn(row.flowName, 'missing_local_definition');
-        stillDue.push(row.id);
-        continue;
-      }
-      if (definitionHash(flow) !== row.definitionHash) {
-        warn(row.flowName, 'definition_drift');
-        stillDue.push(row.id);
-        continue;
-      }
-      if (!row.nextRunAt) continue;
-      const oneAtATime = flow.schedule.preserveBacklog === true && row.overlap === 'skip';
-      candidates.push({
-        row,
-        flow,
-        schedule: flow.schedule,
-        nextRunAt: row.nextRunAt,
-        oneAtATime,
-      });
-      if (row.overlap === 'skip') {
-        skipRows.push(row);
-      }
-    }
-
-    const runningScheduleIds = await hasRunningBatch(tx, skipRows);
-    const plannedCandidates: {
-      row: typeof flowSchedulesTable.$inferSelect;
-      flow: FlowDefinition;
-      plan: MissedSchedulePlan;
-    }[] = [];
-    const multiSlotSkip = new Map<string, readonly Date[]>();
-
-    for (const { row, flow, schedule, nextRunAt, oneAtATime } of candidates) {
-      // Runs that may not overlap and may not be dropped start one at a time.
-      if (oneAtATime && runningScheduleIds.has(row.id)) {
-        stillDue.push(row.id);
-        continue;
-      }
-      const plan = planMissedSchedule({
-        cron: row.cron,
-        nextRunAt,
-        now,
-        policy: schedule.catchUpPolicy,
-        maxCatchUp: oneAtATime ? 1 : maxCatchUp,
-        preserveBacklog: schedule.preserveBacklog,
-        until: scheduleEnd(schedule),
-        timezone: row.timezone ?? undefined,
-      });
-      plannedCandidates.push({ row, flow, plan });
-      if (row.overlap === 'skip' && !runningScheduleIds.has(row.id) && plan.slots.length > 1) {
-        multiSlotSkip.set(row.id, plan.slots);
-      }
-    }
-
-    const existingTickKeys = await findExistingTicksBatch(tx, multiSlotSkip);
-    const tickValues: (typeof flowScheduleTicksTable.$inferInsert)[] = [];
-    const pendingExecutions = new Map<
-      string,
-      { flow: FlowDefinition; executionId: string; scheduleId: string; tickId: string }
-    >();
-    const scheduleUpdates: ScheduleUpdateEntry[] = [];
-
-    for (const { row, flow, plan } of plannedCandidates) {
-      let isRunning = row.overlap === 'skip' && runningScheduleIds.has(row.id);
-      for (const scheduledFor of plan.slots) {
-        if (row.overlap === 'skip' && existingTickKeys.has(`${row.id}:${scheduledFor.getTime()}`)) {
-          continue;
-        }
-        const running = row.overlap === 'skip' && isRunning;
-        const tickId = randomUUID();
-        const executionId = randomUUID();
-        tickValues.push({
-          id: tickId,
-          scheduleId: row.id,
-          scheduledFor,
-          revision: row.revision,
-          executionId: running ? null : executionId,
-          outcome: running ? 'skipped_overlap' : 'started',
-        });
-        if (!running) {
-          pendingExecutions.set(tickId, {
-            flow,
-            executionId,
-            scheduleId: row.id,
-            tickId,
-          });
-          // Subsequent catch-up slots for an overlap:'skip' schedule see this execution as active.
-          if (row.overlap === 'skip') {
-            isRunning = true;
-          }
-        }
-      }
-      scheduleUpdates.push({
-        id: row.id,
-        updateLastRun: plan.slots.length > 0,
-        nextRunAt: plan.nextRunAt,
-      });
-      if (plan.nextRunAt !== null && plan.nextRunAt.getTime() <= now.getTime()) {
-        stillDue.push(row.id);
-      }
-    }
-
-    if (tickValues.length > 0) {
-      const insertedTickIds: string[] = [];
-      for (let i = 0; i < tickValues.length; i += TICK_INSERT_CHUNK_SIZE) {
-        const chunk = tickValues.slice(i, i + TICK_INSERT_CHUNK_SIZE);
-        const inserted = await insertTicksChunk(tx, chunk);
-        for (const item of inserted) insertedTickIds.push(item.id);
-      }
-
-      const executionRows: FlowExecutionInsertRow[] = [];
-      for (const tickId of insertedTickIds) {
-        const pending = pendingExecutions.get(tickId);
-        if (!pending) continue;
-        executionRows.push(
-          buildFlowExecutionRecord(
-            pending.flow,
-            {},
-            SYSTEM_SCHEDULER_AUTH,
-            {
-              executionId: pending.executionId,
-              scheduleId: pending.scheduleId,
-              scheduleTickId: pending.tickId,
-            },
-            SYSTEM_SCHEDULER_AUTH_SNAPSHOT,
-          ),
-        );
-        created.push(pending.executionId);
-      }
-
-      if (executionRows.length > 0) {
-        for (let i = 0; i < executionRows.length; i += EXECUTION_INSERT_CHUNK_SIZE) {
-          const chunk = executionRows.slice(i, i + EXECUTION_INSERT_CHUNK_SIZE);
-          const single = chunk.length === 1 ? chunk[0] : undefined;
-          if (single) {
-            await tx.insert(flowExecutionsTable).values(single);
-          } else {
-            await tx.insert(flowExecutionsTable).values(chunk);
-          }
-        }
-      }
-    }
-
-    await updateSchedulesBatch(tx, scheduleUpdates, now);
-
-    return { created, stillDue, advanced: scheduleUpdates.length };
-  }
-
   async function runPoll(): Promise<number> {
     let totalWakes = 0;
-    let advancedAny = false;
-    let firstFailure: { error: unknown } | undefined;
     let pollNow: Date | undefined;
     // Schedules that remain due in this poll (either skipped without advancing or
     // preserveBacklog schedules with remaining overdue ticks) are excluded from later
@@ -911,31 +742,6 @@ export function createFlowScheduler(config: SchedulerConfig) {
         const seen: string[] = [];
         const stillDue: string[] = [];
         let advanced = 0;
-        // Share a savepoint on the bulk path. If it rolls back, isolate each
-        // schedule so one bad cursor or input cannot hold back its neighbours.
-        async function advance(rows: (typeof flowSchedulesTable.$inferSelect)[]): Promise<void> {
-          let result: Awaited<ReturnType<typeof advanceSchedules>>;
-          try {
-            result = await tx.transaction((savepoint) => advanceSchedules(savepoint, rows, now));
-          } catch (error) {
-            if (rows.length > 1) {
-              for (const row of rows) await advance([row]);
-              return;
-            }
-            firstFailure ??= { error };
-            for (const row of rows) {
-              stillDue.push(row.id);
-              logger.error('Schedule failed; its ticks remain due', {
-                flowName: row.flowName,
-                error: error instanceof Error ? error.message : String(error),
-              });
-            }
-            return;
-          }
-          for (const id of result.created) created.push(id);
-          stillDue.push(...result.stillDue);
-          advanced += result.advanced;
-        }
         /** Up to 50 due schedules not looked at yet in this poll. */
         const nextDue = () => {
           const excluded = deferredScheduleIds.size > 0 ? [...deferredScheduleIds, ...seen] : seen;
@@ -960,8 +766,176 @@ export function createFlowScheduler(config: SchedulerConfig) {
           const due = await nextDue();
           if (due.length === 0) break;
 
-          for (const row of due) seen.push(row.id);
-          await advance(due);
+          const candidates: {
+            row: typeof flowSchedulesTable.$inferSelect;
+            flow: FlowDefinition;
+            schedule: FlowSchedule;
+            nextRunAt: Date;
+            oneAtATime: boolean;
+          }[] = [];
+          const skipRows: (typeof flowSchedulesTable.$inferSelect)[] = [];
+
+          for (const row of due) {
+            seen.push(row.id);
+            const flow = registry.get(row.flowName);
+            if (!flow?.schedule) {
+              warn(row.flowName, 'missing_local_definition');
+              stillDue.push(row.id);
+              continue;
+            }
+            if (definitionHash(flow) !== row.definitionHash) {
+              warn(row.flowName, 'definition_drift');
+              stillDue.push(row.id);
+              continue;
+            }
+            if (!row.nextRunAt) continue;
+            const oneAtATime = flow.schedule.preserveBacklog === true && row.overlap === 'skip';
+            candidates.push({
+              row,
+              flow,
+              schedule: flow.schedule,
+              nextRunAt: row.nextRunAt,
+              oneAtATime,
+            });
+            if (row.overlap === 'skip') {
+              skipRows.push(row);
+            }
+          }
+
+          if (candidates.length === 0) {
+            if (due.length < SCHEDULES_PER_POLL) break;
+            continue;
+          }
+
+          const runningScheduleIds = await hasRunningBatch(tx, skipRows);
+          const plannedCandidates: {
+            row: typeof flowSchedulesTable.$inferSelect;
+            flow: FlowDefinition;
+            plan: MissedSchedulePlan;
+          }[] = [];
+          const multiSlotSkip = new Map<string, readonly Date[]>();
+
+          for (const { row, flow, schedule, nextRunAt, oneAtATime } of candidates) {
+            // Runs that may not overlap and may not be dropped start one at a time.
+            if (oneAtATime && runningScheduleIds.has(row.id)) {
+              stillDue.push(row.id);
+              continue;
+            }
+            const plan = planMissedSchedule({
+              cron: row.cron,
+              nextRunAt,
+              now,
+              policy: schedule.catchUpPolicy,
+              maxCatchUp: oneAtATime ? 1 : maxCatchUp,
+              preserveBacklog: schedule.preserveBacklog,
+              until: scheduleEnd(schedule),
+              timezone: row.timezone ?? undefined,
+            });
+            plannedCandidates.push({ row, flow, plan });
+            if (
+              row.overlap === 'skip' &&
+              !runningScheduleIds.has(row.id) &&
+              plan.slots.length > 1
+            ) {
+              multiSlotSkip.set(row.id, plan.slots);
+            }
+          }
+
+          const existingTickKeys = await findExistingTicksBatch(tx, multiSlotSkip);
+          const tickValues: (typeof flowScheduleTicksTable.$inferInsert)[] = [];
+          const pendingExecutions = new Map<
+            string,
+            { flow: FlowDefinition; executionId: string; scheduleId: string; tickId: string }
+          >();
+          const scheduleUpdates: ScheduleUpdateEntry[] = [];
+
+          for (const { row, flow, plan } of plannedCandidates) {
+            let isRunning = row.overlap === 'skip' && runningScheduleIds.has(row.id);
+            for (const scheduledFor of plan.slots) {
+              if (
+                row.overlap === 'skip' &&
+                existingTickKeys.has(`${row.id}:${scheduledFor.getTime()}`)
+              ) {
+                continue;
+              }
+              const running = row.overlap === 'skip' && isRunning;
+              const tickId = randomUUID();
+              const executionId = randomUUID();
+              tickValues.push({
+                id: tickId,
+                scheduleId: row.id,
+                scheduledFor,
+                revision: row.revision,
+                executionId: running ? null : executionId,
+                outcome: running ? 'skipped_overlap' : 'started',
+              });
+              if (!running) {
+                pendingExecutions.set(tickId, {
+                  flow,
+                  executionId,
+                  scheduleId: row.id,
+                  tickId,
+                });
+                // Subsequent catch-up slots for an overlap:'skip' schedule see this execution as active.
+                if (row.overlap === 'skip') {
+                  isRunning = true;
+                }
+              }
+            }
+            scheduleUpdates.push({
+              id: row.id,
+              updateLastRun: plan.slots.length > 0,
+              nextRunAt: plan.nextRunAt,
+            });
+            if (plan.nextRunAt !== null && plan.nextRunAt.getTime() <= now.getTime()) {
+              stillDue.push(row.id);
+            }
+            advanced += 1;
+          }
+
+          if (tickValues.length > 0) {
+            const insertedTickIds: string[] = [];
+            for (let i = 0; i < tickValues.length; i += TICK_INSERT_CHUNK_SIZE) {
+              const chunk = tickValues.slice(i, i + TICK_INSERT_CHUNK_SIZE);
+              const inserted = await insertTicksChunk(tx, chunk);
+              for (const item of inserted) insertedTickIds.push(item.id);
+            }
+
+            const executionRows: FlowExecutionInsertRow[] = [];
+            for (const tickId of insertedTickIds) {
+              const pending = pendingExecutions.get(tickId);
+              if (!pending) continue;
+              executionRows.push(
+                buildFlowExecutionRecord(
+                  pending.flow,
+                  {},
+                  SYSTEM_SCHEDULER_AUTH,
+                  {
+                    executionId: pending.executionId,
+                    scheduleId: pending.scheduleId,
+                    scheduleTickId: pending.tickId,
+                  },
+                  SYSTEM_SCHEDULER_AUTH_SNAPSHOT,
+                ),
+              );
+              created.push(pending.executionId);
+            }
+
+            if (executionRows.length > 0) {
+              for (let i = 0; i < executionRows.length; i += EXECUTION_INSERT_CHUNK_SIZE) {
+                const chunk = executionRows.slice(i, i + EXECUTION_INSERT_CHUNK_SIZE);
+                const single = chunk.length === 1 ? chunk[0] : undefined;
+                if (single) {
+                  await tx.insert(flowExecutionsTable).values(single);
+                } else {
+                  await tx.insert(flowExecutionsTable).values(chunk);
+                }
+              }
+            }
+          }
+
+          await updateSchedulesBatch(tx, scheduleUpdates, now);
+
           if (due.length < SCHEDULES_PER_POLL) break;
         }
         batchAdvanced = advanced;
@@ -976,10 +950,8 @@ export function createFlowScheduler(config: SchedulerConfig) {
         await wakeExecutions(wakes, engine, logger);
         totalWakes += wakes.length;
       }
-      if (batchAdvanced > 0) advancedAny = true;
       if (batchAdvanced < SCHEDULES_PER_POLL) break;
     }
-    if (firstFailure && !advancedAny) throw firstFailure.error;
     return totalWakes;
   }
   function poll(): Promise<number> {

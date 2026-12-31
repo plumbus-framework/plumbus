@@ -38,3 +38,9 @@ export class ChatEventEmitter {
     };
   }
 }
+
+export async function* emitterToIterable(emitter: ChatEventEmitter): AsyncIterable<ChatEvent> {
+  for await (const evt of emitter) {
+    yield evt;
+  }
+}

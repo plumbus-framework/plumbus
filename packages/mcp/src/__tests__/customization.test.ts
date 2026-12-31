@@ -1,11 +1,16 @@
 import { PassThrough } from 'node:stream';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { ReadBuffer, serializeMessage } from '@modelcontextprotocol/sdk/shared/stdio.js';
+import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
+import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
 import {
   type AuthContext,
   buildIdempotencyStoreKey,
   type CapabilityContract,
   CapabilityRegistry,
+  type ContextDependencies,
   createInMemoryIdempotencyStore,
   defineCapability,
   type IdempotencyStore,
@@ -23,8 +28,6 @@ import { type RegisterMcpOnFastifyOptions, registerMcpOnFastify } from '../trans
 import { missingScopeRequirement, resolveMcpOAuth } from '../transports/oauth.js';
 import { startStdioServer } from '../transports/stdio.js';
 import type { McpServerConfig, McpToolCallInfo } from '../types.js';
-import { dependenciesFor } from './test-dependencies.js';
-import { connectHttp, listenHttp, StreamClientTransport } from './test-transports.js';
 
 const effects = { data: [], events: [], external: [], ai: false };
 
@@ -162,7 +165,18 @@ function buildConfig(
     registry,
     db: {} as McpServerConfig['db'],
     authAdapter: { authenticate: async (header) => (header && PRINCIPALS[header]) || null },
-    createDependencies: (auth) => ({ ...dependenciesFor(shared, auth), ai: shared.ai, audit }),
+    createDependencies: (auth): ContextDependencies => ({
+      auth,
+      data: shared.data,
+      events: shared.events,
+      flows: shared.flows,
+      audit,
+      logger: shared.logger,
+      time: shared.time,
+      config: shared.config,
+      translations: shared.translations,
+      ai: shared.ai,
+    }),
     audit,
     ...extra,
   };
@@ -182,15 +196,25 @@ async function startHttp(
   options: RegisterMcpOnFastifyOptions = {},
 ): Promise<URL> {
   app = Fastify();
-  return listenHttp(app, config, options);
+  await registerMcpOnFastify(app, config, options);
+  await app.listen({ host: '127.0.0.1', port: 0 });
+  const address = app.server.address();
+  if (!address || typeof address === 'string') throw new Error('no address');
+  return new URL(`http://127.0.0.1:${address.port}/mcp`);
 }
 
 async function httpClient(url: URL, token: string): Promise<Client> {
-  return (await connectHttp(url, token, 'customization-test')).client;
+  const transport = new StreamableHTTPClientTransport(url, {
+    requestInit: { headers: { authorization: token } },
+  });
+  const client = new Client({ name: 'customization-test', version: '0.0.0' });
+  await client.connect(transport);
+  return client;
 }
 
 function body(result: unknown): Record<string, any> {
-  return JSON.parse(text(result));
+  const { content } = result as { content: Array<{ text: string }> };
+  return JSON.parse(content[0]?.text ?? '{}') as Record<string, any>;
 }
 
 function text(result: unknown): string {
@@ -303,6 +327,36 @@ describe('server identity over Streamable HTTP', () => {
     await test.close();
   });
 });
+
+/** Minimal newline-delimited JSON-RPC client transport over in-process streams. */
+class StreamClientTransport implements Transport {
+  onmessage?: (message: JSONRPCMessage) => void;
+  onclose?: () => void;
+  onerror?: (error: Error) => void;
+  private readonly buffer = new ReadBuffer();
+
+  constructor(
+    private readonly toServer: PassThrough,
+    private readonly fromServer: PassThrough,
+  ) {}
+
+  async start(): Promise<void> {
+    this.fromServer.on('data', (chunk: Buffer) => {
+      this.buffer.append(chunk);
+      for (let message = this.buffer.readMessage(); message; message = this.buffer.readMessage()) {
+        this.onmessage?.(message);
+      }
+    });
+  }
+
+  async send(message: JSONRPCMessage): Promise<void> {
+    this.toServer.write(serializeMessage(message));
+  }
+
+  async close(): Promise<void> {
+    this.onclose?.();
+  }
+}
 
 describe('server identity over stdio', () => {
   it('startStdioServer({ config }) sends the identity and instructions for the env-token principal', async () => {
@@ -453,6 +507,7 @@ describe('titled tool with a public name', () => {
     for (const name of ['charge_card', 'billing.charge', 'purge_all', 'ops.purge']) {
       const result = await guest.callTool({ name, arguments: {} });
       expect(result).toEqual(unknown);
+      expect(body(result).issues).toBeUndefined();
     }
     const task = await guest.callTool({
       name: 'export_report',

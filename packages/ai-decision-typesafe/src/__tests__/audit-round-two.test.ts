@@ -1,7 +1,8 @@
+import { createServer } from 'node:http';
+import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { describe, expect, it, vi } from 'vitest';
 import { createTypeSafeDecisionAdapter } from '../index.js';
-import { withServer } from './with-server.js';
 
 const request = {
   state: 'test',
@@ -113,19 +114,27 @@ describe('TypeSafe audit, round two', () => {
   });
   it('[T27] does not replay a success response whose socket is cut off mid-body', async () => {
     let calls = 0;
-    await withServer(
-      (_req, res) => {
-        calls += 1;
-        res.writeHead(200, { 'Content-Length': 1000 });
-        res.write('{');
-        res.socket?.destroy();
-      },
-      async (baseUrl) => {
-        await expect(
-          createTypeSafeDecisionAdapter({ apiKey: 'key', baseUrl }).decide(request),
-        ).rejects.toMatchObject({ kind: 'network', attempts: 1 });
-      },
-    );
+    const server = createServer((_req, res) => {
+      calls += 1;
+      res.writeHead(200, { 'Content-Length': 1000 });
+      res.write('{');
+      res.socket?.destroy();
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') return expect.fail();
+    try {
+      await expect(
+        createTypeSafeDecisionAdapter({
+          apiKey: 'key',
+          baseUrl: `http://127.0.0.1:${address.port}`,
+        }).decide(request),
+      ).rejects.toMatchObject({ kind: 'network', attempts: 1 });
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
     expect(calls).toBe(1);
   });
   it('[T28] compares structured score legends semantically despite object-key order', async () => {

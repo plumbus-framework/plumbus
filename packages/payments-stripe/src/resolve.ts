@@ -7,7 +7,7 @@
 import type { ProviderStateChange, StoredProviderEvent } from '@plumbus/payments';
 import type Stripe from 'stripe';
 import { featureKeysOf } from './catalog.js';
-import { chargeForPayment, onAccount, retrieveInvoice, SESSION_EXPAND } from './charges.js';
+import { chargeForPayment, onAccount, SESSION_EXPAND } from './charges.js';
 import { isStripeMeterEvent } from './events.js';
 import {
   idOf,
@@ -21,6 +21,7 @@ import {
   mapSubscription,
   mapTransfer,
   type StripeDisputeLike,
+  type StripeInvoiceLike,
   type StripePaymentMethodLike,
   type StripePayoutLike,
   type StripeRefundLike,
@@ -197,7 +198,11 @@ export async function resolveStripeEvent(
   }
 
   if (type.startsWith('invoice.')) {
-    const invoice = await retrieveInvoice(stripe, objectId, onIt);
+    const invoice = (await stripe.invoices.retrieve(
+      objectId,
+      { expand: ['payments'] },
+      onIt,
+    )) as unknown as StripeInvoiceLike;
     const mapped = mapInvoice(invoice);
     if (mapped.subscriptionId) {
       return [

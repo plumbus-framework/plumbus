@@ -14,8 +14,8 @@ function b64url(buf: Buffer): string {
  * user cannot be replayed as another. userId + tenantId, NUL-separated.
  */
 export function csrfBindingFromAuth(auth: AuthContext): string {
-  const userId = auth.userId ?? '';
-  const tenantId = auth.tenantId ?? '';
+  const userId = (auth as { userId?: string }).userId ?? '';
+  const tenantId = (auth as { tenantId?: string }).tenantId ?? '';
   return `${userId}\u0000${tenantId}`;
 }
 

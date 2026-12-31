@@ -96,6 +96,11 @@ export function splitSentenceChunks(text: string, options?: SentenceChunkerOptio
   return [...chunks, ...chunker.flush()];
 }
 
+export function flushSentenceChunks(text: string): string[] {
+  const trimmed = text.trim();
+  return trimmed ? [trimmed] : [];
+}
+
 function splitAtParagraph(text: string): { chunk: string; rest: string } | undefined {
   const match = PARAGRAPH_BOUNDARY.exec(text);
   if (!match || match.index < 0) return undefined;

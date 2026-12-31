@@ -8,7 +8,6 @@ import { PgTable } from 'drizzle-orm/pg-core';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import { documentChunksTable, documentsTable } from '../ai/rag/schema.js';
 import { auditRecords } from '../audit/schema.js';
-import { DataValidationError } from '../errors/index.js';
 import { deadLetterTable, idempotencyTable, outboxTable } from '../events/outbox.js';
 import {
   flowDeadLetterTable,
@@ -94,7 +93,7 @@ function readJournalMigrations(migrationsFolder: string): PendingMigration[] {
   });
 }
 
-async function ensureMigrationsTable(db: PostgresJsDatabase) {
+async function ensureMigrationsTable(db: PostgresJsDatabase): Promise<void> {
   // Keep tracking metadata in the `drizzle` schema (stock Drizzle's default)
   // so it stays out of `public` and the location is deterministic across
   // sessions regardless of search_path.
@@ -106,15 +105,13 @@ async function ensureMigrationsTable(db: PostgresJsDatabase) {
       created_at BIGINT
     )`,
   );
-  const hasLegacyHistory = await legacyPublicMigrationsTableExists(db);
-  if (hasLegacyHistory) await adoptLegacyPublicMigrationHistory(db);
-  return { hasLegacyHistory };
+  await adoptLegacyPublicMigrationHistory(db);
 }
 
 /**
  * Copy migration history from the legacy `public.__drizzle_migrations` table
  * when projects move tracking into the `drizzle` schema. Idempotent: only
- * copies missing occurrences, including repeated SQL and nullable timestamps.
+ * inserts hashes that are not already recorded.
  *
  * The legacy table is checked in application code first — PostgreSQL still
  * errors on `FROM public.__drizzle_migrations` when the relation is missing,
@@ -133,115 +130,43 @@ async function legacyPublicMigrationsTableExists(db: PostgresJsDatabase): Promis
 }
 
 async function adoptLegacyPublicMigrationHistory(db: PostgresJsDatabase): Promise<void> {
-  // Preserve legacy id order within timestamp ties, including null timestamps.
-  // Each existing copy covers the earliest occurrence of its hash/time pair.
+  if (!(await legacyPublicMigrationsTableExists(db))) {
+    return;
+  }
+
   await db.execute(sql`
-    WITH legacy AS (
-      SELECT id, hash, created_at,
-             row_number() OVER (PARTITION BY hash, created_at ORDER BY id) AS occurrence
-      FROM "public"."__drizzle_migrations"
-    ), copied AS (
-      SELECT hash, created_at, count(*) AS copies
-      FROM "drizzle"."__drizzle_migrations"
-      GROUP BY hash, created_at
-    )
     INSERT INTO "drizzle"."__drizzle_migrations" (hash, created_at)
     SELECT legacy.hash, legacy.created_at
-    FROM legacy
-    LEFT JOIN copied ON copied.hash = legacy.hash
-      AND copied.created_at IS NOT DISTINCT FROM legacy.created_at
-    WHERE legacy.occurrence > coalesce(copied.copies, 0)
-    ORDER BY legacy.created_at ASC NULLS FIRST, legacy.id
+    FROM "public"."__drizzle_migrations" AS legacy
+    WHERE NOT EXISTS (
+      SELECT 1
+      FROM "drizzle"."__drizzle_migrations" AS current
+      WHERE current.hash = legacy.hash
+    )
   `);
 }
 
-interface AppliedMigration {
-  id: number;
-  hash: string;
-  created_at: string | number | bigint | null;
+async function getAppliedMigrationHashes(db: PostgresJsDatabase): Promise<Set<string>> {
+  const appliedRows = (await db.execute(
+    sql`SELECT hash FROM "drizzle"."__drizzle_migrations"`,
+  )) as unknown as Array<{ hash: string }>;
+
+  return new Set(appliedRows.map((row) => row.hash));
 }
 
-async function readMigrationHistory(db: PostgresJsDatabase): Promise<AppliedMigration[]> {
-  return (await db.execute(
-    sql`SELECT id, hash, created_at FROM "drizzle"."__drizzle_migrations"
-        ORDER BY created_at DESC NULLS LAST, id DESC`,
-  )) as unknown as AppliedMigration[];
-}
-
-// Drizzle records the journal's "when" in created_at. Each history row covers
-// one occurrence. Rows arrive newest first, so pop consumes ties in id order.
-function matchMigrationHistory(journal: PendingMigration[], history: AppliedMigration[]) {
-  // Reserve exact matches before assigning legacy or retimestamped rows.
-  // Otherwise an earlier gap could consume a later occurrence of the same SQL.
-  const exact = new Map<string, AppliedMigration[]>();
-  for (const row of history) {
-    if (row.created_at == null) continue;
-    const key = `${row.hash}:${row.created_at}`;
-    const rows = exact.get(key) ?? [];
-    rows.push(row);
-    exact.set(key, rows);
-  }
-
-  const unmatched = new Set(history);
-  let latestTag: string | null = null;
-  const gaps = journal.filter((migration) => {
-    const row = exact.get(`${migration.hash}:${migration.folderMillis}`)?.pop();
-    if (!row) return true;
-    unmatched.delete(row);
-    if (row === history[0]) latestTag = migration.tag;
-    return false;
-  });
-
-  const byHash = new Map<string, AppliedMigration[]>();
-  for (const row of unmatched) {
-    const rows = byHash.get(row.hash) ?? [];
-    rows.push(row);
-    byHash.set(row.hash, rows);
-  }
-  const pending = gaps.filter((migration) => {
-    const row = byHash.get(migration.hash)?.pop();
-    if (!row) return true;
-    if (row === history[0]) latestTag = migration.tag;
-    return false;
-  });
-  return { pending, latestTag };
-}
-
-async function readMigrationPlan({ db, migrationsFolder }: MigrationConfig) {
-  const journal = readJournalMigrations(migrationsFolder);
-  await ensureMigrationsTable(db);
-  const history = await readMigrationHistory(db);
-  const { pending } = matchMigrationHistory(journal, history);
-  return { journal, pending };
-}
-
-/** List pending entries, including gaps that need review before reconciliation. */
+/**
+ * Read the migration journal and determine which migrations are pending
+ * (not yet applied to the database).
+ */
 export async function readPendingMigrations(config: MigrationConfig): Promise<PendingMigration[]> {
-  return (await readMigrationPlan(config)).pending;
-}
+  const { db, migrationsFolder } = config;
 
-// Older runners skipped repeated SQL by hash. Replaying it out of order can
-// undo later backfills. Leave history inspection and reconciliation available.
-function assertSafeReplay(journal: PendingMigration[], pending: PendingMigration[]): void {
-  if (pending.length === journal.length) return;
-  const missing = new Set(pending);
-  const counts = new Map<string, number>();
-  let lastAppliedIndex = -1;
-  for (const [index, entry] of journal.entries()) {
-    counts.set(entry.hash, (counts.get(entry.hash) ?? 0) + 1);
-    if (!missing.has(entry)) lastAppliedIndex = index;
-  }
-  const skipped = journal
-    .slice(0, lastAppliedIndex)
-    .filter((entry) => missing.has(entry) && (counts.get(entry.hash) ?? 0) > 1)
-    .map((entry) => entry.tag);
-  if (skipped.length > 0) {
-    throw new DataValidationError(
-      `Refusing to replay repeated migration(s) ${skipped.join(', ')} out of order. ` +
-        `Later migration ${journal[lastAppliedIndex]?.tag} is already applied. ` +
-        'Review the schema and data before using `plumbus migrate reconcile` to adopt pending history.',
-    );
-  }
+  await ensureMigrationsTable(db);
+
+  const appliedHashes = await getAppliedMigrationHashes(db);
+  const journalMigrations = readJournalMigrations(migrationsFolder);
+
+  return journalMigrations.filter((migration) => !appliedHashes.has(migration.hash));
 }
 
 function extractPgErrorCode(err: unknown): string | undefined {
@@ -263,13 +188,12 @@ function extractPgErrorCode(err: unknown): string | undefined {
  * the migration tag, statement index, and a SQL preview for diagnostics.
  */
 export async function applyMigrations(config: MigrationConfig): Promise<MigrationApplyResult> {
-  const { journal, pending } = await readMigrationPlan(config);
+  const pending = await readPendingMigrations(config);
 
   if (pending.length === 0) {
     return { applied: 0, tags: [] };
   }
 
-  assertSafeReplay(journal, pending);
   const appliedTags: string[] = [];
   for (const migration of pending) {
     await config.db.transaction(async (tx) => {
@@ -315,8 +239,13 @@ export async function applyMigrations(config: MigrationConfig): Promise<Migratio
 export async function reconcileMigrationHistory(
   config: MigrationConfig,
 ): Promise<MigrationReconcileResult> {
-  const { journal: journalMigrations, pending: missingMigrations } =
-    await readMigrationPlan(config);
+  const journalMigrations = readJournalMigrations(config.migrationsFolder);
+
+  await ensureMigrationsTable(config.db);
+  const appliedHashes = await getAppliedMigrationHashes(config.db);
+  const missingMigrations = journalMigrations.filter(
+    (migration) => !appliedHashes.has(migration.hash),
+  );
 
   if (missingMigrations.length === 0) {
     return {
@@ -426,6 +355,21 @@ export interface MigrationRollbackResult {
 }
 
 /**
+ * Best-effort lookup of the journal tag for an applied migration hash.
+ * Returns null when the journal or the SQL file is gone — history rows outlive
+ * the files that produced them, and that must not fail the rollback.
+ */
+function findJournalTagForHash(migrationsFolder: string, hash: string): string | null {
+  try {
+    return (
+      readJournalMigrations(migrationsFolder).find((entry) => entry.hash === hash)?.tag ?? null
+    );
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Roll back the last applied migration by deleting its row from the migration
  * history table, so `applyMigrations` treats it as pending again.
  *
@@ -442,41 +386,26 @@ export async function rollbackLastMigration(
 
   // Creates the history table when absent, so a database that has never been
   // migrated reports `no_migrations` instead of erroring on a missing relation.
-  const { hasLegacyHistory } = await ensureMigrationsTable(db);
+  await ensureMigrationsTable(db);
 
-  const rows = await readMigrationHistory(db);
+  const rows = (await db.execute(
+    sql`SELECT id, hash FROM "drizzle"."__drizzle_migrations"
+        ORDER BY created_at DESC NULLS LAST, id DESC
+        LIMIT 1`,
+  )) as unknown as Array<{ id: number; hash: string }>;
+
   const lastMigration = rows[0];
   if (!lastMigration) {
     return { rolledBack: null, hash: null, tag: null, status: 'no_migrations' };
   }
 
-  let tag: string | null = null;
-  try {
-    tag = matchMigrationHistory(readJournalMigrations(migrationsFolder), rows).latestTag;
-  } catch {
-    // History may outlive the journal or SQL files. Roll back by id regardless.
-  }
-
   // Delete by id, not hash — a hash can legitimately repeat across rows and
   // must not take unrelated history with it.
-  const remove = sql`DELETE FROM "drizzle"."__drizzle_migrations" WHERE id = ${lastMigration.id}`;
-  if (hasLegacyHistory) {
-    // Guard the delete itself. Adoption would restore this occurrence unless
-    // there are more local copies than legacy copies of the same hash/time.
-    const pair = sql`hash = ${lastMigration.hash} AND created_at IS NOT DISTINCT FROM ${lastMigration.created_at}`;
-    const deleted = await db.execute(sql`${remove}
-      AND (SELECT count(*) FROM "drizzle"."__drizzle_migrations" WHERE ${pair})
-        > (SELECT count(*) FROM "public"."__drizzle_migrations" WHERE ${pair})
-      RETURNING id`);
-    if (deleted.length === 0) {
-      throw new DataValidationError(
-        `Cannot roll back ${tag ?? lastMigration.hash}: adoption from public.__drizzle_migrations would restore it. ` +
-          'Complete the legacy history cutover before retrying.',
-      );
-    }
-  } else {
-    await db.execute(remove);
-  }
+  await db.execute(
+    sql`DELETE FROM "drizzle"."__drizzle_migrations" WHERE id = ${lastMigration.id}`,
+  );
+
+  const tag = findJournalTagForHash(migrationsFolder, lastMigration.hash);
 
   return {
     rolledBack: tag ?? lastMigration.hash,

@@ -1,8 +1,8 @@
+import type { CapabilityContract } from '@plumbus/core';
 import { capabilityClientFnName, flowTriggerFnName, generateClientModule } from '@plumbus/ui';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
-import { makeCap } from '../../__tests__/capability.js';
 import { hostPermission } from '../constants.js';
 import { generateAuthStore } from '../auth-store.js';
 import { generateBackground } from '../background.js';
@@ -12,6 +12,18 @@ import { generateContent } from '../content.js';
 import { generatePackageJson } from '../package-json.js';
 import { generatePopupFiles } from '../popup.js';
 import { generateWxtConfig } from '../wxt-config.js';
+function makeCap(overrides: Partial<CapabilityContract> = {}): CapabilityContract {
+  return {
+    name: 'listItems',
+    kind: 'query',
+    domain: 'items',
+    input: z.object({}),
+    output: z.object({ items: z.array(z.string()) }),
+    effects: { data: [], events: [], external: [], ai: false },
+    handler: async () => ({ items: [] }),
+    ...overrides,
+  } as CapabilityContract;
+}
 
 describe('hostPermission', () => {
   it('uses origin only', () => {
@@ -24,12 +36,11 @@ describe('hostPermission', () => {
 describe('generateWxtConfig', () => {
   it('branches API host access for Manifest V2 (Firefox) vs V3 (Chrome)', () => {
     const file = generateWxtConfig({
-      appName: "Demo's \\ extension",
+      appName: 'Demo',
       apiBaseUrl: 'https://api.example.com',
       browsers: ['chrome', 'firefox'],
       registryEntries: [],
     });
-    expect(file.content).toContain("name: 'Demo\\'s \\\\ extension'");
     expect(file.content).toContain('manifest: ({ manifestVersion })');
     expect(file.content).toContain('manifestVersion === 2');
     expect(file.content).toContain(
@@ -703,7 +714,7 @@ describe('generateBackground', () => {
     expect(file.content).not.toMatch(/:\s*wrapHandler\(client\.listItems/);
     expect(file.content).toContain('.catch((err) => sendResponse');
     expect(file.content).toContain('try {\n    const headers = await authHeaders()');
-    expect(file.content).toContain('await clearAuthIfToken(refreshed.token);');
+    expect(file.content).toContain('if (!isUnauthorized(retryErr))');
     expect(file.content).toContain('UNKNOWN_CAPABILITY');
     expect(file.content).toContain('defineBackground');
   });

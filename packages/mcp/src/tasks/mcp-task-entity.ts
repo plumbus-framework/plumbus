@@ -2,12 +2,10 @@ import { defineEntity, field } from '@plumbus/core';
 
 const DESCRIPTION = 'MCP task state for kind:job capabilities exposed via MCP';
 
-/** Columns of every `McpTask` table. */
+/** Columns of every `McpTask` table (unchanged since the entity was introduced). */
 function baseFields() {
   return {
     id: field.id(),
-    // Override the implicit NOT NULL tenant column for authenticated tenantless callers.
-    tenantId: field.string({ optional: true, nullable: true }),
     userId: field.string(),
     capabilityName: field.string(),
     capabilityDomain: field.string(),
@@ -24,9 +22,9 @@ function baseFields() {
 }
 
 /**
- * Default `McpTask` entity. Stateful HTTP session binding is kept in process memory.
- * Existing tables need tenant_id DROP NOT NULL before accepting tenantless jobs.
- * Generate and apply a migration to add the optional userId/status composite index.
+ * Default `McpTask` entity. Its columns are unchanged, so existing deployments keep working
+ * without migrating; generate and apply a migration to add the `['userId', 'status']`
+ * composite index. Stateful-HTTP session binding is kept in process memory.
  */
 export const mcpTaskEntity = defineEntity({
   name: 'McpTask',

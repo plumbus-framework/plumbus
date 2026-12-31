@@ -1,8 +1,19 @@
 import { type CapabilityContract, isApiExposed } from '@plumbus/core';
 import { apiVersionFromManifest, joinApiPath } from '../manifest/api-version.js';
-import { indexManifestEntries, resolveExposure, type ApiManifest } from '../manifest/index.js';
+import { resolveExposure } from '../manifest/resolve.js';
 import { requiredApiScopes } from '../manifest/scopes.js';
+import type { ApiManifest, ApiManifestEntry } from '../manifest/types.js';
 import { zodToOpenApiSchema } from '../openapi/zod-to-openapi-schema.js';
+
+function indexManifestEntries(manifest: ApiManifest): Map<string, ApiManifestEntry> {
+  const byCapability = new Map<string, ApiManifestEntry>();
+  for (const entry of manifest.expose) {
+    if (!byCapability.has(entry.capability)) {
+      byCapability.set(entry.capability, entry);
+    }
+  }
+  return byCapability;
+}
 
 function schemaTable(schema: Record<string, unknown>): string {
   const props = schema.properties as Record<string, { type?: string }> | undefined;
@@ -44,18 +55,18 @@ export function generateApiDocs(
   }
   files.set('authentication.md', authLines.join('\n'));
 
-  const entries = indexManifestEntries(manifest);
+  const manifestEntries = indexManifestEntries(manifest);
+
   for (const cap of caps) {
     if (!isApiExposed(cap)) {
       continue;
     }
-    const entry = entries.get(`${cap.domain}.${cap.name}`);
+    const entry = manifestEntries.get(`${cap.domain}.${cap.name}`);
     const resolved = resolveExposure(cap, entry);
     const fullPath = joinApiPath(manifest.basePath, resolved.path);
     const inputSchema = zodToOpenApiSchema(cap.input);
     const outputSchema = zodToOpenApiSchema(cap.output);
 
-    const scopes = requiredApiScopes(resolved.auth?.scopes, cap.access?.scopes);
     const lines = [
       `# ${resolved.operationId}`,
       '',
@@ -65,7 +76,10 @@ export function generateApiDocs(
       '',
       `- **Method:** \`${resolved.method}\``,
       `- **Path:** \`${fullPath}\``,
-      scopes.length > 0 ? `- **Scopes:** ${scopes.map((s) => `\`${s}\``).join(', ')}` : '',
+      (() => {
+        const scopes = requiredApiScopes(resolved.auth?.scopes, cap.access?.scopes);
+        return scopes.length > 0 ? `- **Scopes:** ${scopes.map((s) => `\`${s}\``).join(', ')}` : '';
+      })(),
       '',
       '### Request schema',
       '',

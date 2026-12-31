@@ -847,8 +847,7 @@ describe('ChatPanel & streaming performance / edge cases', () => {
 
     const bodyB = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body));
     expect(bodyB.sessionId).toBe('sess-B');
-    expect(bodyB.userMessage).toBe('hello B');
-    expect(bodyB.clientHistory).toEqual([]);
+    expect(bodyB.clientHistory).toEqual([{ role: 'user', content: 'hello B' }]);
   });
 
   it('flushes received partial text on superseding send() and includes it in clientHistory', async () => {
@@ -915,10 +914,10 @@ describe('ChatPanel & streaming performance / edge cases', () => {
     });
 
     const body2 = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body));
-    expect(body2.userMessage).toBe('second');
     expect(body2.clientHistory).toEqual([
       { role: 'user', content: 'first' },
       { role: 'assistant', content: 'Partial reply' },
+      { role: 'user', content: 'second' },
     ]);
     expect(chat?.messages.some((m) => m.content.includes('LATE-DROPPED'))).toBe(false);
     expect(chat?.messages).toEqual([
@@ -990,10 +989,10 @@ describe('ChatPanel & streaming performance / edge cases', () => {
     });
 
     const bodyAfterCancel = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body));
-    expect(bodyAfterCancel.userMessage).toBe('q2');
     expect(bodyAfterCancel.clientHistory).toEqual([
       { role: 'user', content: 'q1' },
       { role: 'assistant', content: 'Half answer' },
+      { role: 'user', content: 'q2' },
     ]);
 
     // Case B: back-to-back send('q3'); send('q4') in the exact same tick
@@ -1013,13 +1012,13 @@ describe('ChatPanel & streaming performance / edge cases', () => {
     });
 
     const body4 = JSON.parse(String(fetchMock.mock.calls[3]?.[1]?.body));
-    expect(body4.userMessage).toBe('q4');
     expect(body4.clientHistory).toEqual([
       { role: 'user', content: 'q1' },
       { role: 'assistant', content: 'Half answer' },
       { role: 'user', content: 'q2' },
       { role: 'assistant', content: 'Answer 2' },
       { role: 'user', content: 'q3' },
+      { role: 'user', content: 'q4' },
     ]);
   });
 
@@ -1965,7 +1964,6 @@ describe('ChatPanel & streaming performance / edge cases', () => {
     const body2 = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body));
     expect(body2).toMatchObject({
       sessionId: 'B',
-      clientHistory: [],
       audience: 'staff',
       locale: 'fr',
       userMessage: 'follow up',
@@ -2043,8 +2041,7 @@ describe('ChatPanel & streaming performance / edge cases', () => {
     // POST body for Session B MUST contain ZERO messages from Session A!
     const bodyB = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body));
     expect(bodyB.sessionId).toBe('B');
-    expect(bodyB.userMessage).toBe('hi B');
-    expect(bodyB.clientHistory).toEqual([]);
+    expect(bodyB.clientHistory).toEqual([{ role: 'user', content: 'hi B' }]);
 
     // Session A's messages, notices, and confirmation MUST be completely cleared!
     expect(chat?.notices).toEqual([]);

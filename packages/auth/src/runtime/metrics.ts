@@ -1,14 +1,3 @@
-/** One-time operator warnings about the login-start limiter's client addressing. */
-export const LoginStartLimitWarning = {
-  TrustProxyUnset: 'trust_proxy_unset',
-  PrivateClientNotLimited: 'private_client_not_limited',
-  UnknownClientNotLimited: 'unknown_client_not_limited',
-  ForwardedClientLimited: 'forwarded_client_limited',
-} as const;
-
-export type LoginStartLimitWarning =
-  (typeof LoginStartLimitWarning)[keyof typeof LoginStartLimitWarning];
-
 export interface AuthMetrics {
   onLoginStart?(providerId: string): void;
   /** A login start was refused by `transactions.loginStartLimit` (HTTP 429). */
@@ -24,7 +13,13 @@ export interface AuthMetrics {
    * `forwarded_client_limited` (first 429 to a public peer sending forwarding headers
    * while `trustProxy` is not configured).
    */
-  onLoginStartLimitWarning?(warning: LoginStartLimitWarning): void;
+  onLoginStartLimitWarning?(
+    warning:
+      | 'trust_proxy_unset'
+      | 'private_client_not_limited'
+      | 'unknown_client_not_limited'
+      | 'forwarded_client_limited',
+  ): void;
   onLoginOutcome?(
     providerId: string,
     outcome: 'success' | 'failure' | 'denied' | 'cancelled',

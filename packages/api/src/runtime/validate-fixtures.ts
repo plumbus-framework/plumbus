@@ -1,14 +1,20 @@
 import { readFile } from 'node:fs/promises';
 import { type CapabilityContract, isApiExposed } from '@plumbus/core';
-import {
-  indexManifestEntries,
-  resolveExposure,
-  type ApiManifest,
-  type ApiManifestFinding,
-} from '../manifest/index.js';
+import { resolveExposure } from '../manifest/resolve.js';
+import type { ApiManifest, ApiManifestEntry, ApiManifestFinding } from '../manifest/types.js';
 import { FixturePathEscapeError, resolveContainedFixturePath } from './fixture-path.js';
 
 const FIXTURE_VALIDATION_CONCURRENCY = 16;
+
+function indexManifestEntries(manifest: ApiManifest): Map<string, ApiManifestEntry> {
+  const byCapability = new Map<string, ApiManifestEntry>();
+  for (const entry of manifest.expose) {
+    if (!byCapability.has(entry.capability)) {
+      byCapability.set(entry.capability, entry);
+    }
+  }
+  return byCapability;
+}
 
 interface FixtureCheckTask {
   slotIndex: number;

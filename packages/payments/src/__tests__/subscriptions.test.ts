@@ -3,10 +3,22 @@
 
 import { describe, expect, it } from 'vitest';
 import { PaymentEventName } from '../events/index.js';
+import { deliverTestWebhook } from '../testing/index.js';
+import type { PaymentsConfig } from '../types/config.js';
 import { onboardedSeller } from './helpers.js';
 
-function seller() {
-  return onboardedSeller({ platformFee: { percent: 7.5 }, subscriptions: { enabled: true } });
+async function seller(overrides: Partial<PaymentsConfig> = {}) {
+  const env = await onboardedSeller({
+    platformFee: { percent: 7.5 },
+    subscriptions: { enabled: true },
+    ...overrides,
+  });
+  const data = env.ctx.data as any;
+  const deliver = (type: Parameters<typeof env.fake.event>[0], id: string) =>
+    deliverTestWebhook(env.payments, env.ctx, env.fake.event(type, id));
+  const lastInput = (method: string) =>
+    [...env.fake.calls].reverse().find((c) => c.method === method)?.input as any;
+  return { ...env, data, deliver, lastInput };
 }
 
 const plan = {
@@ -15,13 +27,13 @@ const plan = {
   items: [{ name: 'Weekly tutoring', unitAmount: 8000, interval: 'month' as const }],
 };
 
-async function started(env: Awaited<ReturnType<typeof seller>>) {
-  const { subscription } = await env.run<any>('createSubscription', plan);
+async function started(env: Awaited<ReturnType<typeof seller>>, input: object = {}) {
+  const { subscription } = await env.run<any>('createSubscription', { ...plan, ...input });
   const checkout = [...env.fake.subscriptionCheckouts.values()].at(-1);
   if (!checkout) throw new Error('no checkout');
   const sub = env.fake.completeSubscriptionCheckout(checkout.id);
   await env.deliver('subscription_checkout', checkout.id);
-  return { subscription, sub };
+  return { subscription, checkout, sub };
 }
 
 describe('seller subscriptions', () => {

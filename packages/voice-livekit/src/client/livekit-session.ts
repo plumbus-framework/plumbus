@@ -154,6 +154,10 @@ export async function createLiveKitVoiceSession(
     for (const trackSid of [...attachedAudioElements.keys()]) {
       releaseAgentAudio(trackSid);
     }
+    for (const cleanup of audioCaptureCleanups.values()) {
+      cleanup();
+    }
+    audioCaptureCleanups.clear();
     activeAgentAudioTrackSid = undefined;
   };
 
@@ -202,6 +206,7 @@ export async function createLiveKitVoiceSession(
     // of a remote WebRTC track is unreliable across browsers (Chrome only
     // pumps the graph when the track is also sunk to a media element), so it
     // must never be the sole playback path.
+    attachedAudioElements.get(publication.trackSid)?.remove?.();
     const element = track.attach();
     element.autoplay = true;
     if ('muted' in element) {
@@ -226,6 +231,7 @@ export async function createLiveKitVoiceSession(
     // Optional, best-effort PCM hook (e.g. waveform visualization). Never the
     // audible playback path — the capture graph stays muted.
     if (options.onAudioChunk) {
+      audioCaptureCleanups.get(publication.trackSid)?.();
       audioCaptureCleanups.set(
         publication.trackSid,
         startRemoteAudioPcm16Capture(track, options.onAudioChunk),
@@ -250,11 +256,6 @@ export async function createLiveKitVoiceSession(
   room.on(livekit.RoomEvent.TrackUnsubscribed, (_track, publication) => {
     releaseAgentAudio(publication.trackSid);
   });
-
-  async function sendControl(payload: Record<string, unknown>) {
-    const encoded = controlTextEncoder.encode(JSON.stringify(payload));
-    await room.localParticipant.publishData(encoded, { reliable: true });
-  }
 
   return {
     async connect() {
@@ -286,16 +287,23 @@ export async function createLiveKitVoiceSession(
 
       scanExistingAgentTracks();
     },
-    sendControl,
+    async sendControl(payload) {
+      const encoded = controlTextEncoder.encode(JSON.stringify(payload));
+      await room.localParticipant.publishData(encoded, { reliable: true });
+    },
     async disconnect() {
       eventReceiver.dispose();
       removeAllAgentAudioSinks();
       await room.disconnect();
     },
     ptt: {
-      down: () => sendControl({ type: 'ptt.down' }),
+      async down() {
+        const encoded = controlTextEncoder.encode(JSON.stringify({ type: 'ptt.down' }));
+        await room.localParticipant.publishData(encoded, { reliable: true });
+      },
       async up(payload = {}) {
-        await sendControl({ type: 'ptt.up', ...payload });
+        const encoded = controlTextEncoder.encode(JSON.stringify({ type: 'ptt.up', ...payload }));
+        await room.localParticipant.publishData(encoded, { reliable: true });
       },
     },
   };

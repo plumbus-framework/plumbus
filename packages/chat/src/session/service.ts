@@ -1,13 +1,7 @@
 import type { AggregateOptions, ExecutionContext, QueryOptions } from '@plumbus/core';
 import { z } from '@plumbus/core/zod';
-import {
-  chatSessionRepo,
-  chatTurnRepo,
-  countSessionTurns,
-  type ChatTurnBudgetProjection,
-} from '../internal/chat-repos.js';
+import { chatSessionRepo, chatTurnRepo } from '../internal/chat-repos.js';
 import type { ChatSessionRow, ChatTurnRow } from '../types/session.js';
-import type { CreateChatSessionArgs, GetOrCreateChatSessionArgs } from './session-store.js';
 
 const nonNegativeNumericSchema = z
   .union([z.number(), z.string().trim().min(1)])
@@ -70,9 +64,13 @@ function repos(ctx: ExecutionContext) {
   return { sessions: chatSessionRepo(ctx), turns: chatTurnRepo(ctx) };
 }
 
-export function newSessionRow(id: string, args: CreateChatSessionArgs, now: Date): ChatSessionRow {
-  return {
-    id,
+export async function createSession(
+  ctx: ExecutionContext,
+  args: { chatName: string; userId: string; audience: string; locale: string; tenantId?: string },
+): Promise<ChatSessionRow> {
+  const now = ctx.time.now();
+  return repos(ctx).sessions.create({
+    id: crypto.randomUUID(),
     chatName: args.chatName,
     userId: args.userId,
     tenantId: args.tenantId,
@@ -86,15 +84,7 @@ export function newSessionRow(id: string, args: CreateChatSessionArgs, now: Date
     revision: 0,
     leaseToken: null,
     leaseExpiresAt: null,
-  };
-}
-
-export async function createSession(
-  ctx: ExecutionContext,
-  args: CreateChatSessionArgs,
-): Promise<ChatSessionRow> {
-  const now = ctx.time.now();
-  return repos(ctx).sessions.create(newSessionRow(crypto.randomUUID(), args, now));
+  });
 }
 
 export async function loadSession(
@@ -128,7 +118,14 @@ export function sessionMatches(
  */
 export async function getOrCreateSession(
   ctx: ExecutionContext,
-  args: GetOrCreateChatSessionArgs,
+  args: {
+    sessionId: string;
+    chatName: string;
+    userId: string;
+    audience: string;
+    locale: string;
+    tenantId?: string;
+  },
 ): Promise<ChatSessionRow> {
   const existing = await loadSession(ctx, args.sessionId);
   if (existing) {
@@ -139,7 +136,22 @@ export async function getOrCreateSession(
   }
   const now = ctx.time.now();
   try {
-    return await repos(ctx).sessions.create(newSessionRow(args.sessionId, args, now));
+    return await repos(ctx).sessions.create({
+      id: args.sessionId,
+      chatName: args.chatName,
+      userId: args.userId,
+      tenantId: args.tenantId,
+      audience: args.audience,
+      locale: args.locale,
+      startedAt: now,
+      lastTurnAt: now,
+      status: 'active',
+      behavioralState: {},
+      summaryTurnCount: 0,
+      revision: 0,
+      leaseToken: null,
+      leaseExpiresAt: null,
+    });
   } catch {
     // Concurrent insert won — re-load. Returning null here would mask the
     // race; throwing surfaces a real "DB unreachable" failure separately
@@ -161,7 +173,10 @@ export async function appendTurn(
   opts: { persistContent: boolean },
 ): Promise<ChatTurnRow> {
   const { sessions, turns } = repos(ctx);
-  const ordinal = await countSessionTurns(turns, turn.sessionId);
+  const ordinal =
+    typeof turns.count === 'function'
+      ? await turns.count({ sessionId: turn.sessionId })
+      : (await turns.findMany({ sessionId: turn.sessionId })).length;
   const content = opts.persistContent ? turn.content : '';
   const tenantId = turn.tenantId ?? (ctx.auth as { tenantId?: string } | undefined)?.tenantId;
   const row = await turns.create({
@@ -214,6 +229,15 @@ function isOrdinalConflictError(err: unknown): boolean {
     current = record.cause;
   }
   return false;
+}
+
+async function countSessionTurns(
+  turns: ReturnType<typeof chatTurnRepo>,
+  sessionId: string,
+): Promise<number> {
+  return typeof turns.count === 'function'
+    ? await turns.count({ sessionId })
+    : (await turns.findMany({ sessionId })).length;
 }
 
 async function createTurnWithOrdinalRetry(
@@ -344,7 +368,10 @@ export async function aggregateForBudget(
   const findOptions: QueryOptions | undefined = args.since
     ? { dateFilters: { recordedAt: { gte: args.since } } }
     : undefined;
-  let rows: ChatTurnBudgetProjection[] =
+  let rows: Pick<
+    ChatTurnRow,
+    'sessionId' | 'tenantId' | 'role' | 'tokensIn' | 'tokensOut' | 'costUsd' | 'recordedAt'
+  >[] =
     typeof turns.findManyFields === 'function'
       ? await turns.findManyFields(queryArg, BUDGET_TURN_FIELDS, findOptions)
       : await turns.findMany(queryArg, findOptions);
@@ -413,7 +440,9 @@ export async function loadRecentUserSessions(
     { userId },
     { orderBy: 'lastTurnAt', orderDir: 'desc', limit },
   );
-  return rows.slice(0, limit);
+  return [...rows]
+    .sort((a, b) => new Date(b.lastTurnAt).getTime() - new Date(a.lastTurnAt).getTime())
+    .slice(0, limit);
 }
 
 function mergeBehavioralStates(sessions: ChatSessionRow[]): Record<string, unknown> {

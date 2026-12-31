@@ -6,11 +6,7 @@ import * as path from 'node:path';
 import type { Command } from 'commander';
 import { apiRules } from '../../governance/rules/api.js';
 import { createGovernanceRuleEngine } from '../../governance/rule-engine.js';
-import {
-  ApiManifestLoadError,
-  type ApiManifestLoader,
-  resolveApiManifest,
-} from './api-manifest.js';
+import { ApiManifestLoadError, resolveApiManifest } from './api-manifest.js';
 import { discoverResources } from '../discover.js';
 import { info, resolvePath, success, warn, writeFile } from '../utils.js';
 
@@ -60,7 +56,11 @@ export const API_VALIDATE_SECURITY_ADVISORY_NOTICE =
   'Security findings do not fail `plumbus api validate` in 0.8 — pass --fail-on-security to exit 1 on them.';
 
 /** Local view of @plumbus/api runtime (optional peer — dynamic import only). */
-interface ApiRuntimeModule extends ApiManifestLoader {
+interface ApiRuntimeModule {
+  parseManifest: (source: string, format: 'yaml' | 'json') => unknown;
+  buildDefaultManifest: (
+    capabilities: import('../../types/capability.js').CapabilityContract[],
+  ) => unknown;
   validateApiContract: (
     manifest: unknown,
     capabilities: import('../../types/capability.js').CapabilityContract[],

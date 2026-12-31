@@ -1,5 +1,3 @@
-import type { VoiceModelOption } from '../../types/provider.js';
-
 export type STTExecutionSite = 'server' | 'client';
 export type TTSExecutionSite = 'server' | 'client';
 export type DeliveryAxis = 'pace' | 'warmth' | 'energy' | 'emotion';
@@ -21,9 +19,6 @@ export interface ProviderDescriptor {
 
 export interface STTProviderCapabilities extends ProviderDescriptor {
   kind: 'stt';
-  knownModels?: readonly VoiceModelOption[];
-  /** Custom providers report increments unless they opt into lifetime counters. */
-  usageMode?: 'incremental' | 'cumulative';
   execution: STTExecutionSite;
   streaming: boolean;
   languages: 'multilingual' | string[];
@@ -38,9 +33,6 @@ export interface STTProviderCapabilities extends ProviderDescriptor {
 
 export interface TTSProviderCapabilities extends ProviderDescriptor {
   kind: 'tts';
-  knownModels?: readonly VoiceModelOption[];
-  /** Custom providers report increments unless they opt into lifetime counters. */
-  usageMode?: 'incremental' | 'cumulative';
   execution: TTSExecutionSite;
   streaming: boolean;
   toneSupport: ToneSupport;

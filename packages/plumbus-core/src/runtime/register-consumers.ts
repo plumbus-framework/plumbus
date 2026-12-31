@@ -21,14 +21,10 @@ import {
   type CapabilityErrorInfo,
   fireCapabilityErrorHook,
 } from '../execution/capability-error-hook.js';
-import {
-  buildCapabilityRuntimeDeps,
-  type CapabilityRegistry,
-  executeParsedCapability,
-  getCanonicalCapabilityName,
-  wireContextDependencies,
-} from '../execution/index.js';
-import type { IdempotencyStore } from '../idempotency/index.js';
+import { executeCapability } from '../execution/capability-executor.js';
+import { buildCapabilityRuntimeDeps } from '../execution/capability-invocation.js';
+import type { CapabilityRegistry } from '../execution/capability-registry.js';
+import { wireContextDependencies } from '../execution/context-deps.js';
 import { createExecutionContext } from '../execution/context-factory.js';
 import type { createFlowEngine } from '../flows/engine.js';
 import { createFlowService } from '../flows/flow-service.js';
@@ -54,7 +50,6 @@ export interface RegisterCapabilityConsumersOptions {
   /** Flow registry — enables `ctx.flows.describe()` for flow-tool binding on chat surfaces. */
   flowRegistry?: FlowRegistry;
   aiService?: AIService;
-  idempotencyStore?: IdempotencyStore;
   logger?: LoggerService;
   metrics?: PlumbusMetrics;
   /** Called when MCP task rows need status sync (optional @plumbus/mcp integration). */
@@ -189,7 +184,6 @@ function buildConsumerContext(
     {
       flows,
       ai: opts.aiService,
-      idempotencyStore: opts.idempotencyStore,
       logger: opts.logger,
       config: opts.config as unknown as Record<string, unknown>,
       correlationId: eventMeta?.correlationId,
@@ -213,30 +207,9 @@ function throwIfAbandoned(signal: AbortSignal | undefined): void {
  * Skips handlers whose consumer id is already registered manually.
  */
 export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOptions): void {
-  const capabilities = opts.capabilities.getAll();
-  // Short IDs are persisted in delivery records. Check for collisions before mutating
-  // the registry so an earlier automatic registration cannot look like a manual override.
-  const handlerNames = new Map<string, string>();
-  for (const cap of capabilities) {
-    if (
-      cap.kind !== CapabilityKind.EventHandler ||
-      !cap.trigger?.event ||
-      opts.consumers.getById(cap.name)
-    ) {
-      continue;
-    }
-    const canonical = getCanonicalCapabilityName(cap);
-    const previous = handlerNames.get(cap.name);
-    if (previous) {
-      throw new DataValidationError(
-        `Event handlers "${previous}" and "${canonical}" share consumer ID "${cap.name}". Give the handlers distinct names.`,
-      );
-    }
-    handlerNames.set(cap.name, canonical);
-  }
-
   const jobs = createJobService(opts.db);
-  for (const cap of capabilities) {
+
+  for (const cap of opts.capabilities.getAll()) {
     if (cap.kind === CapabilityKind.EventHandler && cap.trigger?.event) {
       if (opts.consumers.getById(cap.name)) {
         opts.logger?.debug?.(
@@ -272,7 +245,7 @@ export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOpt
           );
           throwIfAbandoned(signal);
           const started = Date.now();
-          const result = await executeParsedCapability(cap, ctx, parsed);
+          const result = await executeCapability(cap, ctx, parsed.data);
           // Abandoned at shutdown while it ran: report nothing; the delivery is redelivered.
           throwIfAbandoned(signal);
           opts.metrics?.capabilityDuration.observe(Date.now() - started, {
@@ -422,7 +395,7 @@ export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOpt
             throw new DataValidationError('Invalid job input');
           }
 
-          const result = await executeParsedCapability(cap, ctx, parsed);
+          const result = await executeCapability(cap, ctx, parsed.data);
           // Abandoned at shutdown while it ran: write no result and call no completion hook.
           // The job stays "running" under this claim until it goes stale; the unacknowledged
           // delivery comes back and the next worker reclaims and re-runs it.
@@ -434,7 +407,7 @@ export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOpt
           // `false` only when the fence kept the write out: another delivery reclaimed the job
           // (this claim went stale) and owns its outcome. Then this run's result is not the
           // job's, so no completion hook or delivery metric fires and the delivery is
-          // acknowledged.
+          // acknowledged. A custom job service resolving `void` counts as recorded.
           const notRecorded = (): void => {
             opts.logger?.warn('Job result not recorded: another worker reclaimed the job', {
               jobExecutionId: payload.jobExecutionId,
@@ -442,7 +415,8 @@ export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOpt
             });
           };
           if (result.success) {
-            const recorded = await jobs.recordCompleted(payload.jobExecutionId, result.data, fence);
+            const recorded =
+              (await jobs.recordCompleted(payload.jobExecutionId, result.data, fence)) !== false;
             if (!recorded) {
               notRecorded();
               return;
@@ -456,13 +430,14 @@ export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOpt
             );
             opts.metrics?.eventDelivered.inc({ consumer: consumerId });
           } else {
-            let recorded: boolean;
+            let recorded = true;
             try {
-              recorded = await jobs.recordFailed(
-                payload.jobExecutionId,
-                { code: result.error.code, message: result.error.message },
-                fence,
-              );
+              recorded =
+                (await jobs.recordFailed(
+                  payload.jobExecutionId,
+                  { code: result.error.code, message: result.error.message },
+                  fence,
+                )) !== false;
               if (recorded) {
                 await opts.onMcpJobComplete?.(
                   payload.jobExecutionId,

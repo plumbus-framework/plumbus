@@ -54,6 +54,7 @@ export function cognitoUserPoolIssuer(
 export type CognitoSend = <Output>(command: { resolveMiddleware: any }) => Promise<Output>;
 
 export function openCognitoConnection(options: CognitoConnectionOptions): {
+  client: CognitoIdentityProviderClient;
   send: CognitoSend;
   destroy: () => void;
 } {
@@ -80,5 +81,5 @@ export function openCognitoConnection(options: CognitoConnectionOptions): {
       client.destroy();
     }
   };
-  return { send, destroy };
+  return { client, send, destroy };
 }

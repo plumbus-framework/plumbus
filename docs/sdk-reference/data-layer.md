@@ -128,7 +128,7 @@ interface Repository<
   // Create a new record
   create(data: TCreate): Promise<T>;
 
-  // Bulk-create N records atomically and record one summary audit row.
+  // Bulk-create N records in a single DB round-trip plus one summary audit row.
   // Empty arrays short-circuit to []. Use for hot paths that would otherwise
   // call create() in a loop (typically > ~10 records).
   createMany(records: TCreate[]): Promise<T[]>;
@@ -165,15 +165,9 @@ interface Repository<
 
 After running `plumbus generate`, the `TCreate` and `TUpdate` type parameters are populated with generated input types (e.g., `UserCreateInput`, `UserUpdateInput`), giving you compile-time validation on the data passed to `create()` / `createMany()` / `update()`.
 
-The PostgreSQL repository requires an `id` column for `findById`, `update`, `updateWhere` and `delete`. A tenant filter or a conditional predicate alone cannot identify a row. Scoped updates reject a different or null `tenantId` and leave the existing tenant unchanged when given the caller’s own ID. The test repository applies the same tenant rule with `enforceTenantScope` enabled.
-
-A literal `null` in the equality query for `findMany`, `findManyFields`, `count` or `aggregate` matches SQL `IS NULL`. Omit the field to leave it unconstrained.
-
 ### `createMany(records)` bulk execution
 
-When a batch needs multiple SQL statements, `createMany` runs them all in one transaction. This applies to both the JSON bulk path and the `INSERT ... VALUES` fallback, which splits batches to stay within PostgreSQL's parameter limit. Database test doubles must implement `transaction(callback)` and pass a transaction client to the callback for these batches. Without transaction support, the repository raises a data error before writing the first chunk.
-
-For batches of 25 or more records on PostgreSQL, `createMany` automatically uses `INSERT INTO ... SELECT ... FROM jsonb_to_recordset($1::jsonb) ... RETURNING ...` executed through Drizzle's prepared query in positional array mode (preserving transaction support, Drizzle query-cache invalidation, and `postgres.js` column/row/value transforms), chunked by both row count (≤ 10,000 rows) and UTF-8 JSON payload size (≤ 4 MiB per statement). Table metadata is extracted lazily on first bulk call and cached per Drizzle table instance. Batches automatically fall back to Drizzle's multi-row `INSERT ... VALUES` whenever any record contains client-side `$defaultFn` / `$onUpdateFn` / generated columns, Drizzle implicit `keyAsName` columns (so `casing` transforms stay exact), property names exceeding PostgreSQL's 63-byte identifier limit, a column that only some of the records set (so a database default applies to the others, declared on the entity or not), NUL characters, `json` or unsupported column types, lone Unicode surrogates, custom `toJSON()` / `toISOString()` / `valueOf()` / `getTime()` / invalid `Date` or boxed primitives (including cross-realm) on `jsonb` or date/timestamp columns, single rows exceeding 4 MiB, or JS-type mismatches. All non-identity `RETURNING` columns run Drizzle's `mapFromDriverValue` decoder, and well-formed encrypted fields overlay their pre-encryption plaintext snapshots when returned ciphertexts match.
+For batches of 25 or more records on PostgreSQL, `createMany` automatically uses `INSERT INTO ... SELECT ... FROM jsonb_to_recordset($1::jsonb) ... RETURNING ...` executed through Drizzle's prepared query in positional array mode (preserving transaction support, Drizzle query-cache invalidation, and `postgres.js` column/row/value transforms), chunked by both row count (≤ 10,000 rows) and UTF-8 JSON payload size (strictly ≤ 4 MiB per statement, wrapped in a single transaction when split into multiple chunks). Table metadata is extracted lazily on first bulk call and cached per Drizzle table instance. Batches automatically fall back to Drizzle's multi-row `INSERT ... VALUES` whenever any record contains client-side `$defaultFn` / `$onUpdateFn` / generated columns, Drizzle implicit `keyAsName` columns (so `casing` transforms stay exact), property names exceeding PostgreSQL's 63-byte identifier limit, a column that only some of the records set (so a database default applies to the others, declared on the entity or not), NUL characters, `json` or unsupported column types, lone Unicode surrogates, custom `toJSON()` / `toISOString()` / `valueOf()` / `getTime()` / invalid `Date` or boxed primitives (including cross-realm) on `jsonb` or date/timestamp columns, single rows exceeding 4 MiB, or JS-type mismatches. All non-identity `RETURNING` columns run Drizzle's `mapFromDriverValue` decoder, and well-formed encrypted fields overlay their pre-encryption plaintext snapshots when returned ciphertexts match.
 
 ### `updateWhere(id, predicate, updates)`
 
@@ -240,7 +234,7 @@ guards remain unchanged; selected encrypted values are decrypted normally, and
 omitted fields are not read or decrypted. Projection does not change the entity's
 AI security classifications or grant any additional access.
 
-The in-memory test repository validates search vector names, query length, NUL bytes and search modes using the same rules as PostgreSQL repositories. It projects after filtering, ordering and paging and
+The in-memory test repository projects after filtering, ordering and paging and
 validates the selection's shape. Schema-less test repositories cannot validate
 column existence; database repositories always validate against actual columns.
 Custom repository implementations must implement the selection semantics before
@@ -433,13 +427,13 @@ Tenant-scoped entities automatically receive a `tenant_id TEXT NOT NULL` column.
 
 ### Generate
 
-Compares the discovered entities and extra schemas against the previous snapshot. An import failure in either directory stops generation before the diff.
+Compares current entity definitions against database state and generates SQL migrations:
 
 ```bash
 plumbus migrate generate
 ```
 
-Produces timestamped migration files in `drizzle/`.
+Produces timestamped migration files in `migrations/`.
 
 ### Apply
 
@@ -448,10 +442,6 @@ Applies all pending migrations in order:
 ```bash
 plumbus migrate apply
 ```
-
-Plumbus matches each journal entry to one history row using the SQL hash and the journal timestamp (`when`, stored as `created_at`). Creating, dropping and recreating the same index therefore runs both creation steps, even when the SQL is identical. Keep published timestamps and SQL unchanged. Exact hash and timestamp matches take priority across the entire journal. A remaining history row with a missing or changed timestamp counts once toward the earliest unmatched entry with identical SQL. A timestamp edit alone therefore cannot cause the same statement to run again. Reconciliation and rollback use the same matching rules.
-
-If a repeated entry is missing before an already applied journal entry, `applyMigrations` raises a validation error naming the affected tags before executing any pending SQL. This protects later data changes from out-of-order replay. Use `readPendingMigrations` to inspect the gap. Only call `reconcileMigrationHistory` after independently verifying that the schema and data reflect the intended effects of every pending migration. It records all pending entries without executing their SQL.
 
 Before executing, a preflight check detects if any pending migration would `CREATE TABLE` for a framework-managed table that already exists in the database. If drift is detected, the command fails with a structured error listing the conflicting tables and recovery steps. On execution failure, error messages include the migration tag, statement index, and SQL preview.
 
@@ -464,8 +454,6 @@ plumbus migrate rollback
 ```
 
 **Rollback is history-only.** It deletes the newest row from `drizzle.__drizzle_migrations` so `plumbus migrate apply` treats that migration as pending again. It does **not** execute reverse DDL — Drizzle generates no down-migrations, so tables, columns, and indexes the migration created remain in the database. Drop or restore them yourself when the schema itself has to change. The CLI prints a warning saying so, and `--json` output carries `"schemaReverted": false`.
-
-When `public.__drizzle_migrations` exists, rollback allows deletion only if `drizzle` has more copies of that SQL hash and timestamp than `public`. Otherwise it raises a validation error before deletion because adoption would immediately restore the row. Plumbus leaves the legacy table unchanged.
 
 Running against a database with no migration history (or no history table yet) reports `no_migrations` rather than failing.
 

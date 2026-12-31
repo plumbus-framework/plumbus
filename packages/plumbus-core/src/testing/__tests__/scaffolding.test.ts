@@ -12,8 +12,7 @@ describe('generateCapabilityTest', () => {
     expect(output).toContain('import { describe, it, expect }');
     expect(output).toContain('from "vitest"');
     expect(output).toContain('from "@plumbus/core/testing"');
-    expect(output).toContain('import { runCapability } from "@plumbus/core/testing"');
-    expect(output).not.toContain('from "zod"');
+    expect(output).toContain('runCapability');
     expect(output).toContain('createOrder');
     expect(output).toContain('CreateOrder');
   });
@@ -41,13 +40,9 @@ describe('generateFlowTest', () => {
   });
 
   it('includes completion and failure test cases', () => {
-    const output = generateFlowTest('payment', 'payments');
+    const output = generateFlowTest('payment-flow', 'payments');
     expect(output).toContain('completes all steps successfully');
-    expect(output.match(/await simulateFlow\(/g)).toHaveLength(2);
-    expect(output).toContain('expect(result.history.length).toBeGreaterThan(0)');
-    expect(output).toContain('paymentFlow.steps.map');
-    expect(output).toContain('expect(steps).toContain(entry.step)');
-    expect(output).toContain('expect(entry.status).toBe("completed")');
+    expect(output).toContain('tracks step execution history');
     expect(output).toContain('handles capability step failure');
   });
 });

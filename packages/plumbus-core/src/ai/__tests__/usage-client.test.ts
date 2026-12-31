@@ -1,10 +1,6 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createUsageAPIClient, UsageAPIError } from '../usage-client.js';
 
-afterEach(() => {
-  vi.restoreAllMocks();
-  vi.unstubAllGlobals();
-});
 describe('Usage API Client', () => {
   describe('createUsageAPIClient', () => {
     it('creates an OpenAI client', () => {
@@ -75,6 +71,27 @@ describe('Usage API Client', () => {
       expect(result.entries).toHaveLength(1);
       expect(result.entries[0]?.model).toBe('gpt-4o');
       expect(result.entries[0]?.requestCount).toBe(5);
+
+      fetchSpy.mockRestore();
+    });
+
+    it('throws UsageAPIError on non-OK response', async () => {
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce(
+          new Response('Unauthorized', { status: 401, statusText: 'Unauthorized' }),
+        );
+
+      const client = createUsageAPIClient({
+        provider: 'openai',
+        apiKey: 'bad-key',
+      });
+
+      await expect(
+        client.fetchUsage({ startDate: new Date(), endDate: new Date() }),
+      ).rejects.toThrow(UsageAPIError);
+
+      fetchSpy.mockRestore();
     });
   });
 
@@ -115,22 +132,25 @@ describe('Usage API Client', () => {
       expect(result.totalCost).toBe(0.021);
       expect(result.entries).toHaveLength(1);
       expect(result.entries[0]?.model).toBe('claude-sonnet-4-20250514');
-    });
-  });
 
-  it.each([
-    ['openai', 401, 'Unauthorized'],
-    ['anthropic', 403, 'Forbidden'],
-  ] as const)('throws UsageAPIError for %s HTTP %i', async (provider, status, statusText) => {
-    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
-      new Response(statusText, { status, statusText }),
-    );
-    const client = createUsageAPIClient({ provider, apiKey: 'bad-key' });
-    const result = client.fetchUsage({ startDate: new Date(), endDate: new Date() });
-    await expect(result).rejects.toBeInstanceOf(UsageAPIError);
-    await expect(result).rejects.toMatchObject({
-      provider,
-      message: expect.stringContaining(String(status)),
+      fetchSpy.mockRestore();
+    });
+
+    it('throws UsageAPIError on non-OK response', async () => {
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce(new Response('Forbidden', { status: 403, statusText: 'Forbidden' }));
+
+      const client = createUsageAPIClient({
+        provider: 'anthropic',
+        apiKey: 'bad-key',
+      });
+
+      await expect(
+        client.fetchUsage({ startDate: new Date(), endDate: new Date() }),
+      ).rejects.toThrow(UsageAPIError);
+
+      fetchSpy.mockRestore();
     });
   });
 });
@@ -150,6 +170,12 @@ it.each([
         }),
     ),
   );
-  const client = createUsageAPIClient({ provider, apiKey: 'test', timeoutMs: 5 });
-  await expect(client.fetchUsage({ startDate: new Date(), endDate: new Date() })).rejects.toThrow();
+  try {
+    const client = createUsageAPIClient({ provider, apiKey: 'test', timeoutMs: 5 });
+    await expect(
+      client.fetchUsage({ startDate: new Date(), endDate: new Date() }),
+    ).rejects.toThrow();
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

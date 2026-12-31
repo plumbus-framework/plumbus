@@ -1,15 +1,21 @@
-import { encodePcm16 } from './pcm-fixtures.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { VoiceSessionController } from '../voice-session-controller.js';
 import { defineVoice } from '../../define/defineVoice.js';
-import type { VoiceEvent } from '../../types/event.js';
-import type { STTProviderConnectArgs } from '../../providers/base/stt-provider.js';
+import { createTestContext, mockAI } from '@plumbus/core/testing';
 import {
-  createVoiceTestContext,
   createMockSTTProvider,
   createMockTTSProvider,
   createMockTransportProvider,
 } from '../../testing/index.js';
+
+function encodePcm16(samples: number[]): Uint8Array {
+  const output = new Uint8Array(samples.length * 2);
+  const view = new DataView(output.buffer);
+  for (let index = 0; index < samples.length; index += 1) {
+    view.setInt16(index * 2, Math.round((samples[index] ?? 0) * 32_767), true);
+  }
+  return output;
+}
 
 const speechChunk = encodePcm16([0.5, -0.5, 0.4, -0.4]);
 
@@ -45,62 +51,6 @@ async function flushMicrotasks(rounds = 8): Promise<void> {
   }
 }
 
-async function startBackchannel({
-  options,
-  waitForStream,
-  projectId,
-  text = 'אני נולדתי בירושלים וגדלתי שם',
-  language,
-}: {
-  options?: Record<string, unknown>;
-  waitForStream?: Promise<void>;
-  projectId?: string;
-  text?: string;
-  language?: string;
-} = {}) {
-  vi.useFakeTimers();
-  const ttsTexts: string[] = [];
-  const events: VoiceEvent[] = [];
-  const { ctx, recordedCosts } = createVoiceTestContext();
-  let connection: STTProviderConnectArgs | undefined;
-  const baseProvider = createMockSTTProvider({
-    connect(args) {
-      connection = args;
-    },
-  });
-  const controller = new VoiceSessionController({
-    voice: createBackchannelVoice(options),
-    sessionId: 'backchannel',
-    ctx,
-    brainInput: { language: 'he', projectId },
-    sttProvider: {
-      ...baseProvider,
-      capabilities: { ...baseProvider.capabilities, endpointDetection: true },
-    },
-    ttsProvider: createMockTTSProvider({
-      async *synthesizeStream(text) {
-        ttsTexts.push(text);
-        if (waitForStream) await waitForStream;
-        yield new Uint8Array([1, 2]);
-      },
-    }),
-    transportProvider: createMockTransportProvider(),
-    onEvent: async (event) => {
-      events.push(event);
-    },
-  });
-
-  await controller.hello();
-  await connection?.onTranscript?.({ text, final: false, language });
-  await controller.handleAudioChunk(speechChunk);
-  return { controller, ttsTexts, events, recordedCosts, connection };
-}
-
-async function pause(ms = 30) {
-  await vi.advanceTimersByTimeAsync(ms);
-  await flushMicrotasks();
-}
-
 describe('voice session backchannel', () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -108,10 +58,71 @@ describe('voice session backchannel', () => {
   });
 
   it('speaks a continuer on a reflective pause without taking a turn', async () => {
-    const { controller, ttsTexts, events, recordedCosts } = await startBackchannel({
-      projectId: '00000000-0000-4000-a000-000000000001',
+    vi.useFakeTimers();
+    const ttsTexts: string[] = [];
+    const events: Array<{ type: string; text?: string; state?: string }> = [];
+    const recordedCosts: Array<{ operationName?: string }> = [];
+
+    let transcriptHandler:
+      | ((event: { text: string; final?: boolean }) => void | Promise<void>)
+      | undefined;
+
+    const voice = createBackchannelVoice();
+
+    const baseProvider = createMockSTTProvider({
+      connect(args) {
+        transcriptHandler = args.onTranscript;
+      },
     });
-    await pause();
+    const sttProvider = {
+      ...baseProvider,
+      capabilities: { ...baseProvider.capabilities, endpointDetection: true },
+    };
+
+    const controller = new VoiceSessionController({
+      voice,
+      sessionId: 'backchannel-pause',
+      ctx: createTestContext({
+        ai: {
+          ...mockAI(),
+          async recordProviderCost(_entry: unknown, costContext?: { operationName?: string }) {
+            recordedCosts.push({
+              operationName: costContext?.operationName,
+            });
+          },
+        },
+      }),
+      brainInput: {
+        language: 'he',
+        projectId: '00000000-0000-4000-a000-000000000001',
+      },
+      sttProvider,
+      ttsProvider: createMockTTSProvider({
+        async *synthesizeStream(text) {
+          ttsTexts.push(text);
+          yield new Uint8Array([1, 2]);
+        },
+      }),
+      transportProvider: createMockTransportProvider(),
+      onEvent: async (event) => {
+        if (event.type === 'agent.state') {
+          events.push({ type: event.type, state: event.state });
+        } else if (event.type === 'assistant.delta' || event.type === 'tts.speak') {
+          events.push({ type: event.type, text: event.text });
+        } else {
+          events.push({ type: event.type });
+        }
+      },
+    });
+
+    await controller.hello();
+    await transcriptHandler?.({
+      text: 'אני נולדתי בירושלים וגדלתי שם',
+      final: false,
+    });
+    await controller.handleAudioChunk(speechChunk);
+    await vi.advanceTimersByTimeAsync(30);
+    await flushMicrotasks();
 
     expect(ttsTexts.length).toBe(1);
     expect(['מהמ', 'כן']).toContain(ttsTexts[0]);
@@ -120,26 +131,62 @@ describe('voice session backchannel', () => {
     expect(events.some((event) => event.type === 'agent.state' && event.state === 'Playing')).toBe(
       false,
     );
-    expect(recordedCosts).toContainEqual(
-      expect.objectContaining({
-        costContext: expect.objectContaining({ operationName: 'voice.backchannel' }),
-      }),
-    );
+    expect(recordedCosts.some((entry) => entry.operationName === 'voice.backchannel')).toBe(true);
 
     await controller.dispose();
   });
 
   it('aborts an in-flight backchannel when the user resumes speaking', async () => {
+    vi.useFakeTimers();
+    const ttsTexts: string[] = [];
     let releaseStream: (() => void) | undefined;
-    const { controller, ttsTexts, connection } = await startBackchannel({
-      waitForStream: new Promise<void>((resolve) => {
-        releaseStream = resolve;
-      }),
+
+    let transcriptHandler:
+      | ((event: { text: string; final?: boolean }) => void | Promise<void>)
+      | undefined;
+
+    const voice = createBackchannelVoice();
+
+    const baseProvider = createMockSTTProvider({
+      connect(args) {
+        transcriptHandler = args.onTranscript;
+      },
     });
-    await pause();
+    const sttProvider = {
+      ...baseProvider,
+      capabilities: { ...baseProvider.capabilities, endpointDetection: true },
+    };
+
+    const controller = new VoiceSessionController({
+      voice,
+      sessionId: 'backchannel-resume',
+      ctx: createTestContext(),
+      brainInput: { language: 'he' },
+      sttProvider,
+      ttsProvider: createMockTTSProvider({
+        async *synthesizeStream(text) {
+          ttsTexts.push(text);
+          await new Promise<void>((resolve) => {
+            releaseStream = resolve;
+          });
+          yield new Uint8Array([1, 2]);
+        },
+      }),
+      transportProvider: createMockTransportProvider(),
+      onEvent: async () => {},
+    });
+
+    await controller.hello();
+    await transcriptHandler?.({
+      text: 'אני נולדתי בירושלים וגדלתי שם',
+      final: false,
+    });
+    await controller.handleAudioChunk(speechChunk);
+    await vi.advanceTimersByTimeAsync(30);
+    await flushMicrotasks();
     expect(ttsTexts.length).toBe(1);
 
-    await connection?.onTranscript?.({
+    await transcriptHandler?.({
       text: 'עם המשפחה שלי',
       final: false,
     });
@@ -154,21 +201,108 @@ describe('voice session backchannel', () => {
   });
 
   it('selects backchannel phrases by detected language', async () => {
-    const { controller, ttsTexts } = await startBackchannel({
-      options: { backchannelPhrases: { he: ['מהמ'], en: ['mm-hm'] } },
+    vi.useFakeTimers();
+    const ttsTexts: string[] = [];
+
+    let transcriptHandler:
+      | ((event: { text: string; final?: boolean; language?: string }) => void | Promise<void>)
+      | undefined;
+
+    const voice = createBackchannelVoice({
+      backchannelPhrases: { he: ['מהמ'], en: ['mm-hm'] },
+    });
+
+    const baseProvider = createMockSTTProvider({
+      connect(args) {
+        transcriptHandler = args.onTranscript;
+      },
+    });
+    const sttProvider = {
+      ...baseProvider,
+      capabilities: { ...baseProvider.capabilities, endpointDetection: true },
+    };
+
+    const controller = new VoiceSessionController({
+      voice,
+      sessionId: 'backchannel-lang',
+      ctx: createTestContext(),
+      brainInput: { language: 'he' },
+      sttProvider,
+      ttsProvider: createMockTTSProvider({
+        async *synthesizeStream(text) {
+          ttsTexts.push(text);
+          yield new Uint8Array([1, 2]);
+        },
+      }),
+      transportProvider: createMockTransportProvider(),
+      onEvent: async () => {},
+    });
+
+    await controller.hello();
+    await transcriptHandler?.({
       text: 'I was born in Jerusalem and grew up there',
+      final: false,
       language: 'en',
     });
-    await pause();
+    await controller.handleAudioChunk(speechChunk);
+    await vi.advanceTimersByTimeAsync(30);
+    await flushMicrotasks();
+
     expect(ttsTexts).toEqual(['mm-hm']);
 
     await controller.dispose();
   });
 
   it('does not emit a backchannel while endpoint grace is active', async () => {
-    const { controller, ttsTexts, connection } = await startBackchannel();
-    void connection?.onEndpoint?.();
-    await pause(40);
+    vi.useFakeTimers();
+    const ttsTexts: string[] = [];
+
+    let transcriptHandler:
+      | ((event: { text: string; final?: boolean }) => void | Promise<void>)
+      | undefined;
+    let endpointHandler: (() => void) | undefined;
+
+    const voice = createBackchannelVoice();
+
+    const baseProvider = createMockSTTProvider({
+      connect(args) {
+        transcriptHandler = args.onTranscript;
+        endpointHandler = () => {
+          void args.onEndpoint?.();
+        };
+      },
+    });
+    const sttProvider = {
+      ...baseProvider,
+      capabilities: { ...baseProvider.capabilities, endpointDetection: true },
+    };
+
+    const controller = new VoiceSessionController({
+      voice,
+      sessionId: 'backchannel-grace',
+      ctx: createTestContext(),
+      brainInput: { language: 'he' },
+      sttProvider,
+      ttsProvider: createMockTTSProvider({
+        async *synthesizeStream(text) {
+          ttsTexts.push(text);
+          yield new Uint8Array([1, 2]);
+        },
+      }),
+      transportProvider: createMockTransportProvider(),
+      onEvent: async () => {},
+    });
+
+    await controller.hello();
+    await transcriptHandler?.({
+      text: 'אני נולדתי בירושלים וגדלתי שם',
+      final: false,
+    });
+    await controller.handleAudioChunk(speechChunk);
+    endpointHandler?.();
+    await vi.advanceTimersByTimeAsync(40);
+    await flushMicrotasks();
+
     expect(ttsTexts).toEqual([]);
     expect(controller.turnCount).toBe(0);
 
@@ -176,23 +310,135 @@ describe('voice session backchannel', () => {
   });
 
   it('does not emit when backchannelEnabled is unset', async () => {
-    const { controller, ttsTexts } = await startBackchannel({
-      options: { backchannelEnabled: undefined },
+    vi.useFakeTimers();
+    const ttsTexts: string[] = [];
+
+    let transcriptHandler:
+      | ((event: { text: string; final?: boolean }) => void | Promise<void>)
+      | undefined;
+
+    const voice = createBackchannelVoice({ backchannelEnabled: undefined });
+
+    const baseProvider = createMockSTTProvider({
+      connect(args) {
+        transcriptHandler = args.onTranscript;
+      },
     });
-    await pause();
+    const sttProvider = {
+      ...baseProvider,
+      capabilities: { ...baseProvider.capabilities, endpointDetection: true },
+    };
+
+    const controller = new VoiceSessionController({
+      voice,
+      sessionId: 'backchannel-off',
+      ctx: createTestContext(),
+      brainInput: { language: 'he' },
+      sttProvider,
+      ttsProvider: createMockTTSProvider({
+        async *synthesizeStream(text) {
+          ttsTexts.push(text);
+          yield new Uint8Array([1, 2]);
+        },
+      }),
+      transportProvider: createMockTransportProvider(),
+      onEvent: async () => {},
+    });
+
+    await controller.hello();
+    await transcriptHandler?.({
+      text: 'אני נולדתי בירושלים וגדלתי שם',
+      final: false,
+    });
+    await controller.handleAudioChunk(speechChunk);
+    await vi.advanceTimersByTimeAsync(30);
+    await flushMicrotasks();
+
     expect(ttsTexts).toEqual([]);
 
     await controller.dispose();
   });
 
-  it.each([
-    'dispose',
-    'notifyTransportLost',
-  ] as const)('does not emit a backchannel after %s', async (teardown) => {
-    const { controller, ttsTexts } = await startBackchannel();
-    await controller[teardown]();
-    await pause();
+  it('does not emit a backchannel after dispose or transport loss', async () => {
+    vi.useFakeTimers();
+    const ttsTexts: string[] = [];
+
+    let transcriptHandler:
+      | ((event: { text: string; final?: boolean }) => void | Promise<void>)
+      | undefined;
+
+    const voice = createBackchannelVoice();
+
+    const baseProvider = createMockSTTProvider({
+      connect(args) {
+        transcriptHandler = args.onTranscript;
+      },
+    });
+    const sttProvider = {
+      ...baseProvider,
+      capabilities: { ...baseProvider.capabilities, endpointDetection: true },
+    };
+
+    const controller = new VoiceSessionController({
+      voice,
+      sessionId: 'backchannel-dispose',
+      ctx: createTestContext(),
+      brainInput: { language: 'he' },
+      sttProvider,
+      ttsProvider: createMockTTSProvider({
+        async *synthesizeStream(text) {
+          ttsTexts.push(text);
+          yield new Uint8Array([1, 2]);
+        },
+      }),
+      transportProvider: createMockTransportProvider(),
+      onEvent: async () => {},
+    });
+
+    await controller.hello();
+    await transcriptHandler?.({
+      text: 'אני נולדתי בירושלים וגדלתי שם',
+      final: false,
+    });
+    await controller.handleAudioChunk(speechChunk);
+    await controller.dispose();
+    await vi.advanceTimersByTimeAsync(30);
+    await flushMicrotasks();
     expect(ttsTexts).toEqual([]);
-    if (teardown === 'notifyTransportLost') await controller.dispose();
+
+    const lost = new VoiceSessionController({
+      voice,
+      sessionId: 'backchannel-lost',
+      ctx: createTestContext(),
+      brainInput: { language: 'he' },
+      sttProvider: {
+        ...createMockSTTProvider({
+          connect(args) {
+            transcriptHandler = args.onTranscript;
+          },
+        }),
+        capabilities: { ...baseProvider.capabilities, endpointDetection: true },
+      },
+      ttsProvider: createMockTTSProvider({
+        async *synthesizeStream(text) {
+          ttsTexts.push(text);
+          yield new Uint8Array([1, 2]);
+        },
+      }),
+      transportProvider: createMockTransportProvider(),
+      onEvent: async () => {},
+    });
+
+    await lost.hello();
+    await transcriptHandler?.({
+      text: 'אני נולדתי בירושלים וגדלתי שם',
+      final: false,
+    });
+    await lost.handleAudioChunk(speechChunk);
+    await lost.notifyTransportLost();
+    await vi.advanceTimersByTimeAsync(30);
+    await flushMicrotasks();
+    expect(ttsTexts).toEqual([]);
+    await lost.dispose();
   });
 });

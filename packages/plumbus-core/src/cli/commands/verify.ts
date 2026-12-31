@@ -6,20 +6,13 @@ import type { CapabilityContract } from '../../types/capability.js';
 import type { EntityDefinition } from '../../types/entity.js';
 import type { EventDefinition } from '../../types/event.js';
 import type { FlowDefinition } from '../../types/flow.js';
-import { GovernanceSeverity } from '../../types/enums.js';
+import { FieldClassification, GovernanceSeverity } from '../../types/enums.js';
 import type { GovernanceSignal } from '../../types/governance.js';
 import { scanCapabilityDirectImports } from '../../governance/capability-source-scan.js';
-import {
-  apiRules,
-  architectureRules,
-  createGovernanceRuleEngine,
-  ruleCapabilityMissingAccessPolicy,
-  ruleEntityTenantIsolation as tenantIsolation,
-  ruleExcessiveEffects,
-  ruleSensitiveFieldUnencrypted,
-  type SystemInventory,
-  workerRules,
-} from '../../governance/index.js';
+import { architectureRules } from '../../governance/rules/architecture.js';
+import { apiRules } from '../../governance/rules/api.js';
+import { workerRules } from '../../governance/rules/worker.js';
+import { createGovernanceRuleEngine } from '../../governance/rule-engine.js';
 import { discoverResources } from '../discover.js';
 import { info, error as logError, success, warn } from '../utils.js';
 
@@ -29,16 +22,44 @@ export interface VerifyOptions {
 
 // ── Built-in Governance Rules ──
 
-function inventory(resources: Partial<SystemInventory>): SystemInventory {
-  return { capabilities: [], entities: [], events: [], flows: [], prompts: [], ...resources };
-}
-
+/** Check that all capabilities have access policies */
 export function ruleCapabilityAccessPolicy(capabilities: CapabilityContract[]): GovernanceSignal[] {
-  return ruleCapabilityMissingAccessPolicy.evaluate(inventory({ capabilities }));
+  const signals: GovernanceSignal[] = [];
+  for (const cap of capabilities) {
+    if (
+      !cap.access ||
+      (!cap.access.roles?.length && !cap.access.scopes?.length && !cap.access.public)
+    ) {
+      signals.push({
+        severity: GovernanceSeverity.High,
+        rule: 'security.capability-access-policy',
+        description: `Capability "${cap.name}" has no access policy defined`,
+        affectedComponent: `capability:${cap.name}`,
+        remediation: 'Add an access policy with roles, scopes, or mark as public',
+      });
+    }
+  }
+  return signals;
 }
 
+/** Check that capabilities declare their effects */
 export function ruleCapabilityEffects(capabilities: CapabilityContract[]): GovernanceSignal[] {
-  return ruleExcessiveEffects.evaluate(inventory({ capabilities }));
+  const signals: GovernanceSignal[] = [];
+  for (const cap of capabilities) {
+    const e = cap.effects;
+    const totalEffects =
+      (e.data?.length ?? 0) + (e.events?.length ?? 0) + (e.external?.length ?? 0);
+    if (totalEffects > 10) {
+      signals.push({
+        severity: GovernanceSeverity.Warning,
+        rule: 'architecture.excessive-effects',
+        description: `Capability "${cap.name}" declares ${totalEffects} effects — consider splitting`,
+        affectedComponent: `capability:${cap.name}`,
+        remediation: 'Break the capability into smaller, focused capabilities',
+      });
+    }
+  }
+  return signals;
 }
 
 /** Check that entity fields with sensitive data have classifications */
@@ -63,15 +84,49 @@ export function ruleEntityFieldClassification(entities: EntityDefinition[]): Gov
   return signals;
 }
 
+/** Check that sensitive fields are encrypted */
 export function ruleEncryptedSensitiveFields(entities: EntityDefinition[]): GovernanceSignal[] {
-  return ruleSensitiveFieldUnencrypted.evaluate(inventory({ entities }));
+  const signals: GovernanceSignal[] = [];
+  const highClassifications: FieldClassification[] = [
+    FieldClassification.Sensitive,
+    FieldClassification.HighlySensitive,
+  ];
+
+  for (const entity of entities) {
+    for (const [fieldName, fieldDef] of Object.entries(entity.fields)) {
+      if (
+        fieldDef.options.classification &&
+        highClassifications.includes(fieldDef.options.classification) &&
+        !fieldDef.options.encrypted
+      ) {
+        signals.push({
+          severity: GovernanceSeverity.High,
+          rule: 'privacy.sensitive-field-unencrypted',
+          description: `Entity "${entity.name}" field "${fieldName}" is classified as ${fieldDef.options.classification} but not encrypted`,
+          affectedComponent: `entity:${entity.name}.${fieldName}`,
+          remediation: 'Add `encrypted: true` to the field definition',
+        });
+      }
+    }
+  }
+  return signals;
 }
 
+/** Check entities have tenant isolation */
 export function ruleEntityTenantIsolation(entities: EntityDefinition[]): GovernanceSignal[] {
-  return tenantIsolation.evaluate(inventory({ entities })).map((signal) => ({
-    ...signal,
-    remediation: 'Set `tenantScoped: true` if this entity holds tenant-specific data',
-  }));
+  const signals: GovernanceSignal[] = [];
+  for (const entity of entities) {
+    if (!entity.tenantScoped) {
+      signals.push({
+        severity: GovernanceSeverity.Info,
+        rule: 'security.no-tenant-isolation',
+        description: `Entity "${entity.name}" is not tenant-scoped`,
+        affectedComponent: `entity:${entity.name}`,
+        remediation: 'Set `tenantScoped: true` if this entity holds tenant-specific data',
+      });
+    }
+  }
+  return signals;
 }
 
 function runPackagedGovernanceRules(
@@ -82,7 +137,13 @@ function runPackagedGovernanceRules(
 ): GovernanceSignal[] {
   const engine = createGovernanceRuleEngine();
   engine.registerMany([...apiRules, ...workerRules, ...architectureRules]);
-  return engine.evaluate(inventory({ capabilities, entities, flows, events })).signals;
+  return engine.evaluate({
+    capabilities,
+    entities,
+    flows,
+    events,
+    prompts: [],
+  }).signals;
 }
 
 /** Run all governance rules against a system inventory */

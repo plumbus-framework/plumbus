@@ -15,21 +15,24 @@ import type { ExecutionContext } from '@plumbus/core';
 import { ErrorCode, PlumbusError } from '@plumbus/core';
 import { PaymentEventName } from '../events/index.js';
 import type { CaptureMode, CheckoutOptions, CheckoutUi, CustomAmount } from '../types/provider.js';
-import type { PaymentChargeRow, PaymentTransferRow } from '../types/records.js';
+import type {
+  PaymentChargeRow,
+  PaymentMerchantAccountRow,
+  PaymentTransferRow,
+} from '../types/records.js';
 import {
   type ChargeParty,
   type ChargeRequest,
   cancelOpen,
   captureHeld,
   checkoutOptions,
-  checkChargeRequest,
-  completeCreation,
-  createOrResumeCharge,
-  findChargeRequest,
+  emitChargeCreated,
+  emitChargeStatus,
+  insertCharge,
   refundCharge,
+  sendCharge,
 } from './charge-engine.js';
-import { canonicalJson, type ClientInput, ensureClient, findClient } from './clients.js';
-import { creationPending, runPendingCreation } from './pending-creation.js';
+import { type ClientInput, ensureClient } from './clients.js';
 import {
   charges,
   findOne,
@@ -46,8 +49,6 @@ import {
   type PaymentsRuntime,
   PLATFORM_ROUTING,
   refundView,
-  requireTenant,
-  transferPayload,
   transferView,
 } from './runtime.js';
 
@@ -85,6 +86,16 @@ export interface TransferInput {
   requestId?: string;
 }
 
+function tenantOf(ctx: ExecutionContext): string {
+  const tenantId = ctx.auth.tenantId;
+  if (!tenantId) {
+    throw ctx.errors.forbidden('Payments need a tenant context (auth.tenantId)', {
+      reason: 'payments_tenant_required',
+    });
+  }
+  return tenantId;
+}
+
 const platformOwner = (tenantId: string) => ({
   tenantId,
   ownerType: 'platform',
@@ -108,7 +119,7 @@ export function createPlatformHelpers(runtime: PaymentsRuntime) {
 
   /** Charge a client on the platform account. The platform keeps it or transfers it later. */
   async function createCharge(ctx: ExecutionContext, input: PlatformChargeInput) {
-    const tenantId = requireTenant(ctx);
+    const tenantId = tenantOf(ctx);
     const given = [input.amount, input.items, input.customAmount].filter((v) => v !== undefined);
     if (given.length !== 1) {
       throw ctx.errors.validation('Give exactly one of amount, items, or customAmount', {
@@ -139,13 +150,22 @@ export function createPlatformHelpers(runtime: PaymentsRuntime) {
       routing: { ...PLATFORM_ROUTING, transferGroup: input.transferGroup ?? null },
       billingCustomerId: input.billingCustomer?.id ?? null,
     };
-    const existing = await findChargeRequest(ctx, party, input.requestId);
-    const scope = { tenantId, merchant: null, onPlatform: true, owner };
+    if (input.requestId) {
+      const existing = await findOne(charges(ctx), {
+        tenantId,
+        merchantAccountId: null,
+        requestId: input.requestId,
+      });
+      if (existing) return { charge: chargeView(existing, viewContext), created: false };
+    }
     const client =
       input.client && !input.billingCustomer
-        ? existing
-          ? await findClient(ctx, scope, input.client)
-          : await ensureClient(ctx, runtime, scope, input.client)
+        ? await ensureClient(
+            ctx,
+            runtime,
+            { tenantId, merchant: null, onPlatform: true, owner },
+            input.client,
+          )
         : null;
     const ui = collection === 'checkout' ? (input.ui ?? config.checkout.ui) : null;
     const request: ChargeRequest = {
@@ -171,19 +191,17 @@ export function createPlatformHelpers(runtime: PaymentsRuntime) {
       paymentMethod: null,
       createdBy: ctx.auth.userId ?? null,
     };
-    if (existing) {
-      checkChargeRequest(ctx, party, existing, request, client?.id ?? null);
-      if (input.client && !input.billingCustomer && !client) {
-        throw ctx.errors.conflict('requestId was already used for a different client', {
-          reason: 'payments_request_id_reused',
-        });
-      }
-      if (!creationPending(ctx, existing.providerChargeId)) {
-        return { charge: chargeView(existing, viewContext), created: false };
-      }
+    const row = await insertCharge(ctx, runtime, party, request);
+    let sent: Awaited<ReturnType<typeof sendCharge>>;
+    try {
+      sent = await sendCharge(ctx, runtime, party, row, request, `plumbus-charge:${row.id}`);
+    } catch (err) {
+      await charges(ctx).delete(row.id);
+      throw err;
     }
-    const result = await createOrResumeCharge(ctx, runtime, party, request, existing);
-    return { charge: chargeView(result.charge, viewContext), created: result.created };
+    await emitChargeCreated(ctx, sent.row, null);
+    if (sent.matched) await emitChargeStatus(ctx, sent.row, 'open', null);
+    return { charge: chargeView(sent.row, viewContext), created: true };
   }
 
   async function refund(
@@ -195,7 +213,7 @@ export function createPlatformHelpers(runtime: PaymentsRuntime) {
       requestId?: string;
     },
   ) {
-    const tenantId = requireTenant(ctx);
+    const tenantId = tenantOf(ctx);
     const charge = await requirePlatformCharge(ctx, input.chargeId);
     return refundCharge(ctx, runtime, {
       charge,
@@ -228,7 +246,7 @@ export function createPlatformHelpers(runtime: PaymentsRuntime) {
 
   /** Send money from the platform balance to a seller. */
   async function transferToSeller(ctx: ExecutionContext, input: TransferInput) {
-    const tenantId = requireTenant(ctx);
+    const tenantId = tenantOf(ctx);
     if (!config.transfers.enabled || !provider.createTransfer) {
       throw new PlumbusError(ErrorCode.Validation, 'Set transfers.enabled to transfer to sellers', {
         reason: 'payments_transfers_disabled',
@@ -244,30 +262,15 @@ export function createPlatformHelpers(runtime: PaymentsRuntime) {
         status: merchant.status,
       });
     }
+    // A retry with the same requestId returns the first transfer before any balance check.
     const repo = transfers(ctx);
-    const existing = input.requestId
-      ? await findOne(repo, {
-          tenantId,
-          merchantAccountId: merchant.id,
-          requestId: input.requestId,
-        })
-      : null;
-    if (existing) {
-      if (
-        existing.amount !== input.amount ||
-        existing.currency !== input.currency ||
-        (existing.chargeId ?? null) !== (input.chargeId ?? null) ||
-        (existing.description ?? null) !== (input.description ?? null) ||
-        (input.transferGroup !== undefined && input.transferGroup !== existing.transferGroup) ||
-        canonicalJson(existing.metadata ?? {}) !== canonicalJson(input.metadata ?? {})
-      ) {
-        throw ctx.errors.conflict('requestId was already used for a different transfer', {
-          reason: 'payments_request_id_reused',
-        });
-      }
-      if (!creationPending(ctx, existing.providerTransferId)) {
-        return { transfer: transferView(existing), created: false };
-      }
+    if (input.requestId) {
+      const existing = await findOne(repo, {
+        tenantId,
+        merchantAccountId: merchant.id,
+        requestId: input.requestId,
+      });
+      if (existing) return { transfer: transferView(existing), created: false };
     }
     let source: PaymentChargeRow | null = null;
     if (input.chargeId) {
@@ -284,10 +287,7 @@ export function createPlatformHelpers(runtime: PaymentsRuntime) {
         });
       }
       const sent = await transfers(ctx).findMany({ tenantId, chargeId: source.id });
-      // A pending transfer already reserved its own share.
-      const already = sent
-        .filter((t) => t.id !== existing?.id)
-        .reduce((sum, t) => sum + t.amount - (t.amountReversed ?? 0), 0);
+      const already = sent.reduce((sum, t) => sum + t.amount - (t.amountReversed ?? 0), 0);
       const available =
         (source.amountTotal ?? source.amount) - (source.amountRefunded ?? 0) - already;
       if (input.amount > available) {
@@ -302,13 +302,11 @@ export function createPlatformHelpers(runtime: PaymentsRuntime) {
     }
 
     // With a requestId the id comes from it, so a retry repeats the same provider request.
-    const id =
-      existing?.id ??
-      (input.requestId
-        ? stableUuid(`plumbus-transfer:${merchant.id}:${input.requestId}`)
-        : randomUUID());
+    const id = input.requestId
+      ? stableUuid(`plumbus-transfer:${merchant.id}:${input.requestId}`)
+      : randomUUID();
     const transferGroup = input.transferGroup ?? source?.transferGroup ?? null;
-    const row: PaymentTransferRow = existing ?? {
+    const row = await repo.create({
       id,
       tenantId,
       merchantAccountId: merchant.id,
@@ -324,45 +322,34 @@ export function createPlatformHelpers(runtime: PaymentsRuntime) {
       metadata: input.metadata ?? null,
       livemode: await provider.resolveLivemode(),
       syncedAt: null,
-    };
+    });
     const startedAt = ctx.time.now();
-    const request = {
-      destinationAccountId: merchant.providerAccountId,
-      amount: row.amount,
-      currency: row.currency,
-      transferGroup: row.transferGroup ?? null,
-      sourcePaymentId: source?.providerPaymentId ?? null,
-      reference: id,
-      metadata: {
-        ...(row.metadata ?? {}),
-        ...ownerMetadata(runtime, platformOwner(tenantId), {
-          plumbus_transfer_id: id,
-          plumbus_merchant_account_id: merchant.id,
-        }),
-      },
-      idempotencyKey: `plumbus-transfer:${id}`,
-    };
-    const send = provider.createTransfer.bind(provider);
-    const { row: updated } = await runPendingCreation(ctx, transfers, row, {
-      provider,
-      kind: 'transfer',
-      insert: !existing,
-      placeholder: row.providerTransferId,
-      setId: (providerTransferId) => ({ providerTransferId }),
-      input: request,
-      send: () => send(request),
-      complete: (created, basis) =>
-        completeCreation(
-          repo,
-          id,
-          basis,
-          {
-            providerTransferId: created.id,
-            amountReversed: created.amountReversed,
-            syncedAt: startedAt,
-          },
-          {},
-        ),
+    let created: Awaited<ReturnType<NonNullable<typeof provider.createTransfer>>>;
+    try {
+      created = await provider.createTransfer({
+        destinationAccountId: merchant.providerAccountId,
+        amount: input.amount,
+        currency: input.currency,
+        transferGroup,
+        sourcePaymentId: source?.providerPaymentId ?? null,
+        reference: id,
+        metadata: {
+          ...(input.metadata ?? {}),
+          ...ownerMetadata(runtime, platformOwner(tenantId), {
+            plumbus_transfer_id: id,
+            plumbus_merchant_account_id: merchant.id,
+          }),
+        },
+        idempotencyKey: `plumbus-transfer:${id}`,
+      });
+    } catch (err) {
+      await repo.delete(id);
+      throw err;
+    }
+    const updated = await repo.update(row.id, {
+      providerTransferId: created.id,
+      amountReversed: created.amountReversed,
+      syncedAt: startedAt,
     });
     await ctx.events.emit(PaymentEventName.TransferCreated, transferPayload(updated, merchant));
     await ctx.audit.record('payments.transfer.create', {
@@ -371,7 +358,7 @@ export function createPlatformHelpers(runtime: PaymentsRuntime) {
       amount: input.amount,
       currency: input.currency,
     });
-    return { transfer: transferView(updated), created: !existing };
+    return { transfer: transferView(updated), created: true };
   }
 
   /** Take (part of) a transfer back from the seller. */
@@ -405,7 +392,7 @@ export function createPlatformHelpers(runtime: PaymentsRuntime) {
     const result = await provider.reverseTransfer({
       transferId: transfer.providerTransferId,
       ...(input.amount !== undefined ? { amount: input.amount } : {}),
-      metadata: ownerMetadata(runtime, platformOwner(transfer.tenantId ?? requireTenant(ctx)), {
+      metadata: ownerMetadata(runtime, platformOwner(transfer.tenantId ?? tenantOf(ctx)), {
         plumbus_transfer_id: transfer.id,
       }),
       idempotencyKey: `plumbus-transfer-reversal:${transfer.id}:${transfer.amountReversed ?? 0}:${input.amount ?? remaining}`,
@@ -439,6 +426,20 @@ export function createPlatformHelpers(runtime: PaymentsRuntime) {
       });
       return { charge: chargeView(charge, viewContext), refunds: list.map(refundView) };
     },
+  };
+}
+
+function transferPayload(row: PaymentTransferRow, merchant: PaymentMerchantAccountRow) {
+  return {
+    merchantAccountId: merchant.id,
+    ownerType: merchant.ownerType,
+    ownerId: merchant.ownerId,
+    transferId: row.id,
+    chargeId: row.chargeId ?? null,
+    amount: row.amount,
+    amountReversed: row.amountReversed ?? 0,
+    currency: row.currency,
+    transferGroup: row.transferGroup ?? null,
   };
 }
 

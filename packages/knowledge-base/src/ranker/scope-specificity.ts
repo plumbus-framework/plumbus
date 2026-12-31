@@ -1,7 +1,34 @@
 import type { ScoredBlock } from '../types/result.js';
 import type { KnowledgeScope } from '../types/scope.js';
 
-export function blockMatchesScope(
+function countMatchingDimensions(
+  blockScope: KnowledgeScope | undefined,
+  requested: KnowledgeScope,
+): number {
+  if (!blockScope) return 0;
+  let count = 0;
+  if (blockScope.audience !== undefined && blockScope.audience === requested.audience) {
+    count += 1;
+  }
+  if (blockScope.locale !== undefined && blockScope.locale === requested.locale) {
+    count += 1;
+  }
+  if (blockScope.tenantId !== undefined && blockScope.tenantId === requested.tenantId) {
+    count += 1;
+  }
+  const bc = blockScope.custom;
+  const rc = requested.custom;
+  if (bc && rc) {
+    for (const key in bc) {
+      if (Object.hasOwn(bc, key) && rc[key] === bc[key]) {
+        count += 1;
+      }
+    }
+  }
+  return count;
+}
+
+function blockMatchesScope(
   blockScope: KnowledgeScope | undefined,
   requested: KnowledgeScope,
 ): boolean {
@@ -29,7 +56,7 @@ export function blockMatchesScope(
 /**
  * Single-pass scope match and specificity count without intermediate allocations.
  * Returns `-1` if `blockScope` does not match `requested`, or the non-negative count
- * of matching dimensions.
+ * of matching dimensions (equivalent to `countMatchingDimensions`).
  */
 export function matchAndCountSpecificity(
   blockScope: KnowledgeScope | undefined,
@@ -152,3 +179,5 @@ export function filterBlocksByScope(blocks: ScoredBlock[], scope: KnowledgeScope
   }
   return out;
 }
+
+export { blockMatchesScope, countMatchingDimensions };

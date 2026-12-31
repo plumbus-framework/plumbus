@@ -1,8 +1,7 @@
 import type { AuthContext, ChatMessage, ExecutionContext } from '@plumbus/core';
 import { executeCapability } from '@plumbus/core/sdk';
 import { chatActionConfirmedEvent, chatTurnCompletedEvent } from '../events/chat-events.js';
-import { isToolProposal, type ChatPendingActionV2 } from '../session/pending-action-v2.js';
-import type { ChatSessionStore } from '../session/session-store.js';
+import type { ChatPendingActionV2 } from '../session/pending-action-v2.js';
 import type { ChatDefinition } from '../types/chat.js';
 import type { ChatSourceRef } from '../types/context.js';
 import type { ChatEvent } from '../types/event.js';
@@ -12,9 +11,7 @@ import type {
   ChatTurnWrite,
   SessionMutationLease,
 } from './chat-conversation-store.js';
-import { confirmedCapability } from '../policy/pending-action-factory.js';
-import { confirmDecision } from './confirm-decision.js';
-import { clientSafeErrorMessage, clientToolFailure } from './client-error.js';
+import { clientSafeErrorMessage } from './client-error.js';
 import { terminalizeConfirmingRow } from './pending-actions.js';
 import { resumeToolLoop } from './run-turn.js';
 
@@ -78,8 +75,6 @@ export interface ChatConfirmResult {
 export interface ResumeAfterConfirmArgs {
   chat: ChatDefinition;
   store: ChatConversationStore;
-  /** Same session store used for the original turn and behavioral guards. */
-  sessionStore?: ChatSessionStore;
   /** The claimed pending (status 'confirming', attemptId set) returned by store.claimPending. */
   pending: ChatPendingActionV2;
   owner: AuthContext;
@@ -201,20 +196,16 @@ export async function resumeAfterConfirm(
   }, LEASE_RENEW_INTERVAL_MS);
 
   try {
-    // Path A records only the decision, even if the chat now exposes tools.
-    if (!isToolProposal(payload)) {
-      const event = await confirmDecision(ctx, store, pending, lease, attemptId);
-      emit(event);
-      onResult({
-        decisionRecorded: true,
-        pendingStatus: event.pendingStatus,
-        execution: { status: event.executionStatus },
-        resume: { status: 'not_requested' },
-      });
-      return;
-    }
+    // 2. Stamp execution start immediately before invoking the pipeline.
+    await store.markExecutionStarted({
+      actionId: pending.id,
+      attemptId,
+      executionStartedAt: nowIso(ctx),
+    });
 
-    const failExecution = async (error?: { code: string }) => {
+    // 3. Resolve + execute via core (D4). Access policy is enforced by executeCapability.
+    const cap = ctx.__runtime?.resolveCapability?.(pending.capabilityName);
+    if (!cap) {
       await store.completePending({
         actionId: pending.id,
         attemptId,
@@ -228,12 +219,8 @@ export async function resumeAfterConfirm(
         toolCallId,
         name: toolName,
         kind,
-        ...(error
-          ? clientToolFailure(ctx, error, 'confirm_tool')
-          : {
-              code: 'chat.tool_unknown_capability',
-              message: 'Configured capability could not be resolved',
-            }),
+        code: 'chat.tool_unknown_capability',
+        message: 'Configured capability could not be resolved',
       });
       emit({
         type: 'confirmation.resolved',
@@ -249,31 +236,44 @@ export async function resumeAfterConfirm(
         resume: { status: 'not_requested' },
       });
       emit({ type: 'turn.failed', code: 'chat.tool_failed', message: 'Confirmed action failed' });
-    };
-
-    // 2. Stamp execution start immediately before invoking the pipeline.
-    await store.markExecutionStarted({
-      actionId: pending.id,
-      attemptId,
-      executionStartedAt: nowIso(ctx),
-    });
-
-    // 3. Resolve + execute via core (D4). Access policy is enforced by executeCapability.
-    const cap = ctx.__runtime?.resolveCapability?.(pending.capabilityName);
-    if (!cap) {
-      await failExecution();
       return;
     }
 
     // pending.input is the normalized value stored at propose time (C3).
-    const result = await executeCapability(
-      confirmedCapability(cap, pending.input),
-      execCtxWithSignal(ctx, args.signal),
-      structuredClone(pending.input),
-    );
+    const result = await executeCapability(cap, execCtxWithSignal(ctx, args.signal), pending.input);
 
     if (!result.success) {
-      await failExecution(result.error);
+      const failCode = (result.error as { code?: string })?.code ?? 'chat.tool_failed';
+      await store.completePending({
+        actionId: pending.id,
+        attemptId,
+        lease,
+        expectedRevision,
+        terminalStatus: 'failed',
+        completedAt: nowIso(ctx),
+      });
+      emit({
+        type: 'tool.failed',
+        toolCallId,
+        name: toolName,
+        kind,
+        code: failCode,
+        message: (result.error as { message?: string })?.message ?? 'Tool failed',
+      });
+      emit({
+        type: 'confirmation.resolved',
+        actionId: pending.id,
+        decision: 'confirm',
+        pendingStatus: 'failed',
+        executionStatus: 'failed',
+      });
+      onResult({
+        decisionRecorded: true,
+        pendingStatus: 'failed',
+        execution: { status: 'failed' },
+        resume: { status: 'not_requested' },
+      });
+      emit({ type: 'turn.failed', code: 'chat.tool_failed', message: 'Confirmed action failed' });
       return;
     }
 
@@ -303,7 +303,7 @@ export async function resumeAfterConfirm(
 
       emit({ type: 'tool.completed', toolCallId, name: toolName, kind });
 
-      // 6. Generate and moderate a single answer with tools disabled.
+      // 6. Continue the tool phase, then the answer phase (Stage 4 driver).
       const outcome = await resumeToolLoop(ctx, {
         chat,
         messages,
@@ -313,14 +313,9 @@ export async function resumeAfterConfirm(
         logicalTurnId,
         emit,
         signal: args.signal,
-        sessionId: pending.sessionId,
-        sessionStore: args.sessionStore,
-        turnContext: payload.turnContext,
-        promptInput: payload.stagedPromptInput ?? payload.agentPromptInput,
+        promptInput: payload.agentPromptInput,
       });
 
-      // An action may predate this policy or a switch to client-owned content.
-      const clientContent = chat.persistence?.messageContent === 'client';
       if (outcome.kind === 'failed') {
         try {
           await store.completePending({
@@ -357,10 +352,50 @@ export async function resumeAfterConfirm(
         return;
       }
 
+      if (outcome.kind === 'paused') {
+        // Nested confirm: finalize original + append continuation turn + insert new pending.
+        await store.commitResumeProposal({
+          lease,
+          expectedRevision,
+          finalizeActionId: pending.id,
+          attemptId,
+          completedAt: nowIso(ctx),
+          continuationTurn: outcome.assistantTurn,
+          newPending: outcome.newPending,
+        });
+        await ctx.events.emit(chatActionConfirmedEvent.name, {
+          actionId: pending.id,
+          capabilityName: pending.capabilityName,
+        });
+        emit({
+          type: 'confirmation.resolved',
+          actionId: pending.id,
+          decision: 'confirm',
+          pendingStatus: 'confirmed',
+          executionStatus: 'succeeded',
+        });
+        emit({
+          type: 'confirmation_required',
+          actionId: outcome.confirmation.actionId,
+          capabilityName: outcome.confirmation.capabilityName,
+          confirmationMessage: outcome.confirmation.confirmationMessage,
+          expiresAt: outcome.confirmation.expiresAt,
+          inputSchemaHash: outcome.confirmation.inputSchemaHash,
+          projection: outcome.confirmation.projection,
+        });
+        onResult({
+          decisionRecorded: true,
+          pendingStatus: 'confirmed',
+          execution: { status: 'succeeded' },
+          resume: { status: 'completed' },
+        });
+        return;
+      }
+
       // Answer: append the continuation assistant turn and finalize.
       const resumeTurn: ChatTurnWrite = {
         role: 'assistant',
-        content: clientContent ? '' : outcome.answer,
+        content: outcome.answer,
         inScope: outcome.inScope,
         refusalReason: outcome.refusalReason ?? null,
         sources: outcome.sourceRefs,
@@ -371,9 +406,7 @@ export async function resumeAfterConfirm(
         costUsd: outcome.cost,
         model: outcome.model,
         latencyMs: 0,
-        toolsExecuted: clientContent
-          ? outcome.toolsExecuted.map(({ argsPreview: _preview, ...record }) => record)
-          : outcome.toolsExecuted,
+        toolsExecuted: outcome.toolsExecuted,
       };
       try {
         await store.completePending({

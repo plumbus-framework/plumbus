@@ -116,56 +116,96 @@ export function mapApiErrorCode(code: ApiErrorCode): number {
   return statusMap[code];
 }
 
-export function buildErrorResponse(
-  code: ApiErrorCode,
-  message: string,
+export function mapUnauthenticated(
   requestId: string,
   apiVersion: string,
-  status = statusMap[code],
-  details?: ApiErrorEnvelope['error']['details'],
 ): { status: number; body: ApiErrorEnvelope } {
   return {
-    status,
+    status: statusMap.unauthenticated,
     body: {
       ok: false,
-      error: { code, message, ...(details ? { details } : {}), requestId },
+      error: {
+        code: 'unauthenticated',
+        message: 'Authentication required',
+        requestId,
+      },
       meta: { apiVersion },
     },
   };
 }
 
-export function mapUnauthenticated(requestId: string, apiVersion: string) {
-  return buildErrorResponse('unauthenticated', 'Authentication required', requestId, apiVersion);
+export function mapCsrfFailed(
+  requestId: string,
+  apiVersion: string,
+): { status: number; body: ApiErrorEnvelope } {
+  return {
+    status: statusMap.csrf_failed,
+    body: {
+      ok: false,
+      error: {
+        code: 'csrf_failed',
+        message: 'CSRF validation failed',
+        requestId,
+      },
+      meta: { apiVersion },
+    },
+  };
 }
 
-export function mapCsrfFailed(requestId: string, apiVersion: string) {
-  return buildErrorResponse('csrf_failed', 'CSRF validation failed', requestId, apiVersion);
+export function mapAuthenticationUnavailable(
+  requestId: string,
+  apiVersion: string,
+): { status: number; body: ApiErrorEnvelope } {
+  return {
+    status: statusMap.authentication_unavailable,
+    body: {
+      ok: false,
+      error: {
+        code: 'authentication_unavailable',
+        message: 'Authentication temporarily unavailable',
+        requestId,
+      },
+      meta: { apiVersion },
+    },
+  };
 }
 
-export function mapAuthenticationUnavailable(requestId: string, apiVersion: string) {
-  return buildErrorResponse(
-    'authentication_unavailable',
-    'Authentication temporarily unavailable',
-    requestId,
-    apiVersion,
-  );
-}
-
-export function mapMissingScope(requestId: string, apiVersion: string) {
-  return buildErrorResponse('missing_scope', 'Access denied', requestId, apiVersion);
+export function mapMissingScope(
+  _missing: string[],
+  requestId: string,
+  apiVersion: string,
+): { status: number; body: ApiErrorEnvelope } {
+  return {
+    status: statusMap.missing_scope,
+    body: {
+      ok: false,
+      error: {
+        code: 'missing_scope',
+        message: 'Access denied',
+        requestId,
+      },
+      meta: { apiVersion },
+    },
+  };
 }
 
 export function mapTenantBoundaryViolation(
   params: string[],
   requestId: string,
   apiVersion: string,
-) {
-  return buildErrorResponse(
-    'tenant_boundary_violation',
-    `Explicit tenant parameters are not allowed: ${params.join(', ')}`,
-    requestId,
-    apiVersion,
-  );
+): { status: number; body: ApiErrorEnvelope } {
+  return {
+    status: statusMap.tenant_boundary_violation,
+    body: {
+      ok: false,
+      error: {
+        code: 'tenant_boundary_violation',
+        message: `Explicit tenant parameters are not allowed: ${params.join(', ')}`,
+        requestId,
+      },
+      meta: { apiVersion },
+    },
+  };
 }
 
 export function mapCoreError(
@@ -184,14 +224,37 @@ export function mapCoreError(
         : err.message;
   const details = mapped === 'validation_failed' ? extractValidationDetails(metadata) : undefined;
 
-  return buildErrorResponse(mapped, message, requestId, apiVersion, metadataStatus, details);
+  return {
+    status: metadataStatus ?? statusMap[mapped],
+    body: {
+      ok: false,
+      error: {
+        code: mapped,
+        message,
+        ...(details ? { details } : {}),
+        requestId,
+      },
+      meta: { apiVersion },
+    },
+  };
 }
 
 export function mapUnknownError(
   requestId: string,
   apiVersion: string,
 ): { status: number; body: ApiErrorEnvelope } {
-  return buildErrorResponse('internal_error', GENERIC_INTERNAL_MESSAGE, requestId, apiVersion);
+  return {
+    status: 500,
+    body: {
+      ok: false,
+      error: {
+        code: 'internal_error',
+        message: GENERIC_INTERNAL_MESSAGE,
+        requestId,
+      },
+      meta: { apiVersion },
+    },
+  };
 }
 
 export function toPlumbusErrorLike(err: unknown): PlumbusError | null {

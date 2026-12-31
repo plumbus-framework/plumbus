@@ -1,9 +1,11 @@
-import { mockCap, mockEntity } from '../../governance/__tests__/inventory.js';
 import { Command } from 'commander';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
+import type { CapabilityContract } from '../../types/capability.js';
+import type { EntityDefinition } from '../../types/entity.js';
 import { FieldClassification, GovernanceSeverity } from '../../types/enums.js';
 import {
   registerVerifyCommand,
@@ -15,10 +17,33 @@ import {
   runGovernanceRules,
 } from '../commands/verify.js';
 
+function mockCap(overrides?: Partial<CapabilityContract>): CapabilityContract {
+  return {
+    name: 'test',
+    kind: 'action',
+    domain: 'test',
+    input: z.object({}),
+    output: z.object({}),
+    effects: { data: [], events: [], external: [], ai: false },
+    handler: async () => ({}),
+    ...overrides,
+  };
+}
+
+function mockEntity(overrides?: Partial<EntityDefinition>): EntityDefinition {
+  return {
+    name: 'TestEntity',
+    fields: {
+      id: { type: 'id', options: {} },
+    },
+    ...overrides,
+  };
+}
+
 describe('plumbus verify', () => {
   describe('ruleCapabilityAccessPolicy', () => {
-    it.each([undefined, {}])('flags a missing or empty access policy (%j)', (access) => {
-      const signals = ruleCapabilityAccessPolicy([mockCap({ access })]);
+    it('flags capabilities without access policies', () => {
+      const signals = ruleCapabilityAccessPolicy([mockCap()]);
       expect(signals).toHaveLength(1);
       expect(signals[0]?.severity).toBe(GovernanceSeverity.High);
       expect(signals[0]?.rule).toBe('security.capability-access-policy');
@@ -51,12 +76,8 @@ describe('plumbus verify', () => {
       expect(signals[0]?.rule).toBe('architecture.excessive-effects');
     });
 
-    it.each([{ data: [] }, { data: ['User'] }])('passes reasonable data effects $data', ({
-      data,
-    }) => {
-      const signals = ruleCapabilityEffects([
-        mockCap({ effects: { data, events: [], external: [], ai: false } }),
-      ]);
+    it('passes capabilities with reasonable effects', () => {
+      const signals = ruleCapabilityEffects([mockCap()]);
       expect(signals).toHaveLength(0);
     });
   });
@@ -147,58 +168,82 @@ describe('plumbus verify', () => {
   });
 
   describe('verify --json CLI behavior', () => {
-    async function verifyJson(source: string) {
+    it('outputs accurate severity counts and exits 1 when high-severity signals exist', async () => {
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'plumbus-verify-json-'));
-      const dir = path.join(tmpDir, 'app', 'capabilities');
+      fs.mkdirSync(path.join(tmpDir, 'app', 'capabilities'), { recursive: true });
+      fs.writeFileSync(
+        path.join(tmpDir, 'app', 'capabilities', 'unprotected.js'),
+        `export const unprotected = {
+          name: 'unprotected',
+          kind: 'action',
+          domain: 'test',
+          effects: { data: [], events: [], external: [], ai: false },
+          handler: async () => ({}),
+        };`,
+      );
+
       const cwdSpy = vi.spyOn(process, 'cwd').mockReturnValue(tmpDir);
       const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
       const prevExitCode = process.exitCode;
       process.exitCode = undefined;
       try {
-        fs.mkdirSync(dir, { recursive: true });
-        fs.writeFileSync(path.join(dir, 'capability.js'), source);
         const program = new Command();
         registerVerifyCommand(program);
         await program.parseAsync(['node', 'plumbus', 'verify', '--json']);
 
-        // Progress messages precede the JSON report on stdout.
-        const reports = logSpy.mock.calls.filter(([line]) =>
-          String(line).trimStart().startsWith('{'),
+        const jsonCall = logSpy.mock.calls.find(
+          (args) => typeof args[0] === 'string' && args[0].trimStart().startsWith('{'),
         );
-        expect(reports).toHaveLength(1);
-        return { parsed: JSON.parse(String(reports[0]?.[0])), exitCode: process.exitCode };
+        expect(jsonCall).toBeDefined();
+        const parsed = JSON.parse(String(jsonCall?.[0]));
+        expect(parsed.highCount).toBeGreaterThanOrEqual(1);
+        expect(parsed.signals.length).toBeGreaterThanOrEqual(1);
+        expect(process.exitCode).toBe(1);
       } finally {
         process.exitCode = prevExitCode;
         cwdSpy.mockRestore();
         logSpy.mockRestore();
         fs.rmSync(tmpDir, { recursive: true, force: true });
       }
-    }
-
-    it('outputs accurate severity counts and exits 1 when high-severity signals exist', async () => {
-      const { parsed, exitCode } = await verifyJson(`export const unprotected = {
-          name: 'unprotected',
-          kind: 'action',
-          domain: 'test',
-          effects: { data: [], events: [], external: [], ai: false },
-          handler: async () => ({}),
-        };`);
-      expect(parsed.highCount).toBeGreaterThanOrEqual(1);
-      expect(parsed.signals.length).toBeGreaterThanOrEqual(1);
-      expect(exitCode).toBe(1);
     });
 
     it('outputs zero counts and does not exit 1 when no high-severity signals exist', async () => {
-      const { parsed, exitCode } = await verifyJson(`export const safe = {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'plumbus-verify-clean-'));
+      fs.mkdirSync(path.join(tmpDir, 'app', 'capabilities'), { recursive: true });
+      fs.writeFileSync(
+        path.join(tmpDir, 'app', 'capabilities', 'safe.js'),
+        `export const safe = {
           name: 'safe',
           kind: 'query',
           domain: 'test',
           access: { roles: ['admin'] },
           effects: { data: [], events: [], external: [], ai: false },
           handler: async () => ({}),
-        };`);
-      expect(parsed.highCount).toBe(0);
-      expect(exitCode).toBeUndefined();
+        };`,
+      );
+
+      const cwdSpy = vi.spyOn(process, 'cwd').mockReturnValue(tmpDir);
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const prevExitCode = process.exitCode;
+      process.exitCode = undefined;
+      try {
+        const program = new Command();
+        registerVerifyCommand(program);
+        await program.parseAsync(['node', 'plumbus', 'verify', '--json']);
+
+        const jsonCall = logSpy.mock.calls.find(
+          (args) => typeof args[0] === 'string' && args[0].trimStart().startsWith('{'),
+        );
+        expect(jsonCall).toBeDefined();
+        const parsed = JSON.parse(String(jsonCall?.[0]));
+        expect(parsed.highCount).toBe(0);
+        expect(process.exitCode).toBeUndefined();
+      } finally {
+        process.exitCode = prevExitCode;
+        cwdSpy.mockRestore();
+        logSpy.mockRestore();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
     });
   });
 });

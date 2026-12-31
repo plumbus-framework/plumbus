@@ -2,18 +2,42 @@ import { describe, expect, it } from 'vitest';
 import { assertTransition, FlowStatus, isTerminal, isValidTransition } from '../state-machine.js';
 
 describe('FlowStateMachine', () => {
-  it.each([
-    [FlowStatus.Created, FlowStatus.Running, true],
-    [FlowStatus.Created, FlowStatus.Cancelled, true],
-    [FlowStatus.Running, FlowStatus.Waiting, true],
-    [FlowStatus.Running, FlowStatus.Completed, true],
-    [FlowStatus.Running, FlowStatus.Failed, true],
-    [FlowStatus.Waiting, FlowStatus.Running, true],
-    [FlowStatus.Completed, FlowStatus.Running, false],
-    [FlowStatus.Failed, FlowStatus.Running, false],
-    [FlowStatus.Created, FlowStatus.Completed, false],
-  ] as const)('isValidTransition(%s, %s) is %s', (from, to, expected) => {
-    expect(isValidTransition(from, to)).toBe(expected);
+  describe('isValidTransition', () => {
+    it('allows created → running', () => {
+      expect(isValidTransition(FlowStatus.Created, FlowStatus.Running)).toBe(true);
+    });
+
+    it('allows created → cancelled', () => {
+      expect(isValidTransition(FlowStatus.Created, FlowStatus.Cancelled)).toBe(true);
+    });
+
+    it('allows running → waiting', () => {
+      expect(isValidTransition(FlowStatus.Running, FlowStatus.Waiting)).toBe(true);
+    });
+
+    it('allows running → completed', () => {
+      expect(isValidTransition(FlowStatus.Running, FlowStatus.Completed)).toBe(true);
+    });
+
+    it('allows running → failed', () => {
+      expect(isValidTransition(FlowStatus.Running, FlowStatus.Failed)).toBe(true);
+    });
+
+    it('allows waiting → running (resume)', () => {
+      expect(isValidTransition(FlowStatus.Waiting, FlowStatus.Running)).toBe(true);
+    });
+
+    it('rejects completed → running', () => {
+      expect(isValidTransition(FlowStatus.Completed, FlowStatus.Running)).toBe(false);
+    });
+
+    it('rejects failed → running', () => {
+      expect(isValidTransition(FlowStatus.Failed, FlowStatus.Running)).toBe(false);
+    });
+
+    it('rejects created → completed (skip running)', () => {
+      expect(isValidTransition(FlowStatus.Created, FlowStatus.Completed)).toBe(false);
+    });
   });
 
   describe('assertTransition', () => {
@@ -28,14 +52,29 @@ describe('FlowStateMachine', () => {
     });
   });
 
-  it.each([
-    [FlowStatus.Completed, true],
-    [FlowStatus.Failed, true],
-    [FlowStatus.Cancelled, true],
-    [FlowStatus.Running, false],
-    [FlowStatus.Waiting, false],
-    [FlowStatus.Created, false],
-  ] as const)('isTerminal(%s) is %s', (status, expected) => {
-    expect(isTerminal(status)).toBe(expected);
+  describe('isTerminal', () => {
+    it('completed is terminal', () => {
+      expect(isTerminal(FlowStatus.Completed)).toBe(true);
+    });
+
+    it('failed is terminal', () => {
+      expect(isTerminal(FlowStatus.Failed)).toBe(true);
+    });
+
+    it('cancelled is terminal', () => {
+      expect(isTerminal(FlowStatus.Cancelled)).toBe(true);
+    });
+
+    it('running is not terminal', () => {
+      expect(isTerminal(FlowStatus.Running)).toBe(false);
+    });
+
+    it('waiting is not terminal', () => {
+      expect(isTerminal(FlowStatus.Waiting)).toBe(false);
+    });
+
+    it('created is not terminal', () => {
+      expect(isTerminal(FlowStatus.Created)).toBe(false);
+    });
   });
 });

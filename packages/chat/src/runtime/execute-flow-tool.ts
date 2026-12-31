@@ -40,6 +40,8 @@ export interface ExecuteFlowToolParams {
 export interface ExecuteFlowToolResult {
   executionId: string;
   status: ExecuteFlowToolStatus;
+  /** Raw flow status string last observed, when known. */
+  flowStatus?: string;
   /** True when the await window elapsed while the flow was still non-terminal. */
   awaitBudgetElapsed: boolean;
   /** Milliseconds actually spent polling — added to the per-turn await counter by the caller. */
@@ -82,6 +84,8 @@ export interface RunFlowToolCallResult {
   toolEvent: Extract<ChatEvent, { type: 'tool.completed' | 'tool.failed' }>;
   /** Cumulative counters AFTER this call (never resets any budget). */
   counters: FlowToolTurnCounters;
+  /** True when the per-turn await budget elapsed while the flow was still running. */
+  awaitBudgetElapsed: boolean;
 }
 
 function mapFlowStatus(flowStatus: string): ExecuteFlowToolStatus {
@@ -127,6 +131,7 @@ export async function executeFlowTool(
     return {
       executionId,
       status: mapFlowStatus(lastFlowStatus),
+      flowStatus: lastFlowStatus,
       awaitBudgetElapsed: awaitMs <= 0 && !TERMINAL_FLOW_STATUSES.has(lastFlowStatus),
       awaitMsUsed: 0,
     };
@@ -148,6 +153,7 @@ export async function executeFlowTool(
       return {
         executionId,
         status: 'indeterminate',
+        flowStatus: undefined,
         awaitBudgetElapsed: false,
         awaitMsUsed: Date.now() - pollStart,
       };
@@ -157,6 +163,7 @@ export async function executeFlowTool(
       return {
         executionId,
         status: mapFlowStatus(lastFlowStatus),
+        flowStatus: lastFlowStatus,
         awaitBudgetElapsed: false,
         awaitMsUsed: Date.now() - pollStart,
       };
@@ -166,6 +173,7 @@ export async function executeFlowTool(
   return {
     executionId,
     status: mapFlowStatus(lastFlowStatus), // non-terminal → 'in_progress'
+    flowStatus: lastFlowStatus,
     awaitBudgetElapsed: !signal?.aborted && Date.now() >= deadline,
     awaitMsUsed: Date.now() - pollStart,
   };
@@ -176,12 +184,14 @@ function buildResult(
   record: ToolExecutionRecord,
   observation: unknown,
   toolEvent: Extract<ChatEvent, { type: 'tool.completed' | 'tool.failed' }>,
+  awaitBudgetElapsed = false,
 ): RunFlowToolCallResult {
   return {
     counters,
     record,
     observation: JSON.stringify(observation),
     toolEvent,
+    awaitBudgetElapsed,
   };
 }
 
@@ -307,13 +317,13 @@ export async function runFlowToolCall(
             status: 'in_progress',
             message: 'Flow started and is still running; result not yet available.',
           };
-    return buildResult(nextCounters, record, observation, {
-      type: 'tool.completed',
-      toolCallId,
-      name,
-      kind: 'flow',
-      projection,
-    });
+    return buildResult(
+      nextCounters,
+      record,
+      observation,
+      { type: 'tool.completed', toolCallId, name, kind: 'flow', projection },
+      result.awaitBudgetElapsed,
+    );
   }
 
   // failed | cancelled | indeterminate
@@ -336,5 +346,6 @@ export async function runFlowToolCall(
       code: 'chat.tool_failed',
       message: `Flow "${flowName}" ended with status "${result.status}".`,
     },
+    result.awaitBudgetElapsed,
   );
 }

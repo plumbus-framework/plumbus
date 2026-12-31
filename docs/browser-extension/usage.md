@@ -32,15 +32,9 @@ plumbus browser-extension scaffold ./extension \
 ### Generated artifacts
 
 - `extension/` — WXT project (popup, background, content script, auth store, typed client)
-- `.plumbus/generated/browser-extension/src/client/` — cached typed client (`api.ts`) and its default auth helper (`auth.ts`)
+- `.plumbus/generated/browser-extension/src/client/api.ts` — cached copy of the generated typed client (same content as `extension/src/client/api.ts`)
 
 Re-run scaffold after capability changes. `src/client/api.ts` is **always** regenerated; other shell files are skipped unless `--force`.
-
-To repair an older scaffold missing `src/client/auth.ts`, update core, UI and the extension package, then rerun the scaffold command without `--force`. Existing shell customizations are preserved. Apps that include `.plumbus/generated` in their TypeScript build also receive the helper alongside the cached client, even before any capabilities are defined. The synchronous helper supplies no default credentials. The background worker awaits `authHeaders()` from `src/auth-store.ts` and passes explicit headers on each request and retry.
-
-For successful capability calls, `invoke()` returns `{ ok: true, data }` where `data` is the output or, for a queued job, `{ jobId, status: "accepted" }`. After regenerating, remove any extra unwrap of the HTTP envelope from your popup or content scripts.
-
-A successful void capability returns `{ ok: true, data: null }` through `invoke<void>()`. This keeps `data` present during JSON serialization, including after a token refresh. Direct client calls still resolve to `undefined`. For existing extensions, compare `entrypoints/background.ts` and `src/invoke.ts` with a fresh scaffold in a separate directory and merge the changes into your customized shell. Regenerating the client alone leaves those files unchanged.
 
 ## Build and load
 

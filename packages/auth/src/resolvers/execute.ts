@@ -132,6 +132,9 @@ export async function executeResolveIdentity(
     }
     throw new Error('malformed identity resolution');
   } catch (error) {
+    if (error instanceof Error && error.message === 'resolver_timeout') {
+      return { status: 'temporary' };
+    }
     if (error instanceof Error && error.message === 'invalid userId') {
       return { status: 'denied' };
     }
@@ -169,7 +172,10 @@ export async function executeResolveAuthorization(
       tenantId = result.tenantId.trim();
     }
     return { status: 'authorized', roles, scopes, tenantId };
-  } catch {
+  } catch (error) {
+    if (error instanceof Error && error.message === 'resolver_timeout') {
+      return { status: 'temporary' };
+    }
     return { status: 'temporary' };
   }
 }

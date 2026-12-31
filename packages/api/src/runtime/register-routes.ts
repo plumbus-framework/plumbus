@@ -16,20 +16,15 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { ApiManifestError } from '../errors.js';
 import { apiVersionFromManifest, joinApiPath } from '../manifest/api-version.js';
 import { requiredApiScopes } from '../manifest/scopes.js';
+import { buildDefaultManifest } from '../manifest/default-manifest.js';
 import {
   mergePathParamsIntoInput,
   PathParamCollisionError,
   toFastifyPath,
 } from '../manifest/path-params.js';
+import { resolveExposure } from '../manifest/resolve.js';
+import type { ApiManifest, ApiManifestEntry } from '../manifest/types.js';
 import {
-  ApiMethodSchema,
-  buildDefaultManifest,
-  indexManifestEntries,
-  resolveExposure,
-  type ApiManifest,
-} from '../manifest/index.js';
-import {
-  buildErrorResponse,
   buildSuccessEnvelope,
   mapAuthenticationUnavailable,
   mapCoreError,
@@ -38,7 +33,7 @@ import {
   mapTenantBoundaryViolation,
   mapUnauthenticated,
   mapUnknownError,
-  type ApiErrorCode,
+  toPlumbusErrorLike,
   type ApiErrorEnvelope,
 } from './envelope.js';
 import {
@@ -52,6 +47,7 @@ import { collectExplicitTenantViolations } from './tenant-boundary.js';
 import {
   buildTestEnvelope,
   FixtureReadError,
+  FixtureSchemaMismatchError,
   isTestIntent,
   resolveTestMode,
   runSafeReply,
@@ -174,6 +170,44 @@ function checkActionsOverGet(
       "visitor's session cookie. Expose actions with POST/PATCH/PUT/DELETE, or pass " +
       '`rejectActionsOverGet: true` to registerApiRoutes to refuse them.',
   );
+}
+
+function indexManifestEntries(manifest: ApiManifest): Map<string, ApiManifestEntry> {
+  const byCapability = new Map<string, ApiManifestEntry>();
+  for (const entry of manifest.expose) {
+    if (!byCapability.has(entry.capability)) {
+      byCapability.set(entry.capability, entry);
+    }
+  }
+  return byCapability;
+}
+
+function registerMethod(
+  app: FastifyInstance,
+  method: string,
+  path: string,
+  handler: (req: FastifyRequest, reply: FastifyReply) => Promise<void>,
+): void {
+  const fastifyPath = toFastifyPath(path);
+  switch (method) {
+    case 'GET':
+      app.get(fastifyPath, handler);
+      break;
+    case 'POST':
+      app.post(fastifyPath, handler);
+      break;
+    case 'PATCH':
+      app.patch(fastifyPath, handler);
+      break;
+    case 'PUT':
+      app.put(fastifyPath, handler);
+      break;
+    case 'DELETE':
+      app.delete(fastifyPath, handler);
+      break;
+    default:
+      break;
+  }
 }
 
 function anonymousAuth(): AuthContext {
@@ -311,10 +345,6 @@ export function registerApiRoutes(
 
     const handler = async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
       const requestId = crypto.randomUUID();
-      const sendError = (code: ApiErrorCode, message: string) => {
-        const { status, body } = buildErrorResponse(code, message, requestId, apiVersion);
-        return reply.status(status).send(body);
-      };
 
       try {
         const headers = request.headers as Record<string, string | string[] | undefined>;
@@ -350,9 +380,12 @@ export function registerApiRoutes(
           return reply.status(mapped.status).send(mapped.body);
         }
 
-        if (apiScopes.some((scope) => !ctx.auth.scopes.includes(scope))) {
-          const mapped = mapMissingScope(requestId, apiVersion);
-          return reply.status(mapped.status).send(mapped.body);
+        if (apiScopes.length > 0) {
+          const missing = apiScopes.filter((s) => !ctx.auth.scopes.includes(s));
+          if (missing.length > 0) {
+            const mapped = mapMissingScope(missing, requestId, apiVersion);
+            return reply.status(mapped.status).send(mapped.body);
+          }
         }
 
         const authz = evaluateAccess(cap.access, ctx.auth);
@@ -392,10 +425,15 @@ export function registerApiRoutes(
 
         if (testRequested) {
           if (isPublic && resolved.test?.enabled === true) {
-            return sendError(
-              'test_intent_not_supported',
-              'Test intent is not supported for public endpoints',
-            );
+            return reply.status(400).send({
+              ok: false,
+              error: {
+                code: 'test_intent_not_supported',
+                message: 'Test intent is not supported for public endpoints',
+                requestId,
+              },
+              meta: { apiVersion },
+            });
           }
 
           if (!ctx.auth.userId) {
@@ -404,15 +442,28 @@ export function registerApiRoutes(
           }
 
           if (resolved.test?.enabled !== true) {
-            return sendError(
-              'test_intent_not_supported',
-              'Test intent is not supported for this endpoint',
-            );
+            return reply.status(400).send({
+              ok: false,
+              error: {
+                code: 'test_intent_not_supported',
+                message: 'Test intent is not supported for this endpoint',
+                requestId,
+              },
+              meta: { apiVersion },
+            });
           }
 
           const mode = resolveTestMode(resolved.test, headers);
           if (!mode) {
-            return sendError('test_intent_not_supported', 'No test mode configured');
+            return reply.status(400).send({
+              ok: false,
+              error: {
+                code: 'test_intent_not_supported',
+                message: 'No test mode configured',
+                requestId,
+              },
+              meta: { apiVersion },
+            });
           }
 
           await ctx.audit.record(`api.${resolved.operationId}.test`, {
@@ -435,6 +486,11 @@ export function registerApiRoutes(
               }),
             );
           } catch (err) {
+            if (err instanceof FixtureSchemaMismatchError) {
+              const internal = ctx.errors.internal(err.message);
+              const mapped = mapCoreError(internal, requestId, apiVersion);
+              return reply.status(mapped.status).send(mapped.body);
+            }
             if (err instanceof FixtureReadError) {
               const notFound = ctx.errors.notFound(err.message);
               const mapped = mapCoreError(notFound, requestId, apiVersion);
@@ -451,14 +507,25 @@ export function registerApiRoutes(
             ? idemHeaderValue
             : undefined;
         if (idempotency?.required === true && idemKey === undefined) {
-          return sendError('validation_failed', `Missing required header: ${idempotency.header}`);
+          return reply.status(400).send({
+            ok: false,
+            error: {
+              code: 'validation_failed',
+              message: `Missing required header: ${idempotency.header}`,
+              requestId,
+            },
+            meta: { apiVersion },
+          });
         }
 
         // Keys are scoped to a principal, so anonymous callers cannot use them. On a route
         // that requires a key that is a 401 (as in 0.3.1); on an optional route the key is
         // ignored and the call runs normally, so public routes keep working for clients
         // that always send the header.
-        const anonymousCaller = isAnonymousIdempotencyPrincipal(ctx.auth);
+        const anonymousCaller = isAnonymousIdempotencyPrincipal({
+          userId: ctx.auth.userId,
+          tenantId: ctx.auth.tenantId,
+        });
         if (idempotency?.required === true && anonymousCaller) {
           const mapped = mapUnauthenticated(requestId, apiVersion);
           return reply.status(mapped.status).send(mapped.body);
@@ -488,17 +555,19 @@ export function registerApiRoutes(
           return reply.status(200).send(buildSuccessEnvelope(result.data, requestId, apiVersion));
         }
 
-        const mapped = mapCoreError(result.error, requestId, apiVersion);
-        return reply.status(mapped.status).send(mapped.body);
+        const plumbusErr = toPlumbusErrorLike(result.error);
+        if (plumbusErr) {
+          const mapped = mapCoreError(plumbusErr, requestId, apiVersion);
+          return reply.status(mapped.status).send(mapped.body);
+        }
+        const unknown = mapUnknownError(requestId, apiVersion);
+        return reply.status(unknown.status).send(unknown.body);
       } catch {
         const unknown = mapUnknownError(requestId, apiVersion);
         return reply.status(unknown.status).send(unknown.body);
       }
     };
 
-    // Programmatic manifests can bypass parsing. Ignore unsupported methods as before.
-    if (ApiMethodSchema.safeParse(resolved.method).success) {
-      app.route({ method: resolved.method, url: toFastifyPath(fullPath), handler });
-    }
+    registerMethod(app, resolved.method, fullPath, handler);
   }
 }

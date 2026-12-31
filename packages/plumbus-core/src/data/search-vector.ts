@@ -1,6 +1,5 @@
 import * as crypto from 'node:crypto';
-import { DataValidationError } from '../errors/data-errors.js';
-import { TextSearchMode, type TextSearchOptions } from '../types/context.js';
+import type { TextSearchMode } from '../types/context.js';
 import {
   type EntityDefinition,
   type EntityIndexDefinition,
@@ -736,46 +735,4 @@ export function evaluateInMemoryTextSearch<T>(
   }
 
   return matches;
-}
-
-const searchModes = new Set<string>(Object.values(TextSearchMode));
-
-export function validateTextSearch(
-  search: TextSearchOptions,
-  entity: string,
-  vectors: EntityDefinition['searchVectors'],
-  operation?: string,
-) {
-  const details = {
-    entity,
-    field: 'textSearch',
-    ...(operation === undefined ? {} : { operation }),
-  };
-  const { vector, query } = search;
-  if (!vectors || !Object.hasOwn(vectors, vector)) {
-    throw new DataValidationError(`Unknown search vector "${vector}" on entity "${entity}"`, {
-      ...details,
-      vector,
-    });
-  }
-  const mode = search.mode ?? TextSearchMode.websearch;
-  if (!searchModes.has(mode)) {
-    throw new DataValidationError(`Invalid textSearch mode "${String(mode)}"`, {
-      ...details,
-      mode,
-    });
-  }
-  if (typeof query !== 'string') {
-    throw new DataValidationError('textSearch.query must be a string', details);
-  }
-  if (query.includes('\u0000')) {
-    throw new DataValidationError('textSearch.query must not contain NUL bytes', details);
-  }
-  if (query.length > TEXT_SEARCH_MAX_QUERY_LENGTH) {
-    throw new DataValidationError(
-      `textSearch.query exceeds maximum length of ${TEXT_SEARCH_MAX_QUERY_LENGTH} characters`,
-      { ...details, length: query.length, maxLength: TEXT_SEARCH_MAX_QUERY_LENGTH },
-    );
-  }
-  return { def: vectors[vector] as SearchVectorDefinition, mode };
 }

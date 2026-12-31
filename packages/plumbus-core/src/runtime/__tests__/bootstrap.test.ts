@@ -44,32 +44,58 @@ describe('shouldStartWorkerPool / shouldStartApiServer', () => {
   });
 });
 
-function resources(capabilities: CapabilityContract[]) {
-  return { capabilities, entities: [], flows: [], events: [], prompts: [], translations: [] };
-}
-
 describe('needsWorkerPool', () => {
   it('returns true when job capabilities exist', () => {
-    expect(needsWorkerPool(resources([{ kind: 'job', name: 'x', domain: 'd' } as never]))).toBe(
-      true,
-    );
+    expect(
+      needsWorkerPool({
+        capabilities: [{ kind: 'job', name: 'x', domain: 'd' } as never],
+        entities: [],
+        flows: [],
+        events: [],
+        prompts: [],
+        translations: [],
+      }),
+    ).toBe(true);
   });
 
   it('returns false for empty resources', () => {
-    expect(needsWorkerPool(resources([]))).toBe(false);
+    expect(
+      needsWorkerPool({
+        capabilities: [],
+        entities: [],
+        flows: [],
+        events: [],
+        prompts: [],
+        translations: [],
+      }),
+    ).toBe(false);
   });
 });
 
 describe('needsJobQueuePublish', () => {
   it('returns true when job capabilities exist', () => {
     expect(
-      needsJobQueuePublish(resources([{ kind: 'job', name: 'x', domain: 'd' } as never])),
+      needsJobQueuePublish({
+        capabilities: [{ kind: 'job', name: 'x', domain: 'd' } as never],
+        entities: [],
+        flows: [],
+        events: [],
+        prompts: [],
+        translations: [],
+      }),
     ).toBe(true);
   });
 
   it('returns false without job capabilities', () => {
     expect(
-      needsJobQueuePublish(resources([{ kind: 'action', name: 'x', domain: 'd' } as never])),
+      needsJobQueuePublish({
+        capabilities: [{ kind: 'action', name: 'x', domain: 'd' } as never],
+        entities: [],
+        flows: [],
+        events: [],
+        prompts: [],
+        translations: [],
+      }),
     ).toBe(false);
   });
 });

@@ -1,6 +1,14 @@
-import type { ExecutionContext, Repository } from '@plumbus/core';
+import type { ExecutionContext } from '@plumbus/core';
 
-type McpTaskRepository = Repository<McpTaskRow>;
+type McpTaskRepository = {
+  create: (data: Record<string, unknown>) => Promise<unknown>;
+  update: (id: string, updates: Record<string, unknown>) => Promise<unknown>;
+  findById: (id: string) => Promise<unknown | null>;
+  findMany: (
+    query?: Record<string, unknown>,
+    options?: { limit?: number; in?: Record<string, Array<string | number>> },
+  ) => Promise<unknown[]>;
+};
 
 const PAGE_SIZE = 100;
 const FIND_LIVE_CONCURRENCY = 8;
@@ -73,17 +81,6 @@ function mcpTaskRepo(ctx: ExecutionContext): McpTaskRepository {
   return repo;
 }
 
-type WritableTaskRepo = McpTaskRepository & Required<Pick<McpTaskRepository, 'updateWhere'>>;
-
-// Fail before dispatch if a custom repository cannot protect terminal results.
-function writableTaskRepo(ctx: ExecutionContext): WritableTaskRepo {
-  const repo = mcpTaskRepo(ctx);
-  if (typeof repo.updateWhere !== 'function') {
-    throw ctx.errors.internal('McpTask storage requires atomic updateWhere');
-  }
-  return repo as WritableTaskRepo;
-}
-
 export type McpTaskStatus = 'working' | 'input_required' | 'completed' | 'failed' | 'cancelled';
 
 export interface McpTaskRow {
@@ -93,12 +90,12 @@ export interface McpTaskRow {
   capabilityName: string;
   capabilityDomain: string;
   status: McpTaskStatus;
-  statusMessage?: string | null;
+  statusMessage?: string;
   payloadJson?: unknown;
   errorJson?: unknown;
   lastProgressJson?: unknown;
-  progressToken?: string | null;
-  ttlMs?: number | null;
+  progressToken?: string;
+  ttlMs?: number;
   /** `sha256:<hex>` of the creating MCP session id; null/absent = principal-scoped. */
   sessionBinding?: string | null;
   createdAt: Date;
@@ -120,14 +117,14 @@ export async function createTask(
 ): Promise<McpTaskRow> {
   const now = new Date();
   const { sessionBinding, ...rest } = input;
-  const row = await writableTaskRepo(ctx).create({
+  const row = (await mcpTaskRepo(ctx).create({
     ...rest,
     ...(sessionBinding !== undefined && { sessionBinding }),
-    tenantId: ctx.auth.tenantId ?? null,
+    tenantId: ctx.auth.tenantId,
     status: 'working' as const,
     createdAt: now,
     updatedAt: now,
-  });
+  })) as McpTaskRow;
   return {
     ...row,
     ...(sessionBinding !== undefined && { sessionBinding }),
@@ -136,22 +133,20 @@ export async function createTask(
   };
 }
 
-function updateWorkingTask(ctx: ExecutionContext, id: string, updates: Partial<McpTaskRow>) {
-  // Workers and tenantless requests can run with repository scoping bypassed.
-  return writableTaskRepo(ctx).updateWhere(
-    id,
-    { status: 'working', tenantId: ctx.auth.tenantId ?? null },
-    { ...updates, updatedAt: new Date() },
-  );
-}
-
-export function markStatus(
+export async function markStatus(
   ctx: ExecutionContext,
   id: string,
-  status: 'completed' | 'failed' | 'cancelled',
+  status: McpTaskStatus,
   extras?: { statusMessage?: string; payloadJson?: unknown; errorJson?: unknown },
-) {
-  return updateWorkingTask(ctx, id, { status, ...extras });
+): Promise<McpTaskRow | undefined> {
+  const row = await mcpTaskRepo(ctx).update(id, {
+    status,
+    ...extras,
+    updatedAt: new Date(),
+  });
+  return row && typeof row === 'object' && 'id' in row && 'status' in row
+    ? (row as McpTaskRow)
+    : undefined;
 }
 
 export async function recordProgress(
@@ -159,7 +154,10 @@ export async function recordProgress(
   id: string,
   progress: { progress: number; total?: number; message?: string },
 ): Promise<void> {
-  await updateWorkingTask(ctx, id, { lastProgressJson: progress });
+  await mcpTaskRepo(ctx).update(id, {
+    lastProgressJson: progress,
+    updatedAt: new Date(),
+  });
 }
 
 export async function getByIdScoped(
@@ -167,7 +165,7 @@ export async function getByIdScoped(
   id: string,
 ): Promise<McpTaskRow | undefined> {
   const row = await mcpTaskRepo(ctx).findById(id);
-  return row ?? undefined;
+  return row === null ? undefined : (row as McpTaskRow);
 }
 
 /** Task statuses that are not final: the task still counts against its session's live cap. */
@@ -197,10 +195,10 @@ export async function findLiveTaskIds(
     chunks.push(ids.slice(i, i + PAGE_SIZE));
   }
   await runBounded(chunks, FIND_LIVE_CONCURRENCY, async (chunk) => {
-    const rows = await repo.findMany(
+    const rows = (await repo.findMany(
       { userId },
       { in: { id: [...chunk], status: [...LIVE_TASK_STATUSES] }, limit: PAGE_SIZE },
-    );
+    )) as McpTaskRow[];
     const chunkSet = new Set(chunk);
     for (const row of rows) {
       if (chunkSet.has(row.id) && LIVE_TASK_STATUS_SET.has(row.status)) live.add(row.id);
@@ -226,15 +224,8 @@ export async function clearSessionBinding(
   for (let cleared = 0; cleared < maxRows; ) {
     const remaining = maxRows - cleared;
     const limit = Math.min(PAGE_SIZE, remaining);
-    const rows = await repo.findMany({ userId, sessionBinding }, { limit });
-    const bound = rows
-      .filter(
-        (row) =>
-          row.userId === userId &&
-          row.sessionBinding === sessionBinding &&
-          (row.tenantId ?? null) === (ctx.auth.tenantId ?? null),
-      )
-      .slice(0, remaining);
+    const rows = (await repo.findMany({ userId, sessionBinding }, { limit })) as McpTaskRow[];
+    const bound = rows.filter((row) => row.sessionBinding === sessionBinding).slice(0, remaining);
     await runBounded(bound, CLEAR_BINDING_CONCURRENCY, async (row) => {
       await withClearSlot(() => repo.update(row.id, { sessionBinding: null }));
     });

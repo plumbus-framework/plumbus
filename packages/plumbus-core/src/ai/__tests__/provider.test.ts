@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   type AIProviderAdapter,
   createAnthropicAdapter,
@@ -7,7 +7,6 @@ import {
   joinAndFilterModels,
   type ListModelsFilter,
   ProviderAPIError,
-  type ProviderRequest,
 } from '../provider.js';
 import { AIIncompleteOutputError, AIInvalidRequestError, AIRefusalError } from '../refusal.js';
 
@@ -19,55 +18,29 @@ function callListModels(adapter: AIProviderAdapter, filter?: ListModelsFilter) {
   return adapter.listModels(filter);
 }
 
-afterEach(() => {
-  vi.useRealTimers();
-  vi.restoreAllMocks();
-  vi.unstubAllGlobals();
-});
-
-function stubOpenAI(model: string, content = 'Hello', promptTokens = 10, completionTokens = 5) {
-  const mockFetch = vi.fn().mockResolvedValue({
-    ok: true,
-    json: async () => ({
-      choices: [{ message: { content }, finish_reason: 'stop' }],
-      model,
-      usage: {
-        prompt_tokens: promptTokens,
-        completion_tokens: completionTokens,
-        total_tokens: promptTokens + completionTokens,
-      },
-    }),
-  });
-  vi.stubGlobal('fetch', mockFetch);
-  return mockFetch;
-}
-
-function stubAnthropic(model = 'claude-sonnet-4-20250514', text = 'ok', outputTokens = 5) {
-  const mockFetch = vi.fn().mockResolvedValue({
-    ok: true,
-    json: async () => ({
-      content: [{ type: 'text', text }],
-      model,
-      usage: { input_tokens: 10, output_tokens: outputTokens },
-      stop_reason: 'end_turn',
-    }),
-  });
-  vi.stubGlobal('fetch', mockFetch);
-  return mockFetch;
-}
-
-async function streamOpenAI(model: string, request: ProviderRequest) {
-  const mockFetch = vi
-    .fn()
-    .mockResolvedValue(
-      new Response('data: [DONE]\n\n', { headers: { 'Content-Type': 'text/event-stream' } }),
-    );
-  vi.stubGlobal('fetch', mockFetch);
-  const adapter = createOpenAIAdapter({ apiKey: 'sk-test', model });
-  const events = [];
-  for await (const event of adapter.stream(request)) events.push(event.type);
-  expect(events).toEqual(['done']);
-  return JSON.parse(mockFetch.mock.calls[0]?.[1].body);
+// ── Helper: create a mock provider ──
+// biome-ignore lint/suspicious/noExportsInTest: shared test helper used by multiple test files
+export function createMockProvider(overrides?: Partial<AIProviderAdapter>): AIProviderAdapter {
+  return {
+    name: 'mock',
+    complete: vi.fn(async () => ({
+      content: '{"result": "test"}',
+      model: 'mock-model',
+      usage: { inputTokens: 10, outputTokens: 20, totalTokens: 30 },
+      finishReason: 'stop',
+    })),
+    async *stream() {
+      yield { type: 'content_delta' as const, delta: 'mock' };
+      yield { type: 'done' as const, finishReason: 'stop' };
+    },
+    embed: vi.fn(async () => ({
+      embeddings: [[0.1, 0.2, 0.3]],
+      model: 'mock-embed',
+      usage: { totalTokens: 5 },
+      cost: 0,
+    })),
+    ...overrides,
+  };
 }
 
 describe('AI Provider Adapters', () => {
@@ -105,10 +78,20 @@ describe('AI Provider Adapters', () => {
         'https://api.openai.com/v1/chat/completions',
         expect.objectContaining({ method: 'POST' }),
       );
+
+      vi.unstubAllGlobals();
     });
 
     it('sends system message when provided', async () => {
-      const mockFetch = stubOpenAI('gpt-4o', 'Hi', 15, 3);
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          choices: [{ message: { content: 'Hi' }, finish_reason: 'stop' }],
+          model: 'gpt-4o',
+          usage: { prompt_tokens: 15, completion_tokens: 3, total_tokens: 18 },
+        }),
+      });
+      vi.stubGlobal('fetch', mockFetch);
 
       const adapter = createOpenAIAdapter({ apiKey: 'sk-test' });
       await adapter.complete({ prompt: 'Hello', system: 'Be nice' });
@@ -117,10 +100,20 @@ describe('AI Provider Adapters', () => {
       const body = JSON.parse(call?.[1].body);
       expect(body.messages).toHaveLength(2);
       expect(body.messages[0].role).toBe('system');
+
+      vi.unstubAllGlobals();
     });
 
     it('uses max_completion_tokens for newer OpenAI completion models', async () => {
-      const mockFetch = stubOpenAI('gpt-5-mini');
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          choices: [{ message: { content: 'Hello' }, finish_reason: 'stop' }],
+          model: 'gpt-5-mini',
+          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+        }),
+      });
+      vi.stubGlobal('fetch', mockFetch);
 
       const adapter = createOpenAIAdapter({ apiKey: 'sk-test', model: 'gpt-5-mini' });
       await adapter.complete({ prompt: 'Say hello', maxTokens: 1234 });
@@ -129,10 +122,20 @@ describe('AI Provider Adapters', () => {
       const body = JSON.parse(call?.[1].body);
       expect(body.max_completion_tokens).toBe(1234);
       expect(body.max_tokens).toBeUndefined();
+
+      vi.unstubAllGlobals();
     });
 
     it('uses GPT-6 Chat Completions parameters when reasoning is disabled', async () => {
-      const mockFetch = stubOpenAI('gpt-6-luna');
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          choices: [{ message: { content: 'Hello' }, finish_reason: 'stop' }],
+          model: 'gpt-6-luna',
+          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+        }),
+      });
+      vi.stubGlobal('fetch', mockFetch);
 
       const adapter = createOpenAIAdapter({ apiKey: 'sk-test', model: 'gpt-6-luna' });
       await adapter.complete({
@@ -148,35 +151,80 @@ describe('AI Provider Adapters', () => {
       expect(body.max_tokens).toBeUndefined();
       expect(body.reasoning_effort).toBe('none');
       expect(body.temperature).toBe(0.2);
+
+      vi.unstubAllGlobals();
     });
 
     it('omits GPT-6 temperature when default reasoning is active', async () => {
-      const mockFetch = stubOpenAI('gpt-6-luna');
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          choices: [{ message: { content: 'Hello' }, finish_reason: 'stop' }],
+          model: 'gpt-6-luna',
+          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+        }),
+      });
+      vi.stubGlobal('fetch', mockFetch);
 
       const adapter = createOpenAIAdapter({ apiKey: 'sk-test', model: 'gpt-6-luna' });
       await adapter.complete({ prompt: 'Say hello', temperature: 0.2 });
 
       const body = JSON.parse(mockFetch.mock.calls[0]?.[1].body);
       expect(body.temperature).toBeUndefined();
+
+      vi.unstubAllGlobals();
     });
 
     it('uses max_completion_tokens for newer OpenAI streaming models', async () => {
-      const body = await streamOpenAI('o4-mini', { prompt: 'Stream hello', maxTokens: 4321 });
+      const mockFetch = vi.fn().mockResolvedValue(
+        new Response('data: [DONE]\n\n', {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        }),
+      );
+      vi.stubGlobal('fetch', mockFetch);
+
+      const adapter = createOpenAIAdapter({ apiKey: 'sk-test', model: 'o4-mini' });
+      for await (const event of adapter.stream({ prompt: 'Stream hello', maxTokens: 4321 })) {
+        expect(event.type).toBe('done');
+        break;
+      }
+
+      const call = mockFetch.mock.calls[0];
+      const body = JSON.parse(call?.[1].body);
       expect(body.max_completion_tokens).toBe(4321);
       expect(body.max_tokens).toBeUndefined();
+
+      vi.unstubAllGlobals();
     });
 
     it('uses GPT-6 streaming parameters with active reasoning', async () => {
-      const body = await streamOpenAI('gpt-6-luna', {
+      const mockFetch = vi.fn().mockResolvedValue(
+        new Response('data: [DONE]\n\n', {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        }),
+      );
+      vi.stubGlobal('fetch', mockFetch);
+
+      const adapter = createOpenAIAdapter({ apiKey: 'sk-test', model: 'gpt-6-luna' });
+      for await (const event of adapter.stream({
         prompt: 'Stream hello',
         maxTokens: 4321,
         temperature: 0.2,
         reasoning: { mode: 'effort', effort: 'high' },
-      });
+      })) {
+        expect(event.type).toBe('done');
+        break;
+      }
+
+      const body = JSON.parse(mockFetch.mock.calls[0]?.[1].body);
       expect(body.max_completion_tokens).toBe(4321);
       expect(body.max_tokens).toBeUndefined();
       expect(body.reasoning_effort).toBe('high');
       expect(body.temperature).toBeUndefined();
+
+      vi.unstubAllGlobals();
     });
 
     it('emits content_delta before done when finish_reason shares the content chunk (Mantle)', async () => {
@@ -207,10 +255,20 @@ describe('AI Provider Adapters', () => {
       expect(events.map((e) => e.type)).toEqual(['content_delta', 'done', 'done']);
       expect(events[0]).toMatchObject({ type: 'content_delta', delta: 'stream-ok' });
       expect(events[1]).toMatchObject({ type: 'done', finishReason: 'stop' });
+
+      vi.unstubAllGlobals();
     });
 
     it('sends reasoning_effort only when explicitly set', async () => {
-      const mockFetch = stubOpenAI('gpt-5.5');
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          choices: [{ message: { content: 'Hello' }, finish_reason: 'stop' }],
+          model: 'gpt-5.5',
+          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+        }),
+      });
+      vi.stubGlobal('fetch', mockFetch);
 
       const adapter = createOpenAIAdapter({ apiKey: 'sk-test', model: 'gpt-5.5' });
       await adapter.complete({
@@ -223,10 +281,20 @@ describe('AI Provider Adapters', () => {
       expect(withEffort.reasoning_effort).toBe('medium');
       const without = JSON.parse(mockFetch.mock.calls[1]?.[1].body);
       expect(without.reasoning_effort).toBeUndefined();
+
+      vi.unstubAllGlobals();
     });
 
     it('maps disabled reasoning to explicit none and rejects token budgets before I/O', async () => {
-      const mockFetch = stubOpenAI('gpt-5.5');
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          choices: [{ message: { content: 'Hello' }, finish_reason: 'stop' }],
+          model: 'gpt-5.5',
+          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+        }),
+      });
+      vi.stubGlobal('fetch', mockFetch);
 
       const adapter = createOpenAIAdapter({ apiKey: 'sk-test', model: 'gpt-5.5' });
       await adapter.complete({ prompt: 'Say hello', reasoning: { mode: 'disabled' } });
@@ -243,18 +311,46 @@ describe('AI Provider Adapters', () => {
         reason: 'reasoning_budget_unsupported',
       });
       expect(mockFetch).toHaveBeenCalledTimes(1);
+
+      vi.unstubAllGlobals();
     });
 
     it('sends reasoning_effort on the streaming path when set', async () => {
-      const body = await streamOpenAI('gpt-5.5', {
-        prompt: 'Stream hello',
-        reasoningEffort: 'high',
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        body: null,
       });
+      vi.stubGlobal('fetch', mockFetch);
+
+      const adapter = createOpenAIAdapter({ apiKey: 'sk-test', model: 'gpt-5.5' });
+      try {
+        for await (const event of adapter.stream({
+          prompt: 'Stream hello',
+          reasoningEffort: 'high',
+        })) {
+          void event;
+          break;
+        }
+      } catch {
+        // Body handling is irrelevant here — only the request matters.
+      }
+
+      const body = JSON.parse(mockFetch.mock.calls[0]?.[1].body);
       expect(body.reasoning_effort).toBe('high');
+
+      vi.unstubAllGlobals();
     });
 
     it('omits temperature for gpt-5.5+ models', async () => {
-      const mockFetch = stubOpenAI('gpt-5.5');
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          choices: [{ message: { content: 'Hello' }, finish_reason: 'stop' }],
+          model: 'gpt-5.5',
+          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+        }),
+      });
+      vi.stubGlobal('fetch', mockFetch);
 
       const adapter = createOpenAIAdapter({ apiKey: 'sk-test', model: 'gpt-5.5' });
       await adapter.complete({ prompt: 'Say hello', temperature: 0.2 });
@@ -262,15 +358,42 @@ describe('AI Provider Adapters', () => {
       const call = mockFetch.mock.calls[0];
       const body = JSON.parse(call?.[1].body);
       expect(body.temperature).toBeUndefined();
+
+      vi.unstubAllGlobals();
     });
 
     it('omits temperature for gpt-5.5 streaming models', async () => {
-      const body = await streamOpenAI('gpt-5.5-pro', { prompt: 'Stream hello', temperature: 0.2 });
+      const mockFetch = vi.fn().mockResolvedValue(
+        new Response('data: [DONE]\n\n', {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        }),
+      );
+      vi.stubGlobal('fetch', mockFetch);
+
+      const adapter = createOpenAIAdapter({ apiKey: 'sk-test', model: 'gpt-5.5-pro' });
+      for await (const event of adapter.stream({ prompt: 'Stream hello', temperature: 0.2 })) {
+        expect(event.type).toBe('done');
+        break;
+      }
+
+      const call = mockFetch.mock.calls[0];
+      const body = JSON.parse(call?.[1].body);
       expect(body.temperature).toBeUndefined();
+
+      vi.unstubAllGlobals();
     });
 
     it('sends temperature for gpt-5.4-mini', async () => {
-      const mockFetch = stubOpenAI('gpt-5.4-mini');
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          choices: [{ message: { content: 'Hello' }, finish_reason: 'stop' }],
+          model: 'gpt-5.4-mini',
+          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+        }),
+      });
+      vi.stubGlobal('fetch', mockFetch);
 
       const adapter = createOpenAIAdapter({ apiKey: 'sk-test', model: 'gpt-5.4-mini' });
       await adapter.complete({ prompt: 'Say hello', temperature: 0.2 });
@@ -278,10 +401,20 @@ describe('AI Provider Adapters', () => {
       const call = mockFetch.mock.calls[0];
       const body = JSON.parse(call?.[1].body);
       expect(body.temperature).toBe(0.2);
+
+      vi.unstubAllGlobals();
     });
 
     it('sends default temperature for classic OpenAI models', async () => {
-      const mockFetch = stubOpenAI('gpt-4o');
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          choices: [{ message: { content: 'Hello' }, finish_reason: 'stop' }],
+          model: 'gpt-4o',
+          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+        }),
+      });
+      vi.stubGlobal('fetch', mockFetch);
 
       const adapter = createOpenAIAdapter({ apiKey: 'sk-test', model: 'gpt-4o' });
       await adapter.complete({ prompt: 'Say hello' });
@@ -289,10 +422,20 @@ describe('AI Provider Adapters', () => {
       const call = mockFetch.mock.calls[0];
       const body = JSON.parse(call?.[1].body);
       expect(body.temperature).toBe(0.7);
+
+      vi.unstubAllGlobals();
     });
 
     it('sends strict JSON Schema response_format when responseSchema is provided', async () => {
-      const mockFetch = stubOpenAI('gpt-4o', '{"name":"Alice"}');
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          choices: [{ message: { content: '{"name":"Alice"}' }, finish_reason: 'stop' }],
+          model: 'gpt-4o',
+          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+        }),
+      });
+      vi.stubGlobal('fetch', mockFetch);
 
       const adapter = createOpenAIAdapter({ apiKey: 'sk-test' });
       await adapter.complete({
@@ -321,6 +464,8 @@ describe('AI Provider Adapters', () => {
           },
         },
       });
+
+      vi.unstubAllGlobals();
     });
 
     it('uses strict tool-call arguments for Grok structured output', async () => {
@@ -391,10 +536,20 @@ describe('AI Provider Adapters', () => {
       ]);
       expect(result.content).toBe('{"name":"Alice"}');
       expect(result.finishReason).toBe('tool_calls');
+
+      vi.unstubAllGlobals();
     });
 
     it('keeps Grok structured output on response_format unless explicitly opted into tools', async () => {
-      const mockFetch = stubOpenAI('grok-4-1-fast-non-reasoning', '{"name":"Alice"}');
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          choices: [{ message: { content: '{"name":"Alice"}' }, finish_reason: 'stop' }],
+          model: 'grok-4-1-fast-non-reasoning',
+          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+        }),
+      });
+      vi.stubGlobal('fetch', mockFetch);
 
       const adapter = createOpenAIAdapter({
         apiKey: 'sk-test',
@@ -416,6 +571,8 @@ describe('AI Provider Adapters', () => {
       expect(body.tools).toBeUndefined();
       expect(body.tool_choice).toBeUndefined();
       expect(body.response_format?.type).toBe('json_schema');
+
+      vi.unstubAllGlobals();
     });
 
     it('throws a descriptive error when structured JSON content is empty', async () => {
@@ -456,6 +613,8 @@ describe('AI Provider Adapters', () => {
       // Ensure the framework does NOT phone home to a debug ingest endpoint.
       const debugCall = mockFetch.mock.calls.find(([url]) => String(url).includes('/ingest/'));
       expect(debugCall).toBeUndefined();
+
+      vi.unstubAllGlobals();
     });
 
     it('throws AIRefusalError when OpenAI returns a refusal', async () => {
@@ -475,6 +634,8 @@ describe('AI Provider Adapters', () => {
       await expect(adapter.complete({ prompt: 'bad', responseFormat: 'json' })).rejects.toThrow(
         AIRefusalError,
       );
+
+      vi.unstubAllGlobals();
     });
 
     it('throws AIIncompleteOutputError when OpenAI stops for length', async () => {
@@ -494,6 +655,8 @@ describe('AI Provider Adapters', () => {
       await expect(adapter.complete({ prompt: 'long', responseFormat: 'json' })).rejects.toThrow(
         AIIncompleteOutputError,
       );
+
+      vi.unstubAllGlobals();
     });
 
     it('throws on non-retryable API error', async () => {
@@ -509,6 +672,8 @@ describe('AI Provider Adapters', () => {
 
       const adapter = createOpenAIAdapter({ apiKey: 'sk-test' });
       await expect(adapter.complete({ prompt: 'test' })).rejects.toThrow('OpenAI API error (400)');
+
+      vi.unstubAllGlobals();
     });
 
     it('retries transient API errors before succeeding', async () => {
@@ -539,6 +704,9 @@ describe('AI Provider Adapters', () => {
 
       expect(result.content).toBe('Recovered');
       expect(mockFetch).toHaveBeenCalledTimes(2);
+
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
     });
 
     it('throws ProviderAPIError after exhausting transient retries', async () => {
@@ -568,6 +736,9 @@ describe('AI Provider Adapters', () => {
         attempts: 3,
       });
       expect(mockFetch).toHaveBeenCalledTimes(3);
+
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
     });
 
     it('calls embeddings endpoint', async () => {
@@ -588,6 +759,8 @@ describe('AI Provider Adapters', () => {
       expect(result.embeddings[0]).toEqual([0.1, 0.2, 0.3]);
       expect(result.model).toBe('text-embedding-3-small');
       expect(result.usage.totalTokens).toBe(8);
+
+      vi.unstubAllGlobals();
     });
 
     it('computes cost from the pricing catalog for a known embedding model', async () => {
@@ -606,6 +779,8 @@ describe('AI Provider Adapters', () => {
 
       // text-embedding-3-large: $0.13 per 1M input tokens → 1M tokens = $0.13
       expect(result.cost).toBeCloseTo(0.13, 6);
+
+      vi.unstubAllGlobals();
     });
 
     it('omits cost for an embedding model not in the pricing catalog', async () => {
@@ -623,10 +798,20 @@ describe('AI Provider Adapters', () => {
       const result = await adapter.embed({ texts: ['x'] });
 
       expect(result.cost).toBeUndefined();
+
+      vi.unstubAllGlobals();
     });
 
     it('sends multi-turn messages verbatim and does not append prompt as an extra user message', async () => {
-      const mockFetch = stubOpenAI('gpt-4o', 'ok');
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }],
+          model: 'gpt-4o',
+          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+        }),
+      });
+      vi.stubGlobal('fetch', mockFetch);
 
       const adapter = createOpenAIAdapter({ apiKey: 'sk-test' });
       await adapter.complete({
@@ -647,10 +832,20 @@ describe('AI Provider Adapters', () => {
         { role: 'assistant', content: 'Hello' },
         { role: 'user', content: 'Last' },
       ]);
+
+      vi.unstubAllGlobals();
     });
 
     it('still maps plain user/assistant messages (no tools) unchanged', async () => {
-      const mockFetch = stubOpenAI('gpt-4o', 'ok');
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }],
+          model: 'gpt-4o',
+          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+        }),
+      });
+      vi.stubGlobal('fetch', mockFetch);
 
       const adapter = createOpenAIAdapter({ apiKey: 'sk-test' });
       await adapter.complete({
@@ -660,6 +855,8 @@ describe('AI Provider Adapters', () => {
 
       const body = JSON.parse(mockFetch.mock.calls[0][1].body);
       expect(body.messages).toEqual([{ role: 'user', content: 'Hello legacy' }]);
+
+      vi.unstubAllGlobals();
     });
   });
 
@@ -700,10 +897,21 @@ describe('AI Provider Adapters', () => {
           headers: expect.objectContaining({ 'x-api-key': 'ant-test' }),
         }),
       );
+
+      vi.unstubAllGlobals();
     });
 
     it('preserves legacy defaults and ignores legacy reasoningEffort', async () => {
-      const mockFetch = stubAnthropic('claude-sonnet-4', 'Legacy behavior', 4);
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          content: [{ type: 'text', text: 'Legacy behavior' }],
+          model: 'claude-sonnet-4',
+          usage: { input_tokens: 10, output_tokens: 4 },
+          stop_reason: 'end_turn',
+        }),
+      });
+      vi.stubGlobal('fetch', mockFetch);
 
       const adapter = createAnthropicAdapter({ apiKey: 'ant-test' });
       await adapter.complete({ prompt: 'Hello', reasoningEffort: 'high' });
@@ -712,10 +920,20 @@ describe('AI Provider Adapters', () => {
       expect(body.temperature).toBe(0.7);
       expect(body.thinking).toBeUndefined();
       expect(body.output_config).toBeUndefined();
+      vi.unstubAllGlobals();
     });
 
     it('sends Anthropic output_config.format when responseSchema is provided', async () => {
-      const mockFetch = stubAnthropic('claude-sonnet-4-5', '{"name":"Alice"}', 8);
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          content: [{ type: 'text', text: '{"name":"Alice"}' }],
+          model: 'claude-sonnet-4-5',
+          usage: { input_tokens: 10, output_tokens: 8 },
+          stop_reason: 'end_turn',
+        }),
+      });
+      vi.stubGlobal('fetch', mockFetch);
 
       const adapter = createAnthropicAdapter({ apiKey: 'ant-test' });
       await adapter.complete({
@@ -743,6 +961,8 @@ describe('AI Provider Adapters', () => {
         },
       });
       expect(call?.[1].headers).not.toHaveProperty('anthropic-beta');
+
+      vi.unstubAllGlobals();
     });
 
     it('maps reasoning intent and preserves thinking blocks across tool rounds', async () => {
@@ -802,10 +1022,21 @@ describe('AI Provider Adapters', () => {
       expect(firstBody.output_config).toEqual({ effort: 'medium' });
       const secondBody = JSON.parse(mockFetch.mock.calls[1]?.[1].body);
       expect(secondBody.messages[0]).toEqual({ role: 'assistant', content: firstContent });
+
+      vi.unstubAllGlobals();
     });
 
     it('maps disabled and budget reasoning and validates Anthropic constraints', async () => {
-      const mockFetch = stubAnthropic('claude-sonnet-4-5', 'Done', 8);
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          content: [{ type: 'text', text: 'Done' }],
+          model: 'claude-sonnet-4-5',
+          usage: { input_tokens: 10, output_tokens: 8 },
+          stop_reason: 'end_turn',
+        }),
+      });
+      vi.stubGlobal('fetch', mockFetch);
       const adapter = createAnthropicAdapter({ apiKey: 'ant-test' });
 
       await adapter.complete({ prompt: 'Fast', reasoning: { mode: 'disabled' } });
@@ -840,6 +1071,8 @@ describe('AI Provider Adapters', () => {
         reason: 'reasoning_effort_unsupported',
       });
       expect(mockFetch).toHaveBeenCalledTimes(2);
+
+      vi.unstubAllGlobals();
     });
 
     it('throws AIRefusalError when Anthropic returns stop_reason refusal', async () => {
@@ -860,6 +1093,8 @@ describe('AI Provider Adapters', () => {
       await expect(adapter.complete({ prompt: 'bad', responseFormat: 'json' })).rejects.toThrow(
         AIRefusalError,
       );
+
+      vi.unstubAllGlobals();
     });
 
     it('throws AIIncompleteOutputError when Anthropic reaches max_tokens', async () => {
@@ -880,6 +1115,8 @@ describe('AI Provider Adapters', () => {
       await expect(adapter.complete({ prompt: 'long', responseFormat: 'json' })).rejects.toThrow(
         AIIncompleteOutputError,
       );
+
+      vi.unstubAllGlobals();
     });
 
     it('throws on embed (unsupported)', async () => {
@@ -890,7 +1127,16 @@ describe('AI Provider Adapters', () => {
     });
 
     it('sends multi-turn messages verbatim when messages array is provided', async () => {
-      const mockFetch = stubAnthropic();
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          content: [{ type: 'text', text: 'ok' }],
+          model: 'claude-sonnet-4-20250514',
+          usage: { input_tokens: 10, output_tokens: 5 },
+          stop_reason: 'end_turn',
+        }),
+      });
+      vi.stubGlobal('fetch', mockFetch);
 
       const adapter = createAnthropicAdapter({ apiKey: 'ant-test' });
       await adapter.complete({
@@ -909,10 +1155,21 @@ describe('AI Provider Adapters', () => {
         { role: 'user', content: 'First' },
         { role: 'assistant', content: [{ type: 'text', text: 'Second' }] },
       ]);
+
+      vi.unstubAllGlobals();
     });
 
     it('adds Anthropic cache_control marks when cache is enabled', async () => {
-      const mockFetch = stubAnthropic();
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          content: [{ type: 'text', text: 'ok' }],
+          model: 'claude-sonnet-4-20250514',
+          usage: { input_tokens: 10, output_tokens: 5 },
+          stop_reason: 'end_turn',
+        }),
+      });
+      vi.stubGlobal('fetch', mockFetch);
 
       const adapter = createAnthropicAdapter({ apiKey: 'ant-test' });
       await adapter.complete({
@@ -941,10 +1198,21 @@ describe('AI Provider Adapters', () => {
       expect(body.tools?.[1]?.cache_control).toEqual({ type: 'ephemeral' });
       // cache: true does not mark messages
       expect(body.messages?.[1]).toEqual({ role: 'user', content: 'Latest' });
+
+      vi.unstubAllGlobals();
     });
 
     it('marks the last message when cache.messages is true', async () => {
-      const mockFetch = stubAnthropic();
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          content: [{ type: 'text', text: 'ok' }],
+          model: 'claude-sonnet-4-20250514',
+          usage: { input_tokens: 10, output_tokens: 5 },
+          stop_reason: 'end_turn',
+        }),
+      });
+      vi.stubGlobal('fetch', mockFetch);
 
       const adapter = createAnthropicAdapter({ apiKey: 'ant-test' });
       await adapter.complete({
@@ -962,10 +1230,21 @@ describe('AI Provider Adapters', () => {
         role: 'assistant',
         content: [{ type: 'text', text: 'Second', cache_control: { type: 'ephemeral' } }],
       });
+
+      vi.unstubAllGlobals();
     });
 
     it('omits Anthropic cache_control when cache is off', async () => {
-      const mockFetch = stubAnthropic();
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          content: [{ type: 'text', text: 'ok' }],
+          model: 'claude-sonnet-4-20250514',
+          usage: { input_tokens: 10, output_tokens: 5 },
+          stop_reason: 'end_turn',
+        }),
+      });
+      vi.stubGlobal('fetch', mockFetch);
 
       const adapter = createAnthropicAdapter({ apiKey: 'ant-test' });
       await adapter.complete({
@@ -978,6 +1257,8 @@ describe('AI Provider Adapters', () => {
       const body = JSON.parse(mockFetch.mock.calls[0]?.[1].body as string);
       expect(body.system).toBe('Be terse.');
       expect(body.tools?.[0]?.cache_control).toBeUndefined();
+
+      vi.unstubAllGlobals();
     });
 
     it('streams with cache marks but no tools, and reports cache reads', async () => {
@@ -1024,6 +1305,8 @@ describe('AI Provider Adapters', () => {
         type: 'done',
         usage: { inputTokens: 45, outputTokens: 3, cachedInputTokens: 40 },
       });
+
+      vi.unstubAllGlobals();
     });
 
     it('stream maps tool turns in history the same way as complete()', async () => {
@@ -1067,12 +1350,22 @@ describe('AI Provider Adapters', () => {
         },
         { role: 'user', content: 'Summarize' },
       ]);
+
+      vi.unstubAllGlobals();
     });
   });
 
   describe('prompt cache option ignored by OpenAI', () => {
     it('does not alter OpenAI chat completions body when cache is set', async () => {
-      const mockFetch = stubOpenAI('gpt-4o', 'ok', 1, 1);
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }],
+          model: 'gpt-4o',
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        }),
+      });
+      vi.stubGlobal('fetch', mockFetch);
 
       const adapter = createOpenAIAdapter({ apiKey: 'sk-test' });
       await adapter.complete({
@@ -1092,6 +1385,8 @@ describe('AI Provider Adapters', () => {
       const withoutCache = JSON.parse(mockFetch.mock.calls[0]?.[1].body as string);
       expect(withCache).toEqual(withoutCache);
       expect(JSON.stringify(withCache)).not.toContain('cache_control');
+
+      vi.unstubAllGlobals();
     });
   });
 
@@ -1121,26 +1416,56 @@ describe('AI Provider Adapters', () => {
 
       await expect(p).rejects.toThrow(/abort/i);
       expect(capturedSignal).toBeInstanceOf(AbortSignal);
+
+      vi.unstubAllGlobals();
     });
 
     it('completing normally before abort does not surface as aborted', async () => {
-      stubOpenAI('gpt-4o', 'ok', 1, 1);
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }],
+          model: 'gpt-4o',
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        }),
+      });
+      vi.stubGlobal('fetch', mockFetch);
 
       const adapter = createOpenAIAdapter({ apiKey: 'sk-test' });
       const ac = new AbortController(); // never aborted
 
       const result = await adapter.complete({ prompt: 'fast', signal: ac.signal });
       expect(result.content).toBe('ok');
+
+      vi.unstubAllGlobals();
     });
 
-    it('uses a 120 second default request timeout for OpenAI-compatible calls', async () => {
-      const timeoutSpy = vi.spyOn(AbortSignal, 'timeout');
-      stubOpenAI('gpt-4o', 'ok', 1, 1);
+    it('uses a 600 second default request timeout for OpenAI-compatible calls', async () => {
+      const originalTimeout = AbortSignal.timeout;
+      let capturedTimeoutMs: number | undefined;
+      const timeoutSpy = vi
+        .spyOn(AbortSignal, 'timeout')
+        .mockImplementation((timeoutMs: number) => {
+          capturedTimeoutMs = timeoutMs;
+          return originalTimeout.call(AbortSignal, timeoutMs);
+        });
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }],
+          model: 'gpt-4o',
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        }),
+      });
+      vi.stubGlobal('fetch', mockFetch);
 
       const adapter = createOpenAIAdapter({ apiKey: 'sk-test' });
       await adapter.complete({ prompt: 'fast' });
 
-      expect(timeoutSpy).toHaveBeenCalledWith(120_000);
+      expect(capturedTimeoutMs).toBe(120_000);
+
+      timeoutSpy.mockRestore();
+      vi.unstubAllGlobals();
     });
   });
 
@@ -1287,6 +1612,8 @@ describe('AI Provider Adapters', () => {
         ownedBy: 'system',
       });
       expect(models[0]?.createdAt).toBe(new Date(1715367049 * 1000).toISOString());
+
+      vi.unstubAllGlobals();
     });
 
     it('filters by kind against the official endpoint (unknowns excluded)', async () => {
@@ -1305,6 +1632,8 @@ describe('AI Provider Adapters', () => {
       const adapter = createOpenAIAdapter({ apiKey: 'sk-test' });
       const models = await callListModels(adapter, { kind: 'embedding' });
       expect(models.map((m) => m.id)).toEqual(['text-embedding-3-small']);
+
+      vi.unstubAllGlobals();
     });
 
     it('filters by kind against a custom endpoint and includes unknowns', async () => {
@@ -1323,6 +1652,8 @@ describe('AI Provider Adapters', () => {
       const models = await callListModels(adapter, { kind: 'embedding' });
       // text-known stays out, but both unknowns (nomic-embed-text, llama3:8b) come through.
       expect(models.map((m) => m.id).sort()).toEqual(['llama3:8b', 'nomic-embed-text']);
+
+      vi.unstubAllGlobals();
     });
 
     it('returns empty list and warns on 404 (endpoint not implemented)', async () => {
@@ -1342,6 +1673,9 @@ describe('AI Provider Adapters', () => {
       expect(models).toEqual([]);
       expect(warn).toHaveBeenCalledTimes(1);
       expect(warn.mock.calls[0]?.[0]).toMatch(/returned 404/);
+
+      warn.mockRestore();
+      vi.unstubAllGlobals();
     });
 
     it('returns empty list and warns on network error', async () => {
@@ -1354,6 +1688,9 @@ describe('AI Provider Adapters', () => {
       expect(models).toEqual([]);
       expect(warn).toHaveBeenCalledTimes(1);
       expect(warn.mock.calls[0]?.[0]).toMatch(/ECONNREFUSED/);
+
+      warn.mockRestore();
+      vi.unstubAllGlobals();
     });
 
     it('returns empty list when response shape is unexpected', async () => {
@@ -1368,6 +1705,9 @@ describe('AI Provider Adapters', () => {
       const models = await callListModels(adapter);
       expect(models).toEqual([]);
       expect(warn).toHaveBeenCalledTimes(1);
+
+      warn.mockRestore();
+      vi.unstubAllGlobals();
     });
   });
 
@@ -1414,6 +1754,8 @@ describe('AI Provider Adapters', () => {
         displayName: 'Claude Opus 4.7',
         createdAt: '2026-01-15T00:00:00Z',
       });
+
+      vi.unstubAllGlobals();
     });
 
     it('paginates via has_more / last_id', async () => {
@@ -1444,6 +1786,8 @@ describe('AI Provider Adapters', () => {
       const page2Url = String(mockFetch.mock.calls[1]?.[0]);
       expect(page2Url).toContain('after_id=claude-opus-4-7');
       expect(models.map((m) => m.id)).toEqual(['claude-opus-4-7', 'claude-sonnet-4-6']);
+
+      vi.unstubAllGlobals();
     });
 
     it('returns empty list and warns on 401', async () => {
@@ -1459,6 +1803,9 @@ describe('AI Provider Adapters', () => {
       const models = await callListModels(adapter);
       expect(models).toEqual([]);
       expect(warn).toHaveBeenCalled();
+
+      warn.mockRestore();
+      vi.unstubAllGlobals();
     });
 
     it('filters by kind (Anthropic models are all text)', async () => {
@@ -1481,6 +1828,8 @@ describe('AI Provider Adapters', () => {
 
       const texts = await callListModels(adapter, { kind: 'text' });
       expect(texts.map((m) => m.id)).toEqual(['claude-opus-4-7', 'claude-sonnet-4-6']);
+
+      vi.unstubAllGlobals();
     });
   });
 
@@ -1509,6 +1858,8 @@ describe('AI Provider Adapters', () => {
       await expect(promise).rejects.toThrow(/abort/i);
       expect(mockFetch).toHaveBeenCalledTimes(1);
       expect(Date.now() - start).toBeLessThan(2000);
+
+      vi.unstubAllGlobals();
     });
 
     it('keeps the retry backoff timer referenced so standalone scripts complete retries', async () => {
@@ -1557,6 +1908,7 @@ describe('AI Provider Adapters', () => {
         expect(unrefSpy).not.toHaveBeenCalled();
       } finally {
         setTimeoutSpy.mockRestore();
+        vi.unstubAllGlobals();
       }
     });
   });

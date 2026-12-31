@@ -1,16 +1,73 @@
 import { describe, expect, it } from 'vitest';
-import { browserVoiceApp } from './http-fixtures.js';
+import Fastify from 'fastify';
+import { createTestContext } from '@plumbus/core/testing';
+import { defineVoice } from '../../define/defineVoice.js';
+import { registerVoiceRoutes } from '../http.js';
+
+function depsFromAuth(auth: {
+  userId?: string;
+  roles: string[];
+  scopes: string[];
+  provider: string;
+  tenantId?: string;
+}) {
+  const ctx = createTestContext({ auth });
+  return {
+    auth: ctx.auth,
+    data: ctx.data,
+    events: ctx.events,
+    flows: ctx.flows,
+    ai: ctx.ai,
+    audit: ctx.audit,
+    logger: ctx.logger,
+    time: ctx.time,
+    config: {
+      voiceSessionTokenSecret: 'voice-session-secret-for-tests-1234567890',
+    },
+    security: ctx.security,
+    translations: ctx.translations,
+  };
+}
 
 describe('voice catalog smoke', () => {
   it('guards catalog routes behind the admin role', async () => {
-    const app = browserVoiceApp('catalogVoice', {
-      authenticate: async (header?: string) => {
-        if (header === 'Bearer admin-token') {
-          return { userId: 'admin-1', roles: ['admin'], scopes: [], provider: 'test' };
-        }
-        return { userId: 'user-1', roles: ['user'], scopes: [], provider: 'test' };
+    const app = Fastify();
+    const voice = defineVoice({
+      name: 'catalogVoice',
+      access: {},
+      transport: { provider: 'websocket' },
+      stt: { provider: 'web-speech' },
+      tts: { provider: 'browser-tts' },
+      brain: {
+        async run() {
+          return { text: 'ok' };
+        },
       },
     });
+
+    registerVoiceRoutes(
+      app,
+      {
+        db: null as never,
+        authAdapter: {
+          authenticate: async (header?: string) => {
+            if (header === 'Bearer admin-token') {
+              return { userId: 'admin-1', roles: ['admin'], scopes: [], provider: 'test' };
+            }
+            return { userId: 'user-1', roles: ['user'], scopes: [], provider: 'test' };
+          },
+        },
+        createDependencies: (auth) => depsFromAuth(auth),
+      },
+      [voice],
+      {
+        providers: { providers: {} },
+        sessionTokenSecret: 'voice-session-secret-for-tests-1234567890',
+      },
+    );
+
+    await app.ready();
+
     const denied = await app.inject({
       method: 'GET',
       url: '/api/voice/catalog',

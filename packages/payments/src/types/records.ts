@@ -190,8 +190,6 @@ export interface PaymentSubscriptionRow extends Timestamps {
   /** Provider subscription id; `pending:<id>` until checkout completes. */
   providerSubscriptionId: string;
   providerCheckoutId: string | null;
-  /** Immutable digest of the original subscription checkout request. */
-  checkoutRequestHash?: string | null;
   requestId: string | null;
   plan: string | null;
   planPrice: string | null;
@@ -206,8 +204,6 @@ export interface PaymentSubscriptionRow extends Timestamps {
   trialEnd: Date | null;
   applicationFeePercent: number | null;
   checkoutUrl: string | null;
-  /** Embedded checkout credential. Absent on rows created before embedded checkout support. */
-  clientSecret?: string | null;
   checkoutExpiresAt: Date | null;
   latestInvoiceId: string | null;
   createdBy: string | null;

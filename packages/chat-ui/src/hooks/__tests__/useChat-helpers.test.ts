@@ -343,7 +343,7 @@ describe('buildTurnRequestBody', () => {
     expect(body.userMessage).toBe('hi');
   });
 
-  it('client-persistence: sends the last 20 prior messages', () => {
+  it('client-persistence: sends local history plus the new user message, capped at 20', () => {
     const longHistory = Array.from({ length: 30 }, (_, i) => ({
       role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
       content: `m${i}`,
@@ -356,11 +356,13 @@ describe('buildTurnRequestBody', () => {
       persistence: 'client',
       currentMessages: longHistory,
     });
-    expect(body.clientHistory).toEqual(longHistory.slice(-20));
-    expect(body.userMessage).toBe('new');
+    expect(body.clientHistory).toBeDefined();
+    expect(body.clientHistory).toHaveLength(20);
+    // Last entry should always be the new user message.
+    expect(body.clientHistory?.[19]).toEqual({ role: 'user', content: 'new' });
   });
 
-  it('client-persistence with short history: keeps the new message separate', () => {
+  it('client-persistence with short history: includes everything plus the new message', () => {
     const body = buildTurnRequestBody({
       sessionId: 's1',
       userMessage: 'new',
@@ -369,8 +371,10 @@ describe('buildTurnRequestBody', () => {
       persistence: 'client',
       currentMessages: [{ role: 'assistant', content: 'one' }],
     });
-    expect(body.clientHistory).toEqual([{ role: 'assistant', content: 'one' }]);
-    expect(body.userMessage).toBe('new');
+    expect(body.clientHistory).toEqual([
+      { role: 'assistant', content: 'one' },
+      { role: 'user', content: 'new' },
+    ]);
   });
 
   it('persistence undefined defaults to server-style (no clientHistory)', () => {
@@ -384,7 +388,7 @@ describe('buildTurnRequestBody', () => {
     expect(body.clientHistory).toBeUndefined();
   });
 
-  it('client-persistence only reads messages in the 20-message history window', () => {
+  it('client-persistence slices before mapping and never reads older messages beyond the 19-message window', () => {
     const total = 500;
     const raw: ChatUiMessage[] = Array.from({ length: total }, (_, i) => ({
       role: i % 2 === 0 ? 'user' : 'assistant',
@@ -397,7 +401,7 @@ describe('buildTurnRequestBody', () => {
       get(target, prop, receiver) {
         if (typeof prop === 'string' && /^\d+$/.test(prop)) {
           const idx = Number(prop);
-          if (idx < total - 20) {
+          if (idx < total - 19) {
             accessedOld = true;
           }
         }
@@ -416,13 +420,13 @@ describe('buildTurnRequestBody', () => {
 
     expect(accessedOld).toBe(false);
     expect(body.clientHistory).toHaveLength(20);
-    expect(body.clientHistory?.[0]).toEqual({ role: 'user', content: 'msg-480' });
-    expect(body.clientHistory?.[19]).toEqual({
+    expect(body.clientHistory?.[0]).toEqual({ role: 'assistant', content: 'msg-481' });
+    expect(body.clientHistory?.[18]).toEqual({
       role: 'assistant',
       content: 'msg-499',
       refusalReason: 'off_topic',
     });
-    expect(body.userMessage).toBe('latest');
+    expect(body.clientHistory?.[19]).toEqual({ role: 'user', content: 'latest' });
   });
 });
 

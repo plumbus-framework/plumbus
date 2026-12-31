@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { resolveRuntimeQueues, createMcpAuthAdapter, loadServerExtensions } = vi.hoisted(() => ({
   resolveRuntimeQueues: vi.fn(),
@@ -48,29 +48,30 @@ const { loadConfig: realLoadConfig } =
 beforeEach(() => {
   vi.mocked(loadAppConfig)
     .mockReset()
-    .mockImplementation(async (options) => realLoadConfig({ ...options, env: {} }));
+    .mockImplementation((options) => realLoadConfig({ ...options, env: {} }));
   vi.mocked(resolveDatabaseConnection).mockClear();
   vi.mocked(discoverResources).mockClear();
   createMcpAuthAdapter.mockReset();
-  resolveRuntimeQueues.mockReset().mockResolvedValue({
-    jobs: { publish: vi.fn() },
-    isDurable: false,
-    close: vi.fn(async () => {}),
-  });
 });
 
 describe('buildMcpServeContext authentication', () => {
   const secret = 'mcp-test-signing-secret-at-least-32-characters';
   const placeholder = 'development-secret-placeholder-32chars-min';
 
+  beforeEach(() => {
+    resolveRuntimeQueues.mockReset().mockResolvedValue({
+      jobs: { publish: vi.fn() },
+      isDurable: false,
+      close: vi.fn(async () => {}),
+    });
+  });
+
   it.each([
     { NODE_ENV: 'production' },
     { PLUMBUS_ENV: 'production', NODE_ENV: 'development' },
     { PLUMBUS_ENV: 'staging', NODE_ENV: 'development' },
   ])('rejects unconfigured authentication before acquiring resources: %j', async (env) => {
-    vi.mocked(loadAppConfig).mockImplementation(async (options) =>
-      realLoadConfig({ ...options, env }),
-    );
+    vi.mocked(loadAppConfig).mockImplementation((options) => realLoadConfig({ ...options, env }));
 
     await expect(buildMcpServeContext()).rejects.toMatchObject({
       code: 'validation',
@@ -82,8 +83,8 @@ describe('buildMcpServeContext authentication', () => {
   });
 
   it('rejects an invalid environment before acquiring resources', async () => {
-    vi.mocked(loadAppConfig).mockImplementation(async () =>
-      realLoadConfig({ env: { PLUMBUS_ENV: 'unexpected' } }),
+    vi.mocked(loadAppConfig).mockImplementation(
+      () => realLoadConfig({ env: { PLUMBUS_ENV: 'unexpected' } }) as any,
     );
     await expect(buildMcpServeContext()).rejects.toMatchObject({ code: 'validation' });
     expect(resolveDatabaseConnection).not.toHaveBeenCalled();
@@ -97,7 +98,7 @@ describe('buildMcpServeContext authentication', () => {
     placeholder,
     ` ${placeholder} `,
   ])('rejects invalid production secret %j', async (authSecret) => {
-    vi.mocked(loadAppConfig).mockImplementation(async (options) =>
+    vi.mocked(loadAppConfig).mockImplementation((options) =>
       realLoadConfig({ ...options, env: { NODE_ENV: 'production', AUTH_SECRET: authSecret } }),
     );
 
@@ -123,7 +124,7 @@ describe('buildMcpServeContext authentication', () => {
   });
 
   it('honors PLUMBUS_ENV precedence and verifies explicit JWT credentials', async () => {
-    vi.mocked(loadAppConfig).mockImplementation(async (options) =>
+    vi.mocked(loadAppConfig).mockImplementation((options) =>
       realLoadConfig({
         ...options,
         env: { NODE_ENV: 'development', PLUMBUS_ENV: 'production', AUTH_SECRET: secret },
@@ -152,7 +153,7 @@ describe('buildMcpServeContext authentication', () => {
     const agents = { 'agent-token': { serviceAccountId: 'agent', scopes: ['billing:read'] } };
     const adapter = { authenticate: vi.fn(async () => null) };
     createMcpAuthAdapter.mockReturnValue(adapter);
-    vi.mocked(loadAppConfig).mockResolvedValue({
+    vi.mocked(loadAppConfig).mockReturnValue({
       ...realLoadConfig({ env: { NODE_ENV: 'production' } }),
       mcp: { agents },
     });
@@ -168,7 +169,18 @@ describe('buildMcpServeContext authentication', () => {
 });
 
 describe('buildMcpServeContext jobQueue wiring', () => {
+  beforeEach(() => {
+    resolveRuntimeQueues.mockReset();
+  });
+
   it('omits jobQueue when queues are not durable', async () => {
+    const close = vi.fn(async () => {});
+    resolveRuntimeQueues.mockResolvedValue({
+      jobs: { publish: vi.fn() },
+      isDurable: false,
+      close,
+    });
+
     const ctx = await buildMcpServeContext();
 
     expect(ctx.jobQueue).toBeUndefined();
@@ -193,6 +205,15 @@ describe('buildMcpServeContext jobQueue wiring', () => {
 });
 
 describe('buildMcpServeContext capability invoke wiring', () => {
+  beforeEach(() => {
+    resolveRuntimeQueues.mockReset();
+    resolveRuntimeQueues.mockResolvedValue({
+      jobs: { publish: vi.fn() },
+      isDurable: false,
+      close: vi.fn(async () => {}),
+    });
+  });
+
   it('wires buildCapabilityRuntimeDeps into createDependencies', async () => {
     const ctx = await buildMcpServeContext();
     const deps = ctx.routeConfig.createDependencies({
@@ -211,6 +232,14 @@ describe('buildMcpServeContext capability invoke wiring', () => {
 });
 
 describe('buildMcpServeContext mcpServer identity', () => {
+  beforeEach(() => {
+    resolveRuntimeQueues.mockReset().mockResolvedValue({
+      jobs: { publish: vi.fn() },
+      isDurable: false,
+      close: vi.fn(async () => {}),
+    });
+  });
+
   it('exposes the mcpServer export of app/server.ts for `plumbus mcp serve`', async () => {
     const mcpServer = { name: 'acme-mcp', instructions: () => 'hi' };
     loadServerExtensions.mockResolvedValueOnce({ mcpServer } as never);
@@ -225,13 +254,11 @@ describe('buildMcpServeContext mcpServer identity', () => {
 });
 
 describe('buildMcpServeContext discovery', () => {
-  afterEach(() => {
-    vi.unstubAllEnvs();
-  });
-
   it('is strict with PLUMBUS_STRICT_DISCOVERY=true, like the other runtime commands', async () => {
+    const { discoverResources } = await import('../discover.js');
     vi.stubEnv('PLUMBUS_STRICT_DISCOVERY', 'true');
-    await buildMcpServeContext();
+    await buildMcpServeContext().catch(() => undefined);
+    vi.unstubAllEnvs();
     expect(vi.mocked(discoverResources).mock.lastCall?.[1]).toMatchObject({
       strict: expect.arrayContaining(['capabilities', 'entities']),
     });

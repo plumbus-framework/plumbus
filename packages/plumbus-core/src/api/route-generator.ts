@@ -3,7 +3,6 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { z } from 'zod';
 import type { AuthAdapter } from '../auth/adapter.js';
 import type { RequestAuthenticator } from '../auth/http-authentication.js';
-import { toKebabCase } from './kebab-case.js';
 import { authenticationFailureToHttp, buildAuthenticationRequest } from './authentication-http.js';
 import {
   errorToHttpResponse,
@@ -21,12 +20,11 @@ import {
 } from '../execution/capability-error-hook.js';
 import { type CapabilityResult, executeCapability } from '../execution/capability-executor.js';
 import { executeIdempotent } from '../execution/execute-idempotent.js';
-import { DataValidationError, IdempotencyConfigError } from '../errors/index.js';
+import { IdempotencyConfigError } from '../errors/index.js';
 import { requiresTransactionalIdempotency } from '../idempotency/index.js';
 import type { ContextDependencies } from '../execution/context-factory.js';
 import { createExecutionContext } from '../execution/context-factory.js';
 import type { CapabilityContract } from '../types/capability.js';
-import type { AuthContext } from '../types/security.js';
 import type { ExecutionContext } from '../types/context.js';
 
 const IDEMPOTENCY_KEY_HEADER = 'idempotency-key';
@@ -103,24 +101,44 @@ export interface RouteGeneratorConfig {
   abortOnDisconnect?: boolean;
 }
 
-function createRequestContextFactory(capability: CapabilityContract, config: RouteGeneratorConfig) {
+/**
+ * Register Fastify routes for a single capability.
+ * HTTP method is derived from capability kind:
+ *   query → GET, action → POST, job → POST (async), eventHandler → skipped
+ */
+export function registerCapabilityRoute(
+  app: FastifyInstance,
+  capability: CapabilityContract,
+  config: RouteGeneratorConfig,
+): void {
+  // Event handlers are internal-only, no HTTP route
+  if (capability.kind === 'eventHandler') return;
+
+  const method = capability.kind === 'query' ? 'GET' : 'POST';
+  const path = `/api/${capability.domain}/${toKebabCase(capability.name)}`;
   const bypassTenantScope = capability.access?.tenantScoped === false;
+  const canonicalName = getCanonicalCapabilityName(capability);
   const defaultLocale = config.defaultLocale ?? 'en';
   const resolveLocale = createLocaleResolver(
     defaultLocale,
     config.supportedLocales ?? [defaultLocale],
   );
+  const queryCoercionMap = method === 'GET' ? buildQueryCoercionMap(capability.input) : null;
 
-  return async (
-    request: FastifyRequest,
-    reply: FastifyReply,
-  ): Promise<ExecutionContext | undefined> => {
+  const handler = async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
     const requestId = resolveRequestCorrelationId(request.headers);
 
-    let authContext: AuthContext | null;
+    let authContext: Awaited<ReturnType<AuthAdapter['authenticate']>>;
 
     if (!config.requestAuthenticator) {
-      authContext = await config.authAdapter.authenticate(request.headers.authorization);
+      const authHeader = request.headers.authorization;
+      const auth = await config.authAdapter.authenticate(authHeader);
+      authContext = auth ?? {
+        userId: undefined,
+        roles: [],
+        scopes: [],
+        provider: 'anonymous',
+      };
     } else {
       const authResult = await config.requestAuthenticator.authenticate(
         buildAuthenticationRequest(request),
@@ -145,7 +163,12 @@ function createRequestContextFactory(capability: CapabilityContract, config: Rou
             });
           return;
         }
-        authContext = null;
+        authContext = {
+          userId: undefined,
+          roles: [],
+          scopes: [],
+          provider: 'anonymous',
+        };
       } else {
         const httpFailure = authenticationFailureToHttp(authResult, requestId);
         reply.status(httpFailure.statusCode);
@@ -159,7 +182,7 @@ function createRequestContextFactory(capability: CapabilityContract, config: Rou
       }
     }
 
-    authContext ??= { userId: undefined, roles: [], scopes: [], provider: 'anonymous' };
+    // 2. Build execution context
     const locale = resolveLocale(request.headers);
     const deps = config.createDependencies(authContext, { bypassTenantScope, locale });
     deps.correlationId = requestId;
@@ -167,39 +190,20 @@ function createRequestContextFactory(capability: CapabilityContract, config: Rou
       sourceIp: request.ip,
       userAgent: request.headers['user-agent'],
     };
-    return createExecutionContext(deps);
-  };
-}
+    const ctx: ExecutionContext = createExecutionContext(deps);
 
-/**
- * Register Fastify routes for a single capability.
- * HTTP method is derived from capability kind:
- *   query → GET, action → POST, job → POST (async), eventHandler → skipped
- */
-export function registerCapabilityRoute(
-  app: FastifyInstance,
-  capability: CapabilityContract,
-  config: RouteGeneratorConfig,
-): void {
-  // Event handlers are internal-only, no HTTP route
-  if (capability.kind === 'eventHandler') return;
-
-  const method = capability.kind === 'query' ? 'GET' : 'POST';
-  const path = `/api/${capability.domain}/${toKebabCase(capability.name)}`;
-  const canonicalName = getCanonicalCapabilityName(capability);
-  const queryCoercionMap = method === 'GET' ? buildQueryCoercionMap(capability.input) : null;
-  const requestContext = createRequestContextFactory(capability, config);
-
-  const handler = async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
-    const ctx = await requestContext(request, reply);
-    if (!ctx) return;
-
-    // Extract input (query params for GET, body for POST)
+    // 3. Extract input (query params for GET, body for POST)
     const input =
       method === 'GET' ? coerceQueryParamsWithMap(request.query, queryCoercionMap) : request.body;
 
-    // Execute capability (jobs dispatched async via queue if available)
+    // 4. Execute capability (jobs dispatched async via queue if available)
     if (capability.kind === 'job' && config.jobQueue) {
+      const parsed = capability.input.safeParse(input);
+      if (!parsed.success) {
+        const err = ctx.errors.validation('Invalid input', { capability: canonicalName });
+        const { statusCode, body } = errorToHttpResponse(err);
+        return reply.status(statusCode).send(body);
+      }
       const authz = evaluateAccess(capability.access, ctx.auth);
       if (!authz.allowed) {
         const err = ctx.errors.forbidden(authz.reason ?? 'Access denied', {
@@ -208,22 +212,15 @@ export function registerCapabilityRoute(
         const { statusCode, body } = errorToHttpResponse(err);
         return reply.status(statusCode).send(body);
       }
-      try {
-        const jobId = await dispatchQueuedJob({
-          db: config.db,
-          jobQueue: config.jobQueue,
-          capability,
-          input: input as Record<string, unknown>,
-          auth: ctx.auth,
-          source: JobExecutionSource.Http,
-        });
-        reply.status(202).send({ data: { jobId, status: 'accepted' } });
-      } catch (error) {
-        if (!(error instanceof DataValidationError)) throw error;
-        const err = ctx.errors.validation('Invalid input', { capability: canonicalName });
-        const { statusCode, body } = errorToHttpResponse(err);
-        return reply.status(statusCode).send(body);
-      }
+      const jobId = await dispatchQueuedJob({
+        db: config.db,
+        jobQueue: config.jobQueue,
+        capability,
+        input: parsed.data as Record<string, unknown>,
+        auth: ctx.auth,
+        source: JobExecutionSource.Http,
+      });
+      reply.status(202).send({ data: { jobId, status: 'accepted' } });
       return;
     }
 
@@ -299,14 +296,83 @@ export function registerStreamingRoute(
   options?: StreamingRouteOptions,
 ): void {
   const path = `/api/${capability.domain}/${toKebabCase(capability.name)}/stream`;
+  const bypassTenantScope = capability.access?.tenantScoped === false;
   const canonicalName = getCanonicalCapabilityName(capability);
-  const requestContext = createRequestContextFactory(capability, config);
+  const defaultLocale = config.defaultLocale ?? 'en';
+  const resolveLocale = createLocaleResolver(
+    defaultLocale,
+    config.supportedLocales ?? [defaultLocale],
+  );
   const abortOnDisconnect = (options?.abortOnDisconnect ?? config.abortOnDisconnect) === true;
 
   app.post(path, async (request: FastifyRequest, reply: FastifyReply) => {
-    const ctx = await requestContext(request, reply);
-    if (!ctx) return;
+    const requestId = resolveRequestCorrelationId(request.headers);
 
+    let authContext: Awaited<ReturnType<AuthAdapter['authenticate']>>;
+
+    if (!config.requestAuthenticator) {
+      const authHeader = request.headers.authorization;
+      const auth = await config.authAdapter.authenticate(authHeader);
+      authContext = auth ?? {
+        userId: undefined,
+        roles: [],
+        scopes: [],
+        provider: 'anonymous',
+      };
+    } else {
+      const authResult = await config.requestAuthenticator.authenticate(
+        buildAuthenticationRequest(request),
+      );
+
+      if (authResult.status === 'authenticated') {
+        authContext = authResult.auth;
+      } else if (authResult.status === 'anonymous') {
+        if (authResult.clearCookieHeader) {
+          reply.header('set-cookie', authResult.clearCookieHeader);
+        }
+        if (!capability.access?.public) {
+          reply
+            .status(401)
+            .header('www-authenticate', 'Bearer')
+            .send({
+              error: {
+                code: 'unauthorized',
+                message: 'Authentication required',
+                ...(requestId ? { requestId } : {}),
+              },
+            });
+          return;
+        }
+        authContext = {
+          userId: undefined,
+          roles: [],
+          scopes: [],
+          provider: 'anonymous',
+        };
+      } else {
+        const httpFailure = authenticationFailureToHttp(authResult, requestId);
+        reply.status(httpFailure.statusCode);
+        if (httpFailure.headers) {
+          for (const [key, value] of Object.entries(httpFailure.headers)) {
+            reply.header(key, value);
+          }
+        }
+        reply.send(httpFailure.body);
+        return;
+      }
+    }
+
+    // 2. Build context
+    const locale = resolveLocale(request.headers);
+    const deps = config.createDependencies(authContext, { bypassTenantScope, locale });
+    deps.correlationId = requestId;
+    deps.request = {
+      sourceIp: request.ip,
+      userAgent: request.headers['user-agent'],
+    };
+    const ctx: ExecutionContext = createExecutionContext(deps);
+
+    // 3. Extract input
     const input = (request.body ?? {}) as Record<string, unknown>;
 
     const authz = evaluateAccess(capability.access, ctx.auth);
@@ -336,7 +402,7 @@ export function registerStreamingRoute(
       return;
     }
 
-    // Set SSE headers & wire disconnect/backpressure handling
+    // 4. Set SSE headers & wire disconnect/backpressure handling
     reply.raw.writeHead(200, {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache',
@@ -667,6 +733,14 @@ export function resolveRequestLocale(
     prefixMap: undefined,
     cookieRegex: getLocaleCookieRegex(cookieName),
   });
+}
+
+/** Match `plumbus generate` / OpenAPI paths (camelCase and snake_case → kebab-case). */
+function toKebabCase(str: string): string {
+  return str
+    .replace(/([a-z])([A-Z])/g, '$1-$2')
+    .replace(/[\s_]+/g, '-')
+    .toLowerCase();
 }
 
 type QueryCoercionKind = 'number' | 'boolean';

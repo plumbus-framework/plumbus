@@ -6,6 +6,7 @@ import {
   type AuthAdapter,
   type CapabilityContract,
   CapabilityRegistry,
+  type ContextDependencies,
   createJwtAdapter,
   defineCapability,
   signJwt,
@@ -17,7 +18,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { type RegisterMcpOnFastifyOptions, registerMcpOnFastify } from '../transports/http.js';
 import { MCP_MAX_BATCH_SIZE, type McpOAuthOptions } from '../transports/oauth.js';
 import type { McpServerConfig } from '../types.js';
-import { dependenciesFor } from './test-dependencies.js';
 
 // Placeholder only — not a real credential (min 32 chars for the adapter).
 const SIGNING_KEY = 'oauth-test-signing-key-placeholder-32+';
@@ -180,7 +180,17 @@ function buildConfig(
     registry,
     db: {} as McpServerConfig['db'],
     authAdapter,
-    createDependencies: (auth) => dependenciesFor(shared, auth),
+    createDependencies: (auth): ContextDependencies => ({
+      auth,
+      data: shared.data,
+      events: shared.events,
+      flows: shared.flows,
+      audit: shared.audit,
+      logger: shared.logger,
+      time: shared.time,
+      config: shared.config,
+      translations: shared.translations,
+    }),
     ...extra,
   };
 }
@@ -190,7 +200,6 @@ interface ProtectedServer {
   base: string;
   resource: string;
   issuer: string;
-  readonly tokenRequests: number;
   metadataUrl: string;
   token: (scopes: string[], audience?: string, roles?: string[]) => string;
 }
@@ -228,9 +237,6 @@ async function startProtectedServer(
     base,
     resource,
     issuer: as.issuer,
-    get tokenRequests() {
-      return as.tokenRequests;
-    },
     metadataUrl: `${base}/.well-known/oauth-protected-resource/mcp`,
     token: (scopes, audience = resource, roles) =>
       signJwt({
@@ -255,16 +261,31 @@ function call(id: number, name: string): Record<string, unknown> {
 
 describe('OAuth protected resource (end to end)', () => {
   it('lets the MCP SDK client go from 401 to metadata to token to a tool call', async () => {
-    const server = await startProtectedServer({
-      scopesSupported: ['reports:read'],
-      requiredScopes: ['reports:read'],
-    });
-    const transport = new StreamableHTTPClientTransport(new URL(server.resource), {
+    const as = await startAuthorizationServer();
+    const port = await freePort();
+    const resource = `http://127.0.0.1:${port}/mcp`;
+    const app = Fastify();
+    servers.push(app);
+    await registerMcpOnFastify(
+      app,
+      buildConfig(createJwtAdapter({ secret: SIGNING_KEY, issuer: as.issuer, audience: resource })),
+      {
+        oauth: {
+          resource,
+          authorizationServers: [as.issuer],
+          scopesSupported: ['reports:read'],
+          requiredScopes: ['reports:read'],
+        },
+      },
+    );
+    await app.listen({ host: '127.0.0.1', port });
+
+    const transport = new StreamableHTTPClientTransport(new URL(resource), {
       authProvider: new ClientCredentialsProvider({
         clientId: CLIENT_ID,
         clientSecret: CLIENT_SECRET,
         scope: 'reports:read',
-        expectedIssuer: server.issuer,
+        expectedIssuer: as.issuer,
       }),
     });
     const client = new Client({ name: 'oauth-e2e', version: '0.0.0' });
@@ -278,7 +299,7 @@ describe('OAuth protected resource (end to end)', () => {
       };
       expect(result.isError).toBeFalsy();
       expect(JSON.parse(result.content[0]?.text ?? '{}')).toEqual({ total: 42 });
-      expect(server.tokenRequests).toBe(1);
+      expect(as.tokenRequests).toBe(1);
     } finally {
       await client.close();
     }
@@ -659,9 +680,13 @@ describe('batch bound before the scope pre-check', () => {
   });
 
   it('refuses an oversized authenticated batch before any availability hook runs', async () => {
-    const isToolAvailable = vi.fn(async () => true);
+    // A slow hook: without the bound, 101 sequential awaits would stall the request.
+    const isToolAvailable = vi.fn(
+      async () => new Promise<boolean>((resolve) => setTimeout(() => resolve(true), 50)),
+    );
     const server = await startProtectedServer({}, {}, { isToolAvailable });
     const batch = Array.from({ length: MCP_MAX_BATCH_SIZE + 1 }, (_, i) => call(i, 'vault.open'));
+    const started = Date.now();
     const res = await fetch(`${server.base}/mcp`, {
       method: 'POST',
       headers: { ...MCP_HEADERS, authorization: `Bearer ${server.token([])}` },
@@ -672,6 +697,7 @@ describe('batch bound before the scope pre-check', () => {
     expect(body.error.code).toBe(-32600);
     expect(body.error.message).toContain(`${MCP_MAX_BATCH_SIZE}`);
     expect(isToolAvailable).not.toHaveBeenCalled();
+    expect(Date.now() - started).toBeLessThan(1_000);
   });
 
   it('accepts a batch at exactly the bound', async () => {

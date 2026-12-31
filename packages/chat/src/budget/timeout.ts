@@ -47,3 +47,7 @@ export function createTurnTimeout(
 
   return { signal: controller.signal, dispose };
 }
+
+export function withTurnTimeout(parent: AbortSignal, timeoutMs: number): AbortSignal {
+  return createTurnTimeout(parent, timeoutMs).signal;
+}

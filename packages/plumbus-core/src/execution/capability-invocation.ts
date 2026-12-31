@@ -16,7 +16,6 @@ import type { CapabilityResult, ExecuteCapabilityOptions } from './capability-ex
 import { executeCapability } from './capability-executor.js';
 import type { InvocationEmitScope } from './invocation-emit-scope.js';
 import { runIdempotent } from './execute-idempotent.js';
-import { shouldUseTransactionalOutbox } from './transactional-outbox.js';
 
 export type DependencyViolationReason =
   | 'undeclaredInvocation'
@@ -32,17 +31,12 @@ export interface DependencyViolationMetadata {
   capabilityStack: readonly string[];
 }
 
-// Only the built-in invoker can resume a keyed call at the already parsed contract.
-const registeredTarget = Symbol('registeredTarget');
-
-export type InternalCapabilityInvoker = ((
+export type InternalCapabilityInvoker = (
   name: string,
   ctx: ExecutionContext,
   input: unknown,
   options?: ExecuteCapabilityOptions,
-) => Promise<CapabilityResult<unknown>>) & {
-  [registeredTarget]?: (name: string) => CapabilityContract | undefined;
-};
+) => Promise<CapabilityResult<unknown>>;
 
 export interface CapabilityInvocationRuntime {
   invoker: InternalCapabilityInvoker;
@@ -78,7 +72,7 @@ export function buildCapabilityRuntimeDeps(registry: CapabilityRegistry): {
 }
 
 export function buildRegistryInvoker(registry: CapabilityRegistry): InternalCapabilityInvoker {
-  const invoke: InternalCapabilityInvoker = async (name, ctx, input, options) => {
+  return async (name, ctx, input, options) => {
     const capability = registry.get(name);
     if (!capability) {
       return {
@@ -88,7 +82,6 @@ export function buildRegistryInvoker(registry: CapabilityRegistry): InternalCapa
     }
     return executeCapability(capability, ctx, input, options);
   };
-  return Object.assign(invoke, { [registeredTarget]: (name: string) => registry.get(name) });
 }
 
 export function buildDependencyViolationMessage(metadata: DependencyViolationMetadata): string {
@@ -119,6 +112,12 @@ function throwDependencyViolation(
   throw ctx.errors.dependencyViolation(message, { ...metadata });
 }
 
+function shouldShareTransactionScope(target: CapabilityContract): boolean {
+  if (target.effects.ai === true) return false;
+  if ((target.effects.external ?? []).length > 0) return false;
+  return target.kind === CapabilityKind.Action || target.kind === CapabilityKind.EventHandler;
+}
+
 function isDeclaredCapabilityDependency(capability: CapabilityContract, target: string): boolean {
   return (capability.effects.capabilities ?? []).includes(target);
 }
@@ -134,38 +133,6 @@ function describeCapability(
     domain: cap.domain,
     kind: cap.kind,
     inputSchema: zodInputToJsonSchema(cap.input),
-  };
-}
-
-/**
- * Pass original services across ordinary calls and chat confirmation re-entry.
- * The executor binds them to the shared scope only for transactional handlers.
- */
-export function nestedExecutionContext(
-  target: CapabilityContract,
-  ctx: ExecutionContext,
-  runtimeCtx: ExecutionContext,
-  caller?: string,
-): ExecutionContext {
-  const scope = ctx.__runtime?.transactionScope;
-  return {
-    ...ctx,
-    data: runtimeCtx.data,
-    events: runtimeCtx.events,
-    flows: runtimeCtx.flows,
-    jobs: runtimeCtx.jobs,
-    __runtime: {
-      ...runtimeCtx.__runtime,
-      ...(caller
-        ? {
-            capabilityStack: [...(ctx.__runtime?.capabilityStack ?? []), caller],
-            invocationCaller: caller,
-          }
-        : {}),
-      transactionScope: scope && shouldUseTransactionalOutbox(target, ctx) ? scope : undefined,
-      deferredPostCommit: scope?.deferred ?? ctx.__runtime?.deferredPostCommit,
-      deferredRollback: scope?.rollback ?? ctx.__runtime?.deferredRollback,
-    },
   };
 }
 
@@ -250,7 +217,19 @@ export function createCapabilityInvokeService(
           scopeWithFlag.aiTxnWarned = true;
         }
       }
-      const nestedCtx = nestedExecutionContext(targetCap, ctx, runtimeCtx, caller);
+      const nestedCtx: ExecutionContext = {
+        ...ctx,
+        __runtime: {
+          ...runtimeCtx.__runtime,
+          capabilityStack: [...stack, caller],
+          invocationCaller: caller,
+          transactionScope:
+            parentScope && shouldShareTransactionScope(targetCap) ? parentScope : undefined,
+          deferredPostCommit: parentScope?.deferred ?? ctx.__runtime?.deferredPostCommit,
+          deferredRollback: parentScope?.rollback ?? ctx.__runtime?.deferredRollback,
+          withTransaction: parentScope ? undefined : ctx.__runtime?.withTransaction,
+        },
+      };
 
       const prevInvocationCaller = emitScope?.invocationCaller;
       if (emitScope) {
@@ -265,9 +244,7 @@ export function createCapabilityInvokeService(
                 nestedCtx,
                 input,
                 { key: idempotencyKey, store: idempotencyStore },
-                invoker[registeredTarget]?.(name) === targetCap
-                  ? undefined
-                  : (execCtx, execOptions) => invoker(name, execCtx, input, execOptions),
+                (execCtx, execOptions) => invoker(name, execCtx, input, execOptions),
               )
             : await invoker(name, nestedCtx, input);
       } finally {

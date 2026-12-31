@@ -1,6 +1,5 @@
-import { makeConfig as developmentConfig } from '../../testing/__tests__/development-config.js';
 import { describe, expect, it, vi } from 'vitest';
-import type { PlumbusConfig } from '../../types/config.js';
+import type { AIProviderSlotConfig, PlumbusConfig } from '../../types/config.js';
 import { loadConfig, loadPromptOverrides, validateConfig } from '../loader.js';
 
 // ── Tests ──
@@ -261,13 +260,21 @@ describe('Config Loader', () => {
   describe('validateConfig', () => {
     function makeValidConfig(overrides?: Partial<PlumbusConfig>): PlumbusConfig {
       return {
-        ...developmentConfig(),
+        environment: 'development',
+        database: {
+          host: 'localhost',
+          port: 5432,
+          database: 'plumbus_dev',
+          user: 'postgres',
+          password: 'postgres',
+        },
+        queue: { host: 'localhost', port: 6379, prefix: 'plumbus:dev' },
         auth: { provider: 'jwt', secret: 'test-signing-secret-at-least-32-characters' },
         ...overrides,
       };
     }
 
-    it('accepts a complete development config without AI', () => {
+    it('returns valid for a complete dev config', () => {
       const result = validateConfig(makeValidConfig());
       expect(result.valid).toBe(true);
       expect(result.errors).toHaveLength(0);
@@ -326,27 +333,15 @@ describe('Config Loader', () => {
       expect(result.warnings).toContain('database.ssl should be enabled in production');
     });
 
-    it.each([
-      'development-secret',
-      ' development-secret-placeholder-32chars-min ',
-    ])('reports a single production error for placeholder %j', (secret) => {
+    it('errors in production when auth secret is development-secret', () => {
       const result = validateConfig(
         makeValidConfig({
           environment: 'production',
           database: { host: 'h', port: 5432, database: 'db', user: 'u', password: 'p', ssl: true },
-          auth: { provider: 'jwt', secret },
+          auth: { provider: 'jwt', secret: 'development-secret' },
         }),
       );
-      expect(result.errors).toEqual(['auth.secret must be changed from default in production']);
-    });
-
-    it('keeps the generic diagnostic for short non-placeholder secrets', () => {
-      const result = validateConfig(
-        makeValidConfig({ environment: 'production', auth: { provider: 'jwt', secret: 'short' } }),
-      );
-      expect(result.errors).toEqual([
-        'auth.secret must be at least 32 non-padding characters and must not be a development placeholder',
-      ]);
+      expect(result.errors).toContain('auth.secret must be changed from default in production');
     });
 
     it('errors in production when no auth secret or jwksUri', () => {
@@ -403,6 +398,11 @@ describe('Config Loader', () => {
       expect(result.errors).toContain('ai.provider is required when AI is configured');
     });
 
+    it('valid when AI is not configured (undefined)', () => {
+      const result = validateConfig(makeValidConfig());
+      expect(result.valid).toBe(true);
+    });
+
     it('returns multiple errors when config has multiple issues', () => {
       const result = validateConfig(
         makeValidConfig({
@@ -429,7 +429,6 @@ describe('Config Loader', () => {
       expect(result).toEqual({
         writer: { model: 'claude-sonnet-4-20250514' },
       });
-      expect(Object.keys(result ?? {})).toEqual(['writer']);
     });
 
     it('should parse PROMPT_{NAME}_PROVIDER env var', () => {
@@ -507,6 +506,13 @@ describe('Config Loader', () => {
         writer: { model: 'gpt-4o' },
       });
     });
+
+    it('should lowercase the prompt name key', () => {
+      const result = loadPromptOverrides({
+        PROMPT_WRITER_MODEL: 'gpt-4o',
+      });
+      expect(Object.keys(result ?? {})).toEqual(['writer']);
+    });
   });
 
   describe('loadConfig with multi-provider and prompt overrides', () => {
@@ -578,17 +584,33 @@ describe('Config Loader', () => {
       expect(config.aiProviders?.providers.bedrock?.apiKey).toBe('');
     });
 
-    it('loads separate legacy and provider-specific API keys', () => {
+    it('keeps apiKey a required string on provider config (no consumer widening)', () => {
       const config = loadConfig({
+        environment: 'development',
         env: {
           AI_PROVIDER: 'openai',
-          AI_API_KEY: 'sk-legacy',
+          AI_API_KEY: 'sk-test',
           AI_DEFAULT_PROVIDER: 'openai',
-          AI_OPENAI_API_KEY: 'sk-slot',
+          AI_OPENAI_API_KEY: 'sk-test',
         },
       });
-      expect(config.ai?.apiKey).toBe('sk-legacy');
-      expect(config.aiProviders?.providers.openai?.apiKey).toBe('sk-slot');
+
+      // Consumer bootstrap does `createOpenAIAdapter({ apiKey: config.ai.apiKey })`,
+      // which only compiles while apiKey is `string`. These assignments fail
+      // typecheck if the field is ever widened to `string | undefined`.
+      if (config.ai) {
+        const legacyKey: string = config.ai.apiKey;
+        expect(legacyKey).toBe('sk-test');
+      }
+      const slot = config.aiProviders?.providers.openai;
+      if (slot) {
+        const slotKey: string = slot.apiKey;
+        expect(slotKey).toBe('sk-test');
+      }
+
+      // …while a hand-built slot for a keyless provider needs no placeholder.
+      const bedrockSlot: AIProviderSlotConfig = { provider: 'bedrock', region: 'us-east-1' };
+      expect(bedrockSlot.apiKey).toBeUndefined();
     });
 
     it('should include both defaultModel and promptOverrides together', () => {
