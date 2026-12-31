@@ -14,9 +14,8 @@ import {
 import {
   deepdubRestJson,
   extractDeepdubVoicePromptId,
-  mapDeepdubGender,
-  resolveDeepdubClientFactory,
-  resolveDeepdubRestBaseUrl,
+  createDeepdubHttpClient,
+  listDeepdubVoices,
 } from './deepdub-client.js';
 import { DEEPDUB_TTS_MODELS } from './descriptor.js';
 
@@ -49,11 +48,7 @@ export class DeepdubVoiceCloneProvider implements VoiceCloneProvider {
     if (!input.locale) {
       throw new PlumbusError(ErrorCode.Validation, 'Deepdub clone create requires locale');
     }
-    const factory = await resolveDeepdubClientFactory(this.credentials);
-    const client = factory(this.credentials.apiKey ?? '', {
-      protocol: 'http',
-      baseUrl: resolveDeepdubRestBaseUrl(this.credentials),
-    });
+    const client = await createDeepdubHttpClient(this.credentials);
     if (typeof client.addVoice !== 'function') {
       throw new PlumbusError(
         ErrorCode.DependencyViolation,
@@ -63,7 +58,7 @@ export class DeepdubVoiceCloneProvider implements VoiceCloneProvider {
     const response = await client.addVoice({
       data: Buffer.from(input.audio),
       name: input.name,
-      gender: mapDeepdubGender(input.gender),
+      gender: input.gender.toUpperCase(),
       locale: input.locale,
       filename: input.filename,
       ...(input.speakingStyle ? { speakingStyle: input.speakingStyle } : {}),
@@ -103,28 +98,19 @@ export class DeepdubVoiceCloneProvider implements VoiceCloneProvider {
   }
 
   async list(input?: ListClonedVoicesInput): Promise<ListClonedVoicesResult> {
-    const factory = await resolveDeepdubClientFactory(this.credentials);
-    const client = factory(this.credentials.apiKey ?? '', {
-      protocol: 'http',
-      baseUrl: resolveDeepdubRestBaseUrl(this.credentials),
-    });
-    if (typeof client.listVoices !== 'function') {
-      throw new PlumbusError(
-        ErrorCode.DependencyViolation,
-        'DeepdubClient.listVoices is unavailable',
-      );
-    }
-    const payload = await client.listVoices(input?.limit);
-    const prompts = extractVoicePrompts(payload);
+    const { voicePrompts, raw } = await listDeepdubVoices(this.credentials, input?.limit);
+    const prompts = voicePrompts ?? raw;
     return {
       voices: prompts.map((prompt) => mapDeepdubVoicePayload(prompt)).filter(isClonedVoice),
     };
   }
 
   async delete(id: string, _signal?: AbortSignal): Promise<void> {
-    const result = await deepdubRestJson(this.credentials, `/voice/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    });
+    const result = await deepdubRestJson(
+      this.credentials,
+      `/voice/${encodeURIComponent(id)}`,
+      'DELETE',
+    );
     if (result.status === 404) {
       return;
     }
@@ -179,11 +165,7 @@ export async function deepdubSynthesizeWithVoiceReference(
   input: SynthesizeWithVoiceReferenceInput,
 ): Promise<Uint8Array> {
   assertCloneSampleWithinLimit(input.audio, DEEPDUB_CLONE_CAPABILITIES);
-  const factory = await resolveDeepdubClientFactory(credentials);
-  const client = factory(credentials.apiKey ?? '', {
-    protocol: 'http',
-    baseUrl: resolveDeepdubRestBaseUrl(credentials),
-  });
+  const client = await createDeepdubHttpClient(credentials);
   const buffer = await client.generateToBuffer(input.text, {
     voiceReference: Buffer.from(input.audio),
     locale: input.locale ?? 'en-US',
@@ -200,20 +182,6 @@ export async function deepdubSynthesizeWithVoiceReference(
     ErrorCode.Internal,
     'Deepdub voiceReference synthesis did not return a Buffer',
   );
-}
-
-function extractVoicePrompts(payload: unknown): unknown[] {
-  if (!payload || typeof payload !== 'object') {
-    return [];
-  }
-  const record = payload as Record<string, unknown>;
-  if (Array.isArray(record.voicePrompts)) {
-    return record.voicePrompts;
-  }
-  if (Array.isArray(payload)) {
-    return payload;
-  }
-  return [];
 }
 
 function mapDeepdubVoicePayload(payload: unknown, fallbackId?: string): ClonedVoice | null {

@@ -15,13 +15,7 @@ export function generateCapabilityTest(
   const pascal = toPascalCase(name);
   const camel = toCamelCase(name);
   return `import { describe, it, expect } from "vitest";
-import { z } from "zod";
-import {
-  runCapability,
-  createTestContext,
-  createTestAuth,
-  mockAI,
-} from "@plumbus/core/testing";
+import { runCapability } from "@plumbus/core/testing";
 import { ${camel} } from "../capability.js";
 
 describe("${pascal}", () => {
@@ -86,15 +80,10 @@ describe("${pascal} Flow", () => {
     });
     expect(result.status).toBe("completed");
     expect(result.history.length).toBeGreaterThan(0);
-  });
-
-  it("tracks step execution history", async () => {
-    const result = await simulateFlow(${camel}Flow, {
-      // TODO: provide valid flow input
-    });
+    const steps = ${camel}Flow.steps.map(({ name }) => name);
     for (const entry of result.history) {
-      expect(entry.step).toBeDefined();
-      expect(entry.status).toBeDefined();
+      expect(steps).toContain(entry.step);
+      expect(entry.status).toBe("completed");
     }
   });
 
@@ -125,8 +114,6 @@ import {
   assertCapabilityDenied,
   assertCapabilityAllowed,
   assertTenantIsolation,
-  unauthenticated,
-  adminAuth,
 } from "@plumbus/core/testing";
 import { ${camel} } from "../capability.js";
 
@@ -168,14 +155,12 @@ export function generateGovernanceTest(domain: string): string {
 import {
   evaluateGovernance,
   emptyInventory,
-  assertGovernanceSignals,
   assertNoGovernanceSignal,
   assertPolicyCompliance,
 } from "@plumbus/core/testing";
 import {
   securityRules,
   privacyRules,
-  architectureRules,
 } from "@plumbus/core";
 
 describe("${pascal} Governance", () => {

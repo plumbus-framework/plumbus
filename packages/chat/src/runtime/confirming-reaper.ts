@@ -78,11 +78,7 @@ export async function sessionLeaseForConfirmingRow(
 }
 
 /**
- * Gate that atomically confirms a confirming row is safe to reap.
- * Called only after `staleConfirmingReason` read the lease as inactive; it re-checks
- * the lease with a FRESH read and, when a dead lease token is present, clears it with a
- * token-scoped CAS. Returns `false` (do not reap) when the fresh read shows an active
- * lease — closing the read→reap window where a concurrent renewal re-activated the lease.
+ * Fence the observed inactive lease before reaping a stale confirming row.
  */
 export type ConfirmingReapGate = () => Promise<boolean>;
 

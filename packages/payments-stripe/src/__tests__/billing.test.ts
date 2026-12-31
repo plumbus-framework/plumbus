@@ -7,7 +7,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { catalogProductId, featureLookupKey } from '../catalog.js';
 import { stripeProvider } from '../provider.js';
 import { createStripeHttpStub, type StripeHttpStub } from '../testing/index.js';
-import { list } from './fixtures.js';
+import { list, setupStripe } from './fixtures.js';
 
 const catalog: CatalogInput = {
   namespace: 'myapp',
@@ -90,11 +90,6 @@ function fakeCatalog(stub: StripeHttpStub) {
       features.set(feature.id, feature);
       return feature;
     })
-    .on('POST /v1/entitlements/features/*', (r) => {
-      const feature = features.get(idIn(r.path, 4)) as Row;
-      Object.assign(feature, { name: r.body.name, active: r.body.active === 'true' });
-      return feature;
-    })
     .on('GET /v1/products/*/features', (r) => list(attachments.get(idIn(r.path, 3)) ?? []))
     .on('POST /v1/products/*/features', (r) => {
       const productId = idIn(r.path, 3);
@@ -126,15 +121,6 @@ function fakeCatalog(stub: StripeHttpStub) {
       products.set(product.id, product);
       return product;
     })
-    .on('POST /v1/products/*', (r) => {
-      const product = products.get(idIn(r.path, 3)) as Row;
-      Object.assign(product, {
-        name: r.body.name,
-        description: r.body.description || null,
-        active: true,
-      });
-      return product;
-    })
     .on('GET /v1/billing/meters', () => list([...meters.values()]))
     .on('POST /v1/billing/meters', (r) => {
       const meter = {
@@ -146,11 +132,6 @@ function fakeCatalog(stub: StripeHttpStub) {
         status: 'active',
       };
       meters.set(meter.id, meter);
-      return meter;
-    })
-    .on('POST /v1/billing/meters/*', (r) => {
-      const meter = meters.get(idIn(r.path, 4)) as Row;
-      meter.display_name = r.body.display_name;
       return meter;
     })
     .on('GET /v1/prices', (r) => {
@@ -189,16 +170,7 @@ function fakeCatalog(stub: StripeHttpStub) {
   return { products, features, attachments, meters, prices };
 }
 
-function setup() {
-  const stub = createStripeHttpStub();
-  const provider = stripeProvider({
-    secretKey: 'sk_test_billing',
-    webhookSecrets: ['whsec_1', 'whsec_2'],
-    maxNetworkRetries: 0,
-    httpClient: stub.httpClient,
-  });
-  return { stub, provider };
-}
+const setup = () => setupStripe('sk_test_billing');
 
 const writes = (stub: StripeHttpStub) =>
   stub.requests.filter((r) => r.method === 'POST' || r.method === 'DELETE');

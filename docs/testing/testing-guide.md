@@ -10,11 +10,12 @@ From core 0.8.4, `chromium`, `firefox` and `webkit` from `@plumbus/core/testing`
 
 ## Framework repository resource limits
 
+Keep shared fixtures in helper modules. Importing a `*.test.ts` file registers its tests in every importing suite. Create fresh mocks and state per test, and keep expected results independent of the implementation. Put checks of TypeScript inference and rejected input types in a compiled fixture. Vitest can run a test without checking its types.
+
 When developing this repository, `pnpm test` runs at most two package tasks at a
 time and defaults each Vitest pool to two workers. Laya uses a
 single worker and serial files because its tests launch Python fixtures and load
 framework modules. This limits multiplied package/file parallelism on desktops.
-All tests still run; only scheduling changes.
 
 `pnpm test --concurrency=1` runs one package task at a time. Explicit Vitest worker
 settings (`VITEST_MAX_WORKERS` or forwarded `--maxWorkers`) are preserved, as are
@@ -155,14 +156,16 @@ await ctx.capabilities.invoke("billing.getInvoice", { invoiceId: "inv_1" });
 
 ### simulateFlow
 
-Simulate a flow execution step by step:
+The simulator and worker use the same state merge and parallel branch rules. An undefined step result preserves state, two object records merge, and an array or scalar replaces the previous value. Generated tests check that executed steps belong to the flow and completed successfully. Assert the expected branch for your input when testing a conditional flow.
+
+Simulate a flow execution step by step. The simulator validates step names and parallel branches before executing effects. For the [order flow](../core-concepts/flows.md#defining-a-flow), key `conditionResults` by the expression and check the complete history to catch accidental fallthrough. Unspecified conditions default to true.
 
 ```typescript
 import { simulateFlow } from "@plumbus/core/testing";
 import { orderFulfillment } from "../flows/orders/order-fulfillment/flow.js";
 
 describe("orderFulfillment", () => {
-  it("completes all steps when payment succeeds", async () => {
+  it("ships the order when payment succeeds", async () => {
     const result = await simulateFlow(orderFulfillment, { orderId: "o-1" }, {
       auth: { roles: ["admin"], tenantId: "t-1" },
       capabilityResults: {
@@ -171,12 +174,15 @@ describe("orderFulfillment", () => {
         "shipping.createShipment": { success: true, data: { shipmentId: "s-1" } },
       },
       conditionResults: {
-        checkInventory: true,
+        "state.paymentStatus === 'success'": true,
       },
     });
 
     expect(result.status).toBe("completed");
-    expect(result.history).toHaveLength(5);
+    expect(result.history.map(h => h.step)).toEqual([
+      "validateOrder", "processPayment", "checkPayment", "createShipment", "skipCancellation",
+      "notifyAll", "sendEmail", "sendSms", "updateDashboard",
+    ]);
   });
 
   it("cancels order when payment fails", async () => {
@@ -187,13 +193,15 @@ describe("orderFulfillment", () => {
         "orders.cancelOrder": { success: true },
       },
       conditionResults: {
-        checkInventory: false,
+        "state.paymentStatus === 'success'": false,
       },
     });
 
     expect(result.status).toBe("completed");
-    const cancelStep = result.history.find(h => h.stepName === "cancelOrder");
-    expect(cancelStep?.status).toBe("completed");
+    expect(result.history.map(h => h.step)).toEqual([
+      "validateOrder", "processPayment", "checkPayment", "cancelOrder",
+      "notifyAll", "sendEmail", "sendSms", "updateDashboard",
+    ]);
   });
 });
 ```
@@ -356,6 +364,8 @@ const ctx = createTestContext({
   },
 });
 ```
+
+For an anonymous caller, pass `auth: { userId: undefined, tenantId: undefined, roles: [], scopes: [], provider: "anonymous" }`. Omitting either ID keeps its default (`test-user` or `test-tenant`). A tenant alone is enough to scope an idempotency key, even when the provider is `anonymous`.
 
 ### mockAI
 
@@ -576,7 +586,7 @@ Custom execution-context fixtures must inject an audit service when exercising a
 
 Framework stabilization integration tests start disposable PostgreSQL and Redis instances, using separate connections for race tests. Install `redis-server` and PostgreSQL binaries; `PLUMBUS_TEST_POSTGRES_BIN` overrides `/usr/lib/postgresql/16/bin`. Fixtures use a private temporary Unix socket for PostgreSQL and stop processes they start. Tests exercise real SQL guards, tick transactions, queue scripts, replay, and job publication recovery.
 
-The PR test and publish workflows pin `ubuntu-24.04` and install `redis-server` and `postgresql-16` explicitly before running the suite. Keep the runner image aligned with the PostgreSQL package and fixture paths: `ubuntu-latest` can move to a release that no longer provides PostgreSQL 16 (as happened with Ubuntu 26.04). For local Ubuntu 24.04 development, install the same prerequisites once:
+The PR and publish workflows pin `ubuntu-24.04` and run [the same dependency installer](../../scripts/install-test-deps.sh) before testing. The publish workflow runs a shared command in each package directory so each package has its own result. Keep the runner image aligned with the PostgreSQL package and fixture paths: `ubuntu-latest` can move to a release that no longer provides PostgreSQL 16 (as happened with Ubuntu 26.04). For local Ubuntu 24.04 development, install the same prerequisites once:
 
 ```bash
 sudo apt-get update
@@ -589,5 +599,7 @@ redis-server --version
 `spawn redis-server ENOENT` means the Redis executable is missing from `PATH`; installing the npm `redis` client does not install that server executable. No shared database service needs to be started manually for core: fixtures start isolated processes. The `PLUMBUS_PG_TEST`-gated auth store suite needs a running server; CI starts one with `scripts/start-test-postgres.sh` (see [auth testing](../auth/testing.md#postgresql-store-integration-tests)). These integration tests remain required and are not silently skipped when a prerequisite is missing.
 
 The standalone voice/ledger declaration build uses strict TypeScript, matching the repository. This preserves discriminated-union narrowing when public SDK barrels pull in additional modules.
+
+The three compiled voice tests that launch Node allow 25 seconds each. The child process has a 20-second limit, leaving five seconds for the fixture build and assertions. The build-only tests keep Vitest's default timeout.
 
 The Turbo dry-run integration test allows 20 seconds around its independently bounded 15-second child process. Dependency-graph scans under concurrent test load can exceed Vitest's default five-second limit; its assertions and package/worker concurrency limits remain unchanged.

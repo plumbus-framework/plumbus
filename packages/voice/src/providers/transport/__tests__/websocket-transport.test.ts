@@ -12,12 +12,7 @@ describe('websocket transport protocol', () => {
     const sent: Array<{ binary: boolean; payload: string | Uint8Array }> = [];
     const transport = new WebSocketTransportProvider({ provider: 'websocket', mode: 'pushToTalk' });
     const socket = {
-      listeners: new Map<string, Array<(...args: unknown[]) => void>>(),
-      on(event: 'message' | 'close', listener: (...args: unknown[]) => void) {
-        const bucket = this.listeners.get(event) ?? [];
-        bucket.push(listener);
-        this.listeners.set(event, bucket);
-      },
+      on() {},
       send(payload: string | Uint8Array, options?: { binary?: boolean }) {
         sent.push({ binary: Boolean(options?.binary), payload });
       },
@@ -174,6 +169,16 @@ describe('outbound buffering bounds', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it('delivers outbound TTS frames up to 8 MiB bufferedAmount and drops past the bound', () => {
+    const { transport, send, state } = attached(2 * 1024 * 1024);
+    transport.publishAudio(Uint8Array.from([1, 2, 3]));
+    expect(send).toHaveBeenCalledTimes(1);
+
+    state.bufferedAmount = 8 * 1024 * 1024 + 1;
+    transport.publishAudio(Uint8Array.from([4, 5, 6]));
+    expect(send).toHaveBeenCalledTimes(1);
   });
 
   it('counts the outgoing frame: exactly 8 MiB after the send is allowed, one byte more is dropped', () => {

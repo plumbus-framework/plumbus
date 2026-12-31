@@ -203,6 +203,9 @@ describe('documentCollection', () => {
       await mkdir(join(deep, 'a', 'b'), { recursive: true });
       await writeFile(join(deep, 'a', 'one.md'), 'depth one');
       await writeFile(join(deep, 'a', 'b', 'two.md'), 'depth two');
+      const top = await documentCollection({ root: deep, maxDepth: 0 }).getBlock(ctx, {});
+      expect(top).toBe('top doc');
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('maxDepth=0 was reached'));
       const shallow = await documentCollection({ root: deep, maxDepth: 1 }).getBlock(ctx, {});
       expect(shallow).toContain('top doc');
       expect(shallow).toContain('depth one');

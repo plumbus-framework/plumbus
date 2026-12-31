@@ -1,3 +1,4 @@
+import { AudioFrame } from '@livekit/rtc-node';
 import { describe, expect, it, vi } from 'vitest';
 
 const ortMocks = vi.hoisted(() => ({
@@ -87,5 +88,17 @@ describe('Noise-cancellation native resource lifecycle', () => {
     // Must not leave an undestroyed DenoiseState allocated after close()
     expect(createDenoiseState).toHaveBeenCalledTimes(0);
     expect(destroy).toHaveBeenCalledTimes(0);
+
+    const active = createRnnoiseFrameProcessor();
+    await vi.waitFor(() => expect(createDenoiseState).toHaveBeenCalledOnce());
+    const mono = new Int16Array(480);
+    mono.set([-32768, 32767]);
+    expect(active.process(new AudioFrame(mono, 48000, 1, 480)).data).toEqual(mono);
+    const stereo = new Int16Array(960);
+    stereo.set([32767, 32767, -32768, 0]);
+    const mixed = active.process(new AudioFrame(stereo, 48000, 2, 480));
+    expect([...mixed.data.slice(0, 4)]).toEqual([32766, 32766, -16384, -16384]);
+    active.close();
+    expect(destroy).toHaveBeenCalledOnce();
   });
 });

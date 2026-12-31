@@ -7,10 +7,10 @@ import type { Command } from 'commander';
 import type { ChildProcess } from 'node:child_process';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import net from 'node:net';
-import { dirname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { info, error as logError, warn } from '../utils.js';
+import { resolveVitest } from './test.js';
 
 /**
  * Heap cap (MB) applied to the spawned frontend dev server (and inherited by
@@ -116,9 +116,6 @@ export function buildFrontendServerArgs(port: string, prod = false): string[] {
 }
 
 /**
- * Resolve the vitest binary and its parent node_modules from within the framework.
- */
-/**
  * Keep reading the dev server's stdout for the whole run. `next dev` writes a line
  * there for every request and puts stdout in blocking mode (its native bindings
  * require it), so a pipe nobody reads fills after about 80 KB and the server
@@ -127,15 +124,6 @@ export function buildFrontendServerArgs(port: string, prod = false): string[] {
  */
 export function drainServerStdout(server: Pick<ChildProcess, 'stdout'>): void {
   server.stdout?.resume();
-}
-
-function resolveVitest(): { bin: string; nodeModulesDir: string } {
-  const require = createRequire(import.meta.url);
-  const vitestPkg = require.resolve('vitest/package.json');
-  return {
-    bin: vitestPkg.replace('package.json', 'vitest.mjs'),
-    nodeModulesDir: dirname(dirname(vitestPkg)),
-  };
 }
 
 /**

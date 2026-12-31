@@ -7,6 +7,7 @@ import type {
   AIToolCallsGenerateResult,
   AIToolEnabledGenerateResult,
 } from '../../types/context.js';
+import { mockAI } from '../../testing/index.js';
 import type { AITool, AIToolCall } from '../provider.js';
 import { runToolLoop, safeJsonStringify } from '../tool-loop.js';
 
@@ -89,11 +90,7 @@ function createScriptedAI(script: AIToolEnabledGenerateResult[]) {
   let index = 0;
 
   const ai = {
-    async recordProviderCost() {},
-    checkProviderCostBudget() {},
-    async generate() {
-      return {};
-    },
+    ...mockAI(),
     generateWithUsage: vi.fn(async (config: AIGenerateWithUsageConfig) => {
       configs.push(config);
       const next = script[index];
@@ -103,25 +100,6 @@ function createScriptedAI(script: AIToolEnabledGenerateResult[]) {
       }
       return next;
     }) as AIService['generateWithUsage'],
-    async *streamGenerate() {
-      yield {
-        type: 'done' as const,
-        result: {},
-        usage: usage(0, 0),
-        model: 'mock-model',
-        provider: 'mock',
-        cost: 0,
-      };
-    },
-    async extract() {
-      return {};
-    },
-    async classify() {
-      return [];
-    },
-    async retrieve() {
-      return [];
-    },
   } satisfies AIService;
 
   return { ai, configs };
@@ -337,7 +315,6 @@ describe('runToolLoop', () => {
 
   it('safeJsonStringify preserves Date ISO strings and omits functions as valid JSON', () => {
     const text = safeJsonStringify({ at: new Date('2020-01-02T03:04:05.000Z'), fn: () => 1 });
-    expect(() => JSON.parse(text)).not.toThrow();
     const parsed = JSON.parse(text) as { at: string; fn?: unknown };
     expect(parsed.at).toBe('2020-01-02T03:04:05.000Z');
     expect(parsed.fn).toBeUndefined();
@@ -347,13 +324,11 @@ describe('runToolLoop', () => {
     const arr: unknown[] = [];
     arr[1] = 1;
     const text = safeJsonStringify(arr);
-    expect(() => JSON.parse(text)).not.toThrow();
     expect(JSON.parse(text)).toEqual([null, 1]);
   });
 
   it('safeJsonStringify serializes function array elements as null', () => {
     const text = safeJsonStringify([() => 1]);
-    expect(() => JSON.parse(text)).not.toThrow();
     expect(JSON.parse(text)).toEqual([null]);
   });
 
@@ -576,24 +551,15 @@ describe('runToolLoop', () => {
   });
 });
 
-it('preserves numeric loop totals while flagging any unknown-priced round', async () => {
-  const ai = {
-    generateWithUsage: vi.fn(async () => ({
-      finishReason: 'stop' as const,
-      data: { content: 'ok' },
-      model: 'local',
-      provider: 'local',
-      usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
-      cost: 0,
+it.each([0, 0.02])('keeps known cost %s when a round is unpriced', async (cost) => {
+  const { ai } = createScriptedAI([
+    {
+      ...toolCallsResult([parsedCall('call_1', 'do_thing', { x: 1 })], usage(1, 1), 0),
       costAvailable: false,
-    })),
-  } as unknown as AIService;
-  const result = await runToolLoop(ai, {
-    prompt: 'test',
-    input: {},
-    tools: [],
-    execute: async () => ({}),
-  });
-  expect(result.aggregatedCost).toBe(0);
+    },
+    { ...stopResult({ content: 'ok' }, usage(2, 1), cost), costAvailable: cost > 0 },
+  ]);
+  const result = await runToolLoop(ai, { ...baseParams, execute: async () => ({}) });
+  expect(result.aggregatedCost).toBe(cost);
   expect(result.aggregatedCostAvailable).toBe(false);
 });

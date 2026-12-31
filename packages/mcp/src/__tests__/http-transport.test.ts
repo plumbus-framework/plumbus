@@ -1,14 +1,17 @@
 import { request as httpRequest } from 'node:http';
 import { networkInterfaces } from 'node:os';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import {
+  CancelTaskResultSchema,
+  CreateTaskResultSchema,
   GetTaskPayloadResultSchema,
   GetTaskResultSchema,
   ListTasksResultSchema,
+  TaskStatusNotificationSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import {
   type AuthContext,
+  type CapabilityContract,
   CapabilityRegistry,
   type ContextDependencies,
   createRepository,
@@ -21,21 +24,18 @@ import { getTableConfig } from 'drizzle-orm/pg-core';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import {
-  getMcpTaskRegistryStats,
-  mcpSessionBinding,
-  setMcpMaxLiveTasksPerSessionForTests,
-} from '../server.js';
+import { getMcpTaskRegistryStats, mcpSessionBinding } from '../server.js';
 import { mcpTaskEntity, mcpTaskEntityWithSessionBinding } from '../tasks/mcp-task-entity.js';
 import { configureTaskSessionBindingsForTests } from '../tasks/session-binding.js';
 import {
   MAX_SESSION_IDLE_TIMEOUT_MS,
   type RegisterMcpOnFastifyOptions,
   readMcpHttpEnv,
-  registerMcpOnFastify,
   resetMcpIdleTimeoutClampWarningForTests,
 } from '../transports/http.js';
 import type { McpServerConfig } from '../types.js';
+import { dependenciesFor, queuedJobDb } from './test-dependencies.js';
+import { connectHttp as connect, listenHttp } from './test-transports.js';
 
 const echo = defineCapability({
   name: 'echo',
@@ -109,6 +109,7 @@ const charge = defineCapability({
  * `Bearer u-<name>` is user `<name>` (many distinct principals).
  */
 const PRINCIPALS: Record<string, AuthContext> = {
+  'Bearer tenantless': { userId: 'alice', roles: ['user'], scopes: [], provider: 'mcp' },
   'Bearer a1': { userId: 'alice', tenantId: 't1', roles: ['user'], scopes: [], provider: 'mcp' },
   'Bearer a2': { userId: 'alice', tenantId: 't1', roles: ['user'], scopes: [], provider: 'mcp' },
   'Bearer a3': { userId: 'alice', tenantId: 't1', roles: ['user'], scopes: [], provider: 'mcp' },
@@ -141,78 +142,56 @@ let shared: ReturnType<typeof createTestContext> | undefined;
 afterEach(async () => {
   openGates();
   vi.restoreAllMocks();
-  setMcpMaxLiveTasksPerSessionForTests(undefined);
   vi.unstubAllEnvs();
   await Promise.all(apps.splice(0).map((a) => a.close()));
   configureTaskSessionBindingsForTests({ reset: true });
   shared = undefined;
 });
 
-/**
- * Start one MCP server. Pass `store` to start another replica over the same task rows
- * (simulated multi-instance deployment).
- */
-async function startServer(
+function buildConfig(
+  capabilities: CapabilityContract<any, any>[],
+  ctx = createTestContext({ entities: [mcpTaskEntity] }),
+): McpServerConfig {
+  const registry = new CapabilityRegistry();
+  registry.registerAll(capabilities);
+  shared = ctx;
+  return {
+    registry,
+    db: {} as McpServerConfig['db'],
+    authAdapter: { authenticate: async (header) => principalFor(header) },
+    createDependencies: (auth) => ({ ...dependenciesFor(ctx, auth), ai: ctx.ai }),
+  };
+}
+
+async function startConfiguredServer(
+  options: RegisterMcpOnFastifyOptions,
+  config: McpServerConfig,
+  host?: string,
+): Promise<URL> {
+  const app = Fastify();
+  apps.push(app);
+  return listenHttp(app, config, options, host);
+}
+
+/** Pass the same store to multiple replicas to share their task rows. */
+function startServer(
   options: RegisterMcpOnFastifyOptions,
   extra: Partial<McpServerConfig> = {},
   store?: ReturnType<typeof createTestContext>,
 ): Promise<URL> {
-  const registry = new CapabilityRegistry();
-  registry.register(echo);
-  registry.register(quickJob);
-  registry.register(gatedJob);
-  registry.register(charge);
-  const ctx = store ?? createTestContext({ entities: [mcpTaskEntity] });
-  shared = ctx;
-  const config: McpServerConfig = {
-    registry,
-    db: {} as McpServerConfig['db'],
-    authAdapter: { authenticate: async (header) => principalFor(header) },
-    createDependencies: (auth): ContextDependencies => ({
-      auth,
-      data: ctx.data,
-      events: ctx.events,
-      flows: ctx.flows,
-      audit: ctx.audit,
-      logger: ctx.logger,
-      time: ctx.time,
-      config: ctx.config,
-      translations: ctx.translations,
-      ai: ctx.ai,
-    }),
+  return startConfiguredServer(options, {
+    ...buildConfig([echo, quickJob, gatedJob, charge], store),
     ...extra,
-  };
-  const app = Fastify();
-  apps.push(app);
-  await registerMcpOnFastify(app, config, options);
-  await app.listen({ host: '127.0.0.1', port: 0 });
-  const address = app.server.address();
-  if (!address || typeof address === 'string') throw new Error('no address');
-  return new URL(`http://127.0.0.1:${address.port}/mcp`);
-}
-
-async function connect(
-  url: URL,
-  token: string,
-): Promise<{
-  client: Client;
-  transport: StreamableHTTPClientTransport;
-}> {
-  const transport = new StreamableHTTPClientTransport(url, {
-    requestInit: { headers: { authorization: token } },
   });
-  const client = new Client({ name: 'http-test', version: '0.0.0' });
-  await client.connect(transport);
-  return { client, transport };
 }
 
-async function startTask(client: Client): Promise<string> {
-  const created = (await client.callTool({
-    name: 'test.quickJob',
-    arguments: {},
-    _meta: { taskMetadata: {} },
-  } as never)) as { task: { taskId: string } };
-  return created.task.taskId;
+async function startTask(client: Client, name = 'test.quickJob'): Promise<string> {
+  const created = await client.callTool({ name, arguments: {}, _meta: { taskMetadata: {} } });
+  return CreateTaskResultSchema.parse(created).task.taskId;
+}
+
+function startGatedTask(client: Client): Promise<string> {
+  return startTask(client, 'test.gatedJob');
 }
 
 async function waitCompleted(client: Client, taskId: string): Promise<void> {
@@ -321,56 +300,19 @@ describe('stateful HTTP transport', () => {
     const { client, transport } = await connect(url, 'Bearer a1');
     const sessionId = transport.sessionId as string;
     await transport.terminateSession();
-    const after = await fetch(url, {
-      method: 'POST',
-      headers: {
-        authorization: 'Bearer a1',
-        'mcp-session-id': sessionId,
-        'content-type': 'application/json',
-        accept: 'application/json, text/event-stream',
-      },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/list' }),
-    });
+    const after = await sessionRequest(url, 'Bearer a1', sessionId, LIST_REQUEST);
     expect(after.status).toBe(404);
     await client.close();
   });
 
   it('closes idle sessions when sessionIdleTimeoutMs is set', async () => {
     const url = await startServer({ stateless: false, sessionIdleTimeoutMs: 50 });
-    // Initialize by hand: the SDK client would hold a GET stream open, which keeps a session active.
-    const init = await fetch(url, {
-      method: 'POST',
-      headers: {
-        authorization: 'Bearer a1',
-        'content-type': 'application/json',
-        accept: 'application/json, text/event-stream',
-      },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'initialize',
-        params: {
-          protocolVersion: '2025-06-18',
-          capabilities: {},
-          clientInfo: { name: 'idle-test', version: '0.0.0' },
-        },
-      }),
-    });
+    const init = await openIdleSession(url, 'Bearer a1');
     expect(init.status).toBe(200);
-    await init.text();
-    const sessionId = init.headers.get('mcp-session-id') as string;
+    const sessionId = init.headers.get('mcp-session-id') ?? '';
     expect(sessionId).toBeTruthy();
     await new Promise((r) => setTimeout(r, 150));
-    const after = await fetch(url, {
-      method: 'POST',
-      headers: {
-        authorization: 'Bearer a1',
-        'mcp-session-id': sessionId,
-        'content-type': 'application/json',
-        accept: 'application/json, text/event-stream',
-      },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/list' }),
-    });
+    const after = await sessionRequest(url, 'Bearer a1', sessionId, LIST_REQUEST);
     expect(after.status).toBe(404);
   });
 
@@ -378,26 +320,8 @@ describe('stateful HTTP transport', () => {
     const url = await startServer({ stateless: false, maxSessions: 1 });
     const first = await connect(url, 'Bearer a1');
     try {
-      const overflow = await fetch(url, {
-        method: 'POST',
-        headers: {
-          authorization: 'Bearer a2',
-          'content-type': 'application/json',
-          accept: 'application/json, text/event-stream',
-        },
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: 1,
-          method: 'initialize',
-          params: {
-            protocolVersion: '2025-06-18',
-            capabilities: {},
-            clientInfo: { name: 'overflow', version: '0.0.0' },
-          },
-        }),
-      });
+      const overflow = await openIdleSession(url, 'Bearer a2');
       expect(overflow.status).toBe(503);
-      await overflow.text();
     } finally {
       await first.client.close();
     }
@@ -405,53 +329,14 @@ describe('stateful HTTP transport', () => {
 
   it('evicts the oldest idle session at maxSessions instead of locking out new clients', async () => {
     const url = await startServer({ stateless: false, maxSessions: 1 });
-    const initBody = JSON.stringify({
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'initialize',
-      params: {
-        protocolVersion: '2025-06-18',
-        capabilities: {},
-        clientInfo: { name: 'idle-client', version: '0.0.0' },
-      },
-    });
-    const headers = (auth: string) => ({
-      authorization: auth,
-      'content-type': 'application/json',
-      accept: 'application/json, text/event-stream',
-    });
-
-    // Session 1 initializes via POST and walks away without opening a GET stream or sending DELETE
-    const first = await fetch(url, {
-      method: 'POST',
-      headers: headers('Bearer a1'),
-      body: initBody,
-    });
+    const first = await openIdleSession(url, 'Bearer a1');
     expect(first.status).toBe(200);
-    const firstSessionId = first.headers.get('mcp-session-id');
-    expect(firstSessionId).toBeTruthy();
-    await first.text();
-
-    // Wait a tick for reply.raw 'close' to decrement inFlight back to 0
-    await new Promise((r) => setTimeout(r, 20));
-
-    // Session 2 arrives at capacity: should evict idle session 1 and succeed (200)
-    const second = await fetch(url, {
-      method: 'POST',
-      headers: headers('Bearer a2'),
-      body: initBody,
-    });
+    const sessionId = first.headers.get('mcp-session-id') ?? '';
+    expect(sessionId).toBeTruthy();
+    const second = await openIdleSession(url, 'Bearer a2');
     expect(second.status).toBe(200);
-    await second.text();
-
-    // Evicted session 1 now returns 404
-    const stale = await fetch(url, {
-      method: 'POST',
-      headers: { ...headers('Bearer a1'), 'mcp-session-id': firstSessionId ?? '' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
-    });
+    const stale = await sessionRequest(url, 'Bearer a1', sessionId, LIST_REQUEST);
     expect(stale.status).toBe(404);
-    await stale.text();
   });
 });
 
@@ -517,15 +402,6 @@ async function waitFor(check: () => boolean | Promise<boolean>): Promise<void> {
   throw new Error('condition not reached');
 }
 
-async function startGatedTask(client: Client): Promise<string> {
-  const created = (await client.callTool({
-    name: 'test.gatedJob',
-    arguments: {},
-    _meta: { taskMetadata: {} },
-  } as never)) as unknown as { task: { taskId: string } };
-  return created.task.taskId;
-}
-
 describe('default stateless idempotency over HTTP', () => {
   it('replays a retried key instead of running the handler again', async () => {
     charges = 0;
@@ -558,34 +434,8 @@ describe('default stateless idempotency over HTTP', () => {
 describe('live config after registration (as in 0.7.3)', () => {
   it('reads fields set on the config object after registration; the default store stays shared', async () => {
     charges = 0;
-    const registry = new CapabilityRegistry();
-    registry.register(echo);
-    registry.register(charge);
-    const ctx = createTestContext({ entities: [mcpTaskEntity] });
-    const config: McpServerConfig = {
-      registry,
-      db: {} as McpServerConfig['db'],
-      authAdapter: { authenticate: async (header) => principalFor(header) },
-      createDependencies: (auth): ContextDependencies => ({
-        auth,
-        data: ctx.data,
-        events: ctx.events,
-        flows: ctx.flows,
-        audit: ctx.audit,
-        logger: ctx.logger,
-        time: ctx.time,
-        config: ctx.config,
-        translations: ctx.translations,
-        ai: ctx.ai,
-      }),
-    };
-    const app = Fastify();
-    apps.push(app);
-    await registerMcpOnFastify(app, config, {});
-    await app.listen({ host: '127.0.0.1', port: 0 });
-    const address = app.server.address();
-    if (!address || typeof address === 'string') throw new Error('no address');
-    const url = new URL(`http://127.0.0.1:${address.port}/mcp`);
+    const config = buildConfig([echo, charge]);
+    const url = await startConfiguredServer({}, config);
 
     // Mutated after registration: stateless requests must see it.
     const calls: string[] = [];
@@ -663,6 +513,8 @@ describe('stateful session capacity (fair share applies only at capacity)', () =
     expect((await openIdleSession(url, 'Bearer c')).status).toBe(200);
     expect((await sessionRequest(url, 'Bearer b', bob, LIST_REQUEST)).status).toBe(200);
     expect((await sessionRequest(url, 'Bearer a1', alice[0] ?? '', LIST_REQUEST)).status).toBe(404);
+    expect((await sessionRequest(url, 'Bearer a2', alice[1] ?? '', LIST_REQUEST)).status).toBe(200);
+    expect((await sessionRequest(url, 'Bearer a3', alice[2] ?? '', LIST_REQUEST)).status).toBe(200);
   });
 
   it('answers 503 only when no session is idle', async () => {
@@ -679,22 +531,6 @@ describe('stateful session capacity (fair share applies only at capacity)', () =
     } finally {
       for (const c of busy) await c.client.close();
     }
-  });
-
-  it("evicts the heaviest principal's least-recently-used idle session at global capacity", async () => {
-    const url = await startServer({ stateless: false, maxSessions: 4 });
-    const alice: string[] = [];
-    for (const token of ['Bearer a1', 'Bearer a2', 'Bearer a3']) {
-      alice.push((await openIdleSession(url, token)).headers.get('mcp-session-id') ?? '');
-    }
-    const bob = (await openIdleSession(url, 'Bearer b')).headers.get('mcp-session-id') ?? '';
-
-    // Full. Carol would hold 1; Alice holds 3 (> 1): her LRU idle session goes.
-    const carol = await openIdleSession(url, 'Bearer c');
-    expect(carol.status).toBe(200);
-    expect((await sessionRequest(url, 'Bearer a1', alice[0] ?? '', LIST_REQUEST)).status).toBe(404);
-    expect((await sessionRequest(url, 'Bearer a2', alice[1] ?? '', LIST_REQUEST)).status).toBe(200);
-    expect((await sessionRequest(url, 'Bearer b', bob, LIST_REQUEST)).status).toBe(200);
   });
 
   it('below its fair share, a caller falls back to the LRU idle session of anyone (as before)', async () => {
@@ -1034,6 +870,7 @@ function unmigratedTaskStore(): {
     return {
       create: call('create'),
       update: call('update'),
+      updateWhere: call('updateWhere'),
       findById: call('findById'),
       findMany: call('findMany'),
     };
@@ -1042,21 +879,217 @@ function unmigratedTaskStore(): {
     store,
     sql,
     createDependencies: (auth) => ({
-      auth,
+      ...dependenciesFor(store, auth),
       data: { ...store.data, McpTask: repoFor(auth) } as never,
-      events: store.events,
-      flows: store.flows,
-      audit: store.audit,
-      logger: store.logger,
-      time: store.time,
-      config: store.config,
-      translations: store.translations,
       ai: store.ai,
     }),
   };
 }
 
 describe('task session binding (default: in process memory, no migration)', () => {
+  it.each([
+    mcpTaskEntity,
+    mcpTaskEntityWithSessionBinding,
+  ])('keeps tenant scoping with a nullable tenant_id for authenticated tenantless jobs', (entity) => {
+    expect(entity.tenantScoped).toBe(true);
+    const columns = getTableConfig(generateDrizzleSchema(entity)).columns;
+    expect(columns.find((c) => c.name === 'tenant_id')?.notNull).toBe(false);
+  });
+
+  it('refuses task creation before writing to a repository without atomic updates', async () => {
+    const url = await startServer({ stateless: false });
+    const { client } = await connect(url, 'Bearer a1');
+    try {
+      const repo = taskRepo();
+      repo.updateWhere = undefined;
+      const create = vi.spyOn(repo, 'create');
+      await expect(startTask(client)).rejects.toThrow(/atomic updateWhere/);
+      expect(create).not.toHaveBeenCalled();
+      expect(getMcpTaskRegistryStats().boundTasks).toBe(0);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('validates task notifications and reads with a database-null status message', async () => {
+    const url = await startServer({ stateless: false });
+    const { client } = await connect(url, 'Bearer a1');
+    try {
+      const received = vi.fn();
+      client.setNotificationHandler(TaskStatusNotificationSchema, received);
+      const taskId = await startGatedTask(client);
+      await taskRepo().update(taskId, { statusMessage: null });
+      const get = await client.request(
+        { method: 'tasks/get', params: { taskId } },
+        GetTaskResultSchema,
+      );
+      expect(get).not.toHaveProperty('statusMessage');
+      openGates();
+      await waitFor(() => received.mock.calls.length > 0);
+      expect(received.mock.calls[0]?.[0].params).toMatchObject({ taskId, status: 'completed' });
+      await taskRepo().update(taskId, { statusMessage: 'Ready' });
+      const list = await client.request(
+        { method: 'tasks/list', params: {} },
+        ListTasksResultSchema,
+      );
+      expect(list.tasks[0]?.statusMessage).toBe('Ready');
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('lists SQL-null tasks only for their tenantless owner and omits null status messages', async () => {
+    const { store, sql, createDependencies } = unmigratedTaskStore();
+    const url = await startServer({ stateless: true }, { createDependencies }, store);
+    await insertLegacyRow(store);
+    const { client } = await connect(url, 'Bearer tenantless');
+    const tenant = await connect(url, 'Bearer a1');
+    try {
+      const taskId = await startGatedTask(client);
+      const repo = taskRepo(store);
+      const row = await repo.findById(taskId);
+      expect(row.tenantId).toBeNull();
+      await repo.update(taskId, { statusMessage: null, ttlMs: null });
+      const get = await client.request(
+        { method: 'tasks/get', params: { taskId } },
+        GetTaskResultSchema,
+      );
+      expect(get).not.toHaveProperty('statusMessage');
+      expect(get.ttl).toBeNull();
+      const list = await client.request(
+        { method: 'tasks/list', params: {} },
+        ListTasksResultSchema,
+      );
+      expect(list.tasks).toEqual([get]);
+      // Keep this query compatible with core 0.8.12, which binds null with equality.
+      const listing = sql.find((q) => q.includes('where') && q.includes('"user_id" ='));
+      expect(listing).toMatch(/order by .*"tenant_id" desc/);
+      expect(listing).not.toMatch(/"tenant_id" =/);
+      await expectTaskReadable(tenant.client, 'legacy-task');
+      for (const [caller, id] of [
+        [tenant.client, taskId],
+        [client, 'legacy-task'],
+      ] as const) {
+        await expect(
+          caller.request(
+            { method: 'tasks/cancel', params: { taskId: id } },
+            CancelTaskResultSchema,
+          ),
+        ).rejects.toThrow(/task\.forbidden/);
+        const listed = await caller.request(
+          { method: 'tasks/list', params: {} },
+          ListTasksResultSchema,
+        );
+        expect(listed.tasks.map((t) => t.taskId)).not.toContain(id);
+      }
+      const cancelled = await client.request(
+        { method: 'tasks/cancel', params: { taskId } },
+        CancelTaskResultSchema,
+      );
+      expect(cancelled.status).toBe('cancelled');
+      expect(
+        sql.some(
+          (q) =>
+            q.includes('update "mcp_task"') && /where .*"status" = .*"tenant_id" is null/.test(q),
+        ),
+      ).toBe(true);
+    } finally {
+      await client.close();
+      await tenant.client.close();
+    }
+  });
+
+  it.each([
+    true,
+    false,
+  ])('reuses the cancellation claim when a row is returned (%s)', async (returnsRow) => {
+    const url = await startServer({ stateless: false });
+    const { client } = await connect(url, 'Bearer a1');
+    try {
+      const taskId = await startGatedTask(client);
+      const repo = taskRepo();
+      const read = vi.spyOn(repo, 'findById');
+      const updateWhere = repo.updateWhere.bind(repo);
+      const claim = vi.spyOn(repo, 'updateWhere').mockImplementation(async (...args: any[]) => {
+        const result = await updateWhere(...args);
+        return returnsRow ? result : { matched: result.matched };
+      });
+      const cancel = () =>
+        client.request({ method: 'tasks/cancel', params: { taskId } }, CancelTaskResultSchema);
+      expect((await cancel()).status).toBe('cancelled');
+      expect(read).toHaveBeenCalledTimes(returnsRow ? 1 : 2);
+      read.mockClear();
+      expect((await cancel()).status).toBe('cancelled');
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(claim).toHaveBeenCalledTimes(1);
+    } finally {
+      openGates();
+      await client.close();
+    }
+  });
+
+  it.each([
+    'completed',
+    'cancelled',
+  ])('preserves the first terminal write when %s loses a race', async (loser) => {
+    const onMcpToolCall = vi.fn();
+    const url = await startServer({ stateless: false }, { onMcpToolCall });
+    const { client } = await connect(url, 'Bearer a1');
+    const repo = taskRepo();
+    const entered = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const done = Promise.withResolvers<void>();
+    // Pause the losing write after its caller has already observed "working".
+    for (const method of ['update', 'updateWhere']) {
+      const write = repo[method].bind(repo);
+      vi.spyOn(repo, method).mockImplementation(async (...args: any[]) => {
+        if (args.at(-1).status !== loser) return write(...args);
+        entered.resolve();
+        await resume.promise;
+        try {
+          return await write(...args);
+        } finally {
+          done.resolve();
+        }
+      });
+    }
+    try {
+      const taskId = await startGatedTask(client);
+      const cancel = () =>
+        client.request({ method: 'tasks/cancel', params: { taskId } }, CancelTaskResultSchema);
+      if (loser === 'completed') {
+        openGates();
+        await entered.promise;
+        expect((await cancel()).status).toBe('cancelled');
+      } else {
+        const pending = cancel();
+        await entered.promise;
+        openGates();
+        await waitCompleted(client, taskId);
+        resume.resolve();
+        expect((await pending).status).toBe('completed');
+      }
+      resume.resolve();
+      await done.promise;
+      await waitFor(() => onMcpToolCall.mock.calls.length > 0);
+      const row = await repo.findById(taskId);
+      if (loser === 'completed') {
+        expect(row.status).toBe('cancelled');
+        expect(row.payloadJson).toBeUndefined();
+        expect(onMcpToolCall.mock.calls[0]?.[0]).toMatchObject({
+          status: 'error',
+          errorCode: 'cancelled',
+        });
+      } else {
+        expect(row.status).toBe('completed');
+        expect(row.payloadJson).toEqual({ done: true });
+      }
+    } finally {
+      resume.resolve();
+      await client.close();
+    }
+  });
+
   it('generates no session_binding column for the default entity', () => {
     const columns = getTableConfig(generateDrizzleSchema(mcpTaskEntity)).columns.map((c) => c.name);
     expect(columns).not.toContain('session_binding');
@@ -1102,28 +1135,17 @@ describe('task session binding (default: in process memory, no migration)', () =
     expect(sql.filter((q) => q.includes('session_binding'))).toEqual([]);
   });
 
-  it('keeps tasks inside the session that created them, even after collection', async () => {
+  it.each([
+    false,
+    true,
+  ])('isolates a task until session DELETE (collected: %s)', async (collected) => {
     const url = await startServer({ stateless: false });
     const one = await connect(url, 'Bearer a1');
     const two = await connect(url, 'Bearer a2');
     try {
       const taskId = await startTask(one.client);
       await waitCompleted(one.client, taskId);
-      await expectTaskReadable(one.client, taskId);
-      await expectTaskHidden(two.client, taskId);
-    } finally {
-      await one.client.close();
-      await two.client.close();
-    }
-  });
-
-  it('releases tasks to the user + tenant check when the client DELETEs its session', async () => {
-    const url = await startServer({ stateless: false });
-    const one = await connect(url, 'Bearer a1');
-    const two = await connect(url, 'Bearer a2');
-    try {
-      const taskId = await startTask(one.client);
-      await waitCompleted(one.client, taskId);
+      if (collected) await expectTaskReadable(one.client, taskId);
       await expectTaskHidden(two.client, taskId);
       await one.transport.terminateSession();
       await expectTaskReadable(two.client, taskId);
@@ -1178,36 +1200,32 @@ describe('task session binding (default: in process memory, no migration)', () =
     }
   });
 
-  it('releases a force-evicted binding after its TTL (no leak)', async () => {
-    configureTaskSessionBindingsForTests({ ttlMs: 50 });
-    const url = await startServer({ stateless: false, maxSessions: 1 });
+  it.each([
+    'inherited',
+    'explicit',
+  ])('releases a sibling-evicted binding after its %s TTL', async (source) => {
+    if (source === 'inherited') configureTaskSessionBindingsForTests({ ttlMs: 50 });
+    const url = await startServer({
+      stateless: false,
+      maxSessions: 1,
+      ...(source === 'explicit' && { evictedTaskRetentionMs: 50 }),
+    });
     const sessionA = await initRawSession(url, 'Bearer a1');
     const taskId = await rawStartTask(url, 'Bearer a1', sessionA);
     openGates();
     await waitFor(async () => (await taskRepo().findById(taskId))?.status === 'completed');
+    // Pin only the binding clock. Network requests and SDK timers still run normally.
+    const evictedAt = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(evictedAt);
     const b = await connect(url, 'Bearer a2');
     try {
+      clock.mockReturnValue(evictedAt + 49);
       await expectTaskHidden(b.client, taskId);
-      await new Promise((r) => setTimeout(r, 80));
+      clock.mockReturnValue(evictedAt + 50);
       await expectTaskReadable(b.client, taskId);
       expect(getMcpTaskRegistryStats().boundTasks).toBe(0);
     } finally {
-      await b.client.close();
-    }
-  });
-
-  it('honours evictedTaskRetentionMs for a same-principal eviction', async () => {
-    const url = await startServer({ stateless: false, maxSessions: 1, evictedTaskRetentionMs: 50 });
-    const sessionA = await initRawSession(url, 'Bearer a1');
-    const taskId = await rawStartTask(url, 'Bearer a1', sessionA);
-    openGates();
-    await waitFor(async () => (await taskRepo().findById(taskId))?.status === 'completed');
-    const b = await connect(url, 'Bearer a2');
-    try {
-      await expectTaskHidden(b.client, taskId);
-      await new Promise((r) => setTimeout(r, 80));
-      await expectTaskReadable(b.client, taskId);
-    } finally {
+      clock.mockRestore();
       await b.client.close();
     }
   });
@@ -1419,7 +1437,7 @@ describe('session live-task cap (maxLiveTasksPerSession)', () => {
   });
 
   it('can be raised above the default 1,000', async () => {
-    setMcpMaxLiveTasksPerSessionForTests(1);
+    configureTaskSessionBindingsForTests({ maxPerSession: 1 });
     const url = await startServer({ stateless: false }, { maxLiveTasksPerSession: 3 });
     const { client } = await connect(url, 'Bearer a1');
     try {
@@ -1439,22 +1457,9 @@ describe('session live-task cap', () => {
     },
     async close() {},
   };
-  const fakeDb = {
-    insert: () => ({ values: () => ({ returning: async () => [{ id: 'job-1' }] }) }),
-    update: () => ({ set: () => ({ where: async () => [] }) }),
-  };
-
-  async function queueTask(client: Client): Promise<string> {
-    const queued = (await client.callTool({
-      name: 'test.quickJob',
-      arguments: {},
-      _meta: { taskMetadata: {} },
-    } as never)) as { content: Array<{ text: string }> };
-    return (JSON.parse(queued.content[0]?.text ?? '{}') as { taskId?: string }).taskId ?? '';
-  }
 
   it('rejects new tasks with task.session_capacity when the session is full of running tasks', async () => {
-    setMcpMaxLiveTasksPerSessionForTests(2);
+    configureTaskSessionBindingsForTests({ maxPerSession: 2 });
     const url = await startServer({ stateless: false });
     const one = await connect(url, 'Bearer a1');
     const two = await connect(url, 'Bearer a2');
@@ -1484,7 +1489,7 @@ describe('session live-task cap', () => {
   });
 
   it('admits exactly the cap under concurrent creates', async () => {
-    setMcpMaxLiveTasksPerSessionForTests(1);
+    configureTaskSessionBindingsForTests({ maxPerSession: 1 });
     const url = await startServer({ stateless: false });
     const { client } = await connect(url, 'Bearer a1');
     try {
@@ -1504,18 +1509,44 @@ describe('session live-task cap', () => {
     }
   });
 
-  it('counts queued (worker) tasks until their row is terminal', async () => {
-    setMcpMaxLiveTasksPerSessionForTests(1);
+  it('stores and returns the same sanitized error when queue publication fails', async () => {
+    const publish = vi.fn().mockRejectedValue(new Error('private queue detail'));
     const url = await startServer(
       { stateless: false },
-      { jobQueue: jobQueue as never, db: fakeDb as never },
+      { jobQueue: { ...jobQueue, publish } as never, db: queuedJobDb() },
+    );
+    const { client } = await connect(url, 'Bearer a1');
+    try {
+      const result = await client.callTool({
+        name: 'test.quickJob',
+        arguments: {},
+        _meta: { taskMetadata: {} },
+      });
+      expect(publish).toHaveBeenCalledOnce();
+      expect(result.isError).toBe(true);
+      const content = result.content as Array<{ text: string }>;
+      const errorJson = JSON.parse(content[0]?.text ?? '');
+      expect(errorJson).toEqual({ code: 'dispatch_failed', message: 'An internal error occurred' });
+      const row = await taskRepo().findById(publish.mock.calls[0]?.[0].id);
+      expect(row.status).toBe('failed');
+      expect(row.errorJson).toEqual(errorJson);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('counts queued (worker) tasks until their row is terminal', async () => {
+    configureTaskSessionBindingsForTests({ maxPerSession: 1 });
+    const url = await startServer(
+      { stateless: false },
+      { jobQueue: jobQueue as never, db: queuedJobDb() },
     );
     const one = await connect(url, 'Bearer a1');
     const two = await connect(url, 'Bearer a2');
     try {
-      const queuedId = await queueTask(one.client);
+      const queuedId = await startTask(one.client);
       expect(queuedId).not.toBe('');
-      await expect(queueTask(one.client)).rejects.toThrow(/task\.session_capacity/);
+      await expect(startTask(one.client)).rejects.toThrow(/task\.session_capacity/);
       await expect(
         two.client.request(
           { method: 'tasks/get', params: { taskId: queuedId } },
@@ -1525,7 +1556,7 @@ describe('session live-task cap', () => {
 
       // A worker completes the job (row becomes terminal): the slot is reclaimed.
       await taskRepo().update(queuedId, { status: 'completed', updatedAt: new Date() });
-      expect(await queueTask(one.client)).not.toBe('');
+      expect(await startTask(one.client)).not.toBe('');
     } finally {
       await one.client.close();
       await two.client.close();
@@ -1533,23 +1564,23 @@ describe('session live-task cap', () => {
   });
 
   it('reclaims every finished queued task, not only the first 100 in creation order', async () => {
-    setMcpMaxLiveTasksPerSessionForTests(120);
+    configureTaskSessionBindingsForTests({ maxPerSession: 120 });
     const url = await startServer(
       { stateless: false },
-      { jobQueue: jobQueue as never, db: fakeDb as never },
+      { jobQueue: jobQueue as never, db: queuedJobDb() },
     );
     const { client } = await connect(url, 'Bearer a1');
     try {
       const ids: string[] = [];
-      for (let i = 0; i < 120; i++) ids.push(await queueTask(client));
-      await expect(queueTask(client)).rejects.toThrow(/task\.session_capacity/);
+      for (let i = 0; i < 120; i++) ids.push(await startTask(client));
+      await expect(startTask(client)).rejects.toThrow(/task\.session_capacity/);
       // The first 100 are long-running; the 20 created after them finish in a worker.
       for (const id of ids.slice(100)) {
         await taskRepo().update(id, { status: 'completed', updatedAt: new Date() });
       }
       // All 20 slots come back.
-      for (let i = 0; i < 20; i++) expect(await queueTask(client)).not.toBe('');
-      await expect(queueTask(client)).rejects.toThrow(/task\.session_capacity/);
+      for (let i = 0; i < 20; i++) expect(await startTask(client)).not.toBe('');
+      await expect(startTask(client)).rejects.toThrow(/task\.session_capacity/);
     } finally {
       await client.close();
     }
@@ -1768,38 +1799,8 @@ describe('Host and Origin validation', () => {
     async () => {
       if (!LAN_ADDRESS) return;
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-      const startLan = async (options: RegisterMcpOnFastifyOptions): Promise<URL> => {
-        const registry = new CapabilityRegistry();
-        registry.register(echo);
-        const ctx = createTestContext({ entities: [mcpTaskEntity] });
-        const lan = Fastify();
-        apps.push(lan);
-        await registerMcpOnFastify(
-          lan,
-          {
-            registry,
-            db: {} as McpServerConfig['db'],
-            authAdapter: { authenticate: async (header) => principalFor(header) },
-            createDependencies: (auth): ContextDependencies => ({
-              auth,
-              data: ctx.data,
-              events: ctx.events,
-              flows: ctx.flows,
-              audit: ctx.audit,
-              logger: ctx.logger,
-              time: ctx.time,
-              config: ctx.config,
-              translations: ctx.translations,
-              ai: ctx.ai,
-            }),
-          },
-          options,
-        );
-        await lan.listen({ host: LAN_ADDRESS, port: 0 });
-        const address = lan.server.address();
-        if (!address || typeof address === 'string') throw new Error('no address');
-        return new URL(`http://${LAN_ADDRESS}:${address.port}/mcp`);
-      };
+      const startLan = (options: RegisterMcpOnFastifyOptions) =>
+        startConfiguredServer(options, buildConfig([echo]), LAN_ADDRESS);
       const send = (url: URL, host: string, origin?: string) =>
         rawRequest(url, {
           method: 'POST',

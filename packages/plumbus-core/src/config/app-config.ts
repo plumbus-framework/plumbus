@@ -4,8 +4,8 @@ import { z } from 'zod';
 import { DataValidationError } from '../errors/index.js';
 import { importAppConfigModule } from '../runtime/ts-loader.js';
 import type { PlumbusConfig } from '../types/config.js';
-import { type ConfigLoadOptions, loadConfig } from './loader.js';
-import { mergeConfig, parseConfigOverrides } from './overrides.js';
+import { type ConfigLoadOptions, loadConfig, loadEnvironmentConfig } from './loader.js';
+import { type ConfigOverrides, mergeConfig, parseConfigOverrides } from './overrides.js';
 
 /** File < environment < explicit options. CLI environment remains authoritative. */
 export async function loadAppConfig(
@@ -14,7 +14,7 @@ export async function loadAppConfig(
   moduleOptions: { javascriptOnly?: boolean } = {},
 ): Promise<PlumbusConfig> {
   const env = options.env ?? process.env;
-  let file = {};
+  let file: ConfigOverrides = {};
   const root =
     existsSync(resolve(cwd, 'backend/package.json')) && !existsSync(resolve(cwd, 'app'))
       ? resolve(cwd, 'backend')
@@ -52,11 +52,17 @@ export async function loadAppConfig(
     options.environment ??
     env.PLUMBUS_ENV ??
     (env.NODE_ENV === 'test' ? 'development' : env.NODE_ENV) ??
-    (file as ConfigLoadOptions).environment ??
+    file.environment ??
     'development';
   const parsedEnvironment = z.enum(['development', 'staging', 'production']).parse(environment);
   let config = mergeConfig(loadConfig({ env: {}, environment: parsedEnvironment }), file);
-  const fromEnv = loadConfig({ env, environment: parsedEnvironment });
+  const { env: _env, ...explicit } = options;
+  const overrides = parseConfigOverrides(explicit);
+  const fromEnv = loadEnvironmentConfig(
+    { env, environment: parsedEnvironment },
+    mergeConfig(file, { ai: overrides.ai, aiProviders: overrides.aiProviders }),
+  );
+  parseConfigOverrides({ queue: fromEnv.queue });
   const fieldEnv: Record<string, Record<string, string[]>> = {
     database: {
       host: ['DATABASE_HOST', 'DB_HOST', 'PGHOST'],
@@ -106,8 +112,7 @@ export async function loadAppConfig(
   if (fromEnv.aiProviders) config = mergeConfig(config, { aiProviders: fromEnv.aiProviders });
   if (env.PLUMBUS_COMPLIANCE_PROFILES !== undefined)
     config.complianceProfiles = fromEnv.complianceProfiles;
-  const { env: _env, ...explicit } = options;
-  config = mergeConfig(config, parseConfigOverrides(explicit));
+  config = mergeConfig(config, overrides);
   config.environment = parsedEnvironment;
   parseConfigOverrides(config);
   return config;

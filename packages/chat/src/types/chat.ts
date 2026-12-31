@@ -33,11 +33,12 @@ export interface ChatConfig {
    * `messageContent` controls where turn TEXT lives:
    *   - `'server'`: `chat_turn.content` is written by the runtime (default).
    *   - `'client'`: `chat_turn.content` is left empty; the browser owns the prose
-   *     and re-sends prior messages via `clientHistory` each turn.
+   *     and re-sends prior messages via `clientHistory` each turn. Confirmation
+   *     proposals are refused because resuming requires a stored transcript.
    *
    * `saveToDb` controls whether the runtime touches the chat tables AT ALL:
    *   - `true` (default): `chat_session` + `chat_turn` rows are written;
-   *     cooldowns + per-session/per-user/per-tenant budgets + pending actions
+   *     cooldowns + per-session/per-user/per-tenant budgets + server-mode pending actions
    *     + audit trail all work. Server-authoritative state.
    *   - `false`: no chat-table writes. Sessions are ephemeral (client owns
    *     `sessionId` generation); the runtime skips `loadSession`,

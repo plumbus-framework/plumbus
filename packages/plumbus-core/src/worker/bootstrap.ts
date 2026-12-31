@@ -1,3 +1,4 @@
+import { createConsoleLogger } from '../observability/console-logger.js';
 import type { EventDeadLetterInfo, EventDeliveryOptions } from '../events/index.js';
 import { sweepFailedFlows } from '../flows/index.js';
 import { createJobDispatchService, publishPendingJobs } from '../jobs/index.js';
@@ -41,6 +42,8 @@ import type { StepExecutorDeps } from '../flows/step-executor.js';
 import { createFlowTriggerHandler } from '../flows/triggers.js';
 import type { PlumbusMetrics } from '../observability/metrics.js';
 import { registerCapabilityConsumers } from '../runtime/register-consumers.js';
+import type { IdempotencyStore } from '../idempotency/index.js';
+import { FlowStepType } from '../types/index.js';
 import type { AuditService } from '../types/audit.js';
 import type { PlumbusConfig } from '../types/config.js';
 import type { AIService, DataService, LoggerService } from '../types/context.js';
@@ -189,6 +192,8 @@ export interface WorkerPoolConfig {
   onFlowStepEnqueue?: (executionId: string, correlationId?: string) => Promise<void>;
   /** Capability registry for auto consumer registration. */
   capabilities?: CapabilityRegistry;
+  /** Store for keyed nested capability calls from jobs, event handlers and flow steps. */
+  idempotencyStore?: IdempotencyStore;
   /** Entity registry for auto consumer registration. */
   entities?: EntityRegistry;
   /** Sync MCP task status when MCP-sourced jobs complete (optional @plumbus/mcp). */
@@ -308,7 +313,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
   const deadLetterSweepIntervalMs = Number.isFinite(deadLetterSweepIntervalMsConfig)
     ? Math.max(0, deadLetterSweepIntervalMsConfig)
     : 0;
-  const logger = poolConfig.logger ?? createWorkerLogger();
+  const logger = poolConfig.logger ?? createConsoleLogger('[plumbus:worker]');
   const metrics = poolConfig.metrics;
   const eventRegistry = poolConfig.eventRegistry;
   const configuredFlowConcurrency = resolveFlowConcurrency(
@@ -359,17 +364,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
 
   const jobEventWorker =
     enableEventWorker && jobsQueue !== queue
-      ? createEventWorker({
-          ...(poolConfig.eventDelivery ?? poolConfig.config.workers?.eventDelivery),
-          onEventDeadLetter: poolConfig.onEventDeadLetter,
-          db,
-          queue: jobsQueue,
-          consumers,
-          idempotency,
-          audit: workerAudit,
-          logger,
-          metrics,
-        })
+      ? createEventWorker({ ...eventWorkerConfig, queue: jobsQueue })
       : null;
 
   // Flow engine + scheduler
@@ -421,6 +416,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
       db,
       config: poolConfig.config,
       flowEngine,
+      idempotencyStore: poolConfig.idempotencyStore,
       aiService: poolConfig.aiService,
       logger,
       metrics,
@@ -429,11 +425,14 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
     });
   }
 
-  // Auto-register flow trigger consumer for all event-triggered flows
+  // One consumer handles both new executions and tenant-scoped wait resumes.
   const triggerEventTypes = new Set<string>();
   for (const flow of flows.getAll()) {
     if (flow.trigger?.event) {
       triggerEventTypes.add(flow.trigger.event);
+    }
+    for (const step of flow.steps) {
+      if (step.type === FlowStepType.Wait) triggerEventTypes.add(step.event);
     }
   }
   if (triggerEventTypes.size > 0) {
@@ -554,14 +553,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
         }
         if (claimed.length === 0) return;
 
-        const systemAuth = {
-          userId: 'system-flow-runner',
-          roles: ['system'],
-          scopes: [],
-          provider: 'worker',
-        };
-
-        const baseCtx = buildFlowRunnerContext(systemAuth);
+        const baseCtx = buildFlowRunnerContext();
 
         async function drainClaimedRow(row: (typeof claimed)[number]): Promise<void> {
           if (stopping) {
@@ -571,29 +563,9 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
           }
           let lastStatus: string = FlowStatus.Running;
           try {
-            // Drain consecutive in-flow steps in a single tick.
-            //
-            // Why: claimNext() acquires a lease (status='running',
-            // lease_expires_at = now()+leaseDurationMs) for the whole flow
-            // execution row. runNext() runs ONE step and, on normal
-            // advancement (next sequential step, parallel completion, or
-            // conditional branch), updates currentStep but intentionally
-            // leaves status='running' and the lease intact. If we returned
-            // here after a single step, the row would sit idle until the
-            // lease expired (default 5 min) before claimNext() picked it up
-            // again — producing multi-minute "no errors, no progress" gaps
-            // between successive steps of the same flow execution.
-            //
-            // Looping while status === Running means the worker that holds
-            // the lease keeps running steps until the flow either Waits
-            // (event/delay), Completes, Fails, or is Cancelled. Heartbeats
-            // inside runNext extend the lease while a step is executing;
-            // between steps the lease is still valid because we never
-            // released it. A hard cap (`maxStepsPerCycle`) bounds the loop
-            // so a runaway conditional/loop in a flow can't monopolise the
-            // worker forever — when the cap is hit we break, the lease will
-            // expire normally and another claim cycle (or the same worker)
-            // will pick the row up.
+            // runNext advances one step and heartbeats while it runs. It retains
+            // the lease between steps, so stopping early can stall work until expiry.
+            // Cap the drain so a looping flow cannot monopolize this worker.
             const maxStepsPerCycle = 1000;
             let stepsRun = 0;
             while (stepsRun < maxStepsPerCycle && !stopping) {
@@ -717,6 +689,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
           },
           {
             jobs,
+            idempotencyStore: poolConfig.idempotencyStore,
             flows: createFlowService(flowEngine, systemAuth, flows),
             ai: poolConfig.aiService,
             logger,
@@ -746,6 +719,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
       data: dataService,
       events: eventService,
       jobs,
+      idempotencyStore: poolConfig.idempotencyStore,
       flows: createFlowService(flowEngine, systemAuth, flows),
       ai: poolConfig.aiService,
       audit: systemAudit,
@@ -764,11 +738,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
           logger,
           metrics,
           acquireSlot: acquireFlowSlot,
-          onReenqueue: poolConfig.onFlowStepEnqueue
-            ? async (executionId) => {
-                await poolConfig.onFlowStepEnqueue?.(executionId);
-              }
-            : undefined,
+          onReenqueue: poolConfig.onFlowStepEnqueue?.bind(poolConfig),
         })
       : null;
 
@@ -870,11 +840,6 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
     async start() {
       if (running) return;
 
-      // Schema preflight: 0.3.0 added `lease_owner` and `lease_expires_at`
-      // to flow_executions. Consumers who upgrade `@plumbus/core` but skip
-      // `plumbus migrate apply` would otherwise hit a cryptic UPDATE error
-      // on the first claim cycle. Probe the columns once at startup and
-      // emit an actionable error instead.
       if (enableFlowRunner) {
         await assertFlowLeaseColumns(db);
       }
@@ -1196,24 +1161,4 @@ async function settlesWithin(promises: Promise<unknown>[], ms: number): Promise<
   } finally {
     if (timeoutHandle) clearTimeout(timeoutHandle);
   }
-}
-
-// ── Worker Logger ──
-
-function createWorkerLogger(): LoggerService {
-  const prefix = '[plumbus:worker]';
-  return {
-    debug(message, metadata) {
-      console.debug(`${prefix} ${message}`, metadata ? JSON.stringify(metadata) : '');
-    },
-    info(message, metadata) {
-      console.info(`${prefix} ${message}`, metadata ? JSON.stringify(metadata) : '');
-    },
-    warn(message, metadata) {
-      console.warn(`${prefix} ${message}`, metadata ? JSON.stringify(metadata) : '');
-    },
-    error(message, metadata) {
-      console.error(`${prefix} ${message}`, metadata ? JSON.stringify(metadata) : '');
-    },
-  };
 }

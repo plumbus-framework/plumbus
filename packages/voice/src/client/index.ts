@@ -94,12 +94,7 @@ interface SpeechSynthesisLike {
   getVoices?(): SpeechSynthesisVoiceLike[];
 }
 
-function getBrowserSpeechScope(): typeof globalThis & {
-  SpeechRecognition?: SpeechRecognitionConstructorLike;
-  webkitSpeechRecognition?: SpeechRecognitionConstructorLike;
-  speechSynthesis?: SpeechSynthesisLike;
-  SpeechSynthesisUtterance?: SpeechSynthesisUtteranceConstructorLike;
-} {
+function getBrowserSpeechScope() {
   return globalThis as typeof globalThis & {
     SpeechRecognition?: SpeechRecognitionConstructorLike;
     webkitSpeechRecognition?: SpeechRecognitionConstructorLike;

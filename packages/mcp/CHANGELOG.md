@@ -1,5 +1,10 @@
 # @plumbus/mcp changelog
 
+## Unreleased
+
+- Servers with a job queue omit `tasks.cancel`. Cancelling a task running elsewhere returns `task.cancel_unsupported`.
+- Before enabling tenantless tasks, migrate existing `mcp_task.tenant_id` columns to allow null values.
+
 ## 0.7.6 — 2026-12-30
 
 ### Performance & Reliability

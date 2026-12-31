@@ -7,7 +7,7 @@ import { drizzle } from 'drizzle-orm/postgres-js';
 import Fastify from 'fastify';
 import postgres from 'postgres';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createAuthRuntime } from '../../runtime/create-runtime.js';
+import { completeLogin, createTestRuntime } from '../../__tests__/runtime.js';
 import { startFakeOidcProvider } from '../../testing/fake-oidc-provider.js';
 import {
   checkAuthSchemaCompatibility,
@@ -22,7 +22,6 @@ const migrationsDir = join(dirname(fileURLToPath(import.meta.url)), '../../../mi
 const migration = (name: string) => readFileSync(join(migrationsDir, name), 'utf8');
 const MIGRATION_0001 = '0001_auth_init.sql';
 const MIGRATION_0002 = '0002_auth_login_transaction_client_bucket.sql';
-const TEST_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 const dialect = new PgDialect();
 
 type ExecuteHook = (query: string, run: () => Promise<unknown>) => Promise<unknown> | unknown;
@@ -54,8 +53,28 @@ const rowsObjectShape: ExecuteHook = async (_query, run) => ({
   rows: Array.from((await run()) as unknown[]),
 });
 
+const base = Date.parse('2026-01-01T00:00:00.000Z');
+const pending = (id: string, ms: number, clientBucket?: string | null) => ({
+  applicationId: 'app-cap',
+  stateHash: `state-${id}`,
+  browserBindingHash: `bind-${id}`,
+  providerId: 'oidc',
+  payloadEnvelope: 'env',
+  ...(clientBucket === undefined ? {} : { clientBucket }),
+  schemaVersion: 1,
+  createdAt: new Date(base + ms),
+  expiresAt: new Date(base + 600_000),
+});
+const consume = (store: ReturnType<typeof createPostgresLoginTransactionStore>, id: string) =>
+  store.consume({
+    applicationId: 'app-cap',
+    stateHash: `state-${id}`,
+    browserBindingHash: `bind-${id}`,
+    providerId: 'oidc',
+    now: new Date(base + 1_000),
+  });
+
 function sessionRecord(app: string, user: string, i: number, prefix = 'r') {
-  const base = Date.parse('2026-01-01T00:00:00.000Z');
   return {
     applicationId: app,
     sessionRef: `${prefix}-ref-${i}`,
@@ -94,17 +113,22 @@ describe.runIf(pgEnabled && Boolean(databaseUrl))('postgres auth stores', () => 
   describeSessionStoreContract('postgres', () => sessionStore);
   describeLoginTransactionStoreContract('postgres', () => transactionStore);
 
-  it('checkAuthSchemaCompatibility passes on migrated schema', async () => {
-    await expect(checkAuthSchemaCompatibility(db)).resolves.toBeUndefined();
-  });
+  describe.each([
+    ['rows array', db],
+    ['rows object', withExecuteHook(db, rowsObjectShape)],
+  ] as const)('checkAuthSchemaCompatibility with %s', (_, database) => {
+    it('passes on migrated schema', async () => {
+      await expect(checkAuthSchemaCompatibility(database)).resolves.toBeUndefined();
+    });
 
-  it('checkAuthSchemaCompatibility fails when a column is dropped', async () => {
-    await sql`ALTER TABLE auth_sessions DROP COLUMN IF EXISTS csrf_hash`;
-    try {
-      await expect(checkAuthSchemaCompatibility(db)).rejects.toThrow(/csrf_hash/);
-    } finally {
-      await sql`ALTER TABLE auth_sessions ADD COLUMN IF NOT EXISTS csrf_hash text NOT NULL DEFAULT ''`;
-    }
+    it('fails when a column is dropped', async () => {
+      await sql`ALTER TABLE auth_sessions DROP COLUMN IF EXISTS csrf_hash`;
+      try {
+        await expect(checkAuthSchemaCompatibility(database)).rejects.toThrow(/csrf_hash/);
+      } finally {
+        await sql`ALTER TABLE auth_sessions ADD COLUMN IF NOT EXISTS csrf_hash text NOT NULL DEFAULT ''`;
+      }
+    });
   });
 
   it('checkAuthSchemaCompatibility only warns (recommends migration 0002) when client_bucket is missing', async () => {
@@ -124,38 +148,7 @@ describe.runIf(pgEnabled && Boolean(databaseUrl))('postgres auth stores', () => 
     await expect(checkAuthSchemaCompatibility(db)).resolves.toBeUndefined();
   });
 
-  it('checkAuthSchemaCompatibility reads node-postgres style { rows } results', async () => {
-    const rowsDb = withExecuteHook(db, rowsObjectShape);
-    await expect(checkAuthSchemaCompatibility(rowsDb)).resolves.toBeUndefined();
-    await sql`ALTER TABLE auth_sessions DROP COLUMN IF EXISTS csrf_hash`;
-    try {
-      await expect(checkAuthSchemaCompatibility(rowsDb)).rejects.toThrow(/csrf_hash/);
-    } finally {
-      await sql`ALTER TABLE auth_sessions ADD COLUMN IF NOT EXISTS csrf_hash text NOT NULL DEFAULT ''`;
-    }
-  });
-
   describe('maxOutstandingTransactions', () => {
-    const base = Date.parse('2026-01-01T00:00:00.000Z');
-    const pending = (id: string, ms: number, clientBucket?: string | null) => ({
-      applicationId: 'app-cap',
-      stateHash: `state-${id}`,
-      browserBindingHash: `bind-${id}`,
-      providerId: 'oidc',
-      payloadEnvelope: 'env',
-      ...(clientBucket === undefined ? {} : { clientBucket }),
-      schemaVersion: 1,
-      createdAt: new Date(base + ms),
-      expiresAt: new Date(base + 600_000),
-    });
-    const consume = (store: ReturnType<typeof createPostgresLoginTransactionStore>, id: string) =>
-      store.consume({
-        applicationId: 'app-cap',
-        stateHash: `state-${id}`,
-        browserBindingHash: `bind-${id}`,
-        providerId: 'oidc',
-        now: new Date(base + 1_000),
-      });
     const rowCount = async () =>
       Number((await sql`select count(*)::int as n from auth_login_transactions`)[0]?.n);
 
@@ -189,6 +182,18 @@ describe.runIf(pgEnabled && Boolean(databaseUrl))('postgres auth stores', () => 
       for (const id of ['three', 'one-again', 'four']) {
         expect(await consume(store, id)).not.toBeNull();
       }
+    });
+
+    it('makes room for the new login even when the table already exceeds the cap', async () => {
+      const uncapped = createPostgresLoginTransactionStore(db, {
+        maxOutstandingTransactions: false,
+      });
+      await uncapped.create(pending('alice', 0, 'alice'));
+      for (let i = 1; i <= 4; i++) await uncapped.create(pending(String(i), i, 'other'));
+      const store = createPostgresLoginTransactionStore(db, { maxOutstandingTransactions: 3 });
+      await store.create(pending('new', 5, 'new'));
+      expect(await rowCount()).toBe(3);
+      for (const id of ['alice', '4', 'new']) expect(await consume(store, id)).not.toBeNull();
     });
 
     it('false disables the cap; invalid caps are rejected', async () => {
@@ -472,6 +477,18 @@ describe.runIf(pgEnabled && Boolean(databaseUrl))('postgres auth stores', () => 
     });
   });
 
+  it('ignores caller-supplied database ids on both session writes', async () => {
+    const record = { ...sessionRecord('app-id', 'user', 1), id: 'not-a-uuid' };
+    await sessionStore.create(record);
+    await sessionStore.createWithSessionCap?.(
+      { ...record, sessionRef: 'ref-2', sessionIdHash: 'hash-2' },
+      2,
+    );
+    expect(await sessionStore.countForUser({ applicationId: 'app-id', userLookup: 'user' })).toBe(
+      2,
+    );
+  });
+
   it('consume is single-winner under parallel contention', async () => {
     await transactionStore.create({
       applicationId: 'app-1',
@@ -500,23 +517,12 @@ describe.runIf(pgEnabled && Boolean(databaseUrl))('postgres auth stores', () => 
   it('createWithSessionCap never exceeds maxSessionsPerUser under parallel creates on many connections', async () => {
     const keep = 3;
     const parallel = 24;
-    const base = Date.parse('2026-01-01T00:00:00.000Z');
     for (let round = 0; round < 5; round++) {
       await sql`TRUNCATE auth_sessions`;
       const results = await Promise.all(
         Array.from({ length: parallel }, (_, i) =>
           sessionStore.createWithSessionCap?.(
-            {
-              applicationId: 'app-race',
-              sessionRef: `ref-${round}-${i}`,
-              sessionIdHash: `hash-${round}-${i}`,
-              userLookup: 'user-race',
-              principalEnvelope: 'env',
-              csrfHash: `csrf-${i}`,
-              schemaVersion: 1,
-              createdAt: new Date(base + i),
-              expiresAt: new Date(base + 86_400_000),
-            },
+            sessionRecord('app-race', 'user-race', i, `race-${round}`),
             keep,
           ),
         ),
@@ -525,7 +531,6 @@ describe.runIf(pgEnabled && Boolean(databaseUrl))('postgres auth stores', () => 
         applicationId: 'app-race',
         userLookup: 'user-race',
       });
-      expect(count).toBeLessThanOrEqual(keep);
       expect(count).toBe(keep);
       const evicted = results.reduce<number>((sum, n) => sum + (n ?? 0), 0);
       expect(evicted).toBe(parallel - keep);
@@ -546,23 +551,12 @@ describe.runIf(pgEnabled && Boolean(databaseUrl))('postgres auth stores', () => 
       const rrStore = createPostgresSessionStore(rrDb);
       const keep = 3;
       const parallel = 24;
-      const base = Date.parse('2026-01-01T00:00:00.000Z');
       for (let round = 0; round < 5; round++) {
         await sql`TRUNCATE auth_sessions`;
         await Promise.all(
           Array.from({ length: parallel }, (_, i) =>
             rrStore.createWithSessionCap?.(
-              {
-                applicationId: 'app-rr',
-                sessionRef: `rr-${round}-${i}`,
-                sessionIdHash: `rr-hash-${round}-${i}`,
-                userLookup: 'user-rr',
-                principalEnvelope: 'env',
-                csrfHash: `csrf-${i}`,
-                schemaVersion: 1,
-                createdAt: new Date(base + i),
-                expiresAt: new Date(base + 86_400_000),
-              },
+              sessionRecord('app-rr', 'user-rr', i, `rr-${round}`),
               keep,
             ),
           ),
@@ -742,21 +736,10 @@ describe.runIf(pgEnabled && Boolean(databaseUrl))('postgres auth stores', () => 
 
   it('the per-user session lock does not serialize or evict other users and applications', async () => {
     const keep = 2;
-    const base = Date.parse('2026-01-01T00:00:00.000Z');
     await Promise.all(
       Array.from({ length: 12 }, (_, i) =>
         sessionStore.createWithSessionCap?.(
-          {
-            applicationId: i % 2 === 0 ? 'app-a' : 'app-b',
-            sessionRef: `ref-${i}`,
-            sessionIdHash: `hash-${i}`,
-            userLookup: `user-${i % 3}`,
-            principalEnvelope: 'env',
-            csrfHash: `csrf-${i}`,
-            schemaVersion: 1,
-            createdAt: new Date(base + i),
-            expiresAt: new Date(base + 86_400_000),
-          },
+          sessionRecord(i % 2 === 0 ? 'app-a' : 'app-b', `user-${i % 3}`, i),
           keep,
         ),
       ),
@@ -813,48 +796,21 @@ describe.runIf(pgEnabled && Boolean(databaseUrl))(
         .spyOn(console, 'warn')
         .mockImplementation((message: unknown) => warnings.push(String(message)));
       const app = Fastify();
-      const runtime = createAuthRuntime({
+      const runtime = createTestRuntime(fake.issuer, {
         applicationId: 'app-unmigrated',
-        externalBaseUrl: 'http://127.0.0.1:3000',
-        applicationBaseUrl: 'http://127.0.0.1:5173',
-        defaultReturnPath: '/',
-        errorPath: '/login/error',
-        environment: 'development',
-        session: { ttl: '1h' },
-        providers: {
-          test: {
-            type: 'oidc',
-            issuer: fake.issuer,
-            clientId: 'test-client',
-            clientSecret: 'test-secret',
-            scopes: ['openid'],
-          },
-        },
         sessionStore: createPostgresSessionStore(db),
         transactionStore: createPostgresLoginTransactionStore(db),
-        storageProtection: { activeKey: { id: 'k1', value: TEST_KEY } },
-        resolveIdentity: async () => ({ status: 'admitted', userId: 'user-1' }),
-        resolveAuthorization: async () => ({ status: 'authorized', roles: [], scopes: [] }),
-        deployment: { assumeSameSite: true },
       });
       try {
         await runtime.initialize();
         runtime.registerRoutes(app);
         await app.ready();
         for (let attempt = 0; attempt < 3; attempt++) {
-          const start = await app.inject({ method: 'GET', url: '/auth/login/test?returnTo=/' });
-          expect(start.statusCode).toBe(302);
-          const binding = String(start.headers['set-cookie'] ?? '').split(';')[0] ?? '';
-          const providerRes = await fetch(start.headers.location ?? '', { redirect: 'manual' });
-          const callback = new URL(providerRes.headers.get('location') ?? '');
-          const callbackRes = await app.inject({
-            method: 'GET',
-            url: `${callback.pathname}${callback.search}`,
-            headers: { cookie: binding },
-          });
-          expect(callbackRes.statusCode).toBe(303);
-          expect(callbackRes.headers.location).toBe('/');
-          const sessionCookie = String(callbackRes.headers['set-cookie'] ?? '').split(';')[0] ?? '';
+          const { callbackRes, sessionCookie } = await completeLogin(
+            app,
+            '/auth/login/test?returnTo=/',
+          );
+          expect(callbackRes.headers.location).toBe('http://127.0.0.1:5173/');
           const session = (
             await app.inject({
               method: 'GET',
@@ -890,26 +846,6 @@ describe.runIf(pgEnabled && Boolean(databaseUrl))(
     it('the cap evicts oldest-first without the column; per-client eviction after 0002 is applied (no restart)', async () => {
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
       const nowSpy = vi.spyOn(Date, 'now');
-      const base = Date.parse('2026-01-01T00:00:00.000Z');
-      const pending = (id: string, ms: number, clientBucket?: string) => ({
-        applicationId: 'app-cap',
-        stateHash: `state-${id}`,
-        browserBindingHash: `bind-${id}`,
-        providerId: 'oidc',
-        payloadEnvelope: 'env',
-        ...(clientBucket === undefined ? {} : { clientBucket }),
-        schemaVersion: 1,
-        createdAt: new Date(base + ms),
-        expiresAt: new Date(base + 600_000),
-      });
-      const consume = (store: ReturnType<typeof createPostgresLoginTransactionStore>, id: string) =>
-        store.consume({
-          applicationId: 'app-cap',
-          stateHash: `state-${id}`,
-          browserBindingHash: `bind-${id}`,
-          providerId: 'oidc',
-          now: new Date(base + 1_000),
-        });
       try {
         const store = createPostgresLoginTransactionStore(db, { maxOutstandingTransactions: 5 });
         await store.create(pending('alice', 0, 'bucket-alice'));

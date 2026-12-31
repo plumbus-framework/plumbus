@@ -15,7 +15,7 @@ import {
   createTransportProvider,
 } from '../providers/factory.js';
 import {
-  createProviderRegistry,
+  createRegistryResolver,
   validateVoiceProviders,
   type VoiceProviderRegistry,
 } from '../providers/registry.js';
@@ -24,7 +24,6 @@ import {
   type WebSocketTransportProvider,
   type AttachWebSocketTransportArgs,
 } from '../providers/transport/websocket-transport.js';
-import type { TransportProvider } from '../providers/base/transport-provider.js';
 import {
   ConsumedVoiceTokenStore,
   mintVoiceSessionToken,
@@ -84,16 +83,7 @@ function isBeforeSessionError(
   return Boolean(before && 'error' in before);
 }
 
-function getBeforeSessionSuccess(
-  before: VoiceBeforeSessionResult | undefined,
-): Extract<VoiceBeforeSessionResult, { room?: unknown; execution?: unknown }> | undefined {
-  if (!before || isBeforeSessionError(before)) {
-    return undefined;
-  }
-  return before;
-}
-
-function installHintResponse(error: unknown): { status: 400; body: unknown } | undefined {
+function installHintResponse(error: unknown) {
   if (!(error instanceof PlumbusError)) {
     return undefined;
   }
@@ -196,82 +186,80 @@ function registerVoiceRoutesOnApp(
   voices: VoiceDefinition[],
   opts: RegisterVoiceRoutesOpts,
 ): void {
-  const byName = new Map(voices.map((voice) => [voice.name, voice]));
-  let cachedRegistry: VoiceProviderRegistry | undefined = opts.registry;
-  const resolveRegistry = async (): Promise<VoiceProviderRegistry> => {
-    if (opts.resolveRegistry) {
-      return opts.resolveRegistry();
-    }
-    if (cachedRegistry) return cachedRegistry;
-    cachedRegistry = createProviderRegistry();
-    return cachedRegistry;
-  };
+  const resolveRegistry = createRegistryResolver(opts);
   const cookieNames = opts.authCookieNames ?? [];
   const consumedTokens = opts.singleUseSessionTokens ? new ConsumedVoiceTokenStore() : undefined;
 
   registerVoiceCatalogRoutes(app, routeConfig, voices, { ...opts, resolveRegistry });
 
+  async function prepareSession(
+    req: FastifyRequest,
+    reply: FastifyReply,
+    voice: VoiceDefinition,
+    endpoint: 'session' | 'token',
+  ) {
+    const authResult = await authenticateVoiceRequest(req, routeConfig, cookieNames, voice, {
+      reply,
+      opts,
+      mutation: true,
+    });
+    if (!authResult.ok) return authResult;
+
+    const { ctx, auth } = authResult;
+    const parsedBody = parseVoiceSessionBody(req.body ?? {});
+    if (isParsedBodyError(parsedBody)) {
+      return { ok: false as const, status: parsedBody.error.status, body: parsedBody.error.body };
+    }
+    const before = await opts.beforeSession?.(ctx, voice, parsedBody);
+    if (isBeforeSessionError(before)) {
+      return { ok: false as const, status: before.error.status, body: before.error.body };
+    }
+
+    const isWebSocket = voice.transport.provider === 'websocket';
+    if (isWebSocket !== (endpoint === 'session')) {
+      const error = isWebSocket
+        ? 'Voice websocket transport uses /session, not /token'
+        : 'Voice does not use the websocket transport';
+      return { ok: false as const, status: 400, body: { error } };
+    }
+
+    const registry = await resolveRegistry();
+    const validation = validateVoiceProviders({
+      voices: [voice],
+      providers: opts.providers,
+      registry,
+    });
+    if (!validation.ok) {
+      const { issues } = validation;
+      const packageIssue = issues.find((issue) => issue.field === 'package');
+      const body = packageIssue
+        ? packageValidationResponse(packageIssue.provider, issues)
+        : { error: 'Voice provider configuration is invalid', issues };
+      return { ok: false as const, status: 400, body };
+    }
+
+    const registration = isWebSocket ? undefined : registry.transport.get(voice.transport.provider);
+    try {
+      const transport = createTransportProvider({
+        registry,
+        providers: opts.providers,
+        voiceSlice: voice.transport,
+      });
+      return { ok: true as const, ctx, auth, before, registration, transport };
+    } catch (error) {
+      const hint = installHintResponse(error);
+      if (hint) return { ok: false as const, ...hint };
+      throw error;
+    }
+  }
+
   for (const voice of voices) {
     const voiceName = voice.name;
 
     app.post(`/api/voice/${voiceName}/session`, async (req, reply) => {
-      const authResult = await authenticateVoiceRequest(req, routeConfig, cookieNames, voice, {
-        reply,
-        opts,
-        mutation: true,
-      });
-      if (!authResult.ok) {
-        return reply.status(authResult.status).send(authResult.body);
-      }
-
-      const { ctx, auth } = authResult;
-      const parsedBody = parseVoiceSessionBody(req.body ?? {});
-      if (isParsedBodyError(parsedBody)) {
-        return reply.status(parsedBody.error.status).send(parsedBody.error.body);
-      }
-      const before = await opts.beforeSession?.(ctx, voice, parsedBody);
-      if (isBeforeSessionError(before)) {
-        return reply.status(before.error.status).send(before.error.body);
-      }
-
-      if (voice.transport.provider !== 'websocket') {
-        return reply.status(400).send({ error: 'Voice does not use the websocket transport' });
-      }
-
-      const registry = await resolveRegistry();
-      const validation = validateVoiceProviders({
-        voices: [voice],
-        providers: opts.providers,
-        registry,
-      });
-      if (!validation.ok) {
-        const packageIssue = validation.issues.find((issue) => issue.field === 'package');
-        if (packageIssue) {
-          return reply
-            .status(400)
-            .send(packageValidationResponse(packageIssue.provider, validation.issues));
-        }
-        return reply.status(400).send({
-          error: 'Voice provider configuration is invalid',
-          issues: validation.issues,
-        });
-      }
-
-      let transport: WebSocketTransportProvider;
-      try {
-        transport = createTransportProvider({
-          registry,
-          providers: opts.providers,
-          voiceSlice: voice.transport,
-        }) as WebSocketTransportProvider;
-      } catch (error) {
-        const hint = installHintResponse(error);
-        if (hint) {
-          return reply.status(hint.status).send(hint.body);
-        }
-        throw error;
-      }
-
+      const prepared = await prepareSession(req, reply, voice, 'session');
+      if (!prepared.ok) return reply.status(prepared.status).send(prepared.body);
+      const { ctx, auth, transport } = prepared;
       const minted = await transport.mintSession({
         voiceName,
         tenantId: auth.tenantId,
@@ -303,66 +291,9 @@ function registerVoiceRoutesOnApp(
     });
 
     app.post(`/api/voice/${voiceName}/token`, async (req, reply) => {
-      const authResult = await authenticateVoiceRequest(req, routeConfig, cookieNames, voice, {
-        reply,
-        opts,
-        mutation: true,
-      });
-      if (!authResult.ok) {
-        return reply.status(authResult.status).send(authResult.body);
-      }
-
-      const { ctx, auth } = authResult;
-      const parsedBody = parseVoiceSessionBody(req.body ?? {});
-      if (isParsedBodyError(parsedBody)) {
-        return reply.status(parsedBody.error.status).send(parsedBody.error.body);
-      }
-      const before = await opts.beforeSession?.(ctx, voice, parsedBody);
-      if (isBeforeSessionError(before)) {
-        return reply.status(before.error.status).send(before.error.body);
-      }
-
-      if (voice.transport.provider === 'websocket') {
-        return reply.status(400).send({
-          error: 'Voice websocket transport uses /session, not /token',
-        });
-      }
-
-      const registry = await resolveRegistry();
-      const validation = validateVoiceProviders({
-        voices: [voice],
-        providers: opts.providers,
-        registry,
-      });
-      if (!validation.ok) {
-        const packageIssue = validation.issues.find((issue) => issue.field === 'package');
-        if (packageIssue) {
-          return reply
-            .status(400)
-            .send(packageValidationResponse(packageIssue.provider, validation.issues));
-        }
-        return reply.status(400).send({
-          error: 'Voice provider configuration is invalid',
-          issues: validation.issues,
-        });
-      }
-
-      const registration = registry.transport.get(voice.transport.provider);
-      let transport: TransportProvider;
-      try {
-        transport = createTransportProvider({
-          registry,
-          providers: opts.providers,
-          voiceSlice: voice.transport,
-        });
-      } catch (error) {
-        const hint = installHintResponse(error);
-        if (hint) {
-          return reply.status(hint.status).send(hint.body);
-        }
-        throw error;
-      }
-
+      const prepared = await prepareSession(req, reply, voice, 'token');
+      if (!prepared.ok) return reply.status(prepared.status).send(prepared.body);
+      const { ctx, auth, before, registration, transport } = prepared;
       if (typeof transport.mintSession !== 'function') {
         return reply.status(400).send({
           error: 'Voice transport does not support session minting via /token',
@@ -370,12 +301,11 @@ function registerVoiceRoutesOnApp(
         });
       }
 
-      const beforeSuccess = getBeforeSessionSuccess(before);
-      const roomOpts = beforeSuccess?.room;
+      const roomOpts = before?.room;
       const minted = await transport.mintSession({
         voiceName,
         tenantId: auth.tenantId,
-        userId: beforeSuccess?.execution?.userId ?? auth.userId,
+        userId: before?.execution?.userId ?? auth.userId,
         roomName: roomOpts?.roomName,
         identity: roomOpts?.identity,
         metadata: roomOpts?.metadata,
@@ -403,7 +333,7 @@ function registerVoiceRoutesOnApp(
         sessionId: minted.sessionId,
         sttMode: resolveSttMode(voice),
         noiseCancellation: serializeNoiseCancellation(noiseCancellation),
-        execution: beforeSuccess?.execution,
+        execution: before?.execution,
       };
 
       await opts.afterSession?.(ctx, voice, body);
@@ -481,8 +411,6 @@ function registerVoiceRoutesOnApp(
       });
     });
   }
-
-  void byName;
 }
 
 async function handleVoiceWebSocket(
@@ -607,25 +535,9 @@ async function handleVoiceWebSocket(
       socket.send(
         JSON.stringify({
           type: 'error',
-          code:
-            hint.body &&
-            typeof hint.body === 'object' &&
-            'error' in hint.body &&
-            typeof (hint.body as { error: unknown }).error === 'string'
-              ? (hint.body as { error: string }).error
-              : 'voice.provider_package_missing',
-          message:
-            hint.body && typeof hint.body === 'object' && 'message' in hint.body
-              ? String((hint.body as { message: unknown }).message)
-              : 'Required voice provider package is missing',
-          installPackage:
-            hint.body && typeof hint.body === 'object' && 'installPackage' in hint.body
-              ? (hint.body as { installPackage: unknown }).installPackage
-              : undefined,
-          loadError:
-            hint.body && typeof hint.body === 'object' && 'loadError' in hint.body
-              ? (hint.body as { loadError: unknown }).loadError
-              : undefined,
+          code: hint.body.error,
+          message: hint.body.message,
+          installPackage: hint.body.installPackage,
         }),
       );
       socket.close(1011, 'Provider package missing');
@@ -639,6 +551,7 @@ async function handleVoiceWebSocket(
   }
 
   let controller!: VoiceSessionController;
+  let activeTurn: Promise<void> | undefined;
   let tornDown = false;
   const teardown = async (reason?: string, closeCode?: number, closeReason?: string) => {
     if (tornDown) return;
@@ -657,6 +570,7 @@ async function handleVoiceWebSocket(
           // Ignore close errors on already-closed sockets
         }
       }
+      await activeTurn;
     }
   };
 
@@ -686,15 +600,30 @@ async function handleVoiceWebSocket(
     onActivity: () => {
       lifecycle.bumpActivity();
     },
+    onControlTurn(turn) {
+      activeTurn = turn.catch(() => {
+        void teardown('Voice turn failed', 1011, 'Voice turn failed');
+      });
+    },
   });
 
   transport.attachSocket({
     socket,
     onAudio: async (audio) => {
-      await controller.handleAudioChunk(audio, controller.session.audioFormat);
+      if (!tornDown) await controller.handleAudioChunk(audio, controller.session.audioFormat);
     },
     onControl: async (payload) => {
-      await controller.handleControlMessage(payload);
+      // Audio, transcript delivery and interrupts stay ordered on the bounded input
+      // queue. Only a second turn needs to wait for the first one's providers.
+      if (
+        payload.type === 'ptt.up' ||
+        (payload.type === 'stt.final' &&
+          controller.continuousMode &&
+          controller.sttMode === 'client')
+      ) {
+        await activeTurn;
+      }
+      if (!tornDown) await controller.handleControlMessage(payload);
     },
     onClose: () => teardown(),
   });

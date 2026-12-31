@@ -1,6 +1,16 @@
 import { isApiExposed, type ApiExposureConfig, type CapabilityContract } from '@plumbus/core';
 import { ApiManifestError } from '../errors.js';
-import type { ApiManifestEntry } from './types.js';
+import type { ApiManifest, ApiManifestEntry } from './types.js';
+
+export function indexManifestEntries(manifest: ApiManifest): Map<string, ApiManifestEntry> {
+  const byCapability = new Map<string, ApiManifestEntry>();
+  for (const entry of manifest.expose) {
+    if (!byCapability.has(entry.capability)) {
+      byCapability.set(entry.capability, entry);
+    }
+  }
+  return byCapability;
+}
 
 export function resolveExposure(
   cap: CapabilityContract,

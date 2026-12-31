@@ -178,6 +178,27 @@ describe('mockAI', () => {
     ]);
   });
 
+  it('shares usage estimates while keeping stream and completion shapes distinct', async () => {
+    const data = { text: 'answer' };
+    const ai = mockAI({ generate: data });
+    const config = { prompt: 'test', input: {} };
+    const expected = {
+      data,
+      usage: { inputTokens: 7, outputTokens: 5, totalTokens: 12 },
+      model: 'mock-model',
+      provider: 'mock',
+      cost: 0,
+    };
+    expect(await ai.generateWithUsage(config)).toEqual({ ...expected, finishReason: 'stop' });
+    const events = [];
+    for await (const event of ai.streamGenerate(config)) events.push(event);
+    expect(events).toEqual([
+      { type: 'delta', text: 'answer' },
+      { type: 'done', ...expected },
+    ]);
+    expect(await ai.generate({ ...config, input: { id: 1n } })).toEqual(data);
+  });
+
   it('allows partial configuration', async () => {
     const ai = mockAI({ generate: 'hello' });
     expect(await ai.generate({ prompt: 'p', input: {} })).toBe('hello');
@@ -239,19 +260,15 @@ describe('createInMemoryRepository', () => {
   it('CRUD operations work correctly', async () => {
     const repo = createInMemoryRepository<{ id: string; name: string }>();
 
-    // Create
     const created = await repo.create({ id: '1', name: 'Test' });
     expect(created).toEqual({ id: '1', name: 'Test' });
 
-    // Read
     const found = await repo.findById('1');
     expect(found).toEqual({ id: '1', name: 'Test' });
 
-    // Update
     const updated = await repo.update('1', { name: 'Updated' });
     expect(updated).toEqual({ id: '1', name: 'Updated' });
 
-    // Delete
     await repo.delete('1');
     const deleted = await repo.findById('1');
     expect(deleted).toBeNull();
@@ -368,6 +385,15 @@ describe('createInMemoryRepository', () => {
       { projectId: 'p1', sum_cost: 4, count: 2 },
       { projectId: 'p2', sum_cost: 4.25, count: 2 },
     ]);
+  });
+
+  it('keeps ordinary numeric ordering and sorts null aggregate keys last ascending', async () => {
+    const repo = createInMemoryRepository([{ rank: 2 }, { rank: null }, { rank: 1 }]);
+    const options = { orderBy: [{ column: 'rank' }], orderDir: 'asc' as const };
+    const rows = await repo.findMany({}, options);
+    expect(rows.map((row) => row.rank)).toEqual([null, 1, 2]);
+    const groups = await repo.aggregate({}, { ...options, groupBy: 'rank', count: true });
+    expect(groups.map((row) => row.rank)).toEqual([1, 2, null]);
   });
 
   it('aggregate: orders groups by an aggregate alias and applies limit', async () => {

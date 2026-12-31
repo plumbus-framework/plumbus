@@ -12,16 +12,17 @@ import {
 import { ErrorCode, PlumbusError } from '@plumbus/core/errors';
 import {
   readNoiseCancellationFromTransportOptions,
+  type TransportProviderMintSessionArgs,
   type TransportProviderRegistration,
   type TransportProviderSession,
   type VoiceProviderCredentials,
   type VoiceTransportConfig,
 } from '@plumbus/voice/provider-kit';
+import { agentAudioTrackName } from '../audio-track.js';
 import { LIVEKIT_TRANSPORT_DESCRIPTOR } from '../descriptor.js';
 import { createVoiceEventSender } from '../event-data/index.js';
-import { createInboundAudioStream } from '../noise-cancellation/create-inbound-audio-stream.js';
+import { forwardRemoteAudio } from '../noise-cancellation/create-inbound-audio-stream.js';
 import { LIVEKIT_VOICE_PRICING } from '../pricing.js';
-import { consumeAudioStream } from '../runtime/consume-audio-stream.js';
 import type {
   ConnectLiveKitWorkerArgs,
   LiveKitSessionMetadata,
@@ -42,7 +43,6 @@ const DEFAULT_AUDIO_FORMAT = 'pcm16;rate=16000;channels=1';
 const DEFAULT_DATA_TOPIC = 'voice.events';
 const DEFAULT_SESSION_TTL_SECONDS = 3600;
 const MAX_SESSION_TTL_SECONDS = 7200;
-const DEFAULT_AGENT_AUDIO_TRACK_NAME = 'agent-voice';
 const DEFAULT_ROOM_USER = 'voiceUser';
 
 async function closeConnection(connection: {
@@ -57,18 +57,6 @@ async function closeConnection(connection: {
   ]);
   const failure = results.find((result) => result.status === 'rejected');
   if (failure?.status === 'rejected') throw failure.reason;
-}
-
-export interface MintLiveKitSessionArgs {
-  tenantId?: string;
-  voiceName: string;
-  userId?: string;
-  sessionId?: string;
-  roomName?: string;
-  metadata?: Record<string, unknown>;
-  attributes?: Record<string, string>;
-  tokenTtlSeconds?: number;
-  identity?: string;
 }
 
 export type LiveKitRoomResolver = (args: {
@@ -116,6 +104,7 @@ export class LiveKitTransportProvider implements LiveKitTransportProviderContrac
   private activeConnection?: {
     room: Room;
     audioSource: AudioSource;
+    outputAudioFormat: string;
     localTrack: LocalAudioTrack;
     dataTopic: string;
     onAudio?: (audio: Uint8Array) => Promise<void> | void;
@@ -127,17 +116,26 @@ export class LiveKitTransportProvider implements LiveKitTransportProviderContrac
     private readonly voiceSlice: VoiceTransportConfig,
   ) {}
 
-  async mintSession(args: MintLiveKitSessionArgs): Promise<TransportProviderSession> {
+  async mintSession(args: TransportProviderMintSessionArgs): Promise<TransportProviderSession> {
     const sessionId =
       args.sessionId ?? `livekit:${args.voiceName}:${args.userId ?? 'anonymous'}:${randomUUID()}`;
     const serializedMetadata = serializeMetadata(args.metadata);
+    // Match the worker's metadata-first lookup without shadowing app mappings.
+    const attributes = sanitizeAttributes(args.attributes) ?? {};
+    const defaults = { sessionId, userId: args.userId, tenantId: args.tenantId };
+    for (const [key, value] of Object.entries(defaults)) {
+      const mapped = args.metadata?.[key];
+      if (value && !attributes[key] && !(typeof mapped === 'string' && mapped.length > 0)) {
+        attributes[key] = value;
+      }
+    }
     const metadata = await this.createSessionMetadata(args.voiceName, args.userId, {
       room: args.roomName,
       tenantId: args.tenantId,
       identity: args.identity,
       ttlSeconds: args.tokenTtlSeconds,
       metadata: serializedMetadata,
-      attributes: args.attributes,
+      attributes,
       sessionId,
       agentName: args.voiceName,
       agentMetadata: serializedMetadata,
@@ -161,19 +159,20 @@ export class LiveKitTransportProvider implements LiveKitTransportProviderContrac
       room: args.room,
       identity: args.identity,
       audioTrackName: args.agentAudioTrackName ?? args.audioTrackName,
-      ttlSeconds: resolveWorkerTokenTtlSeconds(this.voiceSlice.options),
+      ttlSeconds: resolveTokenTtlSeconds(this.voiceSlice.options?.workerTokenTtlSeconds),
       token: args.token,
       participantName: args.participantName,
       metadata: args.metadata,
       attributes: args.attributes,
     });
 
+    const outputAudioFormat = args.outputAudioFormat ?? metadata.audioFormat;
     const room = new Room();
     let audioSource: AudioSource | undefined;
     let localTrack: LocalAudioTrack | undefined;
     try {
       await room.connect(metadata.url, metadata.token);
-      audioSource = createAudioSource(metadata.audioFormat);
+      audioSource = createAudioSource(outputAudioFormat);
       localTrack = LocalAudioTrack.createAudioTrack(metadata.audioTrackName, audioSource);
       const publishOptions = new TrackPublishOptions();
       await room.localParticipant?.publishTrack(localTrack, publishOptions);
@@ -185,6 +184,7 @@ export class LiveKitTransportProvider implements LiveKitTransportProviderContrac
     const activeConnection = {
       room,
       audioSource,
+      outputAudioFormat,
       localTrack,
       dataTopic: args.dataTopic ?? DEFAULT_DATA_TOPIC,
       onAudio: args.onAudio,
@@ -224,11 +224,8 @@ export class LiveKitTransportProvider implements LiveKitTransportProviderContrac
         trackAbortBySid.get(trackSid)?.abort();
         trackAbortBySid.set(trackSid, trackAbort);
       }
-      const combined =
-        typeof AbortSignal.any === 'function'
-          ? AbortSignal.any([connectionAbort.signal, trackAbort.signal])
-          : trackAbort.signal;
-      void this.forwardRemoteAudio(track, activeConnection.onAudio, combined)
+      const combined = AbortSignal.any([connectionAbort.signal, trackAbort.signal]);
+      void this.forwardTrackAudio(track, activeConnection.onAudio, combined)
         .catch(() => {
           // Audio stream errors are non-fatal after disconnect/unsubscribe
         })
@@ -267,7 +264,7 @@ export class LiveKitTransportProvider implements LiveKitTransportProviderContrac
       this.pcmPublisher?.reset();
       this.pcmConnection = connection;
       this.pcmPublisher = createPcmAudioPublisher(
-        parsePcmFormat(this.voiceSlice.audioFormat),
+        parsePcmFormat(connection.outputAudioFormat ?? this.voiceSlice.audioFormat),
         (frame) => connection.audioSource.captureFrame(frame),
       );
     }
@@ -344,7 +341,7 @@ export class LiveKitTransportProvider implements LiveKitTransportProviderContrac
     const identity = overrides.identity ?? resolveIdentity(voiceName, userId);
     const audioFormat = normalizeAudioFormat(this.voiceSlice.audioFormat);
     const audioTrackName =
-      overrides.audioTrackName ?? resolveAgentAudioTrackName(this.voiceSlice, voiceName, identity);
+      overrides.audioTrackName ?? agentAudioTrackName(this.voiceSlice.options?.agentAudioTrackName);
 
     let token = overrides.token;
     if (!token) {
@@ -354,7 +351,8 @@ export class LiveKitTransportProvider implements LiveKitTransportProviderContrac
         room,
         identity,
         participantName: overrides.participantName ?? identity,
-        ttlSeconds: overrides.ttlSeconds ?? resolveLiveKitTokenTtlSeconds(this.voiceSlice.options),
+        ttlSeconds:
+          overrides.ttlSeconds ?? resolveTokenTtlSeconds(this.voiceSlice.options?.tokenTtlSeconds),
         metadata: overrides.metadata,
         attributes: sanitizeAttributes(overrides.attributes),
         agentName: overrides.agentName,
@@ -373,21 +371,14 @@ export class LiveKitTransportProvider implements LiveKitTransportProviderContrac
     };
   }
 
-  private async forwardRemoteAudio(
+  private async forwardTrackAudio(
     track: RemoteTrack,
     onAudio: (audio: Uint8Array) => Promise<void> | void,
     signal?: AbortSignal,
   ): Promise<void> {
     const format = parsePcmFormat(this.voiceSlice.audioFormat);
     const noiseCancellation = readNoiseCancellationFromTransportOptions(this.voiceSlice.options);
-    const stream = createInboundAudioStream(track, format, noiseCancellation);
-    await consumeAudioStream(
-      stream,
-      async (frame) => {
-        await onAudio(int16ToBytes(frame.data));
-      },
-      signal,
-    );
+    await forwardRemoteAudio(track, format, noiseCancellation, onAudio, signal);
   }
 }
 
@@ -481,27 +472,7 @@ function resolveIdentity(voiceName: string, userId?: string): string {
   return `${voiceName}:${userId ?? `anonymous:${randomUUID()}`}`;
 }
 
-function resolveAgentAudioTrackName(
-  voiceSlice: VoiceTransportConfig,
-  _voiceName: string,
-  _identity: string,
-): string {
-  const configured = voiceSlice.options?.agentAudioTrackName;
-  if (typeof configured === 'string' && configured.length > 0) {
-    return configured;
-  }
-  return DEFAULT_AGENT_AUDIO_TRACK_NAME;
-}
-
-function resolveLiveKitTokenTtlSeconds(options: Record<string, unknown> | undefined): number {
-  const value = options?.tokenTtlSeconds;
-  return typeof value === 'number' && value > 0
-    ? clampTokenTtlSeconds(value)
-    : DEFAULT_SESSION_TTL_SECONDS;
-}
-
-function resolveWorkerTokenTtlSeconds(options: Record<string, unknown> | undefined): number {
-  const value = options?.workerTokenTtlSeconds;
+function resolveTokenTtlSeconds(value: unknown): number {
   return typeof value === 'number' && value > 0
     ? clampTokenTtlSeconds(value)
     : DEFAULT_SESSION_TTL_SECONDS;
@@ -533,10 +504,6 @@ function sanitizeAttributes(
 function serializeMetadata(metadata: Record<string, unknown> | undefined): string | undefined {
   if (!metadata) return undefined;
   return JSON.stringify(metadata);
-}
-
-function int16ToBytes(frame: Int16Array): Uint8Array {
-  return new Uint8Array(frame.buffer, frame.byteOffset, frame.byteLength);
 }
 
 function parseLiveKitDataPayload(payload: Uint8Array): unknown {

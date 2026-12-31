@@ -2,6 +2,7 @@
 
 import http.client
 import json
+import socket
 import threading
 import unittest
 import urllib.error
@@ -32,7 +33,7 @@ def request_body():
     return {"state": "Refund please", "questions": {"refund": {"type": "noul", "instructions": "Refund requested?"}}}
 
 
-class ServiceTests(unittest.TestCase):
+class ServiceTestCase(unittest.TestCase):
     def setUp(self):
         self.backend = FakeBackend()
         self.server = create_server(("127.0.0.1", 0), self.backend, "test-key")
@@ -44,6 +45,28 @@ class ServiceTests(unittest.TestCase):
         self.server.server_close()
         self.thread.join()
 
+    def send(self, data=None, *, extra=(), content_type="application/json",
+             length="auto", incomplete=False, auth="Bearer test-key", address=None):
+        data = json.dumps(request_body()).encode() if data is None else data
+        conn = http.client.HTTPConnection(*(address or self.server.server_address), timeout=2)
+        try:
+            conn.putrequest("POST", "/v1/systemone")
+            conn.putheader("Authorization", auth)
+            conn.putheader("Content-Type", content_type)
+            if length is not None:
+                conn.putheader("Content-Length", str(len(data) if length == "auto" else length))
+            for k, v in extra:
+                conn.putheader(k, v)
+            conn.endheaders(data)
+            if incomplete:
+                conn.sock.shutdown(socket.SHUT_WR)
+            response = conn.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            conn.close()
+
+
+class ServiceTests(ServiceTestCase):
     def call(self, body=None, key="test-key", path="/v1/systemone", method="POST"):
         data = json.dumps(body if body is not None else request_body()).encode() if method == "POST" else None
         req = urllib.request.Request(f"http://127.0.0.1:{self.server.server_address[1]}{path}", data=data, method=method, headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})

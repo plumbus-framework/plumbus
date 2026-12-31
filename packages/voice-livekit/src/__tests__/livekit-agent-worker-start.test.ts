@@ -60,6 +60,19 @@ describe('startVoiceAgentWorker startup', () => {
     },
   });
 
+  function startWithRegistry(registry: ReturnType<typeof createTestAgentRegistry>) {
+    const { url: wsURL, apiKey, apiSecret } = providers.providers.livekit;
+    return startVoiceAgentWorker({
+      voices: [voice],
+      providers,
+      registry,
+      createDependencies: () => createTestContext(),
+      wsURL,
+      apiKey,
+      apiSecret,
+    });
+  }
+
   beforeEach(() => {
     mocks.initializeLogger.mockClear();
     mocks.AgentServer.mockClear();
@@ -103,15 +116,7 @@ describe('startVoiceAgentWorker startup', () => {
   });
 
   it('initializes the LiveKit logger before constructing AgentServer', async () => {
-    const handle = await startVoiceAgentWorker({
-      voices: [voice],
-      providers,
-      registry: createTestAgentRegistry(),
-      createDependencies: () => createTestContext(),
-      wsURL: 'wss://livekit.example.test',
-      apiKey: 'lk-key',
-      apiSecret: 'lk-secret',
-    });
+    const handle = await startWithRegistry(createTestAgentRegistry());
 
     expect(mocks.initializeLogger).toHaveBeenCalledTimes(1);
     expect(mocks.AgentServer).toHaveBeenCalledTimes(1);
@@ -125,15 +130,7 @@ describe('startVoiceAgentWorker startup', () => {
 
   it('uses the explicit registry for cloud STT/TTS', async () => {
     const registry = createTestAgentRegistry();
-    const handle = await startVoiceAgentWorker({
-      voices: [voice],
-      providers,
-      registry,
-      createDependencies: () => createTestContext(),
-      wsURL: 'wss://livekit.example.test',
-      apiKey: 'lk-key',
-      apiSecret: 'lk-secret',
-    });
+    const handle = await startWithRegistry(registry);
 
     const resolved = resolveVoiceAgentConfig('interviewer').registry;
     expect(resolved.stt.has('soniox')).toBe(true);
@@ -160,15 +157,7 @@ describe('startVoiceAgentWorker startup', () => {
 
   it('rejects cloud STT/TTS when they are missing from the explicit registry', async () => {
     await expect(
-      startVoiceAgentWorker({
-        voices: [voice],
-        providers,
-        registry: createTestAgentRegistry({ includeCloud: false }),
-        createDependencies: () => createTestContext(),
-        wsURL: 'wss://livekit.example.test',
-        apiKey: 'lk-key',
-        apiSecret: 'lk-secret',
-      }),
+      startWithRegistry(createTestAgentRegistry({ includeCloud: false })),
     ).rejects.toMatchObject({
       message: expect.stringContaining('createProviderRegistry'),
     });
@@ -176,23 +165,14 @@ describe('startVoiceAgentWorker startup', () => {
 
   it('rejects an explicit registry that omits transport.livekit', async () => {
     const { createProviderRegistry } = await import('@plumbus/voice');
+    const { stt, tts } = createTestAgentRegistry();
     const registry = createProviderRegistry({
       includeBuiltins: false,
-      stt: Object.fromEntries(createTestAgentRegistry().stt),
-      tts: Object.fromEntries(createTestAgentRegistry().tts),
+      stt: Object.fromEntries(stt),
+      tts: Object.fromEntries(tts),
     });
 
-    await expect(
-      startVoiceAgentWorker({
-        voices: [voice],
-        providers,
-        registry,
-        createDependencies: () => createTestContext(),
-        wsURL: 'wss://livekit.example.test',
-        apiKey: 'lk-key',
-        apiSecret: 'lk-secret',
-      }),
-    ).rejects.toMatchObject({
+    await expect(startWithRegistry(registry)).rejects.toMatchObject({
       message: expect.stringContaining('transport.livekit'),
     });
   });

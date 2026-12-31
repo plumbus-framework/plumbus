@@ -1,8 +1,7 @@
 import { defineCapability } from '@plumbus/core';
+import { z } from '@plumbus/core/zod';
 import { describe, expect, it, vi } from 'vitest';
-import { z } from 'zod';
-import type { ApiManifest } from '../../manifest/types.js';
-import { mapCoreError } from '../../runtime/envelope.js';
+import { type ApiManifest, buildDefaultManifest } from '../../manifest/index.js';
 import { generateOpenApi } from '../generate.js';
 
 function apiCap() {
@@ -82,18 +81,7 @@ describe('generateOpenApi', () => {
       api: { operationId: 'listRefunds', method: 'GET', path: '/refunds' },
       handler: async () => ({ items: [] }),
     });
-    const listManifest: ApiManifest = {
-      ...manifest,
-      expose: [
-        {
-          capability: 'billing.listRefunds',
-          operationId: 'listRefunds',
-          method: 'GET',
-          path: '/refunds',
-        },
-      ],
-    };
-    const doc = generateOpenApi([listCap], listManifest);
+    const doc = generateOpenApi([listCap], buildDefaultManifest([listCap]));
     const getOp = doc.paths['/refunds']?.get as {
       parameters?: { in: string; name: string }[];
     };
@@ -141,20 +129,28 @@ describe('generateOpenApi', () => {
       ...manifest,
       identity: undefined,
       securitySchemes: undefined,
-      expose: [
-        {
-          capability: 'billing.getRefund',
-          operationId: 'getRefund',
-          method: 'GET',
-          path: '/refunds/{refundId}',
-          auth: { scopes: ['refunds:read'] },
-        },
-      ],
     };
     const doc = generateOpenApi([apiCap()], scopesOnlyManifest);
     const getOp = doc.paths['/refunds/{refundId}']?.get as { security?: unknown };
     expect(getOp.security).toBeUndefined();
     expect(doc.components?.securitySchemes).toEqual({});
+  });
+
+  it('uses the first manifest entry for a capability', () => {
+    const doc = generateOpenApi([apiCap()], {
+      ...manifest,
+      expose: [
+        {
+          capability: 'billing.getRefund',
+          operationId: 'first',
+          method: 'GET',
+          path: '/first/{refundId}',
+        },
+        ...manifest.expose,
+      ],
+    });
+    expect(Object.keys(doc.paths)).toEqual(['/first/{refundId}']);
+    expect(doc.paths['/first/{refundId}']?.get).toMatchObject({ operationId: 'first' });
   });
 
   it('warns on duplicate method+path', () => {
@@ -190,19 +186,9 @@ describe('generateOpenApi', () => {
   it('maps legacy defaultAuth to bearer and x-plumbus-required-scopes', () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const legacyManifest: ApiManifest = {
-      apiVersion: 'plumbus.dev/v1',
-      name: 'partner-api',
-      basePath: '/api/v1',
+      ...manifest,
       identity: { defaultAuth: 'partnerOAuth' },
-      expose: [
-        {
-          capability: 'billing.getRefund',
-          operationId: 'getRefund',
-          method: 'GET',
-          path: '/refunds/{refundId}',
-          auth: { scopes: ['refunds:read'] },
-        },
-      ],
+      securitySchemes: undefined,
     };
     const doc = generateOpenApi([apiCap()], legacyManifest);
     const getOp = doc.paths['/refunds/{refundId}']?.get as {
@@ -224,14 +210,7 @@ describe('generateOpenApi', () => {
     const altManifest: ApiManifest = {
       ...manifest,
       securitySchemes: {
-        partnerOAuth: manifest.securitySchemes?.partnerOAuth ?? {
-          type: 'oauth2',
-          flows: {
-            clientCredentials: {
-              tokenUrl: 'https://identity.example.com/oauth2/token',
-            },
-          },
-        },
+        ...manifest.securitySchemes,
         sessionCookie: {
           type: 'apiKey',
           in: 'cookie',
@@ -286,7 +265,7 @@ describe('generateOpenApi', () => {
     expect(doc.paths['/api/v1/refunds/{refundId}']).toBeUndefined();
   });
 
-  it('includes access.scopes when manifest auth scopes are absent', () => {
+  function approveRefundDoc(access?: { scopes: string[] }) {
     const cap = defineCapability({
       name: 'approveRefund',
       kind: 'action',
@@ -294,7 +273,7 @@ describe('generateOpenApi', () => {
       input: z.object({ refundId: z.string(), note: z.string().optional() }),
       output: z.object({ refundId: z.string(), status: z.string() }),
       effects: { data: [], events: [], external: [], ai: false },
-      access: { scopes: ['refunds:write'] },
+      access,
       exposeAs: ['api'],
       api: {
         operationId: 'approveRefund',
@@ -303,19 +282,11 @@ describe('generateOpenApi', () => {
       },
       handler: async (_ctx, input) => ({ refundId: input.refundId, status: 'ok' }),
     });
-    const approveManifest: ApiManifest = {
-      ...manifest,
-      identity: { defaultSecurityScheme: 'partnerOAuth' },
-      expose: [
-        {
-          capability: 'billing.approveRefund',
-          operationId: 'approveRefund',
-          method: 'POST',
-          path: '/refunds/{refundId}/approve',
-        },
-      ],
-    };
-    const doc = generateOpenApi([cap], approveManifest);
+    return generateOpenApi([cap], { ...manifest, expose: buildDefaultManifest([cap]).expose });
+  }
+
+  it('includes access.scopes when manifest auth scopes are absent', () => {
+    const doc = approveRefundDoc({ scopes: ['refunds:write'] });
     const postOp = doc.paths['/refunds/{refundId}/approve']?.post as {
       security?: { partnerOAuth: string[] }[];
     };
@@ -330,33 +301,7 @@ describe('generateOpenApi', () => {
   });
 
   it('omits path parameters from non-GET requestBody schema', () => {
-    const cap = defineCapability({
-      name: 'approveRefund',
-      kind: 'action',
-      domain: 'billing',
-      input: z.object({ refundId: z.string(), note: z.string().optional() }),
-      output: z.object({ refundId: z.string(), status: z.string() }),
-      effects: { data: [], events: [], external: [], ai: false },
-      exposeAs: ['api'],
-      api: {
-        operationId: 'approveRefund',
-        method: 'POST',
-        path: '/refunds/{refundId}/approve',
-      },
-      handler: async (_ctx, input) => ({ refundId: input.refundId, status: 'ok' }),
-    });
-    const approveManifest: ApiManifest = {
-      ...manifest,
-      expose: [
-        {
-          capability: 'billing.approveRefund',
-          operationId: 'approveRefund',
-          method: 'POST',
-          path: '/refunds/{refundId}/approve',
-        },
-      ],
-    };
-    const doc = generateOpenApi([cap], approveManifest);
+    const doc = approveRefundDoc();
     const postOp = doc.paths['/refunds/{refundId}/approve']?.post as {
       requestBody?: {
         content?: { 'application/json'?: { schema?: { properties?: Record<string, unknown> } } };
@@ -441,34 +386,6 @@ describe('generateOpenApi', () => {
     const dataSchema2 = op2.responses['200'].content['application/json'].schema.allOf[1]?.properties
       ?.data as Record<string, unknown>;
     expect(dataSchema2.type).toBe('object');
-  });
-});
-
-describe('mapCoreError', () => {
-  it('mapCoreError maps validation to validation_failed', () => {
-    const { body } = mapCoreError({ code: 'validation', message: 'bad' }, 'req_1', 'v1');
-    expect(body.error.code).toBe('validation_failed');
-  });
-
-  it('mapCoreError maps notFound to not_found', () => {
-    const { body } = mapCoreError({ code: 'notFound', message: 'x' }, 'req_1', 'v1');
-    expect(body.error.code).toBe('not_found');
-  });
-
-  it('mapCoreError maps forbidden to forbidden', () => {
-    const { body } = mapCoreError({ code: 'forbidden', message: 'x' }, 'req_1', 'v1');
-    expect(body.error.code).toBe('forbidden');
-  });
-
-  it('mapCoreError maps conflict to conflict', () => {
-    const { body } = mapCoreError({ code: 'conflict', message: 'x' }, 'req_1', 'v1');
-    expect(body.error.code).toBe('conflict');
-  });
-
-  it('mapCoreError maps internal to internal_error with generic message', () => {
-    const { body } = mapCoreError({ code: 'internal', message: 'secret details' }, 'req_1', 'v1');
-    expect(body.error.code).toBe('internal_error');
-    expect(body.error.message).toBe('An internal error occurred');
   });
 });
 

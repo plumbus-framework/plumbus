@@ -1,12 +1,11 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { describe, expect, it, onTestFinished } from 'vitest';
 import {
   commandRequiresProject,
   detectMonorepoLayout,
   findPlumbusProjectRoot,
-  formatOutput,
   migrateUiLegacyStructure,
   capabilitySkillBasename,
   toCamelCase,
@@ -43,35 +42,15 @@ describe('CLI utilities', () => {
       expect(capabilitySkillBasename('billing.getInvoice')).toBe('get-invoice');
     });
   });
-
-  describe('formatOutput', () => {
-    it('returns JSON when json option is true', () => {
-      const result = formatOutput({ foo: 'bar' }, { json: true });
-      expect(JSON.parse(result)).toEqual({ foo: 'bar' });
-    });
-
-    it('returns string directly', () => {
-      expect(formatOutput('hello', {})).toBe('hello');
-    });
-  });
 });
 
+function makeTmpDir(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'plumbus-cli-'));
+  onTestFinished(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
 describe('findPlumbusProjectRoot', () => {
-  const tmpDirs: string[] = [];
-
-  function makeTmpDir(): string {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'plumbus-guard-'));
-    tmpDirs.push(dir);
-    return dir;
-  }
-
-  afterEach(() => {
-    for (const d of tmpDirs) {
-      fs.rmSync(d, { recursive: true, force: true });
-    }
-    tmpDirs.length = 0;
-  });
-
   it('returns undefined when no package.json exists', () => {
     const dir = makeTmpDir();
     expect(findPlumbusProjectRoot(dir)).toBeUndefined();
@@ -149,21 +128,6 @@ describe('commandRequiresProject', () => {
 });
 
 describe('detectMonorepoLayout', () => {
-  const tmpDirs: string[] = [];
-
-  function makeTmpDir(): string {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'plumbus-mono-'));
-    tmpDirs.push(dir);
-    return dir;
-  }
-
-  afterEach(() => {
-    for (const d of tmpDirs) {
-      fs.rmSync(d, { recursive: true, force: true });
-    }
-    tmpDirs.length = 0;
-  });
-
   it('returns isMonorepo false when no pnpm-workspace.yaml', () => {
     const dir = makeTmpDir();
     expect(detectMonorepoLayout(dir)).toEqual({ isMonorepo: false });
@@ -191,21 +155,6 @@ describe('detectMonorepoLayout', () => {
 });
 
 describe('migrateUiLegacyStructure', () => {
-  const tmpDirs: string[] = [];
-
-  function makeTmpDir(): string {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'plumbus-migrate-'));
-    tmpDirs.push(dir);
-    return dir;
-  }
-
-  afterEach(() => {
-    for (const d of tmpDirs) {
-      fs.rmSync(d, { recursive: true, force: true });
-    }
-    tmpDirs.length = 0;
-  });
-
   it('returns empty result when frontend dir does not exist', () => {
     const result = migrateUiLegacyStructure('/does/not/exist');
     expect(result.movedFiles).toEqual([]);

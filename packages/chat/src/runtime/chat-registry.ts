@@ -1,5 +1,3 @@
-// packages/chat/src/runtime/chat-registry.ts
-
 export interface ChatRegistry {
   /** True when a prompt with this name is registered in the runtime prompt registry. */
   hasPrompt(name: string): boolean;

@@ -1,9 +1,10 @@
-import { describe, expect, it } from 'vitest';
-import Fastify from 'fastify';
 import { createTestContext, mockAI } from '@plumbus/core/testing';
+import Fastify from 'fastify';
+import { describe, expect, it } from 'vitest';
 import { defineChat } from '../../define/defineChat.js';
 import { createInMemoryChatSessionStore } from '../../session/in-memory-session-store.js';
 import { registerChatRoutes } from '../http.js';
+import { routeConfig } from './http-fixtures.js';
 
 const inScopeResponse = {
   inScope: true,
@@ -16,7 +17,7 @@ const inScopeResponse = {
 const SESSION_ID = '00000000-0000-4000-8000-0000000000aa';
 
 /** Any property access throws, so a single `ctx.data` reach fails the request. */
-function dataTrap(): unknown {
+function dataTrap(): ReturnType<typeof createTestContext>['data'] {
   return new Proxy(
     {},
     {
@@ -28,35 +29,6 @@ function dataTrap(): unknown {
     },
   );
 }
-
-function depsWithoutData(ctx: ReturnType<typeof createTestContext>) {
-  return {
-    auth: ctx.auth,
-    data: dataTrap(),
-    events: ctx.events,
-    flows: ctx.flows,
-    ai: ctx.ai,
-    audit: ctx.audit,
-    logger: ctx.logger,
-    time: ctx.time,
-    config: ctx.config,
-    security: ctx.security,
-    translations: ctx.translations,
-  };
-}
-
-const routeConfig = (ctx: ReturnType<typeof createTestContext>) =>
-  ({
-    authAdapter: {
-      authenticate: async () => ({
-        userId: 'u1',
-        roles: ['user'],
-        scopes: [],
-        provider: 'test',
-      }),
-    },
-    createDependencies: () => depsWithoutData(ctx),
-  }) as never;
 
 describe('registerChatRoutes — injected session store', () => {
   it('serves a turn end to end without reading ctx.data', async () => {
@@ -74,7 +46,7 @@ describe('registerChatRoutes — injected session store', () => {
     const sessionStore = createInMemoryChatSessionStore();
 
     // No `store` (tier 2) — the documented tier-1-only deployment shape.
-    registerChatRoutes(app, routeConfig(ctx), [chat], { sessionStore });
+    registerChatRoutes(app, routeConfig(ctx, dataTrap), [chat], { sessionStore });
     await app.ready();
 
     const res = await app.inject({
@@ -115,7 +87,7 @@ describe('registerChatRoutes — injected session store', () => {
     });
 
     expect(() =>
-      registerChatRoutes(app, routeConfig(ctx), [chat], {
+      registerChatRoutes(app, routeConfig(ctx, dataTrap), [chat], {
         sessionStore: createInMemoryChatSessionStore(),
       }),
     ).toThrowError(/conversation store with atomic writes/);
@@ -135,33 +107,7 @@ describe('registerChatRoutes — injected session store', () => {
     });
 
     // Real ctx.data this time — the legacy pre-turn pending check must still run.
-    registerChatRoutes(
-      app,
-      {
-        authAdapter: {
-          authenticate: async () => ({
-            userId: 'u1',
-            roles: ['user'],
-            scopes: [],
-            provider: 'test',
-          }),
-        },
-        createDependencies: () => ({
-          auth: ctx.auth,
-          data: ctx.data,
-          events: ctx.events,
-          flows: ctx.flows,
-          ai: ctx.ai,
-          audit: ctx.audit,
-          logger: ctx.logger,
-          time: ctx.time,
-          config: ctx.config,
-          security: ctx.security,
-          translations: ctx.translations,
-        }),
-      } as never,
-      [chat],
-    );
+    registerChatRoutes(app, routeConfig(ctx), [chat]);
     await app.ready();
 
     const res = await app.inject({

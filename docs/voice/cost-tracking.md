@@ -6,7 +6,7 @@ Voice spend belongs in the same AI ledger as text prompts. `@plumbus/voice` does
 
 Ledger rows are written only when `costContext.projectId` is present. Thread it from the voice brain input (for example `brainInput.projectId` on LiveKit participant metadata) through:
 
-- **`recordProviderUsage()`** (runtime-internal) — per-turn STT and TTS after `runVoiceTurn()`
+- **`recordProviderUsage()`** (runtime-internal) — STT and TTS usage during `runVoiceTurn()`
 - **`recordLiveKitTransportCost()`** (exported by `@plumbus/voice-livekit`) — on LiveKit agent shutdown; computes USD via add-on pricing and passes it into `recordVoiceCost`
 - **`recordDirectUtteranceCost()`** (runtime-internal) — auxiliary TTS (backchannels, hearing repair, `tts.speak` replay)
 
@@ -20,7 +20,7 @@ Use stable `costContext.operationName` values (not turn UUIDs):
 
 | Operation | When |
 |-----------|------|
-| `voice.transcribe` | STT usage after a turn |
+| `voice.transcribe` | Server STT usage before the brain runs or when recognition fails |
 | `voice.synthesize` | Main reply TTS after a turn |
 | `voice.transport` | LiveKit session on agent shutdown |
 | `voice.backchannel` | Continuer TTS during a pause |
@@ -29,9 +29,36 @@ Use stable `costContext.operationName` values (not turn UUIDs):
 
 App-owned LLM adjuncts (for example `interview.classify_tone`) should pass the same `costContext` shape into `ctx.ai.generateWithUsage` or call `ctx.ai.recordProviderCost(entry, costContext)` directly.
 
-## Model pricing keys
+## Per-turn usage
 
-`usage()` returns either the usage of the last turn or, when the provider sets `usageIsCumulative: true`, a running total for the provider instance. For a running total each turn is charged only what was added since the previous one, and usage of a non-billable turn is left out. All built-in and add-on providers report running totals.
+Use a separate STT and TTS provider instance for each session. The runtime
+records server STT usage before the brain runs, including when a transcript
+is empty or exceeds `transcript.maxChars`. A failed connection or finalization
+can also incur charges if the provider reports usage. Client STT remains
+non-billable, including when the provider returns a finalized client transcript.
+
+When synthesis ends, the runtime records the provider's measured usage even
+if playback was interrupted or the stream threw. Backchannels, hearing repairs
+and replays each use their own operation name. A barge-in signals cancellation
+to an active repair or replay as well as to a main reply. If the provider supplies no
+usage records, only a successfully completed direct utterance can fall back
+to an estimate based on the trimmed text.
+
+The shipped cloud adapters report lifetime totals. The runtime tracks each
+provider instance, model, operation and unit separately and records only
+the increase since the preceding reading. An unchanged counter adds no row
+and does not trigger an estimate. A lower value starts a new counter. Direct
+speech advances the same counters so the next reply excludes that usage.
+
+Custom adapters return increments by default. Set `capabilities.usageMode`
+to `'cumulative'` for lifetime counters, or explicitly to `'incremental'`
+when replacing a shipped adapter with one that drains usage on each read.
+An explicit mode takes precedence over `usageIsCumulative`. If neither is set,
+the runtime recognizes legacy providers by ID. Non-billable turns advance
+the counters without charging later turns. Keep counters independent across
+concurrent sessions.
+
+## Model pricing keys
 
 Provider `usage()` may report vendor model IDs (`stt-rt-v5`, `dd-etts-3.2`). `recordProviderUsage()` maps them to ledger pricing keys via `resolveSttCostModelKey` / `resolveTtsCostModelKey` (for example `soniox-stt`, `deepdub-phantom-x`) so `calculateVoiceCost` returns non-null USD. Cloud/vendor add-on packages own their descriptor, static models, and pricing constants (`LIVEKIT_VOICE_PRICING`, `SONIOX_VOICE_PRICING`, …) and attach them on `*_REGISTRATION.pricing`. `createProviderRegistry()` registers those rows into `lookupVoicePricing` automatically — install + register is enough; no separate pricing bootstrap. Built-in providers keep pricing in `@plumbus/voice`. `recordVoiceCost` also accepts an optional `cost` override (LiveKit transport uses this).
 
@@ -44,7 +71,7 @@ Provider `usage()` may report vendor model IDs (`stt-rt-v5`, `dd-etts-3.2`). `re
 Use these `operation` values:
 
 - `transcribe` — STT
-- `synthesize` — TTS. Deepdub (0.1.4+) meters seconds of generated audio (`audio_output_seconds` in the ledger) — the vendor bills per minute of generated audio; direct-utterance paths (repair/replay) estimate seconds from characters at ~1,000 chars/min. Other TTS providers meter characters of input text.
+- `synthesize` — TTS. Deepdub (0.1.4+) meters seconds of generated audio (`audio_output_seconds` in the ledger) — the vendor bills per minute of generated audio; the fallback estimate for unmetered direct speech uses ~1,000 characters per minute. Other TTS providers meter characters of input text.
 - `transport` — realtime session infrastructure
 - `clone` — persisted voice create/delete (`VoiceUsageKind: 'clone'`, typically `unit: 'events'`, quantity 1). Clone usage is recorded via usage helpers / observability even when no USD pricing row exists.
 
@@ -113,7 +140,13 @@ ctx.ai.checkProviderCostBudget({
 });
 ```
 
-Use this to block runaway STT/TTS spend against the shared daily cap without waiting for post-hoc ledger rollups.
+The runtime uses the providers' `knownModels` to resolve pricing keys, including
+the default model when none is pinned. The estimate excludes STT for client
+transcripts. Backchannels, hearing repairs and `tts.speak` replays check the
+shared budget for the requested speech before synthesis. Replay checks the
+trimmed text before interrupting an active turn. A denial emits
+`voice.session_budget_exceeded` and skips synthesis and cost recording.
+Estimates depend on registered pricing and do not reserve funds.
 
 ## `cost: null`
 

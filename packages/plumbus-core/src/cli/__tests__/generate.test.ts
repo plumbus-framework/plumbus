@@ -18,8 +18,6 @@ import {
   generateDataServiceMap,
   generateEntityInterface,
   generateEntityTypeFile,
-  generateEventNameType,
-  generateFlowNameType,
   generateManifestEntry,
   generateOpenApiPath,
   generatePlumbusDeclaration,
@@ -206,12 +204,13 @@ describe('plumbus generate', () => {
       const fn = generateClientFunction(mockCapability());
       expect(fn).toContain('GET');
       expect(fn).toContain('/api/billing/get-invoice');
-      expect(fn).toContain('getInvoice');
+      expect(fn).toContain('async function getInvoice');
     });
 
     it('generates POST for action capabilities', () => {
       const fn = generateClientFunction(mockCapability({ kind: 'action', name: 'createInvoice' }));
       expect(fn).toContain('POST');
+      expect(fn).toContain('async function createInvoice');
       expect(fn).toContain('JSON.stringify(input)');
     });
   });
@@ -220,6 +219,7 @@ describe('plumbus generate', () => {
     it('generates query hook with useEffect pattern', () => {
       const hook = generateReactHook(mockCapability());
       expect(hook).toContain('useGetInvoice');
+      expect(hook).toContain('useState');
       expect(hook).toContain('useEffect');
       expect(hook).toContain('loading');
     });
@@ -249,8 +249,9 @@ describe('plumbus generate', () => {
   });
 
   describe('generateAll', () => {
-    it('generates all artifacts for empty capability list', () => {
-      const tmpDir = path.join(os.tmpdir(), `plumbus-test-gen-${Date.now()}`);
+    it('generates all artifacts for empty capability list', ({ onTestFinished }) => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'plumbus-test-gen-'));
+      onTestFinished(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
       const generated = generateAll([], tmpDir);
       expect(generated).toContain('capability-types.ts');
       expect(generated).toContain('clients/api.ts');
@@ -259,6 +260,7 @@ describe('plumbus generate', () => {
       expect(generated).toContain('manifest.json');
       expect(generated).toContain('capability-graph.md');
       expect(generated).toContain('entity-types.ts');
+      expect(generated).toContain('plumbus.d.ts');
     });
   });
 });
@@ -469,35 +471,11 @@ function mockFlow(overrides?: Partial<FlowDefinition>): FlowDefinition {
   };
 }
 
-describe('generateEventNameType', () => {
-  it('generates a union type of event names', () => {
-    const events = [mockEvent(), mockEvent({ name: 'order.completed' })];
-    const result = generateEventNameType(events);
-    expect(result).toBe('export type EventName = "user.created" | "order.completed";');
-  });
-
-  it('generates never for empty events', () => {
-    expect(generateEventNameType([])).toBe('export type EventName = never;');
-  });
-});
-
-describe('generateFlowNameType', () => {
-  it('generates a union type of flow names', () => {
-    const flows = [mockFlow(), mockFlow({ name: 'processOrder' })];
-    const result = generateFlowNameType(flows);
-    expect(result).toBe('export type FlowName = "onboardUser" | "processOrder";');
-  });
-
-  it('generates never for empty flows', () => {
-    expect(generateFlowNameType([])).toBe('export type FlowName = never;');
-  });
-});
-
 describe('generatePlumbusDeclaration', () => {
   it('generates a declare module block augmenting PlumbusRegistry', () => {
     const caps = [mockCapability({ name: 'getInvoice' }), mockCapability({ name: 'createOrder' })];
-    const events = [mockEvent({ name: 'user.created' })];
-    const flows = [mockFlow({ name: 'onboardUser' })];
+    const events = [mockEvent(), mockEvent({ name: 'order.completed' })];
+    const flows = [mockFlow(), mockFlow({ name: 'processOrder' })];
     const entities = [mockEntity()];
 
     const result = generatePlumbusDeclaration(caps, events, flows, entities);
@@ -505,8 +483,8 @@ describe('generatePlumbusDeclaration', () => {
     expect(result).toContain('declare module "@plumbus/core"');
     expect(result).toContain('interface PlumbusRegistry');
     expect(result).toContain('capabilityName: "billing.getInvoice" | "billing.createOrder"');
-    expect(result).toContain('eventName: "user.created"');
-    expect(result).toContain('flowName: "onboardUser"');
+    expect(result).toContain('eventName: "user.created" | "order.completed";');
+    expect(result).toContain('flowName: "onboardUser" | "processOrder";');
     expect(result).toContain('User: Repository<UserRecord, UserCreateInput, UserUpdateInput>');
     expect(result).toContain('import type { Repository } from "@plumbus/core"');
     expect(result).toContain(
@@ -563,14 +541,6 @@ describe('generatePlumbusDeclaration', () => {
     expect(result).toContain(
       'import type { OrderRecord, OrderCreateInput, OrderUpdateInput } from "./entity-types.js"',
     );
-  });
-});
-
-describe('generateAll with events and flows', () => {
-  it('includes plumbus.d.ts in generated artifacts', () => {
-    const tmpDir = path.join(os.tmpdir(), `plumbus-test-gen-${Date.now()}`);
-    const generated = generateAll([], tmpDir, [], [], []);
-    expect(generated).toContain('plumbus.d.ts');
   });
 });
 

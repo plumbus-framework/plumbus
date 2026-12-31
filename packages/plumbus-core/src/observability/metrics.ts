@@ -171,21 +171,17 @@ export function createMetricsRegistry(options?: MetricsRegistryOptions): Metrics
     serialize(): string {
       const lines: string[] = [];
 
-      for (const [name, entry] of counters) {
-        lines.push(`# HELP ${name} ${entry.help}`);
-        lines.push(`# TYPE ${name} counter`);
-        for (const [key, value] of entry.values) {
-          const labels = key ? `{${key}}` : '';
-          lines.push(`${name}${labels} ${value}`);
-        }
-      }
-
-      for (const [name, entry] of gauges) {
-        lines.push(`# HELP ${name} ${entry.help}`);
-        lines.push(`# TYPE ${name} gauge`);
-        for (const [key, value] of entry.values) {
-          const labels = key ? `{${key}}` : '';
-          lines.push(`${name}${labels} ${value}`);
+      for (const [type, metrics] of [
+        ['counter', counters],
+        ['gauge', gauges],
+      ] as const) {
+        for (const [name, entry] of metrics) {
+          lines.push(`# HELP ${name} ${entry.help}`);
+          lines.push(`# TYPE ${name} ${type}`);
+          for (const [key, value] of entry.values) {
+            const labels = key ? `{${key}}` : '';
+            lines.push(`${name}${labels} ${value}`);
+          }
         }
       }
 
@@ -286,6 +282,8 @@ export interface StructuredLogEntry {
 }
 
 export interface StructuredLoggerConfig {
+  /** Send all log levels to stderr when stdout carries a protocol such as MCP stdio. */
+  stderrOnly?: boolean;
   /** Base component name */
   component?: string;
   /** Correlation ID for request tracing */
@@ -375,7 +373,8 @@ export function createStructuredLogger(
         console.warn(line);
         break;
       default:
-        console.info(line);
+        if (config?.stderrOnly) console.error(line);
+        else console.info(line);
         break;
     }
   }

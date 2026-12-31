@@ -57,7 +57,7 @@ describe('createAuditService', () => {
     });
   });
 
-  it('defaults outcome to success when not provided', async () => {
+  it('defaults outcome to success and absent metadata and tenant to null', async () => {
     const db = makeMockDb();
     const service = createAuditService({
       db: db as any,
@@ -66,7 +66,7 @@ describe('createAuditService', () => {
 
     await service.record('check');
 
-    expect(db.inserted[0]).toMatchObject({ outcome: 'success' });
+    expect(db.inserted[0]).toMatchObject({ outcome: 'success', metadata: null, tenantId: null });
   });
 
   it('strips _maskedFields from stored metadata', async () => {
@@ -86,32 +86,6 @@ describe('createAuditService', () => {
     const meta = row.metadata as Record<string, unknown>;
     expect(meta).not.toHaveProperty('_maskedFields');
     expect(meta).toHaveProperty('email', '***MASKED***');
-  });
-
-  it('records null metadata when none provided', async () => {
-    const db = makeMockDb();
-    const service = createAuditService({
-      db: db as any,
-      auth: { userId: 'u1', roles: [], scopes: [], provider: 'test' },
-    });
-
-    await service.record('simple.event');
-
-    const row = db.inserted[0] as Record<string, unknown>;
-    expect(row.metadata).toBeNull();
-  });
-
-  it('passes tenantId as null when not in auth', async () => {
-    const db = makeMockDb();
-    const service = createAuditService({
-      db: db as any,
-      auth: { userId: 'u1', roles: [], scopes: [], provider: 'test' },
-    });
-
-    await service.record('event');
-
-    const row = db.inserted[0] as Record<string, unknown>;
-    expect(row.tenantId).toBeNull();
   });
 
   it('uses injected AuditWriter instead of direct db insert', async () => {
@@ -224,7 +198,6 @@ describe('createBatchedAuditWriter', () => {
     await writer.write({ component: 'a', action: 'x', outcome: 'success' });
     expect(db.insert).not.toHaveBeenCalled();
     await writer.write({ component: 'a', action: 'y', outcome: 'success' });
-    await writer.flush();
     expect(db.insert).toHaveBeenCalledTimes(1);
     expect(db.inserted[0]).toHaveLength(2);
 
@@ -249,13 +222,6 @@ describe('createBatchedAuditWriter', () => {
       onError,
     });
 
-    // Trigger queue overflow without hitting maxBatchSize auto-flush by using a smaller maxQueueSize
-    const cappedWriter = createBatchedAuditWriter(failingDb as any, {
-      flushIntervalMs: 60_000,
-      maxBatchSize: 5,
-      maxQueueSize: 5,
-      onError,
-    });
     // Test explicit flush rejection when DB is down
     await writer.write({ component: 'a', action: 'ev-1', outcome: 'success' });
     await expect(writer.flush()).rejects.toThrow('db down');
@@ -301,7 +267,6 @@ describe('createBatchedAuditWriter', () => {
       }),
     });
     await slowWriter.close();
-    await cappedWriter.close();
   });
 
   it('drains remaining batches during close() even if an earlier batch fails', async () => {

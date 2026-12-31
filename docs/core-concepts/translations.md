@@ -310,6 +310,12 @@ plumbus translation import --file ./translations/he.json
 plumbus translation import --dir ./translations/
 ```
 
+Choose one command. JSON files use the locale as their filename and flat `namespace.key` identifiers. For XLIFF, use the single-file layout from `translation export` with `trgLang`, a namespace in `file id`, and plain text targets. Directory imports process `.json`, `.xlf` and `.xliff` files in filename order. Later nonblank entries win. Blank values and unknown keys are skipped.
+
+A successful import writes `.plumbus/translation-import.json`, grouped by namespace and locale. For example, the `common.he` object contains the complete Hebrew message map for `common`, including existing values for untranslated keys. Each run starts from the discovered definitions and replaces the previous review file. If no nonblank entries match, the command exits nonzero.
+
+Review the result and copy each affected message map into the corresponding `defineTranslation` definition or locale message file. The importer leaves TypeScript sources unchanged. Run `plumbus translation status` and regenerate the UI after applying the messages.
+
 ### Check Translation Status
 
 ```bash

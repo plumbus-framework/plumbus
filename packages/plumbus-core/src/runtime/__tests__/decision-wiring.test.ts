@@ -1,7 +1,5 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import { appWithServer } from './server-fixture.js';
 import type { DecisionProviderAdapter, DecisionRuntimeConfig } from '@plumbus/ai-decision/types';
 import { defineDecision } from '@plumbus/ai-decision';
 import { buildWorkerAiService } from '../bootstrap.js';
@@ -46,12 +44,6 @@ const baseConfig: PlumbusConfig = {
   queue: { host: 'localhost', port: 6379 },
   auth: { provider: 'jwt', secret: 'synthetic-test-secret-at-least-32-characters' },
 };
-const directories: string[] = [];
-afterEach(async () => {
-  await Promise.all(
-    directories.splice(0).map((path) => rm(path, { recursive: true, force: true })),
-  );
-});
 
 describe('decision runtime wiring', () => {
   it.each([
@@ -155,11 +147,7 @@ describe('decision runtime wiring', () => {
   });
 
   it('loads explicit registration with ESM and includes discovered named definitions', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'plumbus-decision-wiring-'));
-    directories.push(root);
-    await mkdir(join(root, 'app'));
-    await writeFile(
-      join(root, 'app', 'server.js'),
+    const root = await appWithServer(
       "export const decisions = { providers: {}, defaultProvider: 'stub' };\n",
     );
     const definition = defineDecision({ name: 'test', questions });

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Regenerate the scaffold to include the client auth helper. Successful calls return the unwrapped result, and void results serialize as null.
+
 ## 0.3.1 — 2026-12-30
 
 ### Changed

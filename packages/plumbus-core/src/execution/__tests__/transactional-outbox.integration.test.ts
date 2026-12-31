@@ -4,20 +4,11 @@ import { CapabilityRegistry } from '../capability-registry.js';
 import { executeCapability } from '../capability-executor.js';
 import { buildCapabilityRuntimeDeps } from '../capability-invocation.js';
 import { createExecutionContext } from '../context-factory.js';
+import { CapabilityOutputValidationError } from '../transactional-outbox.js';
 import type { CapabilityContract } from '../../types/capability.js';
-import type { AuthContext } from '../../types/security.js';
+import { makeAuth } from './auth-fixture.js';
 import type { TransactionScope } from '../../types/context.js';
 import { DeliveryAbandonedError, FlowStepAbandonedError } from '../../errors/index.js';
-
-function makeAuth(): AuthContext {
-  return {
-    userId: 'user-1',
-    roles: ['admin'],
-    scopes: ['read', 'write'],
-    provider: 'test',
-    tenantId: 'tenant-1',
-  };
-}
 
 function makeActionCap(
   handler: CapabilityContract['handler'],
@@ -75,6 +66,46 @@ function createTransactionalCtx(options?: {
   return { ctx, withTransaction };
 }
 
+function rollbackTrackingTransaction() {
+  const outcome: { committed: boolean; rolledBack: unknown } = {
+    committed: false,
+    rolledBack: undefined,
+  };
+  const withTransaction = vi.fn(async <T>(fn: (scope: TransactionScope) => Promise<T>) => {
+    const scope: TransactionScope = {
+      data: {} as never,
+      events: { emit: vi.fn(), emitMany: vi.fn() },
+    };
+    try {
+      const value = await fn(scope);
+      outcome.committed = true;
+      return value;
+    } catch (err) {
+      outcome.rolledBack = err;
+      throw err;
+    }
+  });
+  return { withTransaction, outcome };
+}
+
+function makeParent() {
+  return makeActionCap(
+    async (handlerCtx, input) => {
+      await handlerCtx.capabilities.invoke('orders.childStep', { id: input.id });
+      return { id: input.id };
+    },
+    {
+      effects: {
+        data: ['Order'],
+        events: [],
+        external: [],
+        ai: false,
+        capabilities: ['orders.childStep'],
+      },
+    },
+  );
+}
+
 describe('executeCapability transactional outbox integration', () => {
   it('wraps action handler and output validation in withTransaction', async () => {
     const handler = vi.fn(async () => ({ id: 'o1' }));
@@ -88,39 +119,31 @@ describe('executeCapability transactional outbox integration', () => {
     expect(handler).toHaveBeenCalledOnce();
   });
 
-  it('rolls back when handler throws (withTransaction propagates error)', async () => {
+  it('rolls back when the handler throws', async () => {
+    const error = new Error('boom');
     const cap = makeActionCap(async () => {
-      throw new Error('boom');
+      throw error;
     });
-    const withTransaction = vi.fn(async <T>(fn: (scope: TransactionScope) => Promise<T>) => {
-      const scope: TransactionScope = {
-        data: {} as never,
-        events: { emit: vi.fn(), emitMany: vi.fn() },
-      };
-      return fn(scope);
-    });
+    const { withTransaction, outcome } = rollbackTrackingTransaction();
     const { ctx } = createTransactionalCtx({ withTransaction });
 
     const result = await executeCapability(cap, ctx, { id: 'o1' });
-
-    expect(result.success).toBe(false);
+    expect(result).toMatchObject({ success: false, error: { code: 'internal' } });
     expect(withTransaction).toHaveBeenCalledOnce();
-    if (!result.success) {
-      expect(result.error.code).toBe('internal');
-    }
+    expect(outcome.committed).toBe(false);
+    expect(outcome.rolledBack).toBe(error);
   });
 
   it('rolls back on invalid output inside the transaction', async () => {
     const cap = makeActionCap(async () => ({ id: 123 }) as never);
-    const { ctx, withTransaction } = createTransactionalCtx();
+    const { withTransaction, outcome } = rollbackTrackingTransaction();
+    const { ctx } = createTransactionalCtx({ withTransaction });
 
     const result = await executeCapability(cap, ctx, { id: 'o1' });
-
-    expect(result.success).toBe(false);
+    expect(result).toMatchObject({ success: false, error: { code: 'internal' } });
     expect(withTransaction).toHaveBeenCalledOnce();
-    if (!result.success) {
-      expect(result.error.code).toBe('internal');
-    }
+    expect(outcome.committed).toBe(false);
+    expect(outcome.rolledBack).toBeInstanceOf(CapabilityOutputValidationError);
   });
 
   it('nested ctx.capabilities.invoke shares the active transaction scope', async () => {
@@ -135,36 +158,9 @@ describe('executeCapability transactional outbox integration', () => {
         capabilities: [],
       },
     });
-    child.effects.capabilities = [];
+    const parent = makeParent();
 
-    const parent = makeActionCap(
-      async (handlerCtx, input) => {
-        await handlerCtx.capabilities.invoke('orders.childStep', { id: input.id });
-        return { id: input.id };
-      },
-      {
-        effects: {
-          data: ['Order'],
-          events: [],
-          external: [],
-          ai: false,
-          capabilities: ['orders.childStep'],
-        },
-      },
-    );
-
-    const withTransaction = vi.fn(async <T>(fn: (scope: TransactionScope) => Promise<T>) => {
-      const scope: TransactionScope = {
-        data: {} as never,
-        events: { emit: vi.fn(), emitMany: vi.fn() },
-      };
-      return fn(scope);
-    });
-
-    const { ctx } = createTransactionalCtx({
-      withTransaction,
-      capabilities: [parent, child],
-    });
+    const { ctx, withTransaction } = createTransactionalCtx({ capabilities: [parent, child] });
 
     const result = await executeCapability(parent, ctx, { id: 'o1' });
 
@@ -173,54 +169,29 @@ describe('executeCapability transactional outbox integration', () => {
     expect(childHandler).toHaveBeenCalledOnce();
   });
 
-  it('does not use withTransaction for query capabilities', async () => {
-    const cap = makeActionCap(async (_ctx, input) => ({ id: input.id }), { kind: 'query' });
-    const { ctx, withTransaction } = createTransactionalCtx();
-
-    await executeCapability(cap, ctx, { id: 'o1' });
-
-    expect(withTransaction).not.toHaveBeenCalled();
-  });
-
-  it('does not use withTransaction for job capabilities', async () => {
-    const cap = makeActionCap(async (_ctx, input) => ({ id: input.id }), { kind: 'job' });
-    const { ctx, withTransaction } = createTransactionalCtx();
-
-    await executeCapability(cap, ctx, { id: 'o1' });
-
-    expect(withTransaction).not.toHaveBeenCalled();
-  });
-
-  it('does not use withTransaction when effects.ai is true', async () => {
-    const cap = makeActionCap(async (_ctx, input) => ({ id: input.id }), {
-      effects: { data: [], events: [], external: [], ai: true },
-    });
-    const { ctx, withTransaction } = createTransactionalCtx();
-
-    await executeCapability(cap, ctx, { id: 'o1' });
-
-    expect(withTransaction).not.toHaveBeenCalled();
-  });
-
-  it('does not use withTransaction when capability opts out', async () => {
-    const cap = makeActionCap(async (_ctx, input) => ({ id: input.id }), {
-      transactional: false,
-    });
-    const { ctx, withTransaction } = createTransactionalCtx();
-
-    await executeCapability(cap, ctx, { id: 'o1' });
-
-    expect(withTransaction).not.toHaveBeenCalled();
-  });
-
-  it('does not use withTransaction when effects.external is set', async () => {
-    const cap = makeActionCap(async (_ctx, input) => ({ id: input.id }), {
-      effects: { data: [], events: [], external: ['stripe'], ai: false },
-    });
-    const { ctx, withTransaction } = createTransactionalCtx();
-
-    await executeCapability(cap, ctx, { id: 'o1' });
-
+  it.each([
+    { reason: 'query', overrides: { kind: 'query' } },
+    { reason: 'job', overrides: { kind: 'job' } },
+    { reason: 'AI', overrides: { effects: { data: [], events: [], external: [], ai: true } } },
+    { reason: 'capability opt-out', overrides: { transactional: false } },
+    {
+      reason: 'external effects',
+      overrides: { effects: { data: [], events: [], external: ['stripe'], ai: false } },
+    },
+    {
+      reason: 'global opt-out',
+      overrides: {},
+      config: { execution: { transactionalOutbox: false } },
+    },
+  ] satisfies Array<{
+    reason: string;
+    overrides: Partial<CapabilityContract>;
+    config?: Record<string, unknown>;
+  }>)('executes successfully without a transaction for $reason', async ({ overrides, config }) => {
+    const cap = makeActionCap(async (_ctx, input) => ({ id: input.id }), overrides);
+    const { ctx, withTransaction } = createTransactionalCtx({ config });
+    const result = await executeCapability(cap, ctx, { id: 'o1' });
+    expect(result).toEqual({ success: true, data: { id: 'o1' } });
     expect(withTransaction).not.toHaveBeenCalled();
   });
 
@@ -235,21 +206,7 @@ describe('executeCapability transactional outbox integration', () => {
       },
     );
 
-    const parent = makeActionCap(
-      async (handlerCtx, input) => {
-        await handlerCtx.capabilities.invoke('orders.childStep', { id: input.id });
-        return { id: input.id };
-      },
-      {
-        effects: {
-          data: ['Order'],
-          events: [],
-          external: [],
-          ai: false,
-          capabilities: ['orders.childStep'],
-        },
-      },
-    );
+    const parent = makeParent();
 
     let txThrows = false;
     const withTransaction = vi.fn(async <T>(fn: (scope: TransactionScope) => Promise<T>) => {
@@ -274,42 +231,9 @@ describe('executeCapability transactional outbox integration', () => {
     expect(result.success).toBe(false);
     expect(txThrows).toBe(true);
   });
-
-  it('does not use withTransaction when global kill switch is set', async () => {
-    const cap = makeActionCap(async (_ctx, input) => ({ id: input.id }));
-    const { ctx, withTransaction } = createTransactionalCtx({
-      config: { execution: { transactionalOutbox: false } },
-    });
-
-    await executeCapability(cap, ctx, { id: 'o1' });
-
-    expect(withTransaction).not.toHaveBeenCalled();
-  });
 });
 
 describe('executeCapability — work abandoned at worker shutdown', () => {
-  function rollbackTrackingTransaction() {
-    const outcome: { committed: boolean; rolledBack: unknown } = {
-      committed: false,
-      rolledBack: undefined,
-    };
-    const withTransaction = vi.fn(async <T>(fn: (scope: TransactionScope) => Promise<T>) => {
-      const scope: TransactionScope = {
-        data: {} as never,
-        events: { emit: vi.fn(), emitMany: vi.fn() },
-      };
-      try {
-        const value = await fn(scope);
-        outcome.committed = true;
-        return value;
-      } catch (err) {
-        outcome.rolledBack = err;
-        throw err;
-      }
-    });
-    return { withTransaction, outcome };
-  }
-
   it.each([
     ['a queue delivery', () => new DeliveryAbandonedError('evt-1')],
     ['a flow step', () => new FlowStepAbandonedError('exec-1')],

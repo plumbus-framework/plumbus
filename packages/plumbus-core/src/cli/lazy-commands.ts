@@ -743,10 +743,11 @@ export function registerLazyCommands(program: Command): void {
       program,
       rag
         .command('ingest <path>')
-        .description('Ingest documents into the RAG pipeline')
+        .description('Ingest a document into the app’s durable RAG vector store')
         .option('--source <source>', 'Source label for the document')
         .option('--tenant-id <tenantId>', 'Tenant ID for isolation')
         .option('--classification <level>', 'Data classification level')
+        .option('--corpus <name>', 'Corpus name for retrieval')
         .option('--json', 'Output as JSON'),
       load,
       ['rag', 'ingest'],
@@ -1061,7 +1062,7 @@ export function registerLazyCommands(program: Command): void {
       program,
       tr
         .command('import')
-        .description('Import translations from external files')
+        .description('Merge translations into a JSON review file without editing app sources')
         .option(
           '--format <format>',
           'Input format: json or xliff (auto-detected from extension if omitted)',

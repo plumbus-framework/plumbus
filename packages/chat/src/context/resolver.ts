@@ -17,16 +17,12 @@ async function resolveOneSource(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), perSourceTimeoutMs);
   timer.unref?.();
-  const signals: AbortSignal[] = [controller.signal, turnCtx.signal];
-  const combined =
-    typeof AbortSignal.any === 'function' ? AbortSignal.any(signals) : controller.signal;
+  const combined = AbortSignal.any([controller.signal, turnCtx.signal]);
   const scopedTurnCtx: TurnContext = { ...turnCtx, signal: combined };
 
   let onAbort: (() => void) | undefined;
   try {
     const resolvePromise = Promise.resolve(source.resolve(ctx, scopedTurnCtx));
-    // Prevent late rejections after timeout race from causing unhandled rejections.
-    resolvePromise.catch(() => {});
     return await Promise.race([
       resolvePromise,
       new Promise<ResolvedContext>((_resolve, reject) => {

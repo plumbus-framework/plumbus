@@ -59,26 +59,27 @@ const platformFeeRule = z
   })
   .strict();
 
+export const payoutScheduleFields = {
+  interval: z.enum(['manual', 'daily', 'weekly', 'monthly']),
+  delayDays: z.union([z.number().int().min(0).max(31), z.literal('minimum')]).optional(),
+  weeklyAnchor: z.enum(['monday', 'tuesday', 'wednesday', 'thursday', 'friday']).optional(),
+  monthlyAnchor: z.number().int().min(1).max(31).optional(),
+};
+
 const payoutSchedule = z
   .object({
-    interval: z
-      .enum(['manual', 'daily', 'weekly', 'monthly'])
-      .describe('How often payouts happen; manual = only when requested.'),
-    delayDays: z
-      .union([z.number().int().min(0).max(31), z.literal('minimum')])
-      .optional()
-      .describe('Days funds wait before a payout (at most 31); "minimum" = the shortest allowed.'),
-    weeklyAnchor: z
-      .enum(['monday', 'tuesday', 'wednesday', 'thursday', 'friday'])
-      .optional()
-      .describe('Weekly payouts: the weekday (Monday to Friday).'),
-    monthlyAnchor: z
-      .number()
-      .int()
-      .min(1)
-      .max(31)
-      .optional()
-      .describe('Monthly payouts: the day of the month.'),
+    interval: payoutScheduleFields.interval.describe(
+      'How often payouts happen; manual = only when requested.',
+    ),
+    delayDays: payoutScheduleFields.delayDays.describe(
+      'Days funds wait before a payout (at most 31); "minimum" = the shortest allowed.',
+    ),
+    weeklyAnchor: payoutScheduleFields.weeklyAnchor.describe(
+      'Weekly payouts: the weekday (Monday to Friday).',
+    ),
+    monthlyAnchor: payoutScheduleFields.monthlyAnchor.describe(
+      'Monthly payouts: the day of the month.',
+    ),
   })
   .strict();
 

@@ -31,11 +31,11 @@ describe('resolveAgentNoiseCancellationOption', () => {
     expect(resolveAgentNoiseCancellationOption(config)).toBeUndefined();
   });
 
-  it('returns RNNoise frame processor for agent rnnoise', () => {
+  it.each(['standard', 'lite'])('returns an agent RNNoise processor for %s', (model) => {
     const config = parseNoiseCancellation({
       placement: 'agent',
       engine: 'rnnoise',
-      model: 'standard',
+      model,
     });
     const option = resolveAgentNoiseCancellationOption(config);
     expect(option).toBeDefined();

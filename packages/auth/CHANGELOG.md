@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Login callbacks redirect success and failure to the configured application origin, including its port, when it differs from the API origin.
+
 ## 0.3.4 — 2026-12-30
 
 ### Performance, Reliability & Security

@@ -1,121 +1,13 @@
-import { describe, expect, it } from 'vitest';
-import { createTestContext } from '@plumbus/core/testing';
-import type { VoiceSessionBudget } from '../../cost/session-budget.js';
-import { defineVoice } from '../../define/defineVoice.js';
-import type { STTProviderTranscriptEvent } from '../../providers/base/stt-provider.js';
-import { VoiceSessionController } from '../voice-session-controller.js';
-import {
-  createMockSTTProvider,
-  createMockTTSProvider,
-  createMockTransportProvider,
-} from '../../testing/index.js';
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-interface Harness {
-  controller: VoiceSessionController;
-  brainTranscripts: string[];
-  releaseTurn: () => Promise<void>;
-  blockNextTurn: () => void;
-  emit: (event: STTProviderTranscriptEvent) => Promise<void>;
-  endpoint: () => Promise<void>;
-}
-
-async function makeRequeueHarness(
-  opts: {
-    endpointGraceMs?: number;
-    endpointDetection?: boolean;
-    endpointSilenceMs?: number;
-    budget?: VoiceSessionBudget;
-  } = {},
-): Promise<Harness> {
-  const brainTranscripts: string[] = [];
-  let onTranscript: ((event: STTProviderTranscriptEvent) => Promise<void>) | undefined;
-  let onEndpoint: (() => Promise<void>) | undefined;
-  let blockNext = false;
-  let release: (() => void) | undefined;
-
-  const sttOptions: Record<string, unknown> = { endpointSilenceMs: opts.endpointSilenceMs ?? 0 };
-  if (typeof opts.endpointGraceMs === 'number') {
-    sttOptions.endpointGraceMs = opts.endpointGraceMs;
-  }
-
-  const voice = defineVoice({
-    name: 'requeueVoice',
-    access: {},
-    transport: { provider: 'livekit', mode: 'continuous' },
-    stt: { provider: 'mock-stt', options: sttOptions },
-    tts: { provider: 'mock-tts' },
-    brain: {
-      async run(_ctx, args) {
-        brainTranscripts.push(args.transcript ?? '');
-        if (blockNext) {
-          blockNext = false;
-          await new Promise<void>((resolve) => {
-            release = resolve;
-          });
-        }
-        return { text: 'reply' };
-      },
-    },
-  });
-
-  const baseProvider = createMockSTTProvider({
-    connect(args) {
-      onTranscript = args.onTranscript;
-      onEndpoint = args.onEndpoint;
-    },
-  });
-  const sttProvider =
-    (opts.endpointDetection ?? true)
-      ? {
-          ...baseProvider,
-          capabilities: { ...baseProvider.capabilities, endpointDetection: true },
-        }
-      : baseProvider;
-
-  const controller = new VoiceSessionController({
-    voice,
-    sessionId: 'in-flight-requeue',
-    ctx: createTestContext(),
-    sttProvider,
-    ttsProvider: createMockTTSProvider(),
-    transportProvider: createMockTransportProvider(),
-    budget: opts.budget,
-    onEvent: async () => {},
-  });
-
-  await controller.hello();
-
-  return {
-    controller,
-    brainTranscripts,
-    releaseTurn: async () => {
-      // The brain is reached only after a macrotask boundary in the turn
-      // pipeline; wait until the gate is armed before releasing it.
-      while (!release) {
-        await new Promise((resolve) => setTimeout(resolve, 5));
-      }
-      release();
-      release = undefined;
-    },
-    blockNextTurn: () => {
-      blockNext = true;
-    },
-    emit: async (event) => {
-      await onTranscript?.(event);
-    },
-    endpoint: async () => {
-      await onEndpoint?.();
-    },
-  };
-}
+import { encodePcm16 } from './pcm-fixtures.js';
+import { describe, expect, it, vi } from 'vitest';
+import { createVoiceSessionBudget } from '../../cost/session-budget.js';
+import { createMockTTSProvider } from '../../testing/index.js';
+import { makeContinuousSession } from './continuous-session.js';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 describe('VoiceSessionController in-flight speech re-queue', () => {
   it('re-queues an utterance whose endpoint fires while a turn is in flight', async () => {
-    const h = await makeRequeueHarness();
+    const h = await makeContinuousSession();
 
     h.blockNextTurn();
     await h.emit({ text: 'שאלה ראשונה', final: true });
@@ -136,7 +28,7 @@ describe('VoiceSessionController in-flight speech re-queue', () => {
   });
 
   it('stitches multiple utterances queued during one in-flight turn', async () => {
-    const h = await makeRequeueHarness();
+    const h = await makeContinuousSession();
 
     h.blockNextTurn();
     await h.emit({ text: 'פתיחה', final: true });
@@ -155,7 +47,7 @@ describe('VoiceSessionController in-flight speech re-queue', () => {
   });
 
   it('does not fire an extra turn when nothing arrived mid-turn', async () => {
-    const h = await makeRequeueHarness();
+    const h = await makeContinuousSession();
 
     await h.emit({ text: 'שקט אחריי', final: true });
     await h.endpoint();
@@ -165,7 +57,7 @@ describe('VoiceSessionController in-flight speech re-queue', () => {
   });
 
   it('never replays mid-utterance: resumed speech stitches once via its own endpoint', async () => {
-    const h = await makeRequeueHarness({ endpointGraceMs: 50 });
+    const h = await makeContinuousSession({ endpointGraceMs: 50 });
 
     h.blockNextTurn();
     await h.emit({ text: 'A', final: true });
@@ -194,7 +86,7 @@ describe('VoiceSessionController in-flight speech re-queue', () => {
   });
 
   it('replays a closed queued utterance through the grace window after the turn', async () => {
-    const h = await makeRequeueHarness({ endpointGraceMs: 50 });
+    const h = await makeContinuousSession({ endpointGraceMs: 50 });
 
     h.blockNextTurn();
     await h.emit({ text: 'A', final: true });
@@ -215,12 +107,15 @@ describe('VoiceSessionController in-flight speech re-queue', () => {
   });
 
   it('discards queued speech when the user barges in', async () => {
-    const h = await makeRequeueHarness();
+    const h = await makeContinuousSession();
 
     h.blockNextTurn();
     await h.emit({ text: 'פתיחה', final: true });
     const firstTurn = h.endpoint();
 
+    // Barge in while the brain is actually blocked. Cancelling before admission
+    // skips the brain entirely, so there would be no turn gate to release.
+    await vi.waitFor(() => expect(h.brainTranscripts).toEqual(['פתיחה']));
     await h.emit({ text: 'נבלע', final: true });
     await h.endpoint();
 
@@ -239,7 +134,7 @@ describe('VoiceSessionController in-flight speech re-queue', () => {
   });
 
   it('queues speech from the silence failsafe while a turn is in flight', async () => {
-    const h = await makeRequeueHarness({ endpointDetection: false, endpointSilenceMs: 30 });
+    const h = await makeContinuousSession({ endpointDetection: false, endpointSilenceMs: 30 });
 
     h.blockNextTurn();
     await h.emit({ text: 'ראשון', final: false });
@@ -258,17 +153,9 @@ describe('VoiceSessionController in-flight speech re-queue', () => {
   });
 
   it('records STT budget once per turn including the stitched replay', async () => {
-    const records: Array<{ sttCharacters?: number }> = [];
-    const budget = {
-      config: {},
-      state: {},
-      check: () => ({ allowed: true }),
-      record: (usage: { sttCharacters?: number }) => {
-        records.push(usage);
-        return {};
-      },
-    } as unknown as VoiceSessionBudget;
-    const h = await makeRequeueHarness({ budget });
+    const budget = createVoiceSessionBudget();
+    const record = vi.spyOn(budget, 'record');
+    const h = await makeContinuousSession({ budget });
 
     h.blockNextTurn();
     await h.emit({ text: 'פתיחה', final: true });
@@ -282,7 +169,9 @@ describe('VoiceSessionController in-flight speech re-queue', () => {
     await h.releaseTurn();
     await firstTurn;
 
-    const sttRecords = records.filter((r) => typeof r.sttCharacters === 'number');
+    const sttRecords = record.mock.calls
+      .map(([usage]) => usage)
+      .filter((r) => typeof r.sttCharacters === 'number');
     expect(sttRecords).toEqual([
       { sttCharacters: 'פתיחה'.length },
       { sttCharacters: 'חלק ראשון חלק שני'.length },
@@ -290,7 +179,7 @@ describe('VoiceSessionController in-flight speech re-queue', () => {
   });
 
   it('keeps the deferred fragment across multiple cumulative partials', async () => {
-    const h = await makeRequeueHarness({ endpointGraceMs: 50 });
+    const h = await makeContinuousSession({ endpointGraceMs: 50 });
 
     await h.emit({ text: 'part one', final: false });
     await h.endpoint();
@@ -311,58 +200,14 @@ describe('VoiceSessionController in-flight speech re-queue', () => {
 });
 
 describe('VoiceSessionController re-queue during hearing repair', () => {
-  function encodePcm16(samples: number[]): Uint8Array {
-    const output = new Uint8Array(samples.length * 2);
-    const view = new DataView(output.buffer);
-    for (let index = 0; index < samples.length; index += 1) {
-      view.setInt16(index * 2, Math.round((samples[index] ?? 0) * 32_767), true);
-    }
-    return output;
-  }
-
   async function makeRepairHarness(opts: { ttsFailAfterRelease?: boolean } = {}) {
-    const brainTranscripts: string[] = [];
     const ttsTexts: string[] = [];
-    let onTranscript: ((event: STTProviderTranscriptEvent) => Promise<void>) | undefined;
-    let onEndpoint: (() => Promise<void>) | undefined;
     let releaseTts: (() => void) | undefined;
     let blockNextTts = false;
     let repairPromise: Promise<void> | undefined;
-    let disposeOnNextListening = false;
-    let notifyLostOnNextListening = false;
-    let controllerRef: VoiceSessionController | undefined;
-
-    const voice = defineVoice({
-      name: 'requeueRepairVoice',
-      access: {},
-      transport: { provider: 'livekit', mode: 'continuous', audioFormat: 'pcm16-16k' },
-      stt: { provider: 'mock-stt', options: { endpointSilenceMs: 0 } },
-      tts: { provider: 'mock-tts' },
-      brain: {
-        async run(_ctx, args) {
-          brainTranscripts.push(args.transcript ?? '');
-          return { text: 'reply' };
-        },
-      },
-    });
-
-    const baseProvider = createMockSTTProvider({
-      connect(args) {
-        onTranscript = args.onTranscript;
-        onEndpoint = args.onEndpoint;
-      },
-    });
-    const sttProvider = {
-      ...baseProvider,
-      capabilities: { ...baseProvider.capabilities, endpointDetection: true },
-    };
-
-    const controller = new VoiceSessionController({
-      voice,
-      sessionId: 'repair-requeue',
-      ctx: createTestContext(),
-      brainInput: { language: 'he' },
-      sttProvider,
+    let onListening: (() => Promise<void>) | undefined;
+    const session = await makeContinuousSession({
+      language: 'he',
       ttsProvider: createMockTTSProvider({
         async *synthesizeStream(text) {
           ttsTexts.push(text);
@@ -378,41 +223,20 @@ describe('VoiceSessionController re-queue during hearing repair', () => {
           yield new Uint8Array([1, 2]);
         },
       }),
-      transportProvider: createMockTransportProvider(),
       onEvent: async (event) => {
-        if (event.type !== 'agent.state' || event.state !== 'Listening') {
-          return;
-        }
-        if (disposeOnNextListening) {
-          disposeOnNextListening = false;
-          await controllerRef?.dispose();
-          return;
-        }
-        if (notifyLostOnNextListening) {
-          notifyLostOnNextListening = false;
-          await controllerRef?.notifyTransportLost();
+        if (event.type === 'agent.state' && event.state === 'Listening' && onListening) {
+          const teardown = onListening;
+          onListening = undefined;
+          await teardown();
         }
       },
     });
-    controllerRef = controller;
-
-    await controller.hello();
 
     return {
-      controller,
-      brainTranscripts,
+      ...session,
       ttsTexts,
-      armDisposeOnNextListening: () => {
-        disposeOnNextListening = true;
-      },
-      armNotifyLostOnNextListening: () => {
-        notifyLostOnNextListening = true;
-      },
-      emit: async (event: STTProviderTranscriptEvent) => {
-        await onTranscript?.(event);
-      },
-      endpoint: async () => {
-        await onEndpoint?.();
+      armTeardownOnNextListening: (teardown: 'dispose' | 'notifyTransportLost') => {
+        onListening = () => session.controller[teardown]();
       },
       // Empty endpoint after speech energy triggers the hearing-repair prompt;
       // the gated TTS keeps the repair in flight. The repair promise is stashed
@@ -420,8 +244,8 @@ describe('VoiceSessionController re-queue during hearing repair', () => {
       // repair chain and deadlock the caller until the gate is released).
       startRepair: async () => {
         blockNextTts = true;
-        await controller.handleAudioChunk(encodePcm16([0.5, -0.5, 0.4, -0.4]));
-        repairPromise = (onEndpoint?.() ?? Promise.resolve()).catch(() => {});
+        await session.controller.handleAudioChunk(encodePcm16([0.5, -0.5, 0.4, -0.4]));
+        repairPromise = session.endpoint().catch(() => {});
         await sleep(0);
       },
       awaitRepair: async () => {
@@ -454,7 +278,10 @@ describe('VoiceSessionController re-queue during hearing repair', () => {
     expect(h.brainTranscripts).toEqual(['עכשיו שומעים אותי']);
   });
 
-  it('does not replay queued speech after dispose during a hearing repair', async () => {
+  it.each([
+    'dispose',
+    'notifyTransportLost',
+  ] as const)('does not replay queued speech after %s during a hearing repair', async (teardown) => {
     const h = await makeRepairHarness();
 
     await h.startRepair();
@@ -463,57 +290,25 @@ describe('VoiceSessionController re-queue during hearing repair', () => {
     await h.emit({ text: 'זומבי', final: true });
     await h.endpoint();
 
-    await h.controller.dispose();
+    await h.controller[teardown]();
     await h.releaseTts();
     await h.awaitRepair();
 
     expect(h.brainTranscripts).toEqual([]);
   });
 
-  it('does not replay queued speech when dispose lands during the post-repair state emit', async () => {
+  it.each([
+    'dispose',
+    'notifyTransportLost',
+  ] as const)('does not replay queued speech when %s lands during the post-repair state emit', async (teardown) => {
     const h = await makeRepairHarness();
 
     await h.startRepair();
     await h.emit({ text: 'מרוץ', final: true });
     await h.endpoint();
 
-    // Dispose fires from inside the repair finally's own Listening emit —
-    // after the queued flag was captured locally, so only the #disposed gate
-    // can stop the replay.
-    h.armDisposeOnNextListening();
-    await h.releaseTts();
-    await h.awaitRepair();
-
-    expect(h.brainTranscripts).toEqual([]);
-  });
-
-  it('does not replay queued speech after transport loss during a hearing repair', async () => {
-    const h = await makeRepairHarness();
-
-    await h.startRepair();
-    expect(h.ttsTexts.length).toBe(1);
-
-    await h.emit({ text: 'זומבי ניתוק', final: true });
-    await h.endpoint();
-
-    await h.controller.notifyTransportLost();
-    await h.releaseTts();
-    await h.awaitRepair();
-
-    expect(h.brainTranscripts).toEqual([]);
-  });
-
-  it('does not replay queued speech when transport loss lands during the post-repair state emit', async () => {
-    const h = await makeRepairHarness();
-
-    await h.startRepair();
-    await h.emit({ text: 'מרוץ ניתוק', final: true });
-    await h.endpoint();
-
-    // notifyTransportLost fires from inside the repair finally's own Listening
-    // emit — after the queued flag was captured locally, so only the #disposed
-    // gate (now also set by notify) can stop the replay.
-    h.armNotifyLostOnNextListening();
+    // Teardown fires inside the Listening event, after the queued flag was captured.
+    h.armTeardownOnNextListening(teardown);
     await h.releaseTts();
     await h.awaitRepair();
 

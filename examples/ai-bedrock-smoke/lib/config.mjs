@@ -98,11 +98,6 @@ export function loadConfig() {
       ),
       // Core MODEL_PRICING usually has $0 for Bedrock ids — assert usage only.
       requireCost: false,
-      // Mantle catalogs are often chat-only; embed is optional unless a model is set.
-      requireEmbed: Boolean(
-        optional('AI_BEDROCK_EMBEDDING_MODEL', undefined) ??
-          optional('OPENAI_EMBEDDING_MODEL', undefined),
-      ),
     };
   }
 
@@ -149,6 +144,5 @@ export function loadConfig() {
     accessKeyId,
     bearerToken: Boolean(bearerToken),
     requireCost: true,
-    requireEmbed: true,
   };
 }

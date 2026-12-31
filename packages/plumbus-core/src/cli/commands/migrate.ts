@@ -10,7 +10,6 @@ import { loadAppConfig } from '../../config/index.js';
 import { postgresConnectionOptions } from '../../data/connection.js';
 import {
   extractUnconditionalCreateTableNames,
-  FRAMEWORK_TABLE_NAMES,
   formatDriftReport,
   getExistingFrameworkTables,
   inspectFrameworkDrift,
@@ -29,11 +28,18 @@ import {
   reconcileMigrationHistory,
   rollbackLastMigration,
 } from '../../data/index.js';
+import { DataInternalError } from '../../errors/index.js';
+import { connectDb } from '../database.js';
 import { discoverResources } from '../discover.js';
 import { info, error as logError, resolvePath, success, warn } from '../utils.js';
 
 export interface MigrateOptions {
   json?: boolean;
+}
+
+// A skipped import would make its tables look deleted to the schema diff.
+function discoverMigrationResources() {
+  return discoverResources(process.cwd(), { strict: ['entities', 'schemas'] });
 }
 
 function formatReconcileRecoveryMessage(): string {
@@ -42,26 +48,6 @@ function formatReconcileRecoveryMessage(): string {
     'to adopt the existing migration history without executing schema changes.',
     'Otherwise, fix or drop the conflicting framework tables before retrying.',
   ].join('\n');
-}
-
-/**
- * Create a database connection from the loaded config.
- * Returns null if connection cannot be established (e.g., no postgres module).
- */
-async function connectDb(
-  dbOverride?: string,
-): Promise<{ db: PostgresJsDatabase; close: () => Promise<void> } | null> {
-  try {
-    const config = await loadAppConfig({});
-    const { drizzle } = await import('drizzle-orm/postgres-js');
-    const postgres = (await import('postgres')).default;
-    const sql = postgres(
-      postgresConnectionOptions(config.database, dbOverride ?? config.database.database),
-    );
-    return { db: drizzle(sql), close: () => sql.end() };
-  } catch {
-    return null;
-  }
 }
 
 /**
@@ -96,6 +82,52 @@ async function ensureDatabase(dbName: string): Promise<boolean> {
   }
 }
 
+async function ensureMigrationDatabase(dbName: string): Promise<void> {
+  info(`Ensuring database "${dbName}" exists...`);
+  if (await ensureDatabase(dbName)) {
+    success(`Database "${dbName}" created.`);
+  } else {
+    info(`Database "${dbName}" already exists.`);
+  }
+}
+
+function reportMissingConnection(opts: MigrateOptions): void {
+  process.exitCode = 1;
+  if (opts.json) {
+    console.log(
+      JSON.stringify(
+        { status: 'no_db_connection', error: 'Could not connect to database' },
+        null,
+        2,
+      ),
+    );
+  } else {
+    logError('Could not connect to database. Check your config and database status.');
+  }
+}
+
+function findMigrationsFolder(opts: MigrateOptions): string | undefined {
+  const folder = resolvePath('drizzle');
+  if (fs.existsSync(folder)) return folder;
+  if (opts.json) {
+    console.log(
+      JSON.stringify({ status: 'no_migrations', error: 'No drizzle/ folder found' }, null, 2),
+    );
+  } else {
+    warn('No drizzle/ folder found. Run `plumbus migrate generate` first.');
+  }
+  return undefined;
+}
+
+async function diffSchemas(db: PostgresJsDatabase, schemas: ReturnType<typeof collectSchemas>) {
+  const { pushSchema } = await import('drizzle-kit/api');
+  // drizzle-kit#5293 expects { rows }, while postgres-js returns the rows directly.
+  const wrappedDb = {
+    execute: async (query: Parameters<typeof db.execute>[0]) => ({ rows: await db.execute(query) }),
+  };
+  return pushSchema(schemas, wrappedDb as any, ['public'], undefined, undefined);
+}
+
 export function registerMigrateCommand(program: Command): void {
   const cmd = program.command('migrate').description('Database migration management');
 
@@ -108,20 +140,11 @@ export function registerMigrateCommand(program: Command): void {
       info('Discovering entity definitions...');
 
       try {
-        const resources = await discoverResources();
+        const resources = await discoverMigrationResources();
         const schemas = collectSchemas(resources.entities, resources.schemas);
         const schemaCount = Object.keys(schemas).length;
 
-        if (schemaCount === 0) {
-          if (opts.json) {
-            console.log(JSON.stringify({ status: 'no_entities', migrations: [] }, null, 2));
-          } else {
-            warn('No entities found in app/entities/. Nothing to generate.');
-          }
-          return;
-        }
-
-        info(`Found ${schemaCount} entity schema(s): ${Object.keys(schemas).join(', ')}`);
+        info(`Found ${schemaCount} schema(s): ${Object.keys(schemas).join(', ')}`);
 
         // Use drizzle-kit programmatic API to generate migration SQL
         const { generateDrizzleJson, generateMigration } = await import('drizzle-kit/api');
@@ -203,7 +226,7 @@ export function registerMigrateCommand(program: Command): void {
         let driftReportForRewrite: Awaited<ReturnType<typeof inspectFrameworkDrift>> | null = null;
         if (conn) {
           try {
-            driftReportForRewrite = await inspectFrameworkDrift(conn.db, resources.entities);
+            driftReportForRewrite = await inspectFrameworkDrift(conn.db);
           } catch (err) {
             warn(
               `Drift inspection failed; framework-table drift will not be auto-rewritten. ${
@@ -230,7 +253,6 @@ export function registerMigrateCommand(program: Command): void {
             missingFrameworkTables: [],
             tables: [],
           },
-          schemas,
         );
         if (rewriteHadEffect(rewrite.summary)) {
           finalStatements = rewrite.statements;
@@ -293,6 +315,7 @@ export function registerMigrateCommand(program: Command): void {
           info('Run `plumbus migrate apply` to execute.');
         }
       } catch (err) {
+        process.exitCode = 1;
         const msg = err instanceof Error ? err.message : String(err);
         if (opts.json) {
           console.log(JSON.stringify({ status: 'error', error: msg }, null, 2));
@@ -312,57 +335,17 @@ export function registerMigrateCommand(program: Command): void {
       info('Reconciling migration history against the live schema...');
 
       const conn = await connectDb();
-      if (!conn) {
-        if (opts.json) {
-          console.log(
-            JSON.stringify(
-              {
-                status: 'no_db_connection',
-                error: 'Could not connect to database',
-              },
-              null,
-              2,
-            ),
-          );
-        } else {
-          logError('Could not connect to database. Check your config and database status.');
-        }
-        return;
-      }
+      if (!conn) return reportMissingConnection(opts);
 
       try {
-        const migrationsFolder = resolvePath('drizzle');
-        if (!fs.existsSync(migrationsFolder)) {
-          if (opts.json) {
-            console.log(
-              JSON.stringify(
-                { status: 'no_migrations', error: 'No drizzle/ folder found' },
-                null,
-                2,
-              ),
-            );
-          } else {
-            warn('No drizzle/ folder found. Run `plumbus migrate generate` first.');
-          }
-          return;
-        }
+        const migrationsFolder = findMigrationsFolder(opts);
+        if (!migrationsFolder) return;
 
-        const resources = await discoverResources();
+        const resources = await discoverMigrationResources();
         const schemas = collectSchemas(resources.entities, resources.schemas);
-        const { pushSchema } = await import('drizzle-kit/api');
-
-        // Workaround for drizzle-kit#5293: pushSchema expects execute() to
-        // return { rows }, but drizzle-orm's postgres-js driver returns rows
-        // directly. Wrap the db instance to bridge the format.
-        const wrappedDb = {
-          execute: async (query: unknown) => {
-            const rows = await conn.db.execute(query as never);
-            return { rows };
-          },
-        };
-
-        const diff = await pushSchema(schemas, wrappedDb as any, ['public'], undefined, undefined);
+        const diff = await diffSchemas(conn.db, schemas);
         if (diff.statementsToExecute.length > 0) {
+          process.exitCode = 1;
           const msg =
             'Reconcile aborted: the live database does not match the current Plumbus schema.\n' +
             'Bring the schema in sync with `plumbus migrate apply`, `plumbus migrate push`,\n' +
@@ -437,6 +420,7 @@ export function registerMigrateCommand(program: Command): void {
           info(`Adopted migrations: ${result.adoptedTags.join(', ')}`);
         }
       } catch (err) {
+        process.exitCode = 1;
         const msg = err instanceof Error ? err.message : String(err);
         if (opts.json) {
           console.log(JSON.stringify({ status: 'error', error: msg }, null, 2));
@@ -459,15 +443,10 @@ export function registerMigrateCommand(program: Command): void {
       const dbName = config.database.database;
 
       if (opts.createDb) {
-        info(`Ensuring database "${dbName}" exists...`);
         try {
-          const created = await ensureDatabase(dbName);
-          if (created) {
-            success(`Database "${dbName}" created.`);
-          } else {
-            info(`Database "${dbName}" already exists.`);
-          }
+          await ensureMigrationDatabase(dbName);
         } catch (err) {
+          process.exitCode = 1;
           const msg = err instanceof Error ? err.message : String(err);
           if (opts.json) {
             console.log(JSON.stringify({ status: 'error', error: msg }, null, 2));
@@ -482,6 +461,7 @@ export function registerMigrateCommand(program: Command): void {
 
       const conn = await connectDb();
       if (!conn) {
+        process.exitCode = 1;
         if (opts.json) {
           console.log(
             JSON.stringify(
@@ -498,21 +478,8 @@ export function registerMigrateCommand(program: Command): void {
       }
 
       try {
-        const migrationsFolder = resolvePath('drizzle');
-        if (!fs.existsSync(migrationsFolder)) {
-          if (opts.json) {
-            console.log(
-              JSON.stringify(
-                { status: 'no_migrations', error: 'No drizzle/ folder found' },
-                null,
-                2,
-              ),
-            );
-          } else {
-            warn('No drizzle/ folder found. Run `plumbus migrate generate` first.');
-          }
-          return;
-        }
+        const migrationsFolder = findMigrationsFolder(opts);
+        if (!migrationsFolder) return;
 
         // Preflight: detect framework-table conflicts before executing
         const migrationConfig = { db: conn.db, migrationsFolder };
@@ -521,17 +488,17 @@ export function registerMigrateCommand(program: Command): void {
         if (pending.length > 0) {
           const existingFramework = await getExistingFrameworkTables(conn.db);
           if (existingFramework.length > 0) {
-            const frameworkSet = new Set<string>(FRAMEWORK_TABLE_NAMES as unknown as string[]);
             const conflicts: string[] = [];
             for (const migration of pending) {
               const creates = extractUnconditionalCreateTableNames(migration.rawSql);
               for (const name of creates) {
-                if (frameworkSet.has(name) && existingFramework.includes(name)) {
+                if (existingFramework.includes(name)) {
                   conflicts.push(name);
                 }
               }
             }
             if (conflicts.length > 0) {
+              process.exitCode = 1;
               const unique = [...new Set(conflicts)];
               const msg =
                 `Schema drift detected: framework table(s) already exist in the database: ${unique.join(', ')}.\n` +
@@ -571,6 +538,7 @@ export function registerMigrateCommand(program: Command): void {
           }
         }
       } catch (err) {
+        process.exitCode = 1;
         const msg = err instanceof Error ? err.message : String(err);
         if (opts.json) {
           console.log(JSON.stringify({ status: 'error', error: msg }, null, 2));
@@ -591,49 +559,24 @@ export function registerMigrateCommand(program: Command): void {
     .option('--json', 'Output as JSON')
     .option('--create-db', 'Create the database if it does not exist')
     .action(async (opts: MigrateOptions & { createDb?: boolean }) => {
-      const config = await loadAppConfig({});
-      const dbName = config.database.database;
-
-      if (opts.createDb) {
-        info(`Ensuring database "${dbName}" exists...`);
-        try {
-          const created = await ensureDatabase(dbName);
-          if (created) {
-            success(`Database "${dbName}" created.`);
-          } else {
-            info(`Database "${dbName}" already exists.`);
-          }
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          if (opts.json) {
-            console.log(JSON.stringify({ status: 'error', error: msg }, null, 2));
-          } else {
-            logError(msg);
-          }
-          return;
-        }
-      }
-
       info('Discovering entity definitions...');
 
       try {
-        const resources = await discoverResources();
+        const resources = await discoverMigrationResources();
         const schemas = collectSchemas(resources.entities, resources.schemas);
         const schemaCount = Object.keys(schemas).length;
 
-        if (schemaCount === 0) {
-          if (opts.json) {
-            console.log(JSON.stringify({ status: 'no_entities' }, null, 2));
-          } else {
-            warn('No entities found in app/entities/. Nothing to push.');
-          }
-          return;
+        if (opts.createDb) {
+          const { database } = await loadAppConfig({});
+          const dbName = database.database;
+          await ensureMigrationDatabase(dbName);
         }
 
-        info(`Found ${schemaCount} entity schema(s). Pushing to database...`);
+        info(`Found ${schemaCount} schema(s). Pushing to database...`);
 
         const conn = await connectDb();
         if (!conn) {
+          process.exitCode = 1;
           if (opts.json) {
             console.log(
               JSON.stringify({ status: 'error', error: 'Could not connect to database' }, null, 2),
@@ -646,8 +589,9 @@ export function registerMigrateCommand(program: Command): void {
 
         try {
           // Preflight: detect framework-table drift before handing control to Drizzle
-          const driftReport = await inspectFrameworkDrift(conn.db, resources.entities);
+          const driftReport = await inspectFrameworkDrift(conn.db);
           if (driftReport.hasDrift) {
+            process.exitCode = 1;
             const lines = formatDriftReport(driftReport);
             const msg = `Schema drift detected in framework-managed tables:\n${lines.join('\n')}`;
             if (opts.json) {
@@ -686,25 +630,7 @@ export function registerMigrateCommand(program: Command): void {
             }
           }
 
-          const { pushSchema } = await import('drizzle-kit/api');
-
-          // Workaround for drizzle-kit#5293: pushSchema expects execute() to
-          // return { rows }, but drizzle-orm's postgres-js driver returns rows
-          // directly. Wrap the db instance to bridge the format.
-          const wrappedDb = {
-            execute: async (query: any) => {
-              const rows = await conn.db.execute(query);
-              return { rows };
-            },
-          };
-
-          const result = await pushSchema(
-            schemas,
-            wrappedDb as any,
-            ['public'],
-            undefined,
-            undefined,
-          );
+          const result = await diffSchemas(conn.db, schemas);
 
           if (result.statementsToExecute.length === 0) {
             if (opts.json) {
@@ -744,6 +670,7 @@ export function registerMigrateCommand(program: Command): void {
           await conn.close();
         }
       } catch (err) {
+        process.exitCode = 1;
         const msg = err instanceof Error ? err.message : String(err);
         // Detect Drizzle's interactive prompt / TTY failures and provide actionable guidance
         const isPromptError =
@@ -780,20 +707,7 @@ export function registerMigrateCommand(program: Command): void {
       info('Rolling back last migration...');
 
       const conn = await connectDb();
-      if (!conn) {
-        if (opts.json) {
-          console.log(
-            JSON.stringify(
-              { status: 'no_db_connection', error: 'Could not connect to database' },
-              null,
-              2,
-            ),
-          );
-        } else {
-          logError('Could not connect to database. Check your config and database status.');
-        }
-        return;
-      }
+      if (!conn) return reportMissingConnection(opts);
 
       try {
         const migrationsFolder = resolvePath('drizzle');
@@ -812,6 +726,7 @@ export function registerMigrateCommand(program: Command): void {
           );
         }
       } catch (err) {
+        process.exitCode = 1;
         const msg = err instanceof Error ? err.message : String(err);
         if (opts.json) {
           console.log(JSON.stringify({ status: 'error', error: msg }, null, 2));
@@ -867,6 +782,7 @@ export function registerDbCommand(program: Command): void {
           }
         }
       } catch (err) {
+        process.exitCode = 1;
         const msg = err instanceof Error ? err.message : String(err);
         if (opts.json) {
           console.log(JSON.stringify({ status: 'error', error: msg }, null, 2));
@@ -917,13 +833,16 @@ export function registerDbCommand(program: Command): void {
         if (fs.existsSync(migrationsFolder)) {
           info('Applying migrations...');
           const conn = await connectDb(dbName);
-          if (conn) {
-            try {
-              await applyMigrations({ db: conn.db, migrationsFolder });
-              success('Migrations applied.');
-            } finally {
-              await conn.close();
-            }
+          if (!conn) {
+            throw new DataInternalError(
+              'Could not connect to the recreated database to apply migrations.',
+            );
+          }
+          try {
+            await applyMigrations({ db: conn.db, migrationsFolder });
+            success('Migrations applied.');
+          } finally {
+            await conn.close();
           }
         } else {
           info('No drizzle/ folder found. Skipping migrations.');
@@ -933,6 +852,7 @@ export function registerDbCommand(program: Command): void {
           console.log(JSON.stringify({ status: 'reset', database: dbName }, null, 2));
         }
       } catch (err) {
+        process.exitCode = 1;
         const msg = err instanceof Error ? err.message : String(err);
         if (opts.json) {
           console.log(JSON.stringify({ status: 'error', error: msg }, null, 2));

@@ -6,12 +6,13 @@
 
 import { randomUUID } from 'node:crypto';
 import type { ExecutionContext } from '@plumbus/core';
-import { ErrorCode, PlumbusError } from '@plumbus/core';
+import { isPlumbusError } from '@plumbus/core';
 import { serializeSubscription } from '../capabilities/schemas.js';
 import type {
   ChargeRouting,
   CheckoutOptions,
   CheckoutUi,
+  CreateSubscriptionCheckoutInput,
   ProviderSubscription,
   SubscriptionItemInput,
   UpdateSubscriptionInput,
@@ -22,15 +23,28 @@ import type {
   SubscriptionItemView,
 } from '../types/records.js';
 import { expireSubscriptionCheckout, recordSubscription } from './apply-state.js';
-import { findOne, isPendingProviderId, PENDING_PROVIDER_ID, subscriptions } from './repos.js';
-import { fillUrl, objectAccount, type PaymentsRuntime, withAppMetadata } from './runtime.js';
+import { checkoutDeadline, completeCreation, unsupported } from './charge-engine.js';
+import { creationPending, fingerprint, runPendingCreation } from './pending-creation.js';
+import {
+  findOne,
+  isPendingProviderId,
+  PENDING_PROVIDER_ID,
+  stableUuid,
+  subscriptions,
+} from './repos.js';
+import {
+  fillUrl,
+  objectAccount,
+  type PaymentsRuntime,
+  subscriptionView,
+  withAppMetadata,
+} from './runtime.js';
 
 export interface SubscriptionParty {
   tenantId: string;
   payee: 'seller' | 'platform';
   merchantAccountId: string | null;
   billingCustomerId: string | null;
-  owner: { tenantId: string; ownerType: string; ownerId: string };
   routing: ChargeRouting;
 }
 
@@ -50,35 +64,143 @@ export interface SubscriptionSpec {
   ui: CheckoutUi;
   urls: { success: string; cancel: string; return: string };
   options: CheckoutOptions;
-  requestId: string | null;
   metadata: Record<string, string> | null;
   providerMetadata: Record<string, string>;
   createdBy: string | null;
 }
 
-function unsupported(runtime: PaymentsRuntime, feature: string): PlumbusError {
-  return new PlumbusError(
-    ErrorCode.Validation,
-    `${runtime.provider.displayName} does not support ${feature}`,
-    { reason: 'payments_provider_feature_unsupported', feature },
+function checkoutResult(
+  ctx: ExecutionContext,
+  runtime: PaymentsRuntime,
+  party: SubscriptionParty,
+  row: PaymentSubscriptionRow,
+  created: boolean,
+) {
+  const pending = row.status === 'incomplete' && isPendingProviderId(row.providerSubscriptionId);
+  const open = pending && (!row.checkoutExpiresAt || row.checkoutExpiresAt > ctx.time.now());
+  return {
+    subscription: {
+      ...subscriptionView(row),
+      checkout:
+        open && row.clientSecret
+          ? {
+              clientSecret: row.clientSecret,
+              publishableKey: runtime.provider.publishableKey ?? null,
+              accountId: row.flow === 'direct' ? party.routing.sellerAccountId : null,
+            }
+          : null,
+    },
+    created,
+  };
+}
+
+interface CheckoutRequest {
+  requestId: string | null;
+  hash: string | null;
+  existing: PaymentSubscriptionRow | null;
+}
+
+function reconcileCheckout(ctx: ExecutionContext) {
+  return ctx.errors.conflict(
+    'Reconcile the subscription checkout with the provider before retrying',
+    {
+      reason: 'payments_reconciliation_required',
+    },
   );
 }
 
-/** Save a subscription and open its checkout page. */
+/** Compare the original user input before returning credentials or contacting a provider. */
+async function findCheckout(
+  ctx: ExecutionContext,
+  runtime: PaymentsRuntime,
+  party: SubscriptionParty,
+  requestId: string,
+  hash: string,
+) {
+  const row = await findOne(subscriptions(ctx), {
+    tenantId: party.tenantId,
+    payee: party.payee,
+    ...(party.payee === 'seller'
+      ? { merchantAccountId: party.merchantAccountId }
+      : { billingCustomerId: party.billingCustomerId }),
+    requestId,
+  });
+  if (!row) return null;
+  if (
+    !row.checkoutRequestHash ||
+    row.provider !== runtime.provider.id ||
+    row.livemode !== (await runtime.provider.resolveLivemode())
+  )
+    throw reconcileCheckout(ctx);
+  if (row.checkoutRequestHash !== hash) {
+    throw ctx.errors.conflict('requestId was already used for a different subscription checkout', {
+      reason: 'payments_request_id_reused',
+    });
+  }
+  return row;
+}
+
+function needsCheckout(ctx: ExecutionContext, row: PaymentSubscriptionRow) {
+  return (
+    creationPending(ctx, row.providerSubscriptionId) &&
+    row.status === 'incomplete' &&
+    !row.providerCheckoutId
+  );
+}
+
+/** Fingerprint the entire validated input, including client, terms and effective UI. */
+export async function subscriptionForRequest<Input extends { requestId?: string; ui?: CheckoutUi }>(
+  ctx: ExecutionContext,
+  runtime: PaymentsRuntime,
+  party: SubscriptionParty,
+  input: Input,
+) {
+  const requestId = input.requestId ?? null;
+  const hash = requestId
+    ? fingerprint({ ...input, ui: input.ui ?? runtime.config.checkout.ui })
+    : null;
+  const existing =
+    requestId && hash ? await findCheckout(ctx, runtime, party, requestId, hash) : null;
+  const result =
+    existing && !needsCheckout(ctx, existing)
+      ? checkoutResult(ctx, runtime, party, existing, false)
+      : null;
+  return { requestId, hash, existing, result };
+}
+
+/** Save a subscription and open its checkout page, or recover the original attempt. */
 export async function startSubscription(
   ctx: ExecutionContext,
   runtime: PaymentsRuntime,
   party: SubscriptionParty,
+  request: CheckoutRequest,
   spec: SubscriptionSpec,
-): Promise<PaymentSubscriptionRow> {
+) {
   const { provider } = runtime;
-  if (!provider.createSubscriptionCheckout) throw unsupported(runtime, 'subscriptions');
+  const create = provider.createSubscriptionCheckout?.bind(provider);
+  if (!create) throw unsupported(runtime, 'subscriptions');
   const repo = subscriptions(ctx);
-  const id = randomUUID();
-  const expiresAt = new Date(
-    ctx.time.now().getTime() + runtime.config.checkout.expiresAfterMinutes * 60_000,
-  );
-  const row = await repo.create({
+  // Reserve keyed checkouts with the existing primary key. A composite unique
+  // index on both party columns would always contain a NULL and allow retries.
+  const partyId = party.merchantAccountId ?? party.billingCustomerId;
+  const { existing, requestId, hash } = request;
+  const id =
+    existing?.id ??
+    (requestId
+      ? stableUuid(
+          `plumbus-subscription:${JSON.stringify([party.tenantId, party.payee, partyId, requestId])}`,
+        )
+      : randomUUID());
+  const now = ctx.time.now();
+  const previousExpiry = existing?.checkoutExpiresAt;
+  const renew =
+    existing?.providerSubscriptionId.startsWith('rejected:') &&
+    previousExpiry &&
+    previousExpiry <= now;
+  if (existing && !renew && (!previousExpiry || previousExpiry <= now))
+    throw reconcileCheckout(ctx);
+  const expiresAt = !previousExpiry || renew ? checkoutDeadline(runtime, now) : previousExpiry;
+  const row: PaymentSubscriptionRow = existing ?? {
     id,
     tenantId: party.tenantId,
     payee: party.payee,
@@ -89,7 +211,8 @@ export async function startSubscription(
     provider: provider.id,
     providerSubscriptionId: `${PENDING_PROVIDER_ID}${id}`,
     providerCheckoutId: null,
-    requestId: spec.requestId,
+    requestId,
+    checkoutRequestHash: hash,
     plan: spec.plan,
     planPrice: spec.planPrice,
     status: 'incomplete',
@@ -109,53 +232,94 @@ export async function startSubscription(
     metadata: spec.metadata,
     livemode: await provider.resolveLivemode(),
     syncedAt: null,
-  });
+  };
   const values = { subscriptionId: id, chargeId: id };
+  const input: CreateSubscriptionCheckoutInput = {
+    ...(provider.checkoutExpiry ? { expiryPrepared: true } : {}),
+    ...party.routing,
+    reference: id,
+    clientId: spec.providerCustomerId,
+    currency: spec.currency,
+    items: spec.items,
+    ...(spec.trialDays ? { trialDays: spec.trialDays } : {}),
+    ...(spec.applicationFeePercent ? { applicationFeePercent: spec.applicationFeePercent } : {}),
+    ui: spec.ui,
+    successUrl: fillUrl(spec.urls.success, values),
+    cancelUrl: fillUrl(spec.urls.cancel, values),
+    returnUrl: fillUrl(spec.urls.return, values),
+    expiresAt,
+    options: spec.options,
+    metadata: withAppMetadata(
+      { ...spec.providerMetadata, plumbus_subscription_id: id },
+      spec.metadata,
+    ),
+    idempotencyKey: `plumbus-subscription:${id}`,
+  };
   try {
-    const page = await provider.createSubscriptionCheckout({
-      ...party.routing,
-      reference: id,
-      clientId: spec.providerCustomerId,
-      currency: spec.currency,
-      items: spec.items,
-      ...(spec.trialDays ? { trialDays: spec.trialDays } : {}),
-      ...(spec.applicationFeePercent ? { applicationFeePercent: spec.applicationFeePercent } : {}),
-      ui: spec.ui,
-      successUrl: fillUrl(spec.urls.success, values),
-      cancelUrl: fillUrl(spec.urls.cancel, values),
-      returnUrl: fillUrl(spec.urls.return, values),
-      expiresAt,
-      options: spec.options,
-      metadata: withAppMetadata(
-        { ...spec.providerMetadata, plumbus_subscription_id: id },
-        spec.metadata,
-      ),
-      idempotencyKey: `plumbus-subscription:${id}`,
+    const current = await runPendingCreation(ctx, subscriptions, row, {
+      kind: 'checkout',
+      provider,
+      insert: !existing,
+      placeholder: row.providerSubscriptionId,
+      renewal: renew
+        ? {
+            previousInput: { ...input, expiresAt: previousExpiry },
+            updates: { checkoutExpiresAt: expiresAt },
+          }
+        : undefined,
+      // Expiry changes status without replacing the placeholder. Include both
+      // in the claim so neither completion nor rejection can undo that webhook.
+      setId: (providerSubscriptionId) => ({
+        providerSubscriptionId,
+        status: 'incomplete' as const,
+        providerCheckoutId: null,
+      }),
+      input,
+      send: () => create(input),
+      complete: async (page, basis) => {
+        const saved = await completeCreation(
+          repo,
+          id,
+          basis,
+          {
+            providerSubscriptionId: `${PENDING_PROVIDER_ID}${id}`,
+            providerCheckoutId: page.id,
+            checkoutUrl: page.url,
+            clientSecret: spec.ui === 'embedded' ? page.clientSecret : null,
+            checkoutExpiresAt: page.expiresAt ?? expiresAt,
+          },
+          { providerCheckoutId: page.id },
+        );
+        return saved.row;
+      },
     });
-    return repo.update(id, {
-      providerCheckoutId: page.id,
-      checkoutUrl: page.url,
-      checkoutExpiresAt: page.expiresAt ?? expiresAt,
-    });
+    return checkoutResult(ctx, runtime, party, current, !existing);
   } catch (err) {
-    await repo.delete(row.id);
+    // Replacing a missing billing customer is only safe after a definitive
+    // first rejection. A recovery might be replaying an already accepted page.
+    if (
+      existing &&
+      isPlumbusError(err) &&
+      err.metadata?.reason === 'payments_provider_customer_missing'
+    ) {
+      throw reconcileCheckout(ctx);
+    }
+    if (
+      isPlumbusError(err) &&
+      err.metadata?.reason === 'payments_request_in_progress' &&
+      requestId &&
+      hash
+    ) {
+      const winner = await findCheckout(ctx, runtime, party, requestId, hash);
+      if (winner && !needsCheckout(ctx, winner))
+        return checkoutResult(ctx, runtime, party, winner, false);
+      throw ctx.errors.conflict('The subscription checkout is still being created', {
+        reason: 'payments_subscription_checkout_pending',
+        retryable: true,
+      });
+    }
     throw err;
   }
-}
-
-/** The subscription a previous call with this requestId started, if any. */
-export async function subscriptionForRequest(
-  ctx: ExecutionContext,
-  party: SubscriptionParty,
-  requestId: string,
-): Promise<PaymentSubscriptionRow | null> {
-  return findOne(subscriptions(ctx), {
-    tenantId: party.tenantId,
-    payee: party.payee,
-    merchantAccountId: party.merchantAccountId,
-    billingCustomerId: party.billingCustomerId,
-    requestId,
-  });
 }
 
 /** Write what the provider answered and emit the transition. */

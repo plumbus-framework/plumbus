@@ -1,38 +1,11 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import Fastify from 'fastify';
+import { browserVoiceApp } from './http-fixtures.js';
 import WebSocket from 'ws';
-import { createTestContext } from '@plumbus/core/testing';
-import { defineVoice } from '../../define/defineVoice.js';
-import { registerVoiceRoutes } from '../http.js';
 import { pcmSampleFrames } from '../../testing/index.js';
-
-function depsFromAuth(auth: {
-  userId?: string;
-  roles: string[];
-  scopes: string[];
-  provider: string;
-  tenantId?: string;
-}) {
-  const ctx = createTestContext({ auth });
-  return {
-    auth: ctx.auth,
-    data: ctx.data,
-    events: ctx.events,
-    flows: ctx.flows,
-    ai: ctx.ai,
-    audit: ctx.audit,
-    logger: ctx.logger,
-    time: ctx.time,
-    config: {
-      voiceSessionTokenSecret: 'voice-session-secret-for-tests-1234567890',
-    },
-    security: ctx.security,
-    translations: ctx.translations,
-  };
-}
+import type { VoiceEvent } from '../../types/event.js';
 
 describe('voice websocket smoke', () => {
-  const apps: Awaited<ReturnType<typeof Fastify>>[] = [];
+  const apps: ReturnType<typeof browserVoiceApp>[] = [];
 
   afterEach(async () => {
     while (apps.length > 0) {
@@ -40,140 +13,78 @@ describe('voice websocket smoke', () => {
     }
   });
 
-  it('accepts a valid session token and completes one websocket turn', async () => {
-    const app = Fastify();
-    apps.push(app);
-
-    const voice = defineVoice({
-      name: 'socketVoice',
-      access: {},
-      transport: { provider: 'websocket' },
-      stt: { provider: 'web-speech' },
-      tts: { provider: 'browser-tts', locale: 'en-US', voiceId: 'browser-default' },
-      brain: {
-        async run() {
-          return { text: 'Hello back from the websocket runtime.' };
-        },
-      },
+  async function startServer() {
+    const app = browserVoiceApp('socketVoice', {
+      authenticate: async (header) =>
+        header === 'Bearer user-token'
+          ? { userId: 'user-1', roles: ['user'], scopes: [], provider: 'test' }
+          : null,
+      providers: { 'web-speech': {}, 'browser-tts': {}, websocket: {} },
+      websocketOriginAllowlist: ['https://voice.test'],
+      reply: 'Hello back from the websocket runtime.',
     });
+    apps.push(app);
+    return app.listen({ host: '127.0.0.1', port: 0 });
+  }
 
-    registerVoiceRoutes(
-      app,
-      {
-        db: null as never,
-        authAdapter: {
-          authenticate: async (header?: string) =>
-            header === 'Bearer user-token'
-              ? { userId: 'user-1', roles: ['user'], scopes: [], provider: 'test' }
-              : null,
-        },
-        createDependencies: (auth) => depsFromAuth(auth),
-      },
-      [voice],
-      {
-        providers: { providers: { 'web-speech': {}, 'browser-tts': {}, websocket: {} } },
-        sessionTokenSecret: 'voice-session-secret-for-tests-1234567890',
-        websocketOriginAllowlist: ['https://voice.test'],
-      },
-    );
-
-    await app.listen({ host: '127.0.0.1', port: 0 });
-    const address = app.server.address();
-    if (!address || typeof address === 'string') {
-      throw new Error('Failed to determine test server address');
-    }
-
-    const baseUrl = `http://127.0.0.1:${address.port}`;
+  it('accepts a valid session token and completes one websocket turn', async () => {
+    const baseUrl = await startServer();
     const sessionRes = await fetch(`${baseUrl}/api/voice/socketVoice/session`, {
       method: 'POST',
       headers: { authorization: 'Bearer user-token' },
     });
     expect(sessionRes.status).toBe(200);
-    const session = (await sessionRes.json()) as { wsUrl: string; sessionToken: string };
+    const session = (await sessionRes.json()) as {
+      wsUrl: string;
+      sessionToken: string;
+      sessionId: string;
+    };
 
-    const frames = await new Promise<{ texts: string[]; binaryCount: number }>(
-      (resolve, reject) => {
-        const texts: string[] = [];
-        let binaryCount = 0;
-        const socket = new WebSocket(session.wsUrl, [`voice-session.${session.sessionToken}`], {
-          origin: 'https://voice.test',
-        });
+    const events: VoiceEvent[] = [];
+    let binaryCount = 0;
+    await new Promise<void>((resolve, reject) => {
+      const socket = new WebSocket(session.wsUrl, [`voice-session.${session.sessionToken}`], {
+        origin: 'https://voice.test',
+      });
 
-        socket.once('open', () => {
-          socket.send(pcmSampleFrames.silent16kMono);
-          socket.send(JSON.stringify({ type: 'stt.final', text: 'hello voice', language: 'en' }));
-          socket.send(JSON.stringify({ type: 'ptt.up', language: 'en' }));
-        });
+      socket.once('open', () => {
+        socket.send(pcmSampleFrames.silent16kMono);
+        socket.send(JSON.stringify({ type: 'stt.final', text: 'hello voice', language: 'en' }));
+        socket.send(JSON.stringify({ type: 'ptt.up', language: 'en' }));
+      });
 
-        socket.on('message', (data, isBinary) => {
-          if (isBinary) {
-            binaryCount += 1;
-          } else {
-            texts.push(data.toString());
-          }
+      socket.on('message', (data, isBinary) => {
+        if (isBinary) {
+          binaryCount += 1;
+          return;
+        }
+        const event: VoiceEvent = JSON.parse(data.toString());
+        events.push(event);
+        if (event.type === 'turn.completed') {
+          socket.close();
+          resolve();
+        }
+      });
 
-          if (
-            texts.some((frame) => frame.includes('"type":"session.hello"')) &&
-            texts.some((frame) => frame.includes('"type":"turn.completed"'))
-          ) {
-            socket.close();
-            resolve({ texts, binaryCount });
-          }
-        });
+      socket.once('error', reject);
+    });
 
-        socket.once('error', reject);
-      },
+    expect(events).toContainEqual(
+      expect.objectContaining({ type: 'session.hello', sessionId: session.sessionId }),
     );
-
-    expect(frames.texts.some((frame) => frame.includes('"type":"session.hello"'))).toBe(true);
-    expect(frames.texts.some((frame) => frame.includes('"type":"turn.completed"'))).toBe(true);
-    expect(frames.binaryCount).toBe(0);
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: 'turn.completed',
+        sessionId: session.sessionId,
+        responseText: 'Hello back from the websocket runtime.',
+      }),
+    );
+    expect(binaryCount).toBe(0);
   });
 
   it('rejects an invalid websocket session token', async () => {
-    const app = Fastify();
-    apps.push(app);
-
-    const voice = defineVoice({
-      name: 'socketVoice',
-      access: {},
-      transport: { provider: 'websocket' },
-      stt: { provider: 'web-speech' },
-      tts: { provider: 'browser-tts' },
-      brain: {
-        async run() {
-          return { text: 'ok' };
-        },
-      },
-    });
-
-    registerVoiceRoutes(
-      app,
-      {
-        db: null as never,
-        authAdapter: {
-          authenticate: async (header?: string) =>
-            header === 'Bearer user-token'
-              ? { userId: 'user-1', roles: ['user'], scopes: [], provider: 'test' }
-              : null,
-        },
-        createDependencies: (auth) => depsFromAuth(auth),
-      },
-      [voice],
-      {
-        providers: { providers: { 'web-speech': {}, 'browser-tts': {}, websocket: {} } },
-        sessionTokenSecret: 'voice-session-secret-for-tests-1234567890',
-        websocketOriginAllowlist: ['https://voice.test'],
-      },
-    );
-
-    await app.listen({ host: '127.0.0.1', port: 0 });
-    const address = app.server.address();
-    if (!address || typeof address === 'string') {
-      throw new Error('Failed to determine test server address');
-    }
-
-    const wsUrl = `ws://127.0.0.1:${address.port}/api/voice/socketVoice/stream`;
+    const baseUrl = await startServer();
+    const wsUrl = `${baseUrl.replace('http:', 'ws:')}/api/voice/socketVoice/stream`;
     const outcome = await new Promise<string>((resolve, reject) => {
       const socket = new WebSocket(wsUrl, ['voice-session.invalid-token'], {
         origin: 'https://voice.test',

@@ -7,6 +7,11 @@ import { MemoChatInput } from './ChatInput.js';
 import { MemoChatMessages } from './ChatMessages.js';
 import { MemoConfirmationDialog } from './ConfirmationDialog.js';
 
+// The hook exposes failures through status as well as rejected promises.
+function handleRequest(request: Promise<void>) {
+  void request.catch(() => {});
+}
+
 const ChatNotices = memo(function ChatNotices({ notices }: { notices: ChatUiNotice[] }) {
   if (notices.length === 0) return null;
   return (
@@ -42,16 +47,16 @@ export function ChatPanel({
   const chat = useChat({ chatName, sessionId, audience, locale, persistence, turnUrl, confirmUrl });
 
   const handleConfirm = useCallback(() => {
-    void chat.confirm();
+    handleRequest(chat.confirm());
   }, [chat.confirm]);
 
   const handleReject = useCallback(() => {
-    void chat.decline();
+    handleRequest(chat.decline());
   }, [chat.decline]);
 
   const handleSend = useCallback(
     (text: string) => {
-      void chat.send(text);
+      handleRequest(chat.send(text));
     },
     [chat.send],
   );
@@ -61,6 +66,7 @@ export function ChatPanel({
   return (
     <div className={className}>
       <ChatNotices notices={chat.notices} />
+      {chat.status === 'error' && <div role="alert">Chat request failed.</div>}
       <MemoChatMessages messages={chat.committedMessages} streamingMessage={chat.streamingMessage} />
       <MemoConfirmationDialog
         pendingConfirmation={chat.pendingConfirmation}

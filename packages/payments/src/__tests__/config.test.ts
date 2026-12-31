@@ -72,6 +72,11 @@ describe('createPayments config', () => {
     expect(payments.config.chargeType).toEqual({ full: 'direct', express: 'destination' });
   });
 
+  it('rejects unknown fields in configured payout schedules', () => {
+    const schedule = { interval: 'monthly' as const, monthlyAnchor: 15, unknownField: true };
+    expect(errorOf(() => build({ payouts: { schedule } })).message).toContain('unknownField');
+  });
+
   it('keeps explicit responsibilities over provider defaults', () => {
     const payments = build({ dashboards: { full: { losses: 'platform', fees: 'platform' } } });
     expect(payments.config.dashboards.full).toEqual({ fees: 'platform', losses: 'platform' });

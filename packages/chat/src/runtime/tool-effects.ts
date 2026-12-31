@@ -1,4 +1,3 @@
-// packages/chat/src/runtime/tool-effects.ts
 import type { CapabilityContract } from '@plumbus/core';
 
 /**

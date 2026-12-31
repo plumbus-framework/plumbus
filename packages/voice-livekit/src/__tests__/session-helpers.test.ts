@@ -29,7 +29,9 @@ describe('LiveKit client session helpers', () => {
       type: 'stt.final',
       text: 'hi',
     });
-    expect(coerceVoiceEvent({ custom: true })).toEqual({ custom: true });
+    const opaque = { custom: true };
+    expect(coerceVoiceEvent(opaque)).toBe(opaque);
+    expect(coerceVoiceEvent(null)).toMatchObject({ type: 'error', code: 'voice.invalid_message' });
   });
 
   it('resolves agent track names with a default', () => {
@@ -40,6 +42,15 @@ describe('LiveKit client session helpers', () => {
   it('detects agent audio publications', () => {
     expect(isAgentAudioPublication({ trackName: 'agent-voice' }, 'agent-voice')).toBe(true);
     expect(isAgentAudioPublication({ trackName: 'mic' }, 'agent-voice')).toBe(false);
+  });
+
+  it('interpolates before quantization and preserves the mono endpoints', () => {
+    const samples = new Float32Array([-1, 0, 1, -0.5, 0.5]);
+    const pcm = normalizeBrowserCapturedPcm16(samples, 8000);
+    expect([...new Int16Array(pcm.buffer)]).toEqual([
+      -32767, -18204, -3641, 10922, 25485, 21845, 0, -12743, 1820, 16384,
+    ]);
+    expect(normalizeBrowserCapturedPcm16(samples, 48000)).toEqual(new Uint8Array([1, 128, 0, 64]));
   });
 
   it('normalizes captured pcm16 to the client agent format', () => {

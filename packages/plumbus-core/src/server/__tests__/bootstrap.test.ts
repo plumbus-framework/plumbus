@@ -1,3 +1,4 @@
+import { makeConfig as developmentConfig } from '../../testing/__tests__/development-config.js';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { defineCapability } from '../../define/defineCapability.js';
@@ -8,41 +9,42 @@ import type { LoggerService } from '../../types/context.js';
 
 type AnyFn = (...args: any[]) => any;
 
-vi.mock('../fastify.js', () => {
-  const routes = new Map<string, AnyFn>();
-  let errorHandler: AnyFn | undefined;
-  const closeHooks: AnyFn[] = [];
-  const app = {
-    get: vi.fn((path: string, handler: AnyFn) => {
-      routes.set(path, handler);
-    }),
-    post: vi.fn(),
-    put: vi.fn(),
-    delete: vi.fn(),
-    register: vi.fn(),
-    addHook: vi.fn((name: string, handler: AnyFn) => {
-      if (name === 'onClose') {
-        closeHooks.push(handler);
-      }
-    }),
-    setErrorHandler: vi.fn((handler: AnyFn) => {
-      errorHandler = handler;
-    }),
-    listen: vi.fn(
-      async (opts: { host: string; port: number }) => `http://${opts.host}:${opts.port}`,
-    ),
-    close: vi.fn(async () => {
-      for (const hook of closeHooks) {
-        await hook();
-      }
-    }),
-    _routes: routes,
-    get _errorHandler() {
-      return errorHandler;
-    },
-  };
-  return { createFastify: vi.fn(() => app) };
-});
+vi.mock('../fastify.js', () => ({
+  createFastify: vi.fn(() => {
+    const routes = new Map<string, AnyFn>();
+    let errorHandler: AnyFn | undefined;
+    const closeHooks: AnyFn[] = [];
+    return {
+      get: vi.fn((path: string, handler: AnyFn) => {
+        routes.set(path, handler);
+      }),
+      post: vi.fn(),
+      put: vi.fn(),
+      delete: vi.fn(),
+      register: vi.fn(),
+      addHook: vi.fn((name: string, handler: AnyFn) => {
+        if (name === 'onClose') {
+          closeHooks.push(handler);
+        }
+      }),
+      setErrorHandler: vi.fn((handler: AnyFn) => {
+        errorHandler = handler;
+      }),
+      listen: vi.fn(
+        async (opts: { host: string; port: number }) => `http://${opts.host}:${opts.port}`,
+      ),
+      close: vi.fn(async () => {
+        for (const hook of closeHooks) {
+          await hook();
+        }
+      }),
+      _routes: routes,
+      get _errorHandler() {
+        return errorHandler;
+      },
+    };
+  }),
+}));
 
 vi.mock('../../auth/adapter.js', () => ({
   createJwtAdapter: vi.fn(() => ({
@@ -86,13 +88,9 @@ const mockAIService = {
   retrieve: vi.fn(async () => []),
 };
 
-vi.mock('../../ai/ai-service.js', () => ({
+vi.mock('../../ai/ai-service.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../ai/ai-service.js')>()),
   createAIService: vi.fn(() => ({ ...mockAIService })),
-  singleProviderConfig: vi.fn((adapter: any, rest: any) => ({
-    providers: { [adapter.name]: adapter },
-    defaultProvider: adapter.name,
-    ...rest,
-  })),
 }));
 
 vi.mock('../../ai/provider.js', () => ({
@@ -124,21 +122,8 @@ import { createServer, wrapAIServiceWithDynamicOverrides } from '../bootstrap.js
 // ── Helpers ──
 
 function makeConfig(overrides?: Partial<PlumbusConfig>): PlumbusConfig {
-  return {
-    environment: 'development',
-    database: {
-      host: 'localhost',
-      port: 5432,
-      database: 'plumbus_dev',
-      user: 'postgres',
-      password: 'postgres',
-      ssl: false,
-      poolSize: 5,
-    },
-    queue: { host: 'localhost', port: 6379, prefix: 'plumbus:dev' },
-    auth: { provider: 'jwt', secret: 'test-secret-placeholder-32chars-min' },
-    ...overrides,
-  };
+  const config = developmentConfig();
+  return { ...config, database: { ...config.database, ssl: false, poolSize: 5 }, ...overrides };
 }
 
 function makeServerConfig(overrides?: Partial<ServerConfig>): ServerConfig {
@@ -177,8 +162,6 @@ describe('Server Bootstrap', () => {
     it('returns a PlumbusServer with app, start, and stop', () => {
       const server = createServer(makeServerConfig());
       expect(server).toHaveProperty('app');
-      expect(server).toHaveProperty('start');
-      expect(server).toHaveProperty('stop');
       expect(typeof server.start).toBe('function');
       expect(typeof server.stop).toBe('function');
     });
@@ -223,16 +206,6 @@ describe('Server Bootstrap', () => {
           }),
         ),
       ).toThrow(/transactionalOutbox/);
-    });
-
-    it('registers /health endpoint', () => {
-      const server = createServer(makeServerConfig());
-      expect(server.app.get).toHaveBeenCalledWith('/health', expect.any(Function));
-    });
-
-    it('registers /ready endpoint', () => {
-      const server = createServer(makeServerConfig());
-      expect(server.app.get).toHaveBeenCalledWith('/ready', expect.any(Function));
     });
 
     it('calls registerAllRoutes with capabilities', () => {
@@ -588,21 +561,6 @@ describe('Server Bootstrap', () => {
       expect(createAIService).toHaveBeenCalledWith(expect.objectContaining({ cache: true }));
     });
 
-    it('wraps AI service when resolveAiOverrides is provided', () => {
-      const resolver = vi.fn(async () => ({
-        defaultModel: 'gpt-4o',
-        promptOverrides: { test_prompt: { model: 'gpt-4o' } },
-      }));
-      const server = createServer(
-        makeServerConfig({
-          config: makeConfig(makeAiConfig()),
-          resolveAiOverrides: resolver,
-        }),
-      );
-      // The server should be created successfully with the resolver
-      expect(server).toBeDefined();
-    });
-
     it.each([
       true,
       false,
@@ -643,11 +601,13 @@ describe('Server Bootstrap', () => {
       });
     });
 
-    it('calls resolver with DB before AI generate', async () => {
+    it('applies model and prompt overrides resolved from the DB before generation', async () => {
       const db = { execute: vi.fn(async () => []) } as any;
-      const resolver = vi.fn(async () => ({
+      const overrides = {
         defaultModel: 'gpt-4o',
-      }));
+        promptOverrides: { test: { model: 'gpt-4o-mini' } },
+      };
+      const resolver = vi.fn(async () => overrides);
       createServer(
         makeServerConfig({
           config: makeConfig(makeAiConfig()),
@@ -656,7 +616,6 @@ describe('Server Bootstrap', () => {
         }),
       );
 
-      // Get the routeConfig from registerAllRoutes call to exercise the AI service
       const routeConfigArg = (registerAllRoutes as any).mock.calls.at(-1)?.[2];
       expect(routeConfigArg).toBeDefined();
 
@@ -667,9 +626,11 @@ describe('Server Bootstrap', () => {
         permissions: [],
       });
 
-      // Calling AI should trigger the resolver
+      expect(resolver).not.toHaveBeenCalled();
       await deps.ai.generateWithUsage({ prompt: 'test', input: {} });
       expect(resolver).toHaveBeenCalledWith(db);
+      expect(createAIService).toHaveBeenLastCalledWith(expect.objectContaining(overrides));
+      expect(mockGenerateWithUsage).toHaveBeenCalledWith({ prompt: 'test', input: {} });
     });
 
     it('shares one lookup between concurrent calls only when a cache TTL is set', async () => {

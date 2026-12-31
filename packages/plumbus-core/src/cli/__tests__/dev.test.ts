@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
 
 // Mock discoverResources before importing dev module
 vi.mock('../discover.js', () => ({
@@ -52,6 +53,8 @@ vi.mock('../../runtime/start-worker-pool.js', () => ({
   })),
 }));
 
+import { loadConfig } from '../../config/index.js';
+import { createInMemoryIdempotencyStore } from '../../idempotency/index.js';
 import { createServer } from '../../server/bootstrap.js';
 import { loadServerExtensions } from '../../runtime/load-extensions.js';
 import { startWorkerPool } from '../../runtime/start-worker-pool.js';
@@ -68,13 +71,6 @@ describe('CLI dev command', () => {
   });
 
   describe('runDev', () => {
-    it('returns config, validation, and serverUrl', () => {
-      const result = runDev({});
-      expect(result).toHaveProperty('config');
-      expect(result).toHaveProperty('validation');
-      expect(result).toHaveProperty('serverUrl');
-    });
-
     it('defaults to port 3000 and host localhost', () => {
       const result = runDev({});
       expect(result.serverUrl).toBe('http://localhost:3000');
@@ -112,39 +108,19 @@ describe('CLI dev command', () => {
       expect(result.validation.errors).toHaveLength(0);
     });
 
-    it('prints info messages for non-JSON mode', () => {
-      runDev({});
-      expect(console.log).toHaveBeenCalled();
-    });
-
     it('suppresses info output in JSON mode', () => {
       runDev({ json: true });
       expect(console.log).not.toHaveBeenCalled();
     });
 
-    it('prints server URL info', () => {
-      runDev({});
-      const calls = (console.log as any).mock.calls.map((c: any[]) => c[0]);
-      expect(calls.some((msg: string) => msg.includes('Server URL'))).toBe(true);
-    });
-
-    it('prints database info', () => {
-      runDev({});
-      const calls = (console.log as any).mock.calls.map((c: any[]) => c[0]);
-      expect(calls.some((msg: string) => msg.includes('Database'))).toBe(true);
-    });
-
-    it('prints queue info', () => {
-      runDev({});
-      const calls = (console.log as any).mock.calls.map((c: any[]) => c[0]);
-      expect(calls.some((msg: string) => msg.includes('Queue'))).toBe(true);
-    });
-
-    it('warns when AI provider is not configured', () => {
-      runDev({});
-      // warn() uses console.log with ⚠ prefix
-      const calls = (console.log as any).mock.calls.map((c: any[]) => c[0]);
-      expect(calls.some((msg: string) => msg.includes('AI provider not configured'))).toBe(true);
+    it.each([
+      'Server URL',
+      'Database',
+      'Queue',
+      'AI provider not configured',
+    ])('prints %s with development defaults', (message) => {
+      runDev({}, loadConfig({ environment: 'development', env: {} }));
+      expect(console.log).toHaveBeenCalledWith(expect.stringContaining(message));
     });
   });
 
@@ -195,9 +171,12 @@ describe('CLI dev command', () => {
       expect(serverConfig.authenticationRuntime).toBeUndefined();
     });
 
-    it('starts the worker pool when flows need background work (C1)', async () => {
-      // A flow with an event trigger forces the worker pool to start.
-      // evaluateFlowCondition wiring into stepDeps is covered in runtime/bootstrap.test.ts.
+    it.each([
+      undefined,
+      { event: 'test.event' },
+    ])('starts workers for a flow with trigger %j and shares the API store', async (trigger) => {
+      const store = createInMemoryIdempotencyStore();
+      vi.mocked(loadServerExtensions).mockResolvedValueOnce({ idempotencyStore: () => store });
       vi.mocked(discoverResources).mockResolvedValueOnce({
         capabilities: [],
         entities: [],
@@ -205,20 +184,23 @@ describe('CLI dev command', () => {
           {
             name: 'flowA',
             domain: 'test',
-            trigger: { type: 'event', event: 'test.event' },
-            steps: [],
-            input: { parse: (v: unknown) => v },
-          } as never,
+            trigger,
+            steps: [{ name: 'pause', type: 'delay', duration: '1s' }],
+            input: z.object({}),
+          },
         ],
         events: [],
         prompts: [],
         translations: [],
-        eventHandlers: [],
-      } as never);
+        schemas: {},
+      });
 
       await startDevServer({ db: { execute: vi.fn() } as never });
 
-      expect(startWorkerPool).toHaveBeenCalled();
+      expect(vi.mocked(createServer).mock.calls[0]?.[0].idempotencyStore).toBe(store);
+      expect(vi.mocked(startWorkerPool).mock.calls[0]?.[0].extensions?.idempotencyStore).toBe(
+        store,
+      );
     });
   });
 });

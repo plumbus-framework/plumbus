@@ -161,9 +161,10 @@ Generates `.env.local` with:
 ```env
 NEXT_PUBLIC_API_BASE_URL=http://localhost:3000
 NEXT_PUBLIC_AUTH_ENABLED=true
-AUTH_SECRET=change-me-in-production
 # DATABASE_URL=postgresql://postgres:postgres@localhost:5432/plumbus
 ```
+
+Keep signing secrets on the backend. Neither browser transport needs `AUTH_SECRET` in the generated Next.js environment file.
 
 ### `generateErrorBoundary()`
 

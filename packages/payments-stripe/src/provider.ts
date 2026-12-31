@@ -8,6 +8,7 @@
 
 import type {
   CheckoutPage,
+  CreateClientInput,
   DisputeEvidence,
   MerchantComponent,
   PaymentProvider,
@@ -27,7 +28,8 @@ import {
   clip,
   createCheckoutCharge,
   createInvoiceCharge,
-  customAmountPrice,
+  customAmountLine,
+  lineItemFor,
   moneyRouting,
   onAccount,
   PRODUCT_NAME_MAX,
@@ -43,6 +45,7 @@ import { withStripeErrors } from './errors.js';
 import { isRelevantStripeEvent, verifyStripeWebhook } from './events.js';
 import {
   fromResponsibility,
+  idOf,
   mapAccount,
   mapDispute,
   mapPaymentMethod,
@@ -177,6 +180,19 @@ export function stripeProvider(options: StripeProviderOptions): StripePaymentPro
         throw err;
       });
     return clientPromise;
+  }
+
+  async function createCustomer(input: CreateClientInput) {
+    const stripe = await client();
+    const customer = await stripe.customers.create(
+      {
+        ...(input.email ? { email: input.email } : {}),
+        ...(input.name ? { name: input.name } : {}),
+        metadata: input.metadata,
+      },
+      { ...onAccount(input.sellerAccountId), idempotencyKey: input.idempotencyKey },
+    );
+    return customer.id;
   }
 
   async function retrieveAccount(accountId: string) {
@@ -384,18 +400,9 @@ export function stripeProvider(options: StripeProviderOptions): StripePaymentPro
 
     // ── Charges ──
 
-    createClient: withStripeErrors(async (input) => {
-      const stripe = await client();
-      const customer = await stripe.customers.create(
-        {
-          ...(input.email ? { email: input.email } : {}),
-          ...(input.name ? { name: input.name } : {}),
-          metadata: input.metadata,
-        },
-        { ...onAccount(input.sellerAccountId), idempotencyKey: input.idempotencyKey },
-      );
-      return { clientId: customer.id };
-    }),
+    createClient: withStripeErrors(async (input) => ({ clientId: await createCustomer(input) })),
+
+    checkoutExpiry: (requested, now) => new Date(checkoutExpiry(requested, now) * 1000),
 
     createCharge: withStripeErrors(async (input) => createCheckoutCharge(await client(), input)),
 
@@ -554,7 +561,9 @@ export function stripeProvider(options: StripeProviderOptions): StripePaymentPro
           ...(input.ui === 'embedded'
             ? { return_url: input.returnUrl }
             : { success_url: input.successUrl, cancel_url: input.cancelUrl }),
-          expires_at: checkoutExpiry(input.expiresAt),
+          expires_at: input.expiryPrepared
+            ? Math.floor(input.expiresAt.getTime() / 1000)
+            : checkoutExpiry(input.expiresAt),
           ...checkoutOptionParams(input.options, 'subscription', true),
         },
         { ...onIt, idempotencyKey: input.idempotencyKey },
@@ -625,35 +634,14 @@ export function stripeProvider(options: StripeProviderOptions): StripePaymentPro
 
     createPaymentLink: withStripeErrors(async (input) => {
       const stripe = await client();
-      const onIt = onAccount(chargeAccount(input));
-      const idempotencyKey = `plumbus-link:${input.reference}`;
+      const options = {
+        ...onAccount(chargeAccount(input)),
+        idempotencyKey: `plumbus-link:${input.reference}`,
+      };
       const lineItems: Stripe.PaymentLinkCreateParams.LineItem[] = input.customAmount
-        ? [
-            {
-              quantity: 1,
-              price: (
-                await customAmountPrice(
-                  stripe,
-                  {
-                    currency: input.currency,
-                    name: input.items[0]?.name ?? 'Payment',
-                    customAmount: input.customAmount,
-                  },
-                  { ...onIt, idempotencyKey: `${idempotencyKey}:price` },
-                )
-              ).id,
-            },
-          ]
+        ? [await customAmountLine(stripe, input, input.customAmount, 'Payment', options)]
         : input.items.map((item) => ({
-            quantity: item.quantity,
-            price_data: {
-              currency: input.currency,
-              unit_amount: item.unitAmount,
-              product_data: {
-                name: clip(item.name, PRODUCT_NAME_MAX),
-                ...(item.description ? { description: item.description } : {}),
-              },
-            },
+            ...lineItemFor(input.currency, item),
             ...(item.adjustableQuantity
               ? {
                   adjustable_quantity: {
@@ -698,7 +686,7 @@ export function stripeProvider(options: StripeProviderOptions): StripePaymentPro
             : {}),
           ...(page.submitType ? { submit_type: page.submitType } : {}),
         },
-        { ...onIt, idempotencyKey },
+        options,
       );
       return { id: link.id, url: link.url, active: link.active };
     }),
@@ -721,10 +709,7 @@ export function stripeProvider(options: StripeProviderOptions): StripePaymentPro
       let sourceCharge: string | null = null;
       if (input.sourcePaymentId) {
         const intent = await stripe.paymentIntents.retrieve(input.sourcePaymentId);
-        sourceCharge =
-          typeof intent.latest_charge === 'string'
-            ? intent.latest_charge
-            : (intent.latest_charge?.id ?? null);
+        sourceCharge = idOf(intent.latest_charge);
       }
       const transfer = await stripe.transfers.create(
         {
@@ -857,18 +842,9 @@ export function stripeProvider(options: StripeProviderOptions): StripePaymentPro
 
     // ── The platform's own billing ──
 
-    createBillingCustomer: withStripeErrors(async (input) => {
-      const stripe = await client();
-      const customer = await stripe.customers.create(
-        {
-          ...(input.email ? { email: input.email } : {}),
-          ...(input.name ? { name: input.name } : {}),
-          metadata: input.metadata,
-        },
-        { idempotencyKey: input.idempotencyKey },
-      );
-      return { customerId: customer.id };
-    }),
+    createBillingCustomer: withStripeErrors(async (input) => ({
+      customerId: await createCustomer({ ...input, sellerAccountId: null }),
+    })),
 
     syncCatalog: withStripeErrors(async (input) => reconcileCatalog(await client(), input, true)),
     checkCatalog: withStripeErrors(async (input) => reconcileCatalog(await client(), input, false)),

@@ -1,7 +1,7 @@
 import { getVoiceModelOption } from '../catalog/static-models.js';
 import type { VoiceModelOption } from '../types/provider.js';
 import type { VoiceDefinition, VoiceSttConfig, VoiceTtsConfig } from '../types/voice.js';
-import { calculateVoiceCost } from './voice-pricing.js';
+import { calculateVoiceCost, roundUsd } from './voice-pricing.js';
 
 const DEFAULT_AUDIO_INPUT_SECONDS = 30;
 const DEFAULT_RESPONSE_CHARACTERS = 200;
@@ -69,8 +69,4 @@ export function resolveTtsCostModelKey(
 
   const option = getVoiceModelOption(models ?? [], tts.model);
   return option?.costModelKey ?? option?.id ?? tts.model;
-}
-
-function roundUsd(value: number): number {
-  return Math.round(value * 1_000_000) / 1_000_000;
 }

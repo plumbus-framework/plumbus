@@ -14,6 +14,7 @@ import {
   type WaitClonedVoiceReadyInput,
 } from '@plumbus/voice/provider-kit';
 import { SONIOX_TTS_MODELS } from './descriptor.js';
+import { loadSonioxClientFactory } from './soniox-client.js';
 
 export const SONIOX_CLONE_CAPABILITIES: VoiceCloneCapabilities = {
   supported: true,
@@ -33,7 +34,6 @@ export const SONIOX_CLONE_CAPABILITIES: VoiceCloneCapabilities = {
 interface SonioxVoiceLike {
   id: string;
   name: string;
-  filename?: string;
   created_at?: string;
   models?: Array<{
     model: string;
@@ -42,9 +42,6 @@ interface SonioxVoiceLike {
     error_message?: string | null;
   }>;
   isReady?(model: string): boolean;
-  delete?(): Promise<void>;
-  recompute?(options?: { model?: string; signal?: AbortSignal }): Promise<SonioxVoiceLike>;
-  toJSON?(): Record<string, unknown>;
 }
 
 interface SonioxVoicesApiLike {
@@ -236,7 +233,7 @@ function normalizeStatus(status: string): ClonedVoiceReadyState {
 async function resolveSonioxCloneClientFactory(
   credentials: VoiceProviderCredentials,
 ): Promise<SonioxClientFactory> {
-  const options = credentials.options as Record<string, unknown> | undefined;
+  const options = credentials.options;
   const injected = options?.sonioxClientFactory ?? options?.sonioxTtsClientFactory;
   if (typeof injected === 'function') {
     return (apiKey: string) => {
@@ -256,20 +253,7 @@ async function resolveSonioxCloneClientFactory(
     };
   }
 
-  const imported = (await import('@soniox/node')) as {
-    SonioxNodeClient?: new (options: { api_key: string }) => SonioxClientLike;
-    default?: {
-      SonioxNodeClient?: new (options: { api_key: string }) => SonioxClientLike;
-    };
-  };
-  const ClientCtor = imported.SonioxNodeClient ?? imported.default?.SonioxNodeClient;
-  if (typeof ClientCtor !== 'function') {
-    throw new PlumbusError(
-      ErrorCode.DependencyViolation,
-      'Unable to load SonioxNodeClient from @soniox/node',
-    );
-  }
-  return (apiKey) => new ClientCtor({ api_key: apiKey });
+  return loadSonioxClientFactory();
 }
 
 function sleep(ms: number): Promise<void> {

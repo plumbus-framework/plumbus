@@ -1,5 +1,4 @@
 import type { STTProviderCatalogEntry } from '../../types/provider.js';
-import { WEB_SPEECH_STT_MODELS } from '../../catalog/static-models.js';
 import type { STTProviderRegistration } from '../base/provider-registration.js';
 import type {
   STTProvider,
@@ -16,7 +15,7 @@ const WEB_SPEECH_STT_DESCRIPTOR: STTProviderCatalogEntry = {
   execution: 'client',
   streaming: true,
   languages: 'multilingual',
-  knownModels: [...WEB_SPEECH_STT_MODELS],
+  knownModels: [],
 };
 
 class WebSpeechSTTProvider implements STTProvider {

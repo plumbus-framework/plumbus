@@ -32,11 +32,10 @@ Verified against `@plumbus/core@0.5.x` — see [`packages/knowledge-base/instruc
 ### 1. Ingest documents (core CLI)
 
 ```bash
-# Example — exact flags depend on your app's RAG config
-plumbus rag ingest --corpus help-docs-v1 --path ./content/help
+plumbus rag ingest ./content/help/guide.md --corpus help-docs-v1
 ```
 
-There is **no** `plumbus knowledge ingest`. Corpus name here must match `ragCorpus({ corpus: '...' })`.
+[Configure a durable store and OpenAI embeddings](../ai/ai-integration.md#ingestion) before running the CLI. Ingest one text file per call. The CLI writes `--corpus` to chunk metadata. Match it to `ragCorpus({ corpus: '...' })`. For additional metadata or another embedding provider, use the core pipeline programmatically.
 
 ### 2. Define KB source
 

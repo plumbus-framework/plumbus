@@ -6,7 +6,8 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { z } from 'zod';
 import {
-  detectMonorepoLayout,
+  detectLegacyArtifacts,
+  resolveFrontendDir,
   info,
   error as logError,
   resolvePath,
@@ -21,8 +22,7 @@ import {
 } from './init.js';
 import { loadAppConfig, loadConfig } from '../../config/index.js';
 import { collectRequiredExtensions, postgresConnectionOptions } from '../../data/index.js';
-import { CapabilityRegistry } from '../../execution/capability-registry.js';
-import { buildMcpManifest, isMcpExposed } from '../../mcp/index.js';
+import { collectMcpTools } from '../mcp-artifacts.js';
 import { discoverResources, type DiscoveredResources } from '../discover.js';
 import { needsWorkerPool } from '../../runtime/bootstrap.js';
 import { capabilitySkillBasename } from '../utils.js';
@@ -234,28 +234,20 @@ export function checkMcpAgentsConfigured(
   config = loadConfig({ environment: 'development' }),
 ): DoctorCheck | null {
   if (!isMcpInstalled()) return null;
-  try {
-    const agents = config.mcp?.agents ?? {};
-    if (Object.keys(agents).length === 0) {
-      return {
-        name: 'mcp.agents',
-        status: 'warn',
-        message:
-          '@plumbus/mcp is installed but mcp.agents is empty — MCP calls fall back to JWT then anonymous. Only access.public capabilities will be callable. See docs/mcp/agent-authentication.md.',
-      };
-    }
-    return {
-      name: 'mcp.agents',
-      status: 'ok',
-      message: `mcp.agents configured (${Object.keys(agents).length} agent(s))`,
-    };
-  } catch {
+  const count = Object.keys(config.mcp?.agents ?? {}).length;
+  if (count === 0) {
     return {
       name: 'mcp.agents',
       status: 'warn',
-      message: 'Could not load plumbus.config — cannot verify mcp.agents',
+      message:
+        '@plumbus/mcp is installed but mcp.agents is empty — MCP calls fall back to JWT then anonymous. Only access.public capabilities will be callable. See docs/mcp/agent-authentication.md.',
     };
   }
+  return {
+    name: 'mcp.agents',
+    status: 'ok',
+    message: `mcp.agents configured (${count} agent(s))`,
+  };
 }
 
 /** FAIL if any capability is both exposeAs:['mcp'] and access.public:true. */
@@ -296,9 +288,7 @@ export async function checkMcpSkillFilesFresh(
   if (!isMcpInstalled()) return null;
   try {
     const resources = await (sharedResources ?? discoverResources());
-    const registry = new CapabilityRegistry();
-    for (const cap of resources.capabilities) if (isMcpExposed(cap)) registry.register(cap);
-    const manifest = buildMcpManifest(registry);
+    const { registry, manifest } = collectMcpTools(resources.capabilities);
     const expected = new Set(
       manifest.tools.map((tool) => {
         const cap = registry.get(tool.name);
@@ -441,24 +431,6 @@ export function checkPlumbusUi(): DoctorCheck {
   }
 }
 
-/** Resolve the frontend directory for legacy artifact detection */
-function resolveFrontendDir(): string | undefined {
-  const layout = detectMonorepoLayout();
-  if (layout.isMonorepo && layout.frontendDir && fs.existsSync(layout.frontendDir)) {
-    return layout.frontendDir;
-  }
-  // Single-project: check for Next.js markers in CWD
-  const cwd = process.cwd();
-  if (
-    fs.existsSync(path.join(cwd, 'next.config.ts')) ||
-    fs.existsSync(path.join(cwd, 'next.config.js')) ||
-    fs.existsSync(path.join(cwd, 'next.config.mjs'))
-  ) {
-    return cwd;
-  }
-  return undefined;
-}
-
 /** Check for stale legacy UI artifacts (generated/, middleware.ts, API proxy route) */
 export function checkLegacyArtifacts(): DoctorCheck {
   const frontendDir = resolveFrontendDir();
@@ -470,16 +442,7 @@ export function checkLegacyArtifacts(): DoctorCheck {
     };
   }
 
-  const stale: string[] = [];
-  if (fs.existsSync(path.join(frontendDir, 'generated'))) {
-    stale.push('generated/');
-  }
-  if (fs.existsSync(path.join(frontendDir, 'middleware.ts'))) {
-    stale.push('middleware.ts');
-  }
-  if (fs.existsSync(path.join(frontendDir, 'app', 'api', 'plumbus', '[...path]', 'route.ts'))) {
-    stale.push('app/api/plumbus/[...path]/route.ts');
-  }
+  const stale = detectLegacyArtifacts(frontendDir);
 
   if (stale.length > 0) {
     return {
@@ -492,56 +455,44 @@ export function checkLegacyArtifacts(): DoctorCheck {
   return { name: 'legacy-artifacts', status: 'ok', message: 'No legacy artifacts detected' };
 }
 
-/** Check PostgreSQL connectivity */
-export async function checkPostgreSQL(resolvedConfig?: PlumbusConfig): Promise<DoctorCheck> {
+async function checkConnectivity(
+  service: 'PostgreSQL' | 'Redis',
+  resolvedConfig?: PlumbusConfig,
+): Promise<DoctorCheck> {
+  const name = service.toLowerCase();
   try {
-    const configPath = resolvePath('config', 'app.config.ts');
-    if (!fs.existsSync(configPath)) {
-      return {
-        name: 'postgresql',
-        status: 'warn',
-        message: 'Config not found — cannot test PostgreSQL',
-      };
+    if (!fs.existsSync(resolvePath('config', 'app.config.ts'))) {
+      return { name, status: 'warn', message: `Config not found — cannot test ${service}` };
     }
-    // Attempt a TCP connection to the configured host:port
     const config = resolvedConfig ?? (await loadAppConfig());
+    const { host, port } = service === 'PostgreSQL' ? config.database : config.queue;
     const net = await import('node:net');
     return await new Promise<DoctorCheck>((resolve) => {
       const socket = new net.Socket();
-      const timeout = setTimeout(() => {
-        socket.destroy();
-        resolve({
-          name: 'postgresql',
-          status: 'fail',
-          message: `PostgreSQL not reachable at ${config.database.host}:${config.database.port}`,
-        });
-      }, 3000);
-      socket.connect(config.database.port, config.database.host, () => {
+      const timeout = setTimeout(() => finish(false), 3000);
+      function finish(reachable: boolean) {
         clearTimeout(timeout);
         socket.destroy();
         resolve({
-          name: 'postgresql',
-          status: 'ok',
-          message: `PostgreSQL reachable at ${config.database.host}:${config.database.port}`,
+          name,
+          status: reachable ? 'ok' : 'fail',
+          message: `${service} ${reachable ? '' : 'not '}reachable at ${host}:${port}`,
         });
-      });
-      socket.on('error', () => {
-        clearTimeout(timeout);
-        socket.destroy();
-        resolve({
-          name: 'postgresql',
-          status: 'fail',
-          message: `PostgreSQL not reachable at ${config.database.host}:${config.database.port}`,
-        });
-      });
+      }
+      socket.on('error', () => finish(false));
+      socket.connect(port, host, () => finish(true));
     });
   } catch {
-    return {
-      name: 'postgresql',
-      status: 'warn',
-      message: 'Could not check PostgreSQL connectivity',
-    };
+    return { name, status: 'warn', message: `Could not check ${service} connectivity` };
   }
+}
+
+export function checkPostgreSQL(resolvedConfig?: PlumbusConfig): Promise<DoctorCheck> {
+  return checkConnectivity('PostgreSQL', resolvedConfig);
+}
+
+export function checkRedis(resolvedConfig?: PlumbusConfig): Promise<DoctorCheck> {
+  return checkConnectivity('Redis', resolvedConfig);
 }
 
 /** Warn when split API deploy has background work but no colocated worker. */
@@ -633,49 +584,6 @@ export function checkProductionQueueBackend(config = loadConfig()): DoctorCheck 
     };
   } catch {
     return { name: 'queue-backend', status: 'warn', message: 'Could not evaluate queue backend' };
-  }
-}
-
-/** Check Redis connectivity */
-export async function checkRedis(resolvedConfig?: PlumbusConfig): Promise<DoctorCheck> {
-  try {
-    const configPath = resolvePath('config', 'app.config.ts');
-    if (!fs.existsSync(configPath)) {
-      return { name: 'redis', status: 'warn', message: 'Config not found — cannot test Redis' };
-    }
-    const config = resolvedConfig ?? (await loadAppConfig());
-    const net = await import('node:net');
-    return await new Promise<DoctorCheck>((resolve) => {
-      const socket = new net.Socket();
-      const timeout = setTimeout(() => {
-        socket.destroy();
-        resolve({
-          name: 'redis',
-          status: 'fail',
-          message: `Redis not reachable at ${config.queue.host}:${config.queue.port}`,
-        });
-      }, 3000);
-      socket.connect(config.queue.port, config.queue.host, () => {
-        clearTimeout(timeout);
-        socket.destroy();
-        resolve({
-          name: 'redis',
-          status: 'ok',
-          message: `Redis reachable at ${config.queue.host}:${config.queue.port}`,
-        });
-      });
-      socket.on('error', () => {
-        clearTimeout(timeout);
-        socket.destroy();
-        resolve({
-          name: 'redis',
-          status: 'fail',
-          message: `Redis not reachable at ${config.queue.host}:${config.queue.port}`,
-        });
-      });
-    });
-  } catch {
-    return { name: 'redis', status: 'warn', message: 'Could not check Redis connectivity' };
   }
 }
 

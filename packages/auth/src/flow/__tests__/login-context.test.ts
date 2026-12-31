@@ -1,18 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import Fastify from 'fastify';
 import type { AuthRuntimeConfig, ResolveLoginContext } from '../../config/types.js';
-import { createAuthRuntime } from '../../runtime/create-runtime.js';
+import { createTestRuntime, testProvider } from '../../__tests__/runtime.js';
 import type { IdentityResolutionContext, VerifiedExternalIdentity } from '../../resolvers/types.js';
-import {
-  createMemoryLoginTransactionStore,
-  createMemorySessionStore,
-} from '../../stores/memory.js';
 import { startFakeOidcProvider } from '../../testing/fake-oidc-provider.js';
 import { normalizeApplicationContext, splitLoginQuery } from '../login-flow.js';
-
-const TEST_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
-const EXTERNAL = 'http://127.0.0.1:3000';
-const APP_ORIGIN = 'http://127.0.0.1:5173';
 
 interface AuditRecord {
   action: string;
@@ -33,12 +25,7 @@ interface Harness {
 
 /** Admits identities that arrived through an invitation context, denies everyone else. */
 async function createHarness(
-  overrides: {
-    resolve?: ResolveLoginContext;
-    params?: string[];
-    maxBytes?: number;
-    transactionTtl?: string;
-  } = {},
+  overrides: { resolve?: ResolveLoginContext; transactionTtl?: string } = {},
 ): Promise<Harness> {
   const fake = await startFakeOidcProvider();
   const app = Fastify();
@@ -51,41 +38,23 @@ async function createHarness(
       overrides.resolve ??
       (({ params }) =>
         params.invite ? { type: 'invitation', data: { invitationId: params.invite } } : undefined),
-    params: overrides.params ?? ['invite'],
-    ...(overrides.maxBytes === undefined ? {} : { maxBytes: overrides.maxBytes }),
+    params: ['invite'],
   };
 
-  const runtime = createAuthRuntime(
+  const runtime = createTestRuntime(
+    fake.issuer,
     {
-      applicationId: 'app1',
-      externalBaseUrl: EXTERNAL,
-      applicationBaseUrl: APP_ORIGIN,
-      defaultReturnPath: '/',
-      errorPath: '/login/error',
-      environment: 'development',
-      session: { ttl: '1h' },
       transactions: overrides.transactionTtl ? { ttl: overrides.transactionTtl } : undefined,
       loginContext,
       providers: {
-        test: {
-          type: 'oidc',
-          issuer: fake.issuer,
-          clientId: 'test-client',
-          clientSecret: 'test-secret',
-          scopes: ['openid'],
-        },
+        test: testProvider(fake.issuer),
         other: {
-          type: 'oidc',
-          issuer: fake.issuer,
+          ...testProvider(fake.issuer),
           clientId: 'other-client',
           clientSecret: 'other-secret',
-          scopes: ['openid'],
         },
       },
       defaultProvider: 'test',
-      sessionStore: createMemorySessionStore(),
-      transactionStore: createMemoryLoginTransactionStore(),
-      storageProtection: { activeKey: { id: 'k1', value: TEST_KEY } },
       resolveIdentity: async (identity, context) => {
         resolverCalls.push({ identity, context });
         const applicationContext = context?.applicationContext;
@@ -94,13 +63,11 @@ async function createHarness(
         }
         return { status: 'admitted', userId: 'user-1' };
       },
-      resolveAuthorization: async () => ({ status: 'authorized', roles: [], scopes: [] }),
       auditWriter: {
         write: async (event: AuditRecord) => {
           audits.push(event);
         },
       } as AuthRuntimeConfig['auditWriter'],
-      deployment: { assumeSameSite: true },
     },
     { clock: () => now },
   );
@@ -119,6 +86,7 @@ async function createHarness(
     },
     close: async () => {
       await app.close();
+      await runtime.close?.();
       await fake.close();
     },
   };
@@ -231,7 +199,11 @@ describe('login application context', () => {
   it('supports context on the default-provider login route', async () => {
     const harness = await createHarness();
     try {
-      const { callbackRes } = await completeLogin(harness, '/auth/login?invite=inv-2');
+      const { callbackRes, location } = await completeLogin(
+        harness,
+        '/auth/login?invite=inv-2&foo=bar',
+      );
+      expect(new URL(location).searchParams.has('foo')).toBe(false);
       expect(callbackRes.statusCode).toBe(303);
       expect(harness.resolverCalls[0]?.context?.applicationContext?.data).toEqual({
         invitationId: 'inv-2',

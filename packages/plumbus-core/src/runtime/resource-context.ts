@@ -1,38 +1,36 @@
 // Shared governed resource context for MCP and scoped voice workers.
 
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
-import { PromptRegistry } from '../ai/prompt-registry.js';
 import type { RouteGeneratorConfig } from '../api/route-generator.js';
-import type { AuthAdapter } from '../auth/index.js';
-import type { DiscoveredResources } from '../cli/discover.js';
 import { closeDatabaseConnection, resolveDatabaseConnection } from '../data/connection.js';
-import { resolveEncryptionKey } from '../data/field-encryption.js';
+import type { EntityDefinition } from '../types/entity.js';
 import { collectMaskedFieldsFromEntities } from '../data/mask-fields.js';
-import { EntityRegistry } from '../data/registry.js';
-import type { EventQueue } from '../events/queue.js';
-import { EventRegistry } from '../events/registry.js';
+import { resolveEncryptionKey } from '../data/field-encryption.js';
+import type { CapabilityRegistry } from '../execution/capability-registry.js';
 import { buildCapabilityRuntimeDeps } from '../execution/capability-invocation.js';
-import { CapabilityRegistry } from '../execution/capability-registry.js';
 import { wireContextDependencies } from '../execution/context-deps.js';
-import type { ContextDependencies } from '../execution/context-factory.js';
 import {
   createInvocationEmitScope,
   resolveInvocationCausationId,
 } from '../execution/invocation-emit-scope.js';
-import { createFlowEngine } from '../flows/engine.js';
+import { createRequestFlowEngine } from '../flows/engine.js';
 import { createFlowService } from '../flows/flow-service.js';
-import { FlowRegistry } from '../flows/registry.js';
-import type { IdempotencyStore } from '../idempotency/index.js';
+import { createTranslationService, TranslationRegistry } from '../translations/index.js';
 import { createStructuredLogger } from '../observability/metrics.js';
+import type { PlumbusConfig } from '../types/config.js';
+import type { AuthContext } from '../types/security.js';
+import type { ContextDependencies } from '../execution/context-factory.js';
 import { buildWorkerAiService } from '../runtime/bootstrap.js';
 import { resolveRuntimeQueues } from '../runtime/queue-factory.js';
-import { createTranslationService, TranslationRegistry } from '../translations/index.js';
-import type { PlumbusConfig } from '../types/config.js';
-import type { EntityDefinition } from '../types/entity.js';
-import type { AuthContext } from '../types/security.js';
+import type { EventQueue } from '../events/queue.js';
+
+import type { DiscoveredResources } from '../cli/discover.js';
+import { createRuntimeRegistries } from './registries.js';
 import type { ServerExtensions } from './bootstrap.js';
 import { resolveIdempotencyStoreExtension } from './idempotency-store-extension.js';
 import { resolveAISpendLimiterExtension } from './spend-limiter-extension.js';
+import type { IdempotencyStore } from '../idempotency/index.js';
+import type { AuthAdapter } from '../auth/index.js';
 export interface ResourceContext {
   config: PlumbusConfig;
   db: PostgresJsDatabase;
@@ -51,27 +49,14 @@ export async function buildResourceContext(options: {
   extensions: ServerExtensions;
   authAdapter: AuthAdapter;
   component: string;
+  stderrOnly?: boolean;
   openQueues: boolean;
   enableFlows: boolean;
   securityEntities?: EntityDefinition[];
 }): Promise<ResourceContext> {
-  const { config, resources, extensions, authAdapter, component } = options;
-  const capabilities = new CapabilityRegistry();
-  capabilities.registerAll(resources.capabilities);
-
-  const promptRegistry = new PromptRegistry();
-  for (const prompt of resources.prompts) {
-    promptRegistry.register(prompt);
-  }
-
-  const entities = new EntityRegistry();
-  entities.registerAll(resources.entities);
-
-  const events = new EventRegistry();
-  events.registerAll(resources.events);
-
-  const flows = new FlowRegistry();
-  flows.registerAll(resources.flows);
+  const { config, resources, extensions, authAdapter, component, stderrOnly } = options;
+  const { capabilities, entities, events, flows, promptRegistry } =
+    createRuntimeRegistries(resources);
 
   const dbConnection = await resolveDatabaseConnection(config.database, {});
   const db = dbConnection.db;
@@ -109,23 +94,7 @@ export async function buildResourceContext(options: {
       spendLimiter: resolveAISpendLimiterExtension(extensions.aiSpendLimiter, db),
     });
 
-    const requestFlowEngine = options.enableFlows
-      ? createFlowEngine({
-          db,
-          registry: flows,
-          stepDeps: {
-            async executeCapability() {
-              return {
-                success: false,
-                error: 'Flow execution is worker-owned',
-              };
-            },
-            evaluateCondition() {
-              return false;
-            },
-          },
-        })
-      : undefined;
+    const requestFlowEngine = options.enableFlows ? createRequestFlowEngine(db, flows) : undefined;
 
     const idempotencyStore = resolveIdempotencyStoreExtension(extensions.idempotencyStore, db);
     const routeConfig: RouteGeneratorConfig = {
@@ -138,6 +107,7 @@ export async function buildResourceContext(options: {
         const locale = options?.locale ?? defaultLocale;
         const requestLogger = createStructuredLogger({
           component,
+          stderrOnly,
           tenantId: auth.tenantId,
           actorId: auth.userId,
           maskKeys: maskKeySet,

@@ -65,10 +65,11 @@ const incompleteTranslations: TranslationDefinition[] = [
 ];
 
 describe('plumbus ui helpers', () => {
-  it('generates UI module file entries', () => {
-    const files = generateUiModuleFiles([mockCapability()], [mockFlow()], mockUiGenerators(), {
-      baseUrl: '/api',
-    });
+  it.each([
+    { flows: [], options: {} },
+    { flows: [mockFlow()], options: { baseUrl: '/api' } },
+  ])('generates UI module files with options $options', ({ flows, options }) => {
+    const files = generateUiModuleFiles([mockCapability()], flows, mockUiGenerators(), options);
 
     expect(files.map((file) => file.path)).toEqual([
       'lib/client.ts',
@@ -78,8 +79,8 @@ describe('plumbus ui helpers', () => {
     ]);
   });
 
-  it('generates a Next.js scaffold with generated modules', () => {
-    const files = generateNextjsAppFiles(
+  it('separates Next.js scaffold files from always-regenerated files', () => {
+    const { scaffold, generated } = generateNextjsAppFiles(
       'AcmeApp',
       [mockCapability()],
       [mockFlow()],
@@ -87,33 +88,14 @@ describe('plumbus ui helpers', () => {
       { apiBaseUrl: 'http://localhost:3000' },
     );
 
-    const paths = files.map((file) => file.path);
-    expect(paths).toContain('app/page.tsx');
-    expect(paths).toContain('next-env.d.ts');
-    expect(paths).toContain('lib/client.ts');
-    expect(paths).toContain('hooks/hooks.ts');
-    expect(paths).toContain('lib/auth.ts');
-    expect(paths).toContain('lib/form-hints.ts');
-  });
-
-  it('separates template files from module files in nextjs output', () => {
-    const files = generateNextjsAppFiles(
-      'TestApp',
-      [mockCapability()],
-      [mockFlow()],
-      mockUiGenerators(),
-      { apiBaseUrl: 'http://localhost:3000' },
-    );
-
-    // Template files (from generateNextjsTemplate)
-    expect(files.map((f) => f.path)).toContain('app/page.tsx');
-    expect(files.map((f) => f.path)).toContain('app/layout.tsx');
-
-    // Module files (from generateUiModuleFiles) — always regenerated
-    const moduleFiles = ['lib/client.ts', 'hooks/hooks.ts', 'lib/auth.ts', 'lib/form-hints.ts'];
-    for (const modFile of moduleFiles) {
-      expect(files.map((f) => f.path)).toContain(modFile);
-    }
+    expect(scaffold.map((file) => file.path)).toEqual(['app/page.tsx', 'app/layout.tsx']);
+    expect(generated.map((file) => file.path)).toEqual([
+      'lib/client.ts',
+      'hooks/hooks.ts',
+      'lib/auth.ts',
+      'lib/form-hints.ts',
+      'next-env.d.ts',
+    ]);
   });
 
   it('generates an E2E Vitest config without external imports', () => {
@@ -186,6 +168,23 @@ describe('plumbus ui helpers', () => {
 
     expect(capturedOptions?.splitLocaleBundles).toBe(true);
     expect(files.map((f) => f.path)).toContain('i18n/messages.ts');
+  });
+
+  it('propagates only the explicit client base URL to session auth', () => {
+    const generateAuthModule = vi.fn(() => 'auth-module');
+    const generators = { ...mockUiGenerators(), generateAuthModule };
+    const baseUrl = 'https://api.example.test:8443';
+    generateUiModuleFiles([], [], generators, { authTransport: 'session', baseUrl });
+    expect(generateAuthModule).toHaveBeenLastCalledWith(expect.objectContaining({ baseUrl }));
+    generateNextjsAppFiles('App', [], [], generators, {
+      authTransport: 'session',
+      apiBaseUrl: baseUrl,
+    });
+    expect(generateAuthModule).toHaveBeenLastCalledWith(expect.not.objectContaining({ baseUrl }));
+    generateNextjsAppFiles('App', [], [], generators, { authTransport: 'session', baseUrl });
+    expect(generateAuthModule).toHaveBeenLastCalledWith(expect.objectContaining({ baseUrl }));
+    generateUiModuleFiles([], [], generators, { authTransport: 'bearer', baseUrl });
+    expect(generateAuthModule).toHaveBeenLastCalledWith(expect.not.objectContaining({ baseUrl }));
   });
 
   it('passes authTransport to auth and client generators', () => {

@@ -6,14 +6,15 @@
 
 import type { Command } from 'commander';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
-import * as fs from 'node:fs';
-import { createRequire } from 'node:module';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { loadAppConfig } from '../../config/index.js';
-import { postgresConnectionOptions } from '../../data/connection.js';
 import { collectSchemas } from '../../data/migration.js';
-import { discoverResources } from '../discover.js';
+import { connectDb } from '../database.js';
+import {
+  discoverResources,
+  discoverScripts as discoverSeedFiles,
+  registerTsx,
+} from '../discover.js';
 import { info, error as logError, resolvePath, success, warn } from '../utils.js';
 
 interface SeedOptions {
@@ -21,44 +22,13 @@ interface SeedOptions {
   file?: string;
 }
 
-/**
- * Create a database connection from the loaded config.
- */
-async function connectDb(): Promise<{
-  db: PostgresJsDatabase;
-  sql: any;
-  close: () => Promise<void>;
-} | null> {
-  try {
-    const config = await loadAppConfig({});
-    const { drizzle } = await import('drizzle-orm/postgres-js');
-    const postgres = (await import('postgres')).default;
-    const sql = postgres(postgresConnectionOptions(config.database));
-    return { db: drizzle(sql), sql, close: () => sql.end() };
-  } catch {
-    return null;
-  }
-}
+export { discoverSeedFiles };
 
-/**
- * Discover seed files in the app/seeds/ directory.
- * Seed files must be .ts or .js files (not .d.ts or .test.ts).
- */
-export function discoverSeedFiles(seedDir: string): string[] {
-  if (!fs.existsSync(seedDir)) return [];
-
-  return fs
-    .readdirSync(seedDir)
-    .filter(
-      (f) =>
-        (f.endsWith('.ts') || f.endsWith('.js')) &&
-        !f.endsWith('.d.ts') &&
-        !f.endsWith('.test.ts') &&
-        !f.endsWith('.test.js'),
-    )
-    .sort()
-    .map((f) => path.join(seedDir, f));
-}
+type SeedScript = (
+  db: PostgresJsDatabase,
+  sql: any,
+  schemas: Record<string, unknown>,
+) => Promise<void>;
 
 /**
  * Import and run a seed file.
@@ -75,25 +45,11 @@ export async function runSeedFile(
   sql: any,
   schemas: Record<string, unknown>,
 ): Promise<void> {
-  const fileUrl = pathToFileURL(filePath).href;
-  const mod = (await import(fileUrl)) as Record<string, unknown>;
-
-  const seedFn =
-    typeof mod.default === 'function'
-      ? (mod.default as (
-          db: PostgresJsDatabase,
-          sql: any,
-          schemas: Record<string, unknown>,
-        ) => Promise<void>)
-      : typeof mod.seed === 'function'
-        ? (mod.seed as (
-            db: PostgresJsDatabase,
-            sql: any,
-            schemas: Record<string, unknown>,
-          ) => Promise<void>)
-        : null;
-
-  if (!seedFn) {
+  const mod: { default?: SeedScript; seed?: SeedScript } = await import(
+    pathToFileURL(filePath).href
+  );
+  const seedFn = typeof mod.default === 'function' ? mod.default : mod.seed;
+  if (typeof seedFn !== 'function') {
     throw new Error(
       `Seed file ${path.basename(filePath)} must export a default function or a named "seed" function`,
     );
@@ -173,17 +129,7 @@ export function registerSeedCommand(program: Command): void {
         const resources = await discoverResources();
         const schemas = collectSchemas(resources.entities);
 
-        // Register tsx loader to allow importing TypeScript seed files.
-        let unregister: (() => void) | undefined;
-        try {
-          const require = createRequire(import.meta.url);
-          const tsxPath = require.resolve('tsx/esm/api');
-          const tsx = await import(pathToFileURL(tsxPath).href);
-          unregister = tsx.register();
-        } catch {
-          // tsx not available; only .js seed files will work
-        }
-
+        const unregister = await registerTsx();
         let executed = 0;
         const errors: Array<{ file: string; error: string }> = [];
 

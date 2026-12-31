@@ -148,6 +148,7 @@ describe('defineCapability', () => {
     });
     expect(cap.exposeAs).toEqual(['api']);
     expect(cap.api?.operationId).toBe('getUser');
+    expect(Object.isFrozen(cap.api)).toBe(true);
   });
 
   it('rejects api metadata without exposeAs api', () => {
@@ -201,14 +202,5 @@ describe('defineCapability', () => {
         } as any,
       }),
     ).toThrow('invalid api config');
-  });
-
-  it('freezes the api block', () => {
-    const cap = defineCapability({
-      ...validConfig(),
-      exposeAs: ['api'],
-      api: validApiBlock(),
-    });
-    expect(Object.isFrozen(cap.api)).toBe(true);
   });
 });

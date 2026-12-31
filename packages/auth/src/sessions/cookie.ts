@@ -20,28 +20,7 @@ export function buildSessionCookieHeader(
 }
 
 export function buildClearSessionCookieHeader(config: NormalizedAuthRuntimeConfig): string {
-  const parts = [
-    `${config.session.cookieName}=`,
-    'Path=/',
-    'HttpOnly',
-    `SameSite=${config.session.sameSite}`,
-    'Max-Age=0',
-  ];
-  if (config.environment === 'production') {
-    parts.push('Secure');
-  }
-  return parts.join('; ');
-}
-
-export function readSessionCookie(
-  cookies: Readonly<Record<string, string>>,
-  cookieName: string,
-): string | undefined {
-  return cookies[cookieName];
-}
-
-export function generateCsrfToken(hmac: (value: string) => string, sessionSecret: string): string {
-  return hmac(sessionSecret);
+  return buildSessionCookieHeader(config, '', 0);
 }
 
 export function verifyCsrfToken(

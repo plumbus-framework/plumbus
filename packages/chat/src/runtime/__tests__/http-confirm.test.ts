@@ -4,17 +4,20 @@ import {
   defineCapability,
   zodToProviderJsonSchema,
 } from '@plumbus/core';
-import { createTestContext } from '@plumbus/core/testing';
+import { createTestContext, mockAI, mockEvents } from '@plumbus/core/testing';
 import { z } from '@plumbus/core/zod';
-import Fastify from 'fastify';
+import Fastify, { type FastifyInstance } from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
+import { orderAction } from '../../capabilities/__tests__/order-action.js';
 import { defineChat } from '../../define/defineChat.js';
 import { capabilityInputSchemaHashV2 } from '../../policy/action-schema-hash.js';
+import { minimalResume } from '../../session/__tests__/pending-fixtures.js';
 import type { ChatPendingActionV2 } from '../../session/pending-action-v2.js';
 import { bindChatCapabilityTools } from '../bind-tools.js';
 import type { ChatConversationStore } from '../chat-conversation-store.js';
 import { CHAT_CSRF_HEADER_NAME, csrfBindingFromAuth, issueCsrfToken } from '../csrf.js';
 import { registerChatRoutes } from '../http.js';
+import { createInMemoryChatConversationStore } from '../in-memory-conversation-store.js';
 
 const shipInput = z.object({ orderId: z.string() });
 const { schema: shipSchema } = zodToProviderJsonSchema(shipInput, { promptName: 'orders.ship' });
@@ -36,25 +39,7 @@ function pendingRow(overrides: Partial<ChatPendingActionV2> = {}): ChatPendingAc
     confirmationMessage: 'Ship?',
     status: 'pending',
     expiresAt,
-    resumePayload: {
-      version: 1,
-      chatName: 'confirmChat',
-      logicalTurnId: 'lt-1',
-      proposalAssistantTurnId: 'lt-1',
-      toolCallId: 'tc-1',
-      toolName: 'orders.ship',
-      messages: [{ role: 'user', content: 'go' }],
-      counters: {
-        toolRoundsUsed: 0,
-        flowStartsUsed: 0,
-        flowAwaitMsUsed: 0,
-        inputTokensUsed: 0,
-        outputTokensUsed: 0,
-        costUsed: 0,
-      },
-      toolsExecuted: [],
-      sourceRefs: [],
-    },
+    resumePayload: minimalResume({ chatName: 'confirmChat' }),
     ...overrides,
   };
 }
@@ -77,16 +62,15 @@ function fakeStore(overrides: Partial<ChatConversationStore> = {}): ChatConversa
   };
 }
 
-function routeConfig(sharedCtx: ReturnType<typeof createTestContext>) {
-  const cap = defineCapability({
+function routeConfig(
+  sharedCtx: ReturnType<typeof createTestContext>,
+  handler = async () => ({ ok: true }),
+) {
+  const cap = orderAction({
     name: 'ship',
-    kind: 'action',
-    domain: 'orders',
     access: {},
     input: z.object({ orderId: z.string() }),
-    output: z.object({ ok: z.boolean() }),
-    effects: { data: [], events: [], external: [], ai: false },
-    handler: async () => ({ ok: true }),
+    handler,
   });
   const registry = new CapabilityRegistry();
   registry.register(cap);
@@ -101,20 +85,24 @@ function routeConfig(sharedCtx: ReturnType<typeof createTestContext>) {
       },
     },
     createDependencies: () => ({
+      ...sharedCtx,
       auth: { userId: 'u1', roles: ['user'], scopes: [], provider: 'test' },
-      data: sharedCtx.data,
-      events: sharedCtx.events,
-      flows: sharedCtx.flows,
-      ai: sharedCtx.ai,
-      audit: sharedCtx.audit,
-      logger: sharedCtx.logger,
-      time: sharedCtx.time,
-      config: sharedCtx.config,
-      security: sharedCtx.security,
-      translations: sharedCtx.translations,
       ...runtimeDeps,
     }),
   } as never;
+}
+
+async function injectConfirm(
+  app: FastifyInstance,
+  options: { headers?: Record<string, string>; payload?: Record<string, string> } = {},
+) {
+  await app.ready();
+  return app.inject({
+    method: 'POST',
+    url: '/chat/confirmChat/confirm',
+    headers: options.headers ?? { authorization: 'Bearer good' },
+    payload: options.payload ?? { actionId, inputSchemaHash, decision: 'confirm' },
+  });
 }
 
 describe('POST /chat/:name/confirm', () => {
@@ -125,17 +113,107 @@ describe('POST /chat/:name/confirm', () => {
     instructions: ['help'],
   });
 
+  it.each([
+    false,
+    true,
+  ])('confirms a requestedAction without executing or resuming (streaming=%s)', async (streaming) => {
+    const app = Fastify();
+    const sessionId = pendingRow().sessionId;
+    const store = createInMemoryChatConversationStore({
+      sessions: [{ id: sessionId, userId: 'u1', chatName: chat.name }],
+    });
+    const handler = vi.fn(async () => ({ ok: true }));
+    const events = mockEvents();
+    const ai = mockAI({
+      generate: {
+        answer: 'Ready.',
+        inScope: true,
+        citedSources: [],
+        requestedAction: {
+          capabilityName: 'orders.ship',
+          input: { orderId: 'o-1' },
+          confirmationMessage: 'Ship?',
+        },
+      },
+    });
+    const generate = vi.spyOn(ai, 'generateWithUsage');
+    const ctx = createTestContext({ ai, events });
+    registerChatRoutes(
+      app,
+      routeConfig(ctx, handler),
+      [
+        defineChat({
+          name: chat.name,
+          access: {},
+          streaming,
+          instructions: ['help'],
+          actions: ['orders.ship'],
+        }),
+      ],
+      { store },
+    );
+    const headers = { authorization: 'Bearer good' };
+    const turn = await app.inject({
+      method: 'POST',
+      url: '/chat/confirmChat/turn',
+      headers,
+      payload: { sessionId, userMessage: 'Ship it', audience: 'user', locale: 'en' },
+    });
+    expect(turn.body).toContain('confirmation_required');
+    const [pending] = store.__pending.values();
+    if (!pending) throw ctx.errors.internal('Expected pending action');
+    generate.mockClear();
+    const confirmed = await app.inject({
+      method: 'POST',
+      url: '/chat/confirmChat/confirm',
+      headers,
+      payload: {
+        actionId: pending.id,
+        inputSchemaHash: pending.inputSchemaHash,
+        decision: 'confirm',
+        execute: true,
+        proposalKind: 'tool',
+      },
+    });
+    expect(confirmed.statusCode).toBe(200);
+    expect(handler).not.toHaveBeenCalled();
+    expect(generate).not.toHaveBeenCalled();
+    expect(confirmed.body).toContain('confirmation.resolved');
+    expect(confirmed.body).toContain('"executionStatus":"not_requested"');
+    if (!streaming) expect(confirmed.json().result.resume.status).toBe('not_requested');
+    expect(store.__turns).toHaveLength(2);
+    expect(store.__pending.get(pending.id)).toMatchObject({
+      status: 'confirmed',
+      resumePayload: { proposalKind: 'action' },
+    });
+    expect(store.__pending.get(pending.id)?.executionStartedAt).toBeUndefined();
+    expect(events.emitted.filter((evt) => evt.eventName === 'chat.action.confirmed')).toHaveLength(
+      1,
+    );
+    await app.close();
+  });
+
+  it('refuses an older tool proposal if the chat no longer exposes the tool', async () => {
+    const app = Fastify();
+    const row = pendingRow();
+    row.resumePayload.counters.toolRoundsUsed = 1;
+    const store = fakeStore({
+      peekPending: vi.fn(async () => ({ found: true as const, pending: row })),
+    });
+    registerChatRoutes(app, routeConfig(createTestContext()), [chat], { store });
+    const res = await injectConfirm(app);
+    expect(res.statusCode).toBe(409);
+    expect(res.json().code).toBe('chat.binding_changed');
+    expect(store.claimPending).not.toHaveBeenCalled();
+    await app.close();
+  });
+
   it('returns 401 when authentication fails', async () => {
     const app = Fastify();
     registerChatRoutes(app, routeConfig(createTestContext()), [chat], {
       store: fakeStore(),
     });
-    await app.ready();
-    const res = await app.inject({
-      method: 'POST',
-      url: '/chat/confirmChat/confirm',
-      payload: { actionId, inputSchemaHash, decision: 'confirm' },
-    });
+    const res = await injectConfirm(app, { headers: {} });
     expect(res.statusCode).toBe(401);
     await app.close();
   });
@@ -145,13 +223,7 @@ describe('POST /chat/:name/confirm', () => {
     registerChatRoutes(app, routeConfig(createTestContext()), [chat], {
       store: fakeStore(),
     });
-    await app.ready();
-    const res = await app.inject({
-      method: 'POST',
-      url: '/chat/confirmChat/confirm',
-      headers: { authorization: 'Bearer good' },
-      payload: { actionId, decision: 'confirm' },
-    });
+    const res = await injectConfirm(app, { payload: { actionId, decision: 'confirm' } });
     expect(res.statusCode).toBe(400);
     await app.close();
   });
@@ -161,61 +233,32 @@ describe('POST /chat/:name/confirm', () => {
     registerChatRoutes(app, routeConfig(createTestContext()), [chat], {
       store: fakeStore({ peekPending: vi.fn(async () => ({ found: false as const })) }),
     });
-    await app.ready();
-    const res = await app.inject({
-      method: 'POST',
-      url: '/chat/confirmChat/confirm',
-      headers: { authorization: 'Bearer good' },
-      payload: { actionId, inputSchemaHash, decision: 'confirm' },
-    });
+    const res = await injectConfirm(app);
     expect(res.statusCode).toBe(404);
     expect(res.json()).toMatchObject({ code: 'chat.action_not_found', actionId });
     await app.close();
   });
 
-  it('returns 409 chat.action_already_claimed with {code,actionId,expiresAt} when claim loses', async () => {
+  it.each([
+    {
+      outcome: 'already_claimed',
+      status: 409,
+      body: { code: 'chat.action_already_claimed', actionId, expiresAt },
+    },
+    { outcome: 'stale', status: 409, body: { code: 'chat.confirm_stale', actionId, expiresAt } },
+    { outcome: 'expired', status: 410, body: { code: 'chat.action_expired', actionId } },
+  ] as const)('returns $status when claim reports $outcome', async ({ outcome, status, body }) => {
     const row = pendingRow();
     const app = Fastify();
     registerChatRoutes(app, routeConfig(createTestContext()), [chat], {
       store: fakeStore({
         peekPending: vi.fn(async () => ({ found: true as const, pending: row })),
-        claimPending: vi.fn(async () => ({ outcome: 'already_claimed' as const })),
+        claimPending: vi.fn(async () => ({ outcome })),
       }),
     });
-    await app.ready();
-    const res = await app.inject({
-      method: 'POST',
-      url: '/chat/confirmChat/confirm',
-      headers: { authorization: 'Bearer good' },
-      payload: { actionId, inputSchemaHash, decision: 'confirm' },
-    });
-    expect(res.statusCode).toBe(409);
-    expect(res.json()).toEqual({
-      code: 'chat.action_already_claimed',
-      actionId,
-      expiresAt,
-    });
-    await app.close();
-  });
-
-  it('returns 409 chat.confirm_stale on revision drift', async () => {
-    const row = pendingRow();
-    const app = Fastify();
-    registerChatRoutes(app, routeConfig(createTestContext()), [chat], {
-      store: fakeStore({
-        peekPending: vi.fn(async () => ({ found: true as const, pending: row })),
-        claimPending: vi.fn(async () => ({ outcome: 'stale' as const })),
-      }),
-    });
-    await app.ready();
-    const res = await app.inject({
-      method: 'POST',
-      url: '/chat/confirmChat/confirm',
-      headers: { authorization: 'Bearer good' },
-      payload: { actionId, inputSchemaHash, decision: 'confirm' },
-    });
-    expect(res.statusCode).toBe(409);
-    expect(res.json()).toMatchObject({ code: 'chat.confirm_stale', actionId, expiresAt });
+    const res = await injectConfirm(app);
+    expect(res.statusCode).toBe(status);
+    expect(res.json()).toEqual(body);
     await app.close();
   });
 
@@ -227,11 +270,7 @@ describe('POST /chat/:name/confirm', () => {
         peekPending: vi.fn(async () => ({ found: true as const, pending: row })),
       }),
     });
-    await app.ready();
-    const res = await app.inject({
-      method: 'POST',
-      url: '/chat/confirmChat/confirm',
-      headers: { authorization: 'Bearer good' },
+    const res = await injectConfirm(app, {
       payload: { actionId, inputSchemaHash: 'wrong-hash', decision: 'confirm' },
     });
     expect(res.statusCode).toBe(409);
@@ -410,34 +449,7 @@ describe('POST /chat/:name/confirm', () => {
         peekPending: vi.fn(async () => ({ found: false as const, reason: 'expired' as const })),
       }),
     });
-    await app.ready();
-    const res = await app.inject({
-      method: 'POST',
-      url: '/chat/confirmChat/confirm',
-      headers: { authorization: 'Bearer good' },
-      payload: { actionId, inputSchemaHash, decision: 'confirm' },
-    });
-    expect(res.statusCode).toBe(410);
-    expect(res.json()).toMatchObject({ code: 'chat.action_expired', actionId });
-    await app.close();
-  });
-
-  it('returns 410 chat.action_expired when claim reports expired', async () => {
-    const row = pendingRow();
-    const app = Fastify();
-    registerChatRoutes(app, routeConfig(createTestContext()), [chat], {
-      store: fakeStore({
-        peekPending: vi.fn(async () => ({ found: true as const, pending: row })),
-        claimPending: vi.fn(async () => ({ outcome: 'expired' as const })),
-      }),
-    });
-    await app.ready();
-    const res = await app.inject({
-      method: 'POST',
-      url: '/chat/confirmChat/confirm',
-      headers: { authorization: 'Bearer good' },
-      payload: { actionId, inputSchemaHash, decision: 'confirm' },
-    });
+    const res = await injectConfirm(app);
     expect(res.statusCode).toBe(410);
     expect(res.json()).toMatchObject({ code: 'chat.action_expired', actionId });
     await app.close();
@@ -473,11 +485,7 @@ describe('POST /chat/:name/confirm', () => {
         })),
       }),
     });
-    await app.ready();
-    const res = await app.inject({
-      method: 'POST',
-      url: '/chat/confirmChat/confirm',
-      headers: { authorization: 'Bearer good' },
+    const res = await injectConfirm(app, {
       payload: { actionId, inputSchemaHash, decision: 'reject' },
     });
     expect(res.statusCode).toBe(200);

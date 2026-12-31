@@ -3,16 +3,12 @@
 import { hashIdempotencyPayload } from '@plumbus/core';
 
 export {
-  buildIdempotencyStoreKey,
   createInMemoryIdempotencyStore,
   DEFAULT_IN_MEMORY_IDEMPOTENCY_MAX_ENTRIES,
   DEFAULT_IN_MEMORY_IDEMPOTENCY_TTL_MS,
-  hashIdempotencyPayload,
   IdempotencyAbortedError,
   isAnonymousIdempotencyPrincipal,
-  isInMemoryIdempotencyStore,
   parseIdempotencyTtl,
-  principalsMatch,
   type IdempotencyAbortOptions,
   type IdempotencyClaimResult,
   type IdempotencyCompleteOptions,

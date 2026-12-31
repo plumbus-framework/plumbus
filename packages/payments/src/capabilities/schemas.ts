@@ -1,6 +1,7 @@
 // ── Zod shapes shared by the payments capabilities ──
 
 import { z } from '@plumbus/core/zod';
+import { payoutScheduleFields } from '../config/schema.js';
 import type { ProviderStateChange, ProviderSubscription } from '../types/provider.js';
 
 export const dashboardSchema = z.enum(['full', 'express', 'none']);
@@ -257,6 +258,12 @@ export const subscriptionViewSchema = z.object({
   livemode: z.boolean(),
 });
 
+/** Only the checkout actions return mount credentials, never general subscription reads. */
+export const subscriptionCheckoutSchema = z.object({
+  subscription: subscriptionViewSchema.extend({ checkout: chargeViewSchema.shape.checkout }),
+  created: z.boolean(),
+});
+
 export const invoiceViewSchema = z.object({
   id: z.string(),
   subscriptionId: z.string().nullable(),
@@ -312,12 +319,7 @@ export const payoutViewSchema = z.object({
   createdAt: z.string().nullable(),
 });
 
-export const payoutScheduleSchema = z.object({
-  interval: z.enum(['manual', 'daily', 'weekly', 'monthly']),
-  delayDays: z.union([z.number().int().min(0).max(31), z.literal('minimum')]).optional(),
-  weeklyAnchor: z.enum(['monday', 'tuesday', 'wednesday', 'thursday', 'friday']).optional(),
-  monthlyAnchor: z.number().int().min(1).max(31).optional(),
-});
+export const payoutScheduleSchema = z.object(payoutScheduleFields);
 
 // ── Provider state changes, serialized for applyProviderState (dates as ISO) ──
 
@@ -434,17 +436,9 @@ const subscriptionChange = z.object({
     status: subscriptionStatusSchema,
     currency: z.string(),
     items: z.array(
-      z.object({
+      subscriptionItemViewSchema.extend({
         id: z.string(),
-        priceId: z.string(),
-        lookupKey: z.string().nullable(),
-        name: z.string(),
-        unitAmount: intOrNull,
         currency: z.string(),
-        interval: intervalSchema,
-        intervalCount: z.number().int(),
-        quantity: z.number().int(),
-        metered: z.boolean(),
       }),
     ),
     currentPeriodEnd: isoOrNull,
@@ -567,8 +561,6 @@ const toIso = (value: Date | null): string | null => (value ? value.toISOString(
 /** Dates → ISO strings so changes survive capability input validation. */
 export function serializeChange(change: ProviderStateChange): SerializedStateChange {
   switch (change.kind) {
-    case 'merchant':
-      return { kind: 'merchant', account: { ...change.account } };
     case 'charge':
       return {
         kind: 'charge',
@@ -580,13 +572,6 @@ export function serializeChange(change: ProviderStateChange): SerializedStateCha
           paidAt: toIso(change.charge.paidAt),
         },
       };
-    case 'refund':
-      return {
-        kind: 'refund',
-        accountId: change.accountId,
-        chargeReference: change.chargeReference,
-        refund: { ...change.refund },
-      };
     case 'dispute':
       return {
         kind: 'dispute',
@@ -594,8 +579,6 @@ export function serializeChange(change: ProviderStateChange): SerializedStateCha
         chargeReference: change.chargeReference,
         dispute: { ...change.dispute, evidenceDueBy: toIso(change.dispute.evidenceDueBy) },
       };
-    case 'payment_method':
-      return { ...change, method: { ...change.method } };
     case 'subscription':
       return {
         kind: 'subscription',
@@ -613,22 +596,20 @@ export function serializeChange(change: ProviderStateChange): SerializedStateCha
           periodEnd: toIso(change.invoice.periodEnd),
         },
       };
-    case 'subscription_checkout_expired':
-      return { ...change };
-    case 'transfer':
-      return { kind: 'transfer', transfer: { ...change.transfer } };
     case 'payout':
       return {
         kind: 'payout',
         accountId: change.accountId,
         payout: { ...change.payout, arrivalDate: toIso(change.payout.arrivalDate) },
       };
+    case 'merchant':
+    case 'refund':
+    case 'payment_method':
+    case 'subscription_checkout_expired':
+    case 'transfer':
     case 'entitlements':
-      return {
-        kind: 'entitlements',
-        customerId: change.customerId,
-        features: [...change.features],
-      };
+      // applyProviderState parses these through stateChangeSchema before applying them.
+      return change;
     case 'usage_rejected':
       return {
         kind: 'usage_rejected',

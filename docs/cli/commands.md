@@ -44,7 +44,7 @@ The `plumbus` CLI provides commands for scaffolding, development, governance, mi
 | `plumbus mcp list-tools` | List MCP-exposed tool names and descriptions |
 | `plumbus translation new` | Scaffold a new translation catalog |
 | `plumbus translation export` | Export translations to JSON or XLIFF for translators |
-| `plumbus translation import` | Import translated files back into the catalog |
+| `plumbus translation import` | Merge translated files into a JSON review file |
 | `plumbus translation status` | Report translation coverage per namespace and locale |
 
 ## Installation
@@ -242,6 +242,8 @@ Behavior:
 - Exposes `GET /health` and `GET /ready`.
 - Registers `GET /api/jobs/:jobId` for async job status polling.
 
+In `dev`, `start` and `worker start`, the CLI logs both synchronous throws and rejected promises from `onProcessError` without letting the hook failure escape the listener. The first `SIGINT` or `SIGTERM` starts [graceful shutdown](../architecture/workers-and-queues.md#worker-shutdown-and-abandoned-flow-steps). A second signal forces immediate exit.
+
 Set `TRUST_PROXY=true` (or a specific IP/CIDR string) when running behind a load balancer so Fastify trusts `X-Forwarded-*` headers.
 
 Set `PLUMBUS_RUNTIME_ROLE=api` to run API-only (no worker pool). Run `plumbus worker` in a separate process. See [Workers and Queues](../architecture/workers-and-queues.md).
@@ -299,6 +301,8 @@ Worker processes expose Prometheus-style metrics at `GET /metrics` on the health
 ### plumbus events
 
 Operational commands for the event outbox and dead-letter queue.
+
+For `dead-letter retry` and `replay`, configure the CLI and worker to use the same Redis backend and queue prefix. The CLI runs in a separate process, so a worker cannot receive messages from its in-memory queue. Both commands exit with an error on that backend before publishing or clearing consumer idempotency, including for bulk replay. `status` and `dead-letter list` still work with memory queues.
 
 ```bash
 plumbus events status [options]
@@ -472,6 +476,8 @@ Generates:
 - `.plumbus/generated/capability-graph.md` — Mermaid capability dependency graph
 - `.plumbus/generated/consumers-manifest.json` — registered event consumers snapshot
 
+The generated clients and hooks unwrap one HTTP `{ data: ... }` envelope. A job returns its output when run inline or `{ jobId, status: "accepted" }` when queued (HTTP 202). After upgrading, rerun `plumbus generate` and remove any workaround that unwraps a second time. Raw HTTP responses are unchanged. The generated fetch client also type-checks with Node's fetch types and the ES2022 library without DOM declarations.
+
 The generated `plumbus.d.ts` file augments the `PlumbusRegistry` interface from `@plumbus/core`, providing:
 - **Strict `ctx.data` access** — only defined entities autocomplete (e.g., `ctx.data.User`)
 - **Typed capability names** — `capability` field in flow steps only accepts defined capability names
@@ -534,7 +540,8 @@ plumbus ui generate [options]
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `--out-dir <path>` | `string` | auto-detected | Output directory: `frontend/` (or monorepo frontend) when present; otherwise `.plumbus/generated/ui` as a last-resort fallback |
-| `--base-url <url>` | `string` | `""` | Prefix for generated API calls |
+| `--base-url <url>` | `string` | `""` | Prefix for capability calls and the default session auth endpoints |
+| `--auth-transport <transport>` | `session` or `bearer` | `bearer` | Use `session` for cookie authentication with `@plumbus/auth` |
 | `--auth-provider <provider>` | `string` | `jwt` | Auth provider used by generated auth helpers |
 | `--token-key <key>` | `string` | — | Storage key for generated auth helpers |
 | `--multi-tenant` | `boolean` | `false` | Include tenant helpers in auth module |
@@ -589,8 +596,9 @@ plumbus ui nextjs [output-dir] [options]
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `--app-name <name>` | `string` | current directory name | App display name |
-| `--api-base-url <url>` | `string` | `http://localhost:3000` | Upstream Plumbus API base URL |
-| `--base-url <url>` | `string` | `""` | Base URL used by generated client module |
+| `--api-base-url <url>` | `string` | `http://localhost:3000` | Writes `NEXT_PUBLIC_API_BASE_URL` in the environment template. Set `--base-url` for the generated browser requests. |
+| `--base-url <url>` | `string` | `""` | Prefix for capability calls and the default session auth endpoints |
+| `--auth-transport <transport>` | `session` or `bearer` | `bearer` | Use `session` for cookie authentication with `@plumbus/auth` |
 | `--auth-provider <provider>` | `string` | `jwt` | Auth provider used by generated auth helpers |
 | `--token-key <key>` | `string` | — | Storage key for generated auth helpers |
 | `--multi-tenant` | `boolean` | `false` | Include tenant helpers in auth module |
@@ -650,7 +658,7 @@ plumbus browser-extension scaffold [output-dir] [options]
 
 **Requires** `pnpm add @plumbus/ui @plumbus/browser-extension` in the app. Emits:
 
-- Shell files (`wxt.config.ts`, `entrypoints/`, `src/auth-store.ts`, `src/invoke.ts`, …) — overwrite-protected unless `--force`
+- Shell files (`wxt.config.ts`, `entrypoints/`, `src/auth-store.ts`, `src/client/auth.ts`, `src/invoke.ts`, …) — overwrite-protected unless `--force`
 - `src/client/api.ts` — always regenerated from capabilities (absolute URLs)
 - `wxt.config.ts` uses a `manifest` function so Firefox (Manifest V2) gets the API origin in `permissions` and Chrome (MV3) in `host_permissions`
 
@@ -815,6 +823,12 @@ plumbus migrate rollback [options]   # Rollback last migration
 | `--create-db` | `boolean` | `false` | Create database if it doesn't exist (apply/push only) |
 | `--dry-run` | `boolean` | `false` | Preview migrations that reconcile would mark applied (`reconcile` only) |
 
+The schema count includes framework tables alongside discovered app schemas.
+
+`generate`, `reconcile` and `push` stop if a module in `app/entities/` or `app/schemas/` fails to import. Fix the reported module and retry. This prevents a missing definition from appearing as a table removal in the diff.
+
+Both `plumbus migrate` and `plumbus db` exit nonzero on failure, including required database connection failures, SQL errors, drift refusals and reconciliation mismatches. This also applies with `--json`. No pending changes, empty rollback history and a missing `drizzle/` directory on apply or reconcile remain successful no-ops. For deployments that require migration files, check that the release contains `drizzle/meta/_journal.json`.
+
 **Workflow:**
 
 1. Define entities in `app/entities/` using `defineEntity()`
@@ -822,7 +836,7 @@ plumbus migrate rollback [options]   # Rollback last migration
 3. `plumbus migrate apply` — executes pending migration files
 4. If schema already exists but migration history is missing: `plumbus migrate reconcile` — verifies the live DB already matches the current Plumbus schema, then backfills `__drizzle_migrations` without executing DDL
 
-   On `migrate apply` / `migrate reconcile`, Plumbus automatically copies any rows from legacy `public.__drizzle_migrations` into `drizzle.__drizzle_migrations` when that legacy table exists (idempotent by hash). If the legacy table is absent — typical for fresh installs that never tracked migrations in `public` — adoption is skipped. Use the copy step after moving migration tracking from `public` into the `drizzle` schema.
+   On `migrate apply` / `migrate reconcile`, Plumbus automatically copies any rows from legacy `public.__drizzle_migrations` into `drizzle.__drizzle_migrations` when that legacy table exists (one copy per occurrence of each SQL hash and journal timestamp). For equal timestamps, including nulls, Plumbus copies the remaining rows in legacy ID order. Plumbus leaves the public table unchanged and skips adoption when it is absent.
 5. For rapid dev: `plumbus migrate push` — diffs schemas against live DB and applies changes directly (no files)
 
 **Never run `drizzle-kit` manually** — the framework wraps it programmatically via the `drizzle-kit/api`.
@@ -841,6 +855,12 @@ For `migrate apply`, the preflight detects when a pending migration would `CREAT
 
 `migrate reconcile` is the safe adoption path for the specific case where the schema is already correct and only the migration history is missing. It refuses to write history if the live database still differs from the current Plumbus schema.
 
+**Upgrading a history with repeated SQL**
+
+An older runner may have skipped a migration whose SQL matched an earlier file. If a later journal entry is already applied, `migrate apply` reports the affected tags and stops before executing any pending SQL. Replaying the skipped migration could overwrite a later backfill.
+
+Review `plumbus migrate reconcile --dry-run` and verify the data as well as the schema. The CLI checks schema differences only. Run `plumbus migrate reconcile` only if **all** pending entries can be marked applied without executing their SQL. If any changes are still needed, plan a reviewed repair first.
+
 **Recovery from drift:**
 
 If you see a drift error, you have two options:
@@ -857,13 +877,15 @@ When `migrate apply` fails during SQL execution, the error message includes the 
 
 **Rollback is history-only:**
 
+Rollback refuses to delete a history row that automatic adoption from `public.__drizzle_migrations` would restore. Verify the copied history and finish the cutover from the legacy tracking table before retrying. Entries recorded only in `drizzle` can still be rolled back.
+
 `plumbus migrate rollback` removes the newest row from `drizzle.__drizzle_migrations`, which makes `plumbus migrate apply` run that migration again. It does **not** revert schema changes — Drizzle generates no down-migrations, so tables, columns, and indexes created by the migration stay in place. Drop or restore them manually when the schema itself must change. The command warns about this, and `--json` output includes `"schemaReverted": false` alongside the migration `tag` and `hash`.
 
 ---
 
 ### plumbus db
 
-Database lifecycle management.
+Database lifecycle management. If `db reset` recreates the database but cannot reconnect to apply migrations, it reports failure and exits nonzero. The database has already been recreated at that point.
 
 ```bash
 plumbus db create [options]   # Create the application database
@@ -879,7 +901,11 @@ plumbus db reset [options]    # Drop, recreate, and apply migrations
 
 ### plumbus rag ingest
 
-Ingest documents into the RAG vector store.
+Ingest one text file into the app's durable RAG vector store. Run from the app root. Configure `ai.provider` as `openai` and supply `ai.apiKey`. The CLI honors `ai.baseUrl`, `ai.embeddingModel` and `ai.requestTimeout`. When configuring the endpoint through the environment, set `AI_PROVIDER=openai`, `AI_API_KEY` and `AI_BASE_URL` together. Use [programmatic ingestion](../ai/ai-integration.md#ingestion) for other providers.
+
+Export a named `vectorStore` from `app/rag/index.ts` or `app/rag/index.js` that implements the core `VectorStore` interface and declares `durable: true`. This is the app's assurance that `insert` resolves only after committing the chunks to the same persistent index used by retrieval. The CLI awaits the store's optional `close()` after the attempt. See [store setup](../ai/ai-integration.md#ingestion).
+
+Missing credentials, unsupported providers and missing or unmarked stores fail before embedding. The CLI has no queue or in-memory fallback. With `--json`, a failure returns `{"status":"error","error":"…"}` and a nonzero exit code.
 
 ```bash
 plumbus rag ingest <path> [options]
@@ -887,7 +913,8 @@ plumbus rag ingest <path> [options]
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `--source <name>` | `string` | — | Source identifier |
+| `--source <name>` | `string` | Input path | Source identifier |
+| `--corpus <name>` | `string` | — | Store as `metadata.corpus` for retrieval |
 | `--tenant-id <id>` | `string` | — | Tenant scope |
 | `--classification <level>` | `string` | — | Data classification |
 | `--json` | `boolean` | `false` | Output in JSON format |
@@ -1037,15 +1064,15 @@ Writes one file per `<locale>` (or per namespace when XLIFF) under the chosen di
 
 #### `plumbus translation import`
 
-Import a finished translation file back into the catalog. Provide exactly one of `--file` or `--dir`.
+Merge translations into `.plumbus/translation-import.json` for review. Provide exactly one of `--file` or `--dir` inside the project.
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `--format <format>` | `string` | `json` | Source format: `json` or `xliff` |
+| `--format <format>` | `string` | From extension | Input format `json` or `xliff` |
 | `--file <path>` | `string` | — | Import a single file |
 | `--dir <path>` | `string` | — | Import all files from a directory |
 
-Untranslated keys are preserved; the importer never overwrites with empty strings.
+The output contains complete message maps for affected namespaces and locales. Each successful run replaces the previous review file. Blank values preserve existing messages. An import without any matching nonblank entries exits nonzero. [Review and apply the merged messages](../core-concepts/translations.md#import-translated-files) to your source catalogs before running `translation status` or `ui generate`. The importer leaves application sources unchanged.
 
 #### `plumbus translation status`
 

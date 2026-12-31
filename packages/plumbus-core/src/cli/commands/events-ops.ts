@@ -6,10 +6,12 @@ import { and, desc, eq, gte, sql } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import { loadAppConfig } from '../../config/index.js';
 import { closeDatabaseConnection, resolveDatabaseConnection } from '../../data/connection.js';
+import { DataValidationError } from '../../errors/index.js';
 import { deadLetterTable, idempotencyTable, outboxTable } from '../../events/outbox.js';
-import type { EventQueue } from '../../events/queue.js';
-import { resolveRuntimeQueues } from '../../runtime/queue-factory.js';
+import type { EventQueue } from '../../events/index.js';
+import { resolveRuntimeQueues, type RuntimeQueues } from '../../runtime/queue-factory.js';
 import { type EventEnvelope, TrustedReplayActor } from '../../types/event.js';
+import type { PlumbusConfig } from '../../types/index.js';
 import { info, error as logError } from '../utils.js';
 
 const FALLBACK_PUBLISH_CONCURRENCY = 10;
@@ -70,63 +72,19 @@ export async function replayOutboxEvents(
   queue: Pick<EventQueue, 'publish' | 'publishMany'>,
   opts: ReplayOutboxOptions,
 ): Promise<number> {
-  if (opts.from) {
-    const rows = await db
-      .select()
-      .from(outboxTable)
-      .where(
-        and(eq(outboxTable.status, 'dispatched'), gte(outboxTable.occurredAt, new Date(opts.from))),
-      )
-      .limit(100);
-
-    if (rows.length === 0) {
-      return 0;
-    }
-
-    const envelopes: EventEnvelope[] = rows.map((row) => ({
-      id: row.id,
-      eventType: row.eventType,
-      version: row.version,
-      occurredAt: row.occurredAt,
-      actor: TrustedReplayActor.OutboxReplay,
-      tenantId: row.tenantId ?? undefined,
-      correlationId: row.correlationId,
-      payload: row.payload as Record<string, unknown>,
-    }));
-
-    if (opts.consumer) {
-      for (const envelope of envelopes) {
-        await db
-          .delete(idempotencyTable)
-          .where(
-            and(
-              eq(idempotencyTable.eventId, envelope.id),
-              eq(idempotencyTable.consumerId, opts.consumer),
-            ),
-          );
-        await queue.publish(envelope);
-      }
-      return rows.length;
-    }
-
-    await publishEnvelopesBatched(queue, envelopes);
-    return rows.length;
-  }
-
   const eventId = opts.eventId ?? '';
-  const rows = await db.select().from(outboxTable).where(eq(outboxTable.id, eventId)).limit(1);
-  const row = rows[0];
-  if (!row) {
-    throw new Error(`Outbox event "${eventId}" not found`);
+  const filter = opts.from
+    ? and(eq(outboxTable.status, 'dispatched'), gte(outboxTable.occurredAt, new Date(opts.from)))
+    : eq(outboxTable.id, eventId);
+  const rows = await db
+    .select()
+    .from(outboxTable)
+    .where(filter)
+    .limit(opts.from ? 100 : 1);
+  if (!opts.from && rows.length === 0) {
+    throw new DataValidationError(`Outbox event "${eventId}" not found`);
   }
-  if (opts.consumer) {
-    await db
-      .delete(idempotencyTable)
-      .where(
-        and(eq(idempotencyTable.eventId, eventId), eq(idempotencyTable.consumerId, opts.consumer)),
-      );
-  }
-  await queue.publish({
+  const envelopes: EventEnvelope[] = rows.map((row) => ({
     id: row.id,
     eventType: row.eventType,
     version: row.version,
@@ -135,24 +93,60 @@ export async function replayOutboxEvents(
     tenantId: row.tenantId ?? undefined,
     correlationId: row.correlationId,
     payload: row.payload as Record<string, unknown>,
-  });
-  return 1;
+  }));
+  if (opts.from && !opts.consumer) {
+    await publishEnvelopesBatched(queue, envelopes);
+  } else {
+    for (const envelope of envelopes) {
+      if (opts.consumer) {
+        await db
+          .delete(idempotencyTable)
+          .where(
+            and(
+              eq(idempotencyTable.eventId, envelope.id),
+              eq(idempotencyTable.consumerId, opts.consumer),
+            ),
+          );
+      }
+      await queue.publish(envelope);
+    }
+  }
+  return envelopes.length;
 }
 
-async function withDb<T>(
-  fn: (db: Awaited<ReturnType<typeof resolveDatabaseConnection>>['db']) => Promise<T>,
-): Promise<T> {
+type Db = Awaited<ReturnType<typeof resolveDatabaseConnection>>['db'];
+
+async function withDb<T>(fn: (db: Db, config: PlumbusConfig) => Promise<T>): Promise<T> {
   const config = await loadAppConfig();
   const connection = await resolveDatabaseConnection(config.database, {});
   try {
-    return await fn(connection.db);
+    return await fn(connection.db, config);
   } finally {
     await closeDatabaseConnection(connection);
   }
 }
 
+async function withEventPublisher(
+  fn: (db: Db, events: RuntimeQueues['events']) => Promise<void>,
+): Promise<void> {
+  await withDb(async (db, config) => {
+    const queues = await resolveRuntimeQueues(config);
+    try {
+      // The CLI's own memory queue has no subscribers. Check before clearing idempotency.
+      if (!queues.isDurable) {
+        throw new DataValidationError(
+          'Event retry and replay require a durable queue. Configure Redis with the same queue prefix as the worker.',
+        );
+      }
+      await fn(db, queues.events);
+    } finally {
+      await queues.close();
+    }
+  });
+}
+
 export async function getEventsStatus(): Promise<Record<string, unknown>> {
-  return withDb(async (db) => {
+  return withDb(async (db, config) => {
     const pending = await db
       .select({ count: sql<number>`count(*)::int` })
       .from(outboxTable)
@@ -165,7 +159,6 @@ export async function getEventsStatus(): Promise<Record<string, unknown>> {
       .orderBy(outboxTable.occurredAt)
       .limit(1);
 
-    const config = await loadAppConfig();
     const queues = await resolveRuntimeQueues(config, { preferInMemory: true });
     const queueDepths = queues.getDepths ? await queues.getDepths() : null;
 
@@ -238,7 +231,7 @@ export function registerEventsOpsCommands(eventsCmd: Command): void {
     .description('Re-publish a dead-letter event to the events queue')
     .action(async (id: string) => {
       try {
-        await withDb(async (db) => {
+        await withEventPublisher(async (db, events) => {
           const rows = await db
             .select()
             .from(deadLetterTable)
@@ -246,12 +239,10 @@ export function registerEventsOpsCommands(eventsCmd: Command): void {
             .limit(1);
           const row = rows[0];
           if (!row) {
-            throw new Error(`Dead-letter row "${id}" not found`);
+            throw new DataValidationError(`Dead-letter row "${id}" not found`);
           }
-          const config = await loadAppConfig();
-          const queues = await resolveRuntimeQueues(config);
           const dlqMeta = row.metadata as { tenantId?: string | null } | null;
-          await queues.events.publish({
+          await events.publish({
             id: row.eventId,
             eventType: row.eventType,
             version: '1',
@@ -262,7 +253,6 @@ export function registerEventsOpsCommands(eventsCmd: Command): void {
             payload: row.payload as Record<string, unknown>,
             metadata: dlqMeta?.tenantId != null ? { tenantId: dlqMeta.tenantId } : undefined,
           });
-          await queues.close();
         });
         info(`Re-published dead-letter ${id} to events queue`);
       } catch (err) {
@@ -278,23 +268,15 @@ export function registerEventsOpsCommands(eventsCmd: Command): void {
     .option('--from <date>', 'Bulk replay dispatched events from ISO date')
     .action(async (eventId: string, opts: { consumer?: string; from?: string }) => {
       try {
-        await withDb(async (db) => {
-          const config = await loadAppConfig();
-          const queues = await resolveRuntimeQueues(config);
-          try {
-            const replayed = await replayOutboxEvents(db, queues.events, {
-              eventId,
-              consumer: opts.consumer,
-              from: opts.from,
-            });
-            if (opts.from) {
-              info(`Replayed ${replayed} outbox event(s)`);
-            } else {
-              info(`Replayed outbox event ${eventId}`);
-            }
-          } finally {
-            await queues.close();
-          }
+        await withEventPublisher(async (db, events) => {
+          const replayed = await replayOutboxEvents(db, events, {
+            eventId,
+            consumer: opts.consumer,
+            from: opts.from,
+          });
+          info(
+            opts.from ? `Replayed ${replayed} outbox event(s)` : `Replayed outbox event ${eventId}`,
+          );
         });
       } catch (err) {
         logError(err instanceof Error ? err.message : String(err));

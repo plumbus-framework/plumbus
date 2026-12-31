@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { z } from 'zod';
+import type { CapabilityContract } from '../../types/capability.js';
 import type { GovernanceResult } from '../../governance/rule-engine.js';
 import {
   ruleCapabilityMissingAccessPolicy as govRuleCapabilityMissingAccessPolicy,
@@ -16,6 +18,18 @@ import {
 } from '../governance.js';
 
 // ── Helpers ──
+
+function capabilityWithoutPolicy(): CapabilityContract {
+  return {
+    name: 'no-access-policy',
+    kind: 'action',
+    domain: 'test',
+    input: z.object({}),
+    output: z.object({}),
+    effects: { data: [], events: [], external: [], ai: false },
+    handler: async () => ({}),
+  };
+}
 
 function makeResult(
   signals: Array<{ rule: string; severity: string; description: string }>,
@@ -130,20 +144,7 @@ describe('assertOverridesApplied', () => {
 
 describe('evaluateGovernance', () => {
   it('evaluates rules against an inventory', () => {
-    const inventory = emptyInventory({
-      capabilities: [
-        {
-          name: 'no-access-policy',
-          kind: 'action',
-          domain: 'test',
-          input: {} as any,
-          output: {} as any,
-          effects: { data: [], events: [], external: [], ai: false },
-          handler: async () => ({}),
-          // No access policy → should trigger security rule
-        },
-      ] as any,
-    });
+    const inventory = emptyInventory({ capabilities: [capabilityWithoutPolicy()] });
     const result = evaluateGovernance(securityRules, inventory);
     expect(result.signals.length).toBeGreaterThan(0);
   });
@@ -152,17 +153,12 @@ describe('evaluateGovernance', () => {
     const inventory = emptyInventory({
       capabilities: [
         {
+          ...capabilityWithoutPolicy(),
           name: 'compliant-cap',
-          kind: 'action',
-          domain: 'test',
-          input: {} as any,
-          output: {} as any,
-          effects: { data: [], events: [], external: [], ai: false },
           access: { roles: ['admin'] },
           audit: { enabled: true, event: 'test' },
-          handler: async () => ({}),
         },
-      ] as any,
+      ],
       entities: [],
     });
     const result = evaluateGovernance([govRuleCapabilityMissingAccessPolicy], inventory);
@@ -170,17 +166,7 @@ describe('evaluateGovernance', () => {
   });
 
   it('applies overrides', () => {
-    const inventory = emptyInventory({
-      capabilities: [
-        {
-          name: 'no-policy',
-          kind: 'action',
-          domain: 'test',
-          effects: { data: [], events: [], external: [], ai: false },
-          handler: async () => ({}),
-        },
-      ] as any,
-    });
+    const inventory = emptyInventory({ capabilities: [capabilityWithoutPolicy()] });
     const result = evaluateGovernance([govRuleCapabilityMissingAccessPolicy], inventory, [
       {
         rule: 'security.capability-access-policy',
@@ -208,7 +194,7 @@ describe('emptyInventory', () => {
 
   it('allows overriding specific collections', () => {
     const inv = emptyInventory({
-      capabilities: [{ name: 'test' }] as any,
+      capabilities: [capabilityWithoutPolicy()],
     });
     expect(inv.capabilities).toHaveLength(1);
     expect(inv.entities).toEqual([]);
@@ -225,18 +211,7 @@ describe('assertPolicyCompliance', () => {
   });
 
   it('throws for non-compliant inventory', () => {
-    const inventory = emptyInventory({
-      capabilities: [
-        {
-          name: 'no-access-policy',
-          kind: 'action',
-          domain: 'test',
-          effects: { data: [], events: [], external: [], ai: false },
-          handler: async () => ({}),
-          // Missing access policy
-        },
-      ] as any,
-    });
+    const inventory = emptyInventory({ capabilities: [capabilityWithoutPolicy()] });
     expect(() => assertPolicyCompliance(inventory, 'internal_security_baseline')).toThrow(
       'compliance',
     );
@@ -247,17 +222,7 @@ describe('assertPolicyCompliance', () => {
 
 describe('assertPolicyNonCompliance', () => {
   it('passes when inventory fails policy', () => {
-    const inventory = emptyInventory({
-      capabilities: [
-        {
-          name: 'no-policy',
-          kind: 'action',
-          domain: 'test',
-          effects: { data: [], events: [], external: [], ai: false },
-          handler: async () => ({}),
-        },
-      ] as any,
-    });
+    const inventory = emptyInventory({ capabilities: [capabilityWithoutPolicy()] });
     expect(() => assertPolicyNonCompliance(inventory, 'internal_security_baseline')).not.toThrow();
   });
 

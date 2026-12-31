@@ -15,6 +15,12 @@ function operations(
   return map;
 }
 
+function requiredIdempotencyHeader(op: Record<string, unknown>): string | undefined {
+  const policy = op['x-plumbus-idempotency'] as { required?: boolean; header?: string } | undefined;
+  if (policy?.required !== true) return undefined;
+  return policy.header || 'Idempotency-Key';
+}
+
 export function diffOpenApi(
   prev: OpenApiDocument,
   next: OpenApiDocument,
@@ -68,6 +74,18 @@ export function diffOpenApi(
       breaking.push({
         kind: 'removed-test-behavior',
         message: `Test behavior removed from ${id}`,
+        operationId: id,
+      });
+    }
+
+    const previousHeader = requiredIdempotencyHeader(prevEntry.op);
+    const nextHeader = requiredIdempotencyHeader(nextEntry.op);
+    if (nextHeader && previousHeader?.toLowerCase() !== nextHeader.toLowerCase()) {
+      breaking.push({
+        kind: previousHeader ? 'changed-idempotency-header' : 'added-required-idempotency-key',
+        message: previousHeader
+          ? `Required idempotency header changed for ${id}: ${previousHeader} → ${nextHeader}`
+          : `Idempotency header "${nextHeader}" now required for ${id}`,
         operationId: id,
       });
     }

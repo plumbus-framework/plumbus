@@ -1,59 +1,29 @@
-import { describe, expect, it } from 'vitest';
-import { createTestContext } from '@plumbus/core/testing';
 import {
-  CapabilityRegistry,
   buildCapabilityRuntimeDeps,
+  CapabilityRegistry,
   createExecutionContext,
 } from '@plumbus/core';
-import { rejectPending } from '../pending-actions.js';
+import { createTestContext } from '@plumbus/core/testing';
+import { describe, expect, it } from 'vitest';
 import { chatPendingActionRepo } from '../../internal/chat-repos.js';
+import {
+  pendingRow as makePendingRow,
+  minimalResume,
+} from '../../session/__tests__/pending-fixtures.js';
+import type { ChatPendingActionV2 } from '../../session/pending-action-v2.js';
 import { createSession } from '../../session/service.js';
-import type {
-  ChatPendingActionV2,
-  ChatToolResumePayloadV1,
-} from '../../session/pending-action-v2.js';
+import { rejectPending } from '../pending-actions.js';
 
-function minimalResume(): ChatToolResumePayloadV1 {
-  return {
-    version: 1,
-    chatName: 'help',
-    logicalTurnId: 'lt-1',
-    proposalAssistantTurnId: 'lt-1',
-    toolCallId: 'tc-1',
-    toolName: 'orders.ship',
-    messages: [{ role: 'user', content: 'x' }],
-    counters: {
-      toolRoundsUsed: 0,
-      flowStartsUsed: 0,
-      flowAwaitMsUsed: 0,
-      inputTokensUsed: 0,
-      outputTokensUsed: 0,
-      costUsed: 0,
-    },
-    toolsExecuted: [],
-    sourceRefs: [],
-  };
-}
-
-function pending(
-  sessionId: string,
-  overrides: Partial<ChatPendingActionV2> = {},
-): ChatPendingActionV2 {
-  return {
-    version: 2,
+function pending(sessionId: string, overrides: Partial<ChatPendingActionV2> = {}) {
+  return makePendingRow(sessionId, {
     id: '00000000-0000-4000-8000-000000000040',
-    sessionId,
-    expectedSessionRevision: 0,
-    capabilityName: 'orders.ship',
     input: {},
     inputSchemaHash: 'legacy',
     toolBindingHash: 'legacy',
-    confirmationMessage: 'Ship?',
-    status: 'pending',
     expiresAt: new Date(Date.now() - 1000).toISOString(),
-    resumePayload: minimalResume(),
+    resumePayload: minimalResume({ messages: [{ role: 'user', content: 'x' }] }),
     ...overrides,
-  };
+  });
 }
 
 describe('pending-actions ownership guards', () => {

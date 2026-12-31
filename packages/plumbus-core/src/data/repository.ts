@@ -37,16 +37,15 @@ import {
   sumDecimals,
 } from '../fields/index.js';
 import type { AuditService } from '../types/audit.js';
-import {
-  type AggregateOptions,
-  type AggregateRow,
-  type AggregateValue,
-  type ConditionalUpdateResult,
-  type QueryOptions,
-  type Repository,
-  TextSearchMode,
+import type {
+  AggregateOptions,
+  AggregateRow,
+  AggregateValue,
+  ConditionalUpdateResult,
+  QueryOptions,
+  Repository,
 } from '../types/context.js';
-import type { EntityDefinition, SearchVectorDefinition } from '../types/entity.js';
+import type { EntityDefinition } from '../types/entity.js';
 import type { AuthContext } from '../types/security.js';
 import {
   decryptFieldValue,
@@ -55,12 +54,12 @@ import {
   isEncryptedValue,
 } from './field-encryption.js';
 import { AUDIT_MASK_TOKEN, getMaskedFields, maskSensitiveValues } from './mask-fields.js';
-import { resolveSelectedFields } from './projection.js';
+import { asColumnList, resolveSelectedFields } from './projection.js';
 import {
   buildSearchVectorExpression,
   getTsQueryFunction,
   normalizeSearchVectorColumns,
-  TEXT_SEARCH_MAX_QUERY_LENGTH,
+  validateTextSearch,
 } from './search-vector.js';
 
 export interface RepositoryOptions {
@@ -84,8 +83,6 @@ export interface RepositoryOptions {
   /** Optional precomputed exact decimal field map (from EntityRegistry) */
   exactDecimals?: ReadonlyMap<string, DecimalSize>;
 }
-
-const VALID_TEXT_SEARCH_MODES = new Set<string>(Object.values(TextSearchMode));
 
 interface CachedTableColumns {
   columns: Record<string, any>;
@@ -198,6 +195,41 @@ export function createRepository<
     return eq(tenantCol, auth.tenantId);
   }
 
+  function byId(id: string, operation: string): SQL[] {
+    const column = table.id;
+    if (!column) {
+      throw new DataInternalError(
+        `Refusing to ${operation} "${entity.name}" without an id column`,
+        { entity: entity.name, operation },
+      );
+    }
+    const conditions = [eq(column, id)];
+    const tenant = tenantFilter();
+    if (tenant) conditions.push(tenant);
+    return conditions;
+  }
+
+  function prepareCreate(data: TCreate) {
+    const prepared = toStoredFields({ ...data });
+    if (isTenantScoped && !bypassTenantScope && auth.tenantId) {
+      prepared.stored.tenantId = auth.tenantId;
+    }
+    return prepared;
+  }
+
+  function prepareUpdate(updates: Record<string, unknown>) {
+    const record: Record<string, unknown> = { ...updates, updatedAt: new Date() };
+    if (isTenantScoped && !bypassTenantScope) {
+      if (record.tenantId !== undefined && record.tenantId !== auth.tenantId) {
+        throw new DataForbiddenError('Cannot change the tenant of a scoped record', {
+          entity: entity.name,
+        });
+      }
+      delete record.tenantId;
+    }
+    return toStoredFields(record);
+  }
+
   /** Filter out soft-deleted records when soft-delete is enabled */
   function softDeleteFilter(): SQL | undefined {
     if (!softDelete || !hasDeletedAt) return undefined;
@@ -219,66 +251,35 @@ export function createRepository<
     });
   }
 
-  function collectQueryFieldNames(query?: Partial<T>, options?: QueryOptions): string[] {
-    const names: string[] = [];
-    if (query) {
-      for (const key of Object.keys(query)) {
-        names.push(key);
-      }
-    }
-    if (options?.in) {
-      for (const key of Object.keys(options.in)) {
-        names.push(key);
-      }
-    }
-    if (options?.notEq) {
-      for (const key of Object.keys(options.notEq)) {
-        names.push(key);
-      }
-    }
-    if (options?.search?.columns) {
-      for (const col of options.search.columns) {
-        names.push(col);
-      }
-    }
-    if (options?.dateFilters) {
-      for (const key of Object.keys(options.dateFilters)) {
-        names.push(key);
-      }
-    }
-    if (options?.orderBy) {
-      const specs =
-        typeof options.orderBy === 'string' ? [{ column: options.orderBy }] : options.orderBy;
-      for (const spec of specs) {
-        names.push(spec.column);
-      }
-    }
-    return names;
-  }
-
   function assertQueryableFields(
     query?: Partial<T>,
     options?: QueryOptions,
     operation = 'findMany',
   ): void {
     if (!encryptionKey || encryptedFields.length === 0) return;
-    for (const fieldName of collectQueryFieldNames(query, options)) {
-      assertQueryableField(fieldName, operation);
+    for (const filter of [query, options?.in, options?.notEq]) {
+      if (!filter) continue;
+      for (const field of Object.keys(filter)) assertQueryableField(field, operation);
+    }
+    for (const field of options?.search?.columns ?? []) assertQueryableField(field, operation);
+    for (const field of Object.keys(options?.dateFilters ?? {}))
+      assertQueryableField(field, operation);
+    if (options?.orderBy) {
+      const specs =
+        typeof options.orderBy === 'string' ? [{ column: options.orderBy }] : options.orderBy;
+      for (const spec of specs) assertQueryableField(spec.column, operation);
     }
   }
 
   /**
-   * Prepare a shallow copy of `record` for storage: encrypts configured encrypted fields,
-   * snapshots their pre-encryption plaintext strings synchronously (so post-await caller
-   * mutations cannot corrupt `decryptWrittenRow`), and validates/normalizes exact decimals
-   * without mutating caller input. An ISO string for a timestamp column becomes a `Date`, the only
-   * form the driver accepts.
+   * Encrypt and normalize a private copy of the input. Snapshot plaintexts before
+   * awaiting the write so later caller mutations cannot affect the returned row.
+   * Convert ISO timestamps to the Date values expected by the driver.
    */
-  function toStoredFields(
-    record: Record<string, unknown>,
-    extra?: Record<string, unknown>,
-  ): { stored: Record<string, unknown>; plaintexts: Record<string, string> | undefined } {
-    const stored: Record<string, unknown> = extra ? { ...record, ...extra } : { ...record };
+  function toStoredFields(stored: Record<string, unknown>): {
+    stored: Record<string, unknown>;
+    plaintexts: Record<string, string> | undefined;
+  } {
     let plaintexts: Record<string, string> | undefined;
     if (encryptionKey && encryptedFields.length > 0) {
       for (const field of encryptedFields) {
@@ -363,6 +364,15 @@ export function createRepository<
     return (decrypted ?? record) as T;
   }
 
+  function insertInTransaction(insert: (tx: PostgresJsDatabase) => Promise<unknown[]>) {
+    if (typeof db.transaction !== 'function') {
+      throw new DataInternalError('Multi-statement createMany requires db.transaction', {
+        entity: entity.name,
+      });
+    }
+    return db.transaction(insert);
+  }
+
   async function auditMutation(action: string, data: Record<string, unknown>): Promise<void> {
     if (!audit) return;
     await audit.record(`${entity.name}.${action}`, {
@@ -372,10 +382,6 @@ export function createRepository<
   }
 
   interface ResolvedTextSearch {
-    vectorName: string;
-    def: SearchVectorDefinition;
-    query: string;
-    mode: TextSearchMode;
     exprSql: SQL;
     tsQuerySql: SQL;
   }
@@ -387,51 +393,7 @@ export function createRepository<
     const ts = options?.textSearch;
     if (!ts) return null;
 
-    const vectors = entity.searchVectors;
-    if (!vectors || !Object.hasOwn(vectors, ts.vector)) {
-      throw new DataValidationError(
-        `Unknown search vector "${ts.vector}" on entity "${entity.name}"`,
-        { entity: entity.name, field: 'textSearch', vector: ts.vector, operation },
-      );
-    }
-    const def = vectors[ts.vector] as SearchVectorDefinition;
-
-    const mode = ts.mode ?? TextSearchMode.websearch;
-    if (!VALID_TEXT_SEARCH_MODES.has(mode)) {
-      throw new DataValidationError(`Invalid textSearch mode "${String(mode)}"`, {
-        entity: entity.name,
-        field: 'textSearch',
-        mode,
-        operation,
-      });
-    }
-
-    if (typeof ts.query !== 'string') {
-      throw new DataValidationError('textSearch.query must be a string', {
-        entity: entity.name,
-        field: 'textSearch',
-        operation,
-      });
-    }
-    if (ts.query.includes('\u0000')) {
-      throw new DataValidationError('textSearch.query must not contain NUL bytes', {
-        entity: entity.name,
-        field: 'textSearch',
-        operation,
-      });
-    }
-    if (ts.query.length > TEXT_SEARCH_MAX_QUERY_LENGTH) {
-      throw new DataValidationError(
-        `textSearch.query exceeds maximum length of ${TEXT_SEARCH_MAX_QUERY_LENGTH} characters`,
-        {
-          entity: entity.name,
-          field: 'textSearch',
-          length: ts.query.length,
-          maxLength: TEXT_SEARCH_MAX_QUERY_LENGTH,
-          operation,
-        },
-      );
-    }
+    const { def, mode } = validateTextSearch(ts, entity.name, entity.searchVectors, operation);
 
     for (const col of normalizeSearchVectorColumns(def)) {
       assertQueryableField(col.field, operation);
@@ -445,14 +407,7 @@ export function createRepository<
     const tsQueryFn = getTsQueryFunction(mode);
     const tsQuerySql = sql`${sql.raw(tsQueryFn)}(${sql.raw(`'${def.config}'::regconfig`)}, ${ts.query})`;
 
-    return {
-      vectorName: ts.vector,
-      def,
-      query: ts.query,
-      mode,
-      exprSql,
-      tsQuerySql,
-    };
+    return { exprSql, tsQuerySql };
   }
 
   function buildConditions(
@@ -469,7 +424,7 @@ export function createRepository<
     if (query) {
       for (const [k, v] of Object.entries(query)) {
         const c = (table as any)[k];
-        if (c) conditions.push(eq(c, v as any));
+        if (c) conditions.push(v === null ? isNull(c) : eq(c, v as any));
       }
     }
     if (options?.dateFilters) {
@@ -604,13 +559,7 @@ export function createRepository<
   return {
     async findById(id: string): Promise<T | null> {
       await assertTenantContext('findById');
-      const conditions: SQL[] = [];
-      const idCol = (table as any).id;
-      if (idCol) {
-        conditions.push(eq(idCol, id));
-      }
-      const tf = tenantFilter();
-      if (tf) conditions.push(tf);
+      const conditions = byId(id, 'findById');
       const sdf = softDeleteFilter();
       if (sdf) conditions.push(sdf);
 
@@ -623,13 +572,7 @@ export function createRepository<
 
     async create(data: TCreate): Promise<T> {
       await assertTenantContext('create');
-      const { stored: record, plaintexts } = toStoredFields(data);
-
-      // Inject tenantId for tenant-scoped entities
-      if (isTenantScoped && !bypassTenantScope && auth.tenantId) {
-        record.tenantId = auth.tenantId;
-      }
-
+      const { stored: record, plaintexts } = prepareCreate(data);
       const rows = await db.insert(table).values(record).returning();
       const created = decryptWrittenRow(rows[0] as T | undefined, plaintexts, record);
       if (!created) {
@@ -645,17 +588,12 @@ export function createRepository<
       if (records.length === 0) return [];
       await assertTenantContext('createMany');
 
-      const injectTenantId =
-        isTenantScoped && !bypassTenantScope && auth.tenantId ? auth.tenantId : undefined;
       const prepared: Record<string, unknown>[] = new Array(records.length);
       const preparedPlaintexts: Array<Record<string, string> | undefined> = new Array(
         records.length,
       );
       for (let i = 0; i < records.length; i++) {
-        const { stored: record, plaintexts } = toStoredFields(records[i] as TCreate);
-        if (injectTenantId) {
-          record.tenantId = injectTenantId;
-        }
+        const { stored: record, plaintexts } = prepareCreate(records[i] as TCreate);
         prepared[i] = record;
         preparedPlaintexts[i] = plaintexts;
       }
@@ -725,18 +663,14 @@ export function createRepository<
         if (bulkPlan.payloads.length === 1) {
           rows = await executeBulkChunk(db, bulkPlan.payloads[0] as string);
         } else {
-          const runBulkChunks = async (executor: PostgresJsDatabase): Promise<unknown[]> => {
+          rows = await insertInTransaction(async (executor) => {
             const collected: unknown[] = [];
             for (const payload of bulkPlan.payloads) {
               const inserted = await executeBulkChunk(executor, payload);
               collected.push(...inserted);
             }
             return collected;
-          };
-          rows =
-            typeof (db as { transaction?: unknown }).transaction === 'function'
-              ? await db.transaction((tx) => runBulkChunks(tx as unknown as PostgresJsDatabase))
-              : await runBulkChunks(db);
+          });
         }
       } else {
         // Chunk multi-row INSERTs to stay safely below PostgreSQL's 65,535 bind-parameter limit.
@@ -746,7 +680,7 @@ export function createRepository<
         if (prepared.length <= maxRowsPerBatch) {
           rows = await db.insert(table).values(prepared).returning();
         } else {
-          const insertChunks = async (executor: PostgresJsDatabase): Promise<unknown[]> => {
+          rows = await insertInTransaction(async (executor) => {
             const collected: unknown[] = [];
             for (let i = 0; i < prepared.length; i += maxRowsPerBatch) {
               const chunk = prepared.slice(i, i + maxRowsPerBatch);
@@ -754,11 +688,7 @@ export function createRepository<
               collected.push(...inserted);
             }
             return collected;
-          };
-          rows =
-            typeof (db as { transaction?: unknown }).transaction === 'function'
-              ? await db.transaction((tx) => insertChunks(tx as unknown as PostgresJsDatabase))
-              : await insertChunks(db);
+          });
         }
       }
 
@@ -785,26 +715,10 @@ export function createRepository<
 
     async update(id: string, updates: TUpdate): Promise<T> {
       await assertTenantContext('update');
-      const conditions: SQL[] = [];
-      const idCol = (table as any).id;
-      if (idCol) {
-        conditions.push(eq(idCol, id));
-      }
-      const tf = tenantFilter();
-      if (tf) conditions.push(tf);
+      const conditions = byId(id, 'update');
 
-      const where = conditions.length > 1 ? and(...conditions) : conditions[0];
-      if (!where) {
-        throw new DataInternalError(
-          `Refusing to update "${entity.name}" without a WHERE predicate (no id and no tenant filter)`,
-          { entity: entity.name, id },
-        );
-      }
-
-      const { stored: updateData, plaintexts } = toStoredFields(updates, {
-        updatedAt: new Date(),
-      });
-
+      const where = combine(conditions);
+      const { stored: updateData, plaintexts } = prepareUpdate(updates);
       const rows = await db.update(table).set(updateData).where(where).returning();
 
       const updated = decryptWrittenRow(rows[0] as T | undefined, plaintexts, updateData);
@@ -824,33 +738,15 @@ export function createRepository<
       updates: Record<string, unknown>,
     ): Promise<ConditionalUpdateResult<T>> {
       await assertTenantContext('updateWhere');
-      const conditions: SQL[] = [];
-      const idCol = (table as any).id;
-      if (idCol) {
-        conditions.push(eq(idCol, id));
-      }
-      const tf = tenantFilter();
-      if (tf) conditions.push(tf);
-      // Equality predicate; a `null` value maps to SQL `IS NULL` (drizzle `eq`
-      // never renders `col = NULL`). Unknown columns are ignored.
+      const conditions = byId(id, 'updateWhere');
       for (const [k, v] of Object.entries(predicate)) {
         const c = (table as any)[k];
         if (!c) continue;
         conditions.push(v === null ? isNull(c) : eq(c, v as any));
       }
 
-      const where = conditions.length > 1 ? and(...conditions) : conditions[0];
-      if (!where) {
-        throw new DataInternalError(
-          `Refusing to updateWhere "${entity.name}" without a WHERE predicate (no id and no tenant filter)`,
-          { entity: entity.name, id },
-        );
-      }
-
-      const { stored: updateData, plaintexts } = toStoredFields(updates, {
-        updatedAt: new Date(),
-      });
-
+      const where = combine(conditions);
+      const { stored: updateData, plaintexts } = prepareUpdate(updates);
       const rows = await db.update(table).set(updateData).where(where).returning();
       const updated = decryptWrittenRow(rows[0] as T | undefined, plaintexts, updateData);
       if (!updated) {
@@ -862,22 +758,9 @@ export function createRepository<
 
     async delete(id: string): Promise<void> {
       await assertTenantContext('delete');
-      const conditions: SQL[] = [];
-      const idCol = (table as any).id;
-      if (idCol) {
-        conditions.push(eq(idCol, id));
-      }
-      const tf = tenantFilter();
-      if (tf) conditions.push(tf);
+      const conditions = byId(id, 'delete');
 
-      const where = conditions.length > 1 ? and(...conditions) : conditions[0];
-      if (!where) {
-        throw new DataInternalError(
-          `Refusing to delete "${entity.name}" without a WHERE predicate (no id and no tenant filter)`,
-          { entity: entity.name, id },
-        );
-      }
-
+      const where = combine(conditions);
       if (softDelete && hasDeletedAt) {
         await db
           .update(table)
@@ -1034,12 +917,6 @@ export function createRepository<
       });
     },
   };
-}
-
-/** Normalize a string | string[] | undefined column spec to a string[]. */
-function asColumnList(value?: string | string[]): string[] {
-  if (value == null) return [];
-  return Array.isArray(value) ? value : [value];
 }
 
 // ── Bulk Insert Helpers (jsonb_to_recordset) ──
@@ -1586,5 +1463,3 @@ function mapBulkReturnedRows(
   }
   return rows;
 }
-
-export { getMaskedFields } from './mask-fields.js';

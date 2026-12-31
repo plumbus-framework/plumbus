@@ -7,7 +7,6 @@ export function estimateTokens(text: string): number {
 }
 
 export function packBlocks(blocks: ScoredBlock[], maxTokens?: number): string {
-  if (blocks.length === 0) return '';
   if (maxTokens === undefined || maxTokens <= 0) {
     return blocks.map((b) => b.text).join('\n\n');
   }

@@ -1,14 +1,11 @@
-import Fastify from 'fastify';
+import Fastify, { type FastifyServerOptions } from 'fastify';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { AuthRuntimeConfig } from '../config/types.js';
-import { createAuthRuntime, type CreateAuthRuntimeOptions } from '../runtime/create-runtime.js';
+import type { CreateAuthRuntimeOptions } from '../runtime/create-runtime.js';
 import { createMemoryLoginTransactionStore, createMemorySessionStore } from '../stores/memory.js';
 import type { LoginTransactionStore, SessionStore } from '../stores/types.js';
 import { startFakeOidcProvider } from '../testing/fake-oidc-provider.js';
-
-const TEST_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
-const EXTERNAL = 'http://127.0.0.1:3000';
-const APP_ORIGIN = 'http://127.0.0.1:5173';
+import { APP_ORIGIN, createTestRuntime, testProvider } from './runtime.js';
 
 type App = ReturnType<typeof Fastify>;
 
@@ -39,37 +36,28 @@ describe('auth abuse controls (route level)', () => {
     } = {},
     runtimeOpts?: CreateAuthRuntimeOptions,
   ): Promise<App> {
+    // Fastify accepts numeric hop counts at runtime, but omits them from its option type.
     const app =
       overrides.trustProxy !== undefined && overrides.trustProxy !== false
-        ? Fastify({ trustProxy: overrides.trustProxy })
+        ? Fastify({ trustProxy: overrides.trustProxy } as FastifyServerOptions)
         : Fastify();
-    const runtime = createAuthRuntime(
+    const runtime = createTestRuntime(
+      fake.issuer,
       {
         applicationId: overrides.applicationId ?? 'app1',
-        externalBaseUrl: EXTERNAL,
-        applicationBaseUrl: APP_ORIGIN,
-        defaultReturnPath: '/',
-        errorPath: '/login/error',
-        environment: 'development',
-        session: { ttl: '1h' },
-        ...(overrides.transactions ? { transactions: overrides.transactions } : {}),
+        transactions: overrides.transactions,
         providers: {
           test: {
-            type: 'oidc',
-            issuer: fake.issuer,
+            ...testProvider(fake.issuer),
             clientId: overrides.clientId ?? 'test-client',
             clientSecret: overrides.clientSecret ?? 'test-secret',
-            scopes: ['openid'],
           },
         },
         defaultProvider: 'test',
-        sessionStore: overrides.sessionStore ?? createMemorySessionStore(),
-        transactionStore: overrides.transactionStore ?? createMemoryLoginTransactionStore(),
-        storageProtection: { activeKey: { id: 'k1', value: TEST_KEY } },
+        sessionStore: overrides.sessionStore,
+        transactionStore: overrides.transactionStore,
         // The fake IdP's subject becomes the app user id, so tests can log in distinct users.
         resolveIdentity: async (identity) => ({ status: 'admitted', userId: identity.subject }),
-        resolveAuthorization: async () => ({ status: 'authorized', roles: [], scopes: [] }),
-        deployment: { assumeSameSite: true },
       },
       runtimeOpts,
     );
@@ -155,7 +143,7 @@ describe('auth abuse controls (route level)', () => {
         'legit-user',
       );
       expect(res.statusCode).toBe(303);
-      expect(res.headers.location).toBe('/');
+      expect(res.headers.location).toBe(`${APP_ORIGIN}/`);
       expect(await isAuthenticated(app, sessionCookie)).toBe(true);
     });
 
@@ -170,14 +158,14 @@ describe('auth abuse controls (route level)', () => {
       }
       const evicted = await finishLogin(app, victim.headers.location ?? '', victimBinding);
       expect(evicted.res.statusCode).toBe(303);
-      expect(evicted.res.headers.location).toMatch(/^\/login\/error\?code=login_failed/);
+      expect(evicted.res.headers.location).toContain(`${APP_ORIGIN}/login/error?code=login_failed`);
       expect(evicted.sessionCookie).not.toMatch(/plumbus_session=/);
 
       const retry = await startLogin(app, '203.0.113.8', victimBinding);
       expect(retry.statusCode).toBe(302);
       const ok = await finishLogin(app, retry.headers.location ?? '', victimBinding);
       expect(ok.res.statusCode).toBe(303);
-      expect(ok.res.headers.location).toBe('/');
+      expect(ok.res.headers.location).toBe(`${APP_ORIGIN}/`);
     });
 
     it('a strict custom store (no supportsClientBucket) receives the 0.3.2 record shape and logins work', async () => {
@@ -210,7 +198,7 @@ describe('auth abuse controls (route level)', () => {
       const app = await createApp({ transactionStore: strict });
 
       const session = await login(app, '203.0.113.20', 'strict-user');
-      expect(session.res.headers.location).toBe('/');
+      expect(session.res.headers.location).toBe(`${APP_ORIGIN}/`);
       expect(await isAuthenticated(app, session.sessionCookie)).toBe(true);
       expect(seenKeys).toEqual([V032_KEYS]);
     });
@@ -277,7 +265,7 @@ describe('auth abuse controls (route level)', () => {
       // Another client is unaffected and completes a login.
       const other = await login(app, '198.51.100.10', 'other-user');
       expect(other.res.statusCode).toBe(303);
-      expect(other.res.headers.location).toBe('/');
+      expect(other.res.headers.location).toBe(`${APP_ORIGIN}/`);
 
       // The window resets.
       offsetMs = 61_000;
@@ -324,7 +312,7 @@ describe('auth abuse controls (route level)', () => {
       );
       for (const { res, sessionCookie } of results) {
         expect(res.statusCode).toBe(303);
-        expect(res.headers.location).toBe('/');
+        expect(res.headers.location).toBe(`${APP_ORIGIN}/`);
         expect(await isAuthenticated(app, sessionCookie)).toBe(true);
       }
     });
@@ -359,7 +347,7 @@ describe('auth abuse controls (route level)', () => {
       // The user returns from the IdP: their transaction survived and the login completes.
       const done = await finishLogin(app, victim.headers.location ?? '', victimBinding, 'alice');
       expect(done.res.statusCode).toBe(303);
-      expect(done.res.headers.location).toBe('/');
+      expect(done.res.headers.location).toBe(`${APP_ORIGIN}/`);
       expect(await isAuthenticated(app, done.sessionCookie)).toBe(true);
     });
 
@@ -375,7 +363,7 @@ describe('auth abuse controls (route level)', () => {
       for (const [i, victim] of victims.entries()) {
         const binding = String(victim.headers['set-cookie'] ?? '').split(';')[0] ?? '';
         const done = await finishLogin(app, victim.headers.location ?? '', binding, `user-${i}`);
-        expect(done.res.headers.location).toBe('/');
+        expect(done.res.headers.location).toBe(`${APP_ORIGIN}/`);
       }
     });
   });
@@ -493,7 +481,7 @@ describe('auth abuse controls (route level)', () => {
         for (let i = 0; i < 200; i++) {
           const { res } = await login(app, '127.0.0.1', `e2e-user-${i}`);
           expect(res.statusCode).toBe(303);
-          expect(res.headers.location).toBe('/');
+          expect(res.headers.location).toBe(`${APP_ORIGIN}/`);
         }
       } finally {
         warn.mockRestore();
@@ -662,12 +650,12 @@ describe('auth abuse controls (route level)', () => {
       const alice = await login(app, '192.0.2.1', 'alice');
       const bob = await login(app, '192.0.2.2', 'bob');
       const carol = await login(app, '192.0.2.3', 'carol');
-      for (const s of [alice, bob, carol]) expect(s.res.headers.location).toBe('/');
+      for (const s of [alice, bob, carol]) expect(s.res.headers.location).toBe(`${APP_ORIGIN}/`);
       // Bob and carol are active; alice holds the least recently used session.
       for (const s of [bob, carol]) expect(await isAuthenticated(app, s.sessionCookie)).toBe(true);
 
       const dave = await login(app, '192.0.2.4', 'dave');
-      expect(dave.res.headers.location).toBe('/');
+      expect(dave.res.headers.location).toBe(`${APP_ORIGIN}/`);
       expect(await isAuthenticated(app, dave.sessionCookie)).toBe(true);
       expect(await isAuthenticated(app, alice.sessionCookie)).toBe(false);
       expect(await isAuthenticated(app, bob.sessionCookie)).toBe(true);
@@ -675,7 +663,7 @@ describe('auth abuse controls (route level)', () => {
 
       // The same user signing in again replaces their own oldest session first.
       const bob2 = await login(app, '192.0.2.2', 'bob');
-      expect(bob2.res.headers.location).toBe('/');
+      expect(bob2.res.headers.location).toBe(`${APP_ORIGIN}/`);
       expect(await isAuthenticated(app, bob2.sessionCookie)).toBe(true);
       expect(await isAuthenticated(app, bob.sessionCookie)).toBe(false);
       expect(await isAuthenticated(app, carol.sessionCookie)).toBe(true);
@@ -688,13 +676,13 @@ describe('auth abuse controls (route level)', () => {
       const appB = await createApp({ applicationId: 'appB', sessionStore: shared });
 
       const b1 = await login(appB, '192.0.2.20', 'bob');
-      expect(b1.res.headers.location).toBe('/');
+      expect(b1.res.headers.location).toBe(`${APP_ORIGIN}/`);
       const a1 = await login(appA, '192.0.2.21', 'alice');
-      expect(a1.res.headers.location).toBe('/');
+      expect(a1.res.headers.location).toBe(`${APP_ORIGIN}/`);
 
       // Store full: a new appA user takes appA's own least recently used session, never appB's.
       const a2 = await login(appA, '192.0.2.22', 'mallory');
-      expect(a2.res.headers.location).toBe('/');
+      expect(a2.res.headers.location).toBe(`${APP_ORIGIN}/`);
       expect(await isAuthenticated(appA, a1.sessionCookie)).toBe(false);
       expect(await isAuthenticated(appA, a2.sessionCookie)).toBe(true);
       expect(await isAuthenticated(appB, b1.sessionCookie)).toBe(true);
@@ -707,18 +695,18 @@ describe('auth abuse controls (route level)', () => {
 
       const b1 = await login(appB, '192.0.2.40', 'bob');
       const b2 = await login(appB, '192.0.2.41', 'carol');
-      for (const s of [b1, b2]) expect(s.res.headers.location).toBe('/');
+      for (const s of [b1, b2]) expect(s.res.headers.location).toBe(`${APP_ORIGIN}/`);
 
       // appA holds nothing: the store-wide oldest session makes room (0.3.2 behaviour).
       const a1 = await login(appA, '192.0.2.42', 'alice');
-      expect(a1.res.headers.location).toBe('/');
+      expect(a1.res.headers.location).toBe(`${APP_ORIGIN}/`);
       expect(await isAuthenticated(appA, a1.sessionCookie)).toBe(true);
       expect(await isAuthenticated(appB, b1.sessionCookie)).toBe(false);
       expect(await isAuthenticated(appB, b2.sessionCookie)).toBe(true);
 
       // Now appA holds a session: its next new user evicts within appA, never appB.
       const a2 = await login(appA, '192.0.2.43', 'mallory');
-      expect(a2.res.headers.location).toBe('/');
+      expect(a2.res.headers.location).toBe(`${APP_ORIGIN}/`);
       expect(await isAuthenticated(appA, a1.sessionCookie)).toBe(false);
       expect(await isAuthenticated(appB, b2.sessionCookie)).toBe(true);
     });
@@ -739,12 +727,12 @@ describe('auth abuse controls (route level)', () => {
       });
 
       const b = await login(appB, '192.0.2.30', 'bob');
-      expect(b.res.headers.location).toBe('/');
+      expect(b.res.headers.location).toBe(`${APP_ORIGIN}/`);
       expect(fake.lastTokenRequest?.client_id).toBe('client-b');
       expect(fake.lastTokenRequest?.client_secret).toBe('secret-b');
 
       const a = await login(appA, '192.0.2.31', 'alice');
-      expect(a.res.headers.location).toBe('/');
+      expect(a.res.headers.location).toBe(`${APP_ORIGIN}/`);
       expect(fake.lastTokenRequest?.client_id).toBe('client-a');
       expect(fake.lastTokenRequest?.client_secret).toBe('secret-a');
     });

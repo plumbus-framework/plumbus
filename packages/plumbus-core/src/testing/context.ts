@@ -8,7 +8,8 @@ import {
 import {
   evaluateInMemoryTextSearch,
   resolveSelectedFields,
-  TEXT_SEARCH_MAX_QUERY_LENGTH,
+  validateTextSearch,
+  asColumnList,
 } from '../data/index.js';
 // ── Test Context Builder ──
 // Factory for building test-friendly ExecutionContexts with mock services.
@@ -20,23 +21,21 @@ import { createExecutionContext } from '../execution/context-factory.js';
 import type { CapabilityContract } from '../types/capability.js';
 import type { IdempotencyStore } from '../idempotency/index.js';
 import type { AuditService } from '../types/audit.js';
-import {
-  TextSearchMode,
-  type AggregateRow,
-  type AggregateValue,
-  type AIDocument,
-  type AIService,
-  type AIToolEnabledGenerateResult,
-  type DataService,
-  type EventService,
-  type ExecutionContext,
-  type FlowDescription,
-  type FlowExecution,
-  type FlowService,
-  type LoggerService,
-  type QueryOptions,
-  type Repository,
-  type TimeService,
+import type {
+  AggregateRow,
+  AggregateValue,
+  AIDocument,
+  AIService,
+  DataService,
+  EventService,
+  ExecutionContext,
+  FlowDescription,
+  FlowExecution,
+  FlowService,
+  LoggerService,
+  QueryOptions,
+  Repository,
+  TimeService,
 } from '../types/context.js';
 import type { EntityDefinition, SearchVectorDefinition } from '../types/entity.js';
 import type { FieldDescriptor } from '../types/fields.js';
@@ -187,6 +186,25 @@ export interface AIResponse {
 
 /** Create a mock AI service with configurable responses */
 export function mockAI(responses?: AIResponse): AIService {
+  function responseData(): Record<string, any> {
+    return responses?.generate !== undefined
+      ? (responses.generate as Record<string, any>)
+      : { text: 'mock-ai-response' };
+  }
+
+  function responseWithUsage(config: Parameters<AIService['streamGenerate']>[0]) {
+    const data = responseData();
+    const inputTokens = Math.ceil(JSON.stringify(config).length / 4);
+    const outputTokens = Math.ceil(JSON.stringify(data).length / 4);
+    return {
+      data,
+      usage: { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens },
+      model: 'mock-model',
+      provider: 'mock',
+      cost: 0,
+    };
+  }
+
   return {
     features: { perCallProviderModelReasoning: true, typedDecisions: true },
     decide: (async () => {
@@ -199,53 +217,17 @@ export function mockAI(responses?: AIResponse): AIService {
     }) as AIService['decide'],
     async recordProviderCost() {},
     checkProviderCostBudget() {},
-    async generate(_config) {
-      if (responses?.generate !== undefined) return responses.generate as Record<string, any>;
-      return { text: 'mock-ai-response' };
+    async generate() {
+      return responseData();
     },
-    generateWithUsage: (async (
-      _config: Parameters<AIService['generateWithUsage']>[0],
-    ): Promise<AIToolEnabledGenerateResult> => {
-      const data =
-        responses?.generate !== undefined
-          ? (responses.generate as Record<string, any>)
-          : { text: 'mock-ai-response' };
-      const inputStr = JSON.stringify(_config);
-      const outputStr = JSON.stringify(data);
-      return {
-        finishReason: 'stop',
-        data,
-        usage: {
-          inputTokens: Math.ceil(inputStr.length / 4),
-          outputTokens: Math.ceil(outputStr.length / 4),
-          totalTokens: Math.ceil(inputStr.length / 4) + Math.ceil(outputStr.length / 4),
-        },
-        model: 'mock-model',
-        provider: 'mock',
-        cost: 0,
-      };
-    }) as AIService['generateWithUsage'],
-    async *streamGenerate(_config) {
-      const result =
-        responses?.generate !== undefined
-          ? (responses.generate as Record<string, any>)
-          : { text: 'mock-ai-response' };
-      const inputStr = JSON.stringify(_config);
-      const outputStr = JSON.stringify(result);
-      const usage = {
-        inputTokens: Math.ceil(inputStr.length / 4),
-        outputTokens: Math.ceil(outputStr.length / 4),
-        totalTokens: Math.ceil(inputStr.length / 4) + Math.ceil(outputStr.length / 4),
-      };
-      yield { type: 'delta' as const, text: result.text ?? JSON.stringify(result) };
-      yield {
-        type: 'done' as const,
-        data: result,
-        usage,
-        model: 'mock-model',
-        provider: 'mock',
-        cost: 0,
-      };
+    generateWithUsage: (async (config) => ({
+      finishReason: 'stop',
+      ...responseWithUsage(config),
+    })) as AIService['generateWithUsage'],
+    async *streamGenerate(config) {
+      const result = responseWithUsage(config);
+      yield { type: 'delta', text: result.data.text ?? JSON.stringify(result.data) };
+      yield { type: 'done', ...result };
     },
     async extract(_config) {
       if (responses?.extract !== undefined) return responses.extract as Record<string, any>;
@@ -275,11 +257,7 @@ export interface MockLoggerService extends LoggerService {
 
 /** Create a mock logger that captures all log entries silently */
 export function mockLogger(): MockLoggerService {
-  const logs: Array<{
-    level: 'debug' | 'info' | 'warn' | 'error';
-    message: string;
-    metadata?: Record<string, unknown>;
-  }> = [];
+  const logs: MockLoggerService['logs'] = [];
   return {
     logs,
     debug(message, metadata) {
@@ -320,8 +298,6 @@ export interface InMemoryRepositoryOptions {
   exactDecimals?: ReadonlyMap<string, DecimalSize>;
 }
 
-const VALID_IN_MEMORY_TEXT_SEARCH_MODES = new Set<string>(Object.values(TextSearchMode));
-
 /** Create an in-memory repository for testing entity operations */
 export function createInMemoryRepository<
   T extends Record<string, unknown> = Record<string, unknown>,
@@ -349,14 +325,46 @@ export function createInMemoryRepository<
     return size ? (normalizeDecimal(value, size) ?? value) : value;
   }
 
-  /** Whether `a` sorts before (-1), with (0) or after (1) `b` in `column`. */
-  function compareIn(column: string, a: any, b: any): number {
-    if (exactDecimals?.has(column.replace(/^(?:sum|avg|min|max)_/, ''))) {
+  function isDecimalColumn(column: string): boolean {
+    return exactDecimals?.has(column.replace(/^(?:sum|avg|min|max)_/, '')) === true;
+  }
+  function compareValues(a: any, b: any, decimal: boolean): number {
+    if (decimal) {
       if (isText(a) && isText(b)) return compareDecimals(a, b);
       // As in PostgreSQL, NULL sorts as if it were larger than every value.
       if (a == null || b == null) return a == null ? (b == null ? 0 : 1) : -1;
     }
     return a < b ? -1 : a > b ? 1 : 0;
+  }
+
+  function sortRows(
+    rows: Record<string, unknown>[],
+    orderBy: NonNullable<QueryOptions['orderBy']>,
+    orderDir: QueryOptions['orderDir'],
+    aggregate: boolean,
+  ) {
+    const specs = typeof orderBy === 'string' ? [{ column: orderBy, dir: orderDir }] : orderBy;
+    const compiled = specs.map(({ column, dir }) => ({
+      column,
+      dir: (dir ?? orderDir) === 'asc' ? 1 : -1,
+      decimal: isDecimalColumn(column),
+    }));
+    rows.sort((a, b) => {
+      for (const spec of compiled) {
+        const dir = spec.dir;
+        const av = a[spec.column];
+        const bv = b[spec.column];
+        // Aggregate aliases use SQL null ordering even for non-decimal columns.
+        if (aggregate) {
+          if (av == null && bv == null) continue;
+          if (av == null) return dir;
+          if (bv == null) return -dir;
+        }
+        const order = compareValues(av, bv, spec.decimal);
+        if (order !== 0) return order * dir;
+      }
+      return 0;
+    });
   }
 
   /** As in production: a tenant-scoped entity refuses a caller without a tenant. */
@@ -376,6 +384,19 @@ export function createInMemoryRepository<
   function visibleRow(id: string): T | undefined {
     const row = store.get(id);
     return row !== undefined && isVisible(row) ? row : undefined;
+  }
+
+  function prepareUpdate(updates: Record<string, unknown>) {
+    const record = { ...updates };
+    if (tenantScope) {
+      if (record.tenantId !== undefined && record.tenantId !== tenantScope.tenantId) {
+        throw new DataForbiddenError('Cannot change the tenant of a scoped record', {
+          entity: scopedEntity,
+        });
+      }
+      delete record.tenantId;
+    }
+    return toStored(record);
   }
 
   function insertRow(data: unknown): T {
@@ -587,47 +608,12 @@ export function createInMemoryRepository<
     let textSearchScores: Map<T, number> | null = null;
     if (options?.textSearch) {
       const ts = options.textSearch;
-      const vectors = repoOptions?.searchVectors;
-      const entityLabel = repoOptions?.entityName ?? 'unknown';
-      if (!vectors || !Object.hasOwn(vectors, ts.vector)) {
-        throw new DataValidationError(
-          `Unknown search vector "${ts.vector}" on entity "${entityLabel}"`,
-          { entity: entityLabel, field: 'textSearch', vector: ts.vector },
-        );
-      }
-      const mode = ts.mode ?? TextSearchMode.websearch;
-      if (!VALID_IN_MEMORY_TEXT_SEARCH_MODES.has(mode)) {
-        throw new DataValidationError(`Invalid textSearch mode "${String(mode)}"`, {
-          entity: entityLabel,
-          field: 'textSearch',
-          mode,
-        });
-      }
-      if (typeof ts.query !== 'string') {
-        throw new DataValidationError('textSearch.query must be a string', {
-          entity: entityLabel,
-          field: 'textSearch',
-        });
-      }
-      if (ts.query.includes('\u0000')) {
-        throw new DataValidationError('textSearch.query must not contain NUL bytes', {
-          entity: entityLabel,
-          field: 'textSearch',
-        });
-      }
-      if (ts.query.length > TEXT_SEARCH_MAX_QUERY_LENGTH) {
-        throw new DataValidationError(
-          `textSearch.query exceeds maximum length of ${TEXT_SEARCH_MAX_QUERY_LENGTH} characters`,
-          {
-            entity: entityLabel,
-            field: 'textSearch',
-            length: ts.query.length,
-            maxLength: TEXT_SEARCH_MAX_QUERY_LENGTH,
-          },
-        );
-      }
+      const { def, mode } = validateTextSearch(
+        ts,
+        repoOptions?.entityName ?? 'unknown',
+        repoOptions?.searchVectors,
+      );
       if (ts.query.trim().length > 0) {
-        const def = vectors[ts.vector] as SearchVectorDefinition;
         const scored = evaluateInMemoryTextSearch(results, def, ts.query, mode);
         if (!skipSort) {
           textSearchScores = new Map(scored.map((s) => [s.row, s.score]));
@@ -638,39 +624,7 @@ export function createInMemoryRepository<
 
     if (!skipSort && results.length > 1) {
       if (options?.orderBy) {
-        const rawSpecs =
-          typeof options.orderBy === 'string'
-            ? [{ column: options.orderBy, dir: options.orderDir }]
-            : options.orderBy;
-        const compiledSpecs = rawSpecs.map((spec) => ({
-          column: spec.column,
-          // Mirror SQL applyOrder: a spec that omits `dir` falls back to the
-          // top-level orderDir (then defaults to desc), not straight to desc.
-          dir: (spec.dir ?? options.orderDir) === 'asc' ? 1 : -1,
-          isExactDecimal:
-            exactDecimals?.has(spec.column.replace(/^(?:sum|avg|min|max)_/, '')) === true,
-        }));
-        results.sort((a, b) => {
-          for (let i = 0; i < compiledSpecs.length; i++) {
-            const spec = compiledSpecs[i] as {
-              column: string;
-              dir: number;
-              isExactDecimal: boolean;
-            };
-            const av = (a as any)[spec.column];
-            const bv = (b as any)[spec.column];
-            let order: number;
-            if (spec.isExactDecimal) {
-              if (isText(av) && isText(bv)) order = compareDecimals(av, bv);
-              else if (av == null || bv == null) order = av == null ? (bv == null ? 0 : 1) : -1;
-              else order = av < bv ? -1 : av > bv ? 1 : 0;
-            } else {
-              order = av < bv ? -1 : av > bv ? 1 : 0;
-            }
-            if (order !== 0) return order * spec.dir;
-          }
-          return 0;
-        });
+        sortRows(results, options.orderBy, options.orderDir, false);
       } else if (textSearchScores) {
         const scores = textSearchScores;
         results.sort((a, b) => {
@@ -716,7 +670,7 @@ export function createInMemoryRepository<
       assertTenant('update');
       const existing = visibleRow(id);
       if (!existing) throw new Error(`Record not found: ${id}`);
-      const updated = { ...existing, ...toStored(updates as Record<string, unknown>) } as T;
+      const updated = { ...existing, ...prepareUpdate(updates as Record<string, unknown>) } as T;
       store.set(id, updated);
       return updated;
     },
@@ -730,7 +684,7 @@ export function createInMemoryRepository<
         return actual === toComparable(k, v);
       });
       if (!ok) return { matched: false, row: null };
-      const updated = { ...existing, ...toStored(updates as Record<string, unknown>) } as T;
+      const updated = { ...existing, ...prepareUpdate(updates as Record<string, unknown>) } as T;
       store.set(id, updated);
       return { matched: true, row: updated };
     },
@@ -773,12 +727,12 @@ export function createInMemoryRepository<
         notEq: options?.notEq,
       });
 
-      const groupCols = toColumnArray(options?.groupBy);
-      const sumCols = toColumnArray(options?.sum);
-      const avgCols = toColumnArray(options?.avg);
-      const minCols = toColumnArray(options?.min);
-      const maxCols = toColumnArray(options?.max);
-      const distinctCols = toColumnArray(options?.countDistinct);
+      const groupCols = asColumnList(options?.groupBy);
+      const sumCols = asColumnList(options?.sum);
+      const avgCols = asColumnList(options?.avg);
+      const minCols = asColumnList(options?.min);
+      const maxCols = asColumnList(options?.max);
+      const distinctCols = asColumnList(options?.countDistinct);
       const wantCount = options?.count === true;
 
       const hasAggregate =
@@ -819,13 +773,17 @@ export function createInMemoryRepository<
         for (const c of minCols) {
           const vals = groupRows.map((r) => (r as any)[c]).filter((v) => v != null);
           out[`min_${c}`] = vals.length
-            ? (vals.reduce((a, b) => (compareIn(c, b, a) < 0 ? b : a)) as AggregateValue)
+            ? (vals.reduce((a, b) =>
+                compareValues(b, a, isDecimalColumn(c)) < 0 ? b : a,
+              ) as AggregateValue)
             : null;
         }
         for (const c of maxCols) {
           const vals = groupRows.map((r) => (r as any)[c]).filter((v) => v != null);
           out[`max_${c}`] = vals.length
-            ? (vals.reduce((a, b) => (compareIn(c, b, a) > 0 ? b : a)) as AggregateValue)
+            ? (vals.reduce((a, b) =>
+                compareValues(b, a, isDecimalColumn(c)) > 0 ? b : a,
+              ) as AggregateValue)
             : null;
         }
         for (const c of distinctCols) {
@@ -861,23 +819,7 @@ export function createInMemoryRepository<
       }
 
       if (options?.orderBy) {
-        const specs =
-          typeof options.orderBy === 'string'
-            ? [{ column: options.orderBy, dir: options.orderDir }]
-            : options.orderBy;
-        resultRows.sort((a, b) => {
-          for (const spec of specs) {
-            const dir = (spec.dir ?? options.orderDir) === 'asc' ? 1 : -1;
-            const av = a[spec.column];
-            const bv = b[spec.column];
-            if (av == null && bv == null) continue;
-            if (av == null) return 1 * dir;
-            if (bv == null) return -1 * dir;
-            const order = compareIn(spec.column, av, bv);
-            if (order !== 0) return order * dir;
-          }
-          return 0;
-        });
+        sortRows(resultRows, options.orderBy, options.orderDir, true);
       }
       if (options?.limit != null) {
         resultRows = resultRows.slice(0, Math.max(1, Math.min(1000, options.limit)));
@@ -891,12 +833,6 @@ function isText(value: unknown): value is string {
   return typeof value === 'string';
 }
 
-/** Normalize a string | string[] | undefined column spec to a string[]. */
-function toColumnArray(value?: string | string[]): string[] {
-  if (value == null) return [];
-  return Array.isArray(value) ? value : [value];
-}
-
 // ── Validating Repository Wrapper ──
 
 function withFieldValidation<T extends Record<string, unknown>>(
@@ -904,6 +840,9 @@ function withFieldValidation<T extends Record<string, unknown>>(
   entityName: string,
   fields: Record<string, FieldDescriptor>,
 ): Repository<T> {
+  const { updateWhere } = repo;
+  if (!updateWhere) throw new Error('updateWhere is not supported by the wrapped repository');
+
   function check(data: Record<string, unknown>) {
     const errors = validateRecord(entityName, fields, data);
     if (errors.length > 0) {
@@ -918,7 +857,7 @@ function withFieldValidation<T extends Record<string, unknown>>(
   }
 
   return {
-    findById: (id) => repo.findById(id),
+    ...repo,
     async create(data) {
       check(data as Record<string, unknown>);
       return repo.create(data);
@@ -935,21 +874,8 @@ function withFieldValidation<T extends Record<string, unknown>>(
     },
     async updateWhere(id, predicate, updates) {
       check(updates as Record<string, unknown>);
-      if (!repo.updateWhere) {
-        throw new Error('updateWhere is not supported by the wrapped repository');
-      }
-      return repo.updateWhere(id, predicate, updates);
+      return updateWhere(id, predicate, updates);
     },
-    delete: (id) => repo.delete(id),
-    findMany: (query, options) => repo.findMany(query, options),
-    findManyFields: (query, fields, options) => {
-      if (!repo.findManyFields) {
-        throw new Error('findManyFields is not supported by the wrapped repository');
-      }
-      return repo.findManyFields(query, fields, options);
-    },
-    count: (query, options) => repo.count(query, options),
-    aggregate: (query, options) => repo.aggregate(query, options),
   };
 }
 

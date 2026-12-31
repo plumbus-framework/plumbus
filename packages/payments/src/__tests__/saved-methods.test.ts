@@ -3,18 +3,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { PaymentEventName } from '../events/index.js';
-import { deliverTestWebhook } from '../testing/index.js';
-import { onboardedSeller } from './helpers.js';
-
-async function seller() {
-  const env = await onboardedSeller({ platformFee: { percent: 10 } });
-  const data = env.ctx.data as any;
-  const deliver = (type: Parameters<typeof env.fake.event>[0], id: string) =>
-    deliverTestWebhook(env.payments, env.ctx, env.fake.event(type, id));
-  const lastInput = (method: string) =>
-    [...env.fake.calls].reverse().find((c) => c.method === method)?.input as any;
-  return { ...env, data, deliver, lastInput };
-}
+import { seller } from './helpers.js';
 
 /** A client with a card saved through the setup page. */
 async function clientWithCard(env: Awaited<ReturnType<typeof seller>>) {
@@ -25,25 +14,18 @@ async function clientWithCard(env: Awaited<ReturnType<typeof seller>>) {
   if (!session) throw new Error('no setup session');
   env.fake.completeSetup(session.id, { brand: 'mastercard', last4: '4444' });
   await env.deliver('setup', session.id);
-  return { clientId: saved.clientId as string, session };
+  return { clientId: saved.clientId as string, saved };
 }
 
 describe('saving a payment method', () => {
   it('sends the client to a setup page and records the card when it is saved', async () => {
     const env = await seller();
-    const saved = await env.run<any>('saveClientPaymentMethod', {
-      client: { reference: 'student-1', email: 'parent@example.com' },
-    });
+    const { saved } = await clientWithCard(env);
     expect(saved.url).toMatch(/^https:\/\/setup\.fake\.test\//);
     expect(env.lastInput('createSetupSession')).toMatchObject({
       sellerAccountId: env.accountId,
       successUrl: `https://app.test/saved/${saved.clientId}`,
     });
-
-    const session = [...env.fake.setupSessions.values()][0];
-    if (!session) throw new Error('no session');
-    env.fake.completeSetup(session.id, { brand: 'mastercard', last4: '4444' });
-    await env.deliver('setup', session.id);
 
     const { paymentMethods } = await env.run<any>('listClientPaymentMethods', {
       clientId: saved.clientId,
@@ -128,6 +110,142 @@ describe('saving a payment method', () => {
 });
 
 describe('charging a saved method', () => {
+  it('serializes a second debit while the provider is still processing the first', async () => {
+    const env = await seller();
+    const { clientId } = await clientWithCard(env);
+    const input = {
+      clientId,
+      amount: 4000,
+      currency: 'usd',
+      description: 'Lesson',
+      requestId: 'lesson',
+    };
+    const send = env.fake.chargeSavedMethod?.bind(env.fake);
+    if (!send) throw env.ctx.errors.internal('Missing saved method support');
+    let second: Awaited<ReturnType<typeof env.tryRun>> | undefined;
+    let calls = 0;
+    env.fake.chargeSavedMethod = async (request) => {
+      if (++calls === 1) second = await env.tryRun('chargeSavedMethod', input);
+      return send(request);
+    };
+    const result = await env.run('chargeSavedMethod', input);
+    expect(second).toMatchObject({
+      success: false,
+      error: { metadata: { reason: 'payments_request_in_progress' } },
+    });
+    expect(calls).toBe(1);
+    expect((await env.run('chargeSavedMethod', input)).charge.id).toBe(result.charge.id);
+    expect(env.fake.charges.size).toBe(1);
+    expect(env.emitted(PaymentEventName.ChargePaid)).toHaveLength(1);
+  });
+
+  it.each(['response', 'write'])('replays the identical debit after a lost %s', async (lost) => {
+    const env = await seller();
+    const { clientId } = await clientWithCard(env);
+    const input = {
+      clientId,
+      amount: 4000,
+      currency: 'usd',
+      description: 'Lesson',
+      requestId: 'lesson',
+      statementDescriptorSuffix: 'LESSON',
+    };
+    const send = env.fake.chargeSavedMethod?.bind(env.fake);
+    if (!send) throw env.ctx.errors.internal('Missing saved method support');
+    const repo = env.data.PaymentCharge;
+    env.fake.chargeSavedMethod = async (request) => {
+      env.fake.chargeSavedMethod = send;
+      const paid = await send(request);
+      if (lost === 'response') throw env.ctx.errors.internal('socket closed');
+      const update = repo.updateWhere;
+      repo.updateWhere = async () => {
+        repo.updateWhere = update;
+        throw env.ctx.errors.internal('write failed');
+      };
+      return paid;
+    };
+    expect((await env.tryRun('chargeSavedMethod', input)).success).toBe(false);
+    const [pending] = await repo.findMany({});
+    expect(pending?.providerChargeId).toMatch(/^pending:/);
+    const original = env.lastInput('chargeSavedMethod');
+    expect(original.idempotencyKey).toBe(`plumbus-charge:${pending.id}`);
+    await clientWithCard(env);
+    const [other] = (await env.data.PaymentMethod.findMany({})).filter(
+      (m: any) => m.id !== pending.paymentMethodId,
+    );
+    await env.data.PaymentMethod.update(other.id, { createdAt: new Date('2099-01-01') });
+    for (const change of [
+      { statementDescriptorSuffix: 'CHANGED' },
+      { paymentMethodId: other.id },
+    ]) {
+      expect(await env.tryRun('chargeSavedMethod', { ...input, ...change })).toMatchObject({
+        success: false,
+        error: { code: 'conflict' },
+      });
+    }
+    const retry = await env.run('chargeSavedMethod', input);
+    expect(retry).toMatchObject({ created: false, charge: { id: pending.id, status: 'paid' } });
+    expect(
+      env.fake.calls.filter((c) => c.method === 'chargeSavedMethod').map((c) => c.input),
+    ).toEqual([original, original]);
+    expect(env.fake.charges.size).toBe(1);
+    expect(env.emitted(PaymentEventName.ChargePaid)).toHaveLength(1);
+  });
+
+  it('requires reconciliation for a legacy pending debit that could have used a random key', async () => {
+    const env = await seller();
+    const { clientId } = await clientWithCard(env);
+    const input = {
+      clientId,
+      amount: 4000,
+      currency: 'usd',
+      description: 'Lesson',
+      requestId: 'lesson',
+    };
+    const send = env.fake.chargeSavedMethod?.bind(env.fake);
+    if (!send) throw env.ctx.errors.internal('Missing saved method support');
+    env.fake.chargeSavedMethod = async (request) => {
+      env.fake.chargeSavedMethod = send;
+      await send({ ...request, idempotencyKey: `${request.idempotencyKey}:legacy-random-key` });
+      throw env.ctx.errors.internal('response lost');
+    };
+    expect((await env.tryRun('chargeSavedMethod', input)).success).toBe(false);
+    const [pending] = await env.data.PaymentCharge.findMany({});
+    await env.data.PaymentCharge.update(pending.id, { providerChargeId: `pending:${pending.id}` });
+
+    expect(await env.tryRun('chargeSavedMethod', input)).toMatchObject({
+      success: false,
+      error: { metadata: { reason: 'payments_reconciliation_required' } },
+    });
+    expect(env.fake.charges.size).toBe(1);
+    expect(env.fake.calls.filter((c) => c.method === 'chargeSavedMethod')).toHaveLength(1);
+    const [paid] = env.fake.charges.values();
+    if (!paid) throw env.ctx.errors.internal('Missing provider payment');
+    await env.deliver('charge', paid.id);
+    expect((await env.run('chargeSavedMethod', input)).charge).toMatchObject({
+      id: pending.id,
+      status: 'paid',
+    });
+  });
+
+  it('returns a declined debit as a failed charge and never retries it', async () => {
+    const env = await seller();
+    const { clientId } = await clientWithCard(env);
+    env.fake.setSavedMethodOutcome('failed');
+    const input = {
+      clientId,
+      amount: 4000,
+      currency: 'usd',
+      description: 'Lesson',
+      requestId: 'lesson',
+    };
+    const first = await env.run('chargeSavedMethod', input);
+    expect(first.charge).toMatchObject({ status: 'failed', failureCode: 'card_declined' });
+    expect((await env.run('chargeSavedMethod', input)).charge.id).toBe(first.charge.id);
+    expect(env.fake.calls.filter((c) => c.method === 'chargeSavedMethod')).toHaveLength(1);
+    expect(env.emitted(PaymentEventName.ChargeFailed)).toHaveLength(1);
+  });
+
   it('charges without the client and announces the payment once', async () => {
     const env = await seller();
     const { clientId } = await clientWithCard(env);

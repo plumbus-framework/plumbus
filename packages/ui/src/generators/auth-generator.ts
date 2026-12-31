@@ -9,9 +9,11 @@ export interface AuthHelperConfig {
   provider: string;
   /** Credential transport — session (cookie + CSRF) or bearer (localStorage JWT) */
   transport?: AuthTransport;
+  /** Prefix for default session endpoints, e.g. https://api.example.com */
+  baseUrl?: string;
   /** Token storage key (bearer transport only) */
   tokenKey?: string;
-  /** Login endpoint (bearer transport) */
+  /** Login endpoint (session transport appends the encoded provider id) */
   loginEndpoint?: string;
   /** Logout endpoint */
   logoutEndpoint?: string;
@@ -237,22 +239,29 @@ export function csrfHeaders(method: string): Record<string, string> {
 
 /** Generate session transport auth functions */
 export function generateSessionAuthFunctions(config?: AuthHelperConfig): string {
-  const sessionUrl = config?.sessionEndpoint ?? '/auth/session';
-  const logoutUrl = config?.logoutEndpoint ?? '/auth/logout';
-  const providersUrl = config?.providersEndpoint ?? '/auth/providers';
+  const base = (config?.baseUrl ?? '').replace(/\/+$/, '');
+  const sessionUrl = config?.sessionEndpoint ?? `${base}/auth/session`;
+  const logoutUrl = config?.logoutEndpoint ?? `${base}/auth/logout`;
+  const providersUrl = config?.providersEndpoint ?? `${base}/auth/providers`;
+  const loginUrl = (config?.loginEndpoint ?? `${base}/auth/login`).replace(/\/+$/, '');
 
-  return `let sessionAuthGeneration = 0;
-let pendingLogoutCount = 0;
-let sessionLogoutCount = 0;
-let inFlightSessionLoad: Promise<{
-  user: AuthUser | null;
-  stale: boolean;
-  generation: number;
-}> | null = null;
-let inFlightSessionLoadGeneration = -1;
+  return `const sessionEndpointUrl = ${JSON.stringify(sessionUrl)};
+let sessionAuthGeneration = 0;
+let inFlightLogout: Promise<void> | null = null;
+let confirmedLogouts = 0;
+// A null user confirms anonymity. Undefined means the read was invalidated or inconclusive.
+let inFlightSessionLoad: Promise<AuthUser | null | undefined> | null = null;
+let invalidateSessionLoad: (() => void) | null = null;
+
+function invalidateSession(): void {
+  sessionAuthGeneration += 1;
+  invalidateSessionLoad?.();
+  invalidateSessionLoad = null;
+  inFlightSessionLoad = null;
+}
 
 export async function fetchProviders(): Promise<AuthProviderInfo[]> {
-  const response = await fetch("${providersUrl}", { credentials: "include" });
+  const response = await fetch(${JSON.stringify(providersUrl)}, { credentials: "include" });
   if (!response.ok) {
     throw new Error("Failed to load auth providers");
   }
@@ -261,70 +270,56 @@ export async function fetchProviders(): Promise<AuthProviderInfo[]> {
 }
 
 export function startLogin(providerId: string, returnTo?: string): void {
-  sessionAuthGeneration += 1;
-  inFlightSessionLoad = null;
-  inFlightSessionLoadGeneration = -1;
+  invalidateSession();
   setCsrfToken(null);
   if (typeof window === "undefined") return;
   const params = new URLSearchParams();
   if (returnTo) params.set("returnTo", returnTo);
   const qs = params.toString();
-  const url = qs ? \`/auth/login/\${encodeURIComponent(providerId)}?\${qs}\` : \`/auth/login/\${encodeURIComponent(providerId)}\`;
-  window.location.assign(url);
+  const url = ${JSON.stringify(loginUrl)} + "/" + encodeURIComponent(providerId);
+  window.location.assign(qs ? url + "?" + qs : url);
 }
 
-async function runLoadSession(): Promise<{
-  user: AuthUser | null;
-  stale: boolean;
-  generation: number;
-}> {
-  if (pendingLogoutCount > 0) {
-    return { user: null, stale: false, generation: sessionAuthGeneration };
-  }
-  if (inFlightSessionLoad && inFlightSessionLoadGeneration === sessionAuthGeneration) {
-    return inFlightSessionLoad;
-  }
+async function runLoadSession(): Promise<AuthUser | null | undefined> {
+  if (inFlightLogout) return undefined;
+  if (inFlightSessionLoad) return inFlightSessionLoad;
   invalidateQueryCaches();
   const generation = sessionAuthGeneration;
-  const run = (async () => {
-    const response = await fetch("${sessionUrl}", { credentials: "include" });
-    if (pendingLogoutCount > 0 || generation !== sessionAuthGeneration) {
-      return { user: null, stale: true, generation: sessionAuthGeneration };
-    }
-    if (!response.ok) {
-      setCsrfToken(null);
-      return { user: null, stale: false, generation: sessionAuthGeneration };
-    }
+  // Wake waiting hooks even if a superseded request never finishes.
+  const invalidated = new Promise<undefined>((resolve) => {
+    invalidateSessionLoad = () => resolve(undefined);
+  });
+  const read = (async () => {
+    const response = await fetch(sessionEndpointUrl, { credentials: "include" });
+    if (generation !== sessionAuthGeneration || !response.ok) return undefined;
     const data = await response.json() as SessionResponse;
-    if (pendingLogoutCount > 0 || generation !== sessionAuthGeneration) {
-      return { user: null, stale: true, generation: sessionAuthGeneration };
-    }
-    if (!data.authenticated || !data.user) {
+    if (generation !== sessionAuthGeneration) return undefined;
+    if (data?.authenticated === false) {
       setCsrfToken(null);
-      return { user: null, stale: false, generation: sessionAuthGeneration };
+      return null;
     }
+    if (data?.authenticated !== true || !data.user) return undefined;
     setCsrfToken(data.csrfToken ?? null);
-    return { user: data.user, stale: false, generation: sessionAuthGeneration };
-  })().finally(() => {
+    return data.user;
+  })();
+  const run = Promise.race([read, invalidated]).finally(() => {
     if (inFlightSessionLoad === run) {
       inFlightSessionLoad = null;
-      inFlightSessionLoadGeneration = -1;
+      invalidateSessionLoad = null;
     }
   });
   inFlightSessionLoad = run;
-  inFlightSessionLoadGeneration = generation;
   return run;
 }
 
 export async function loadSession(): Promise<AuthUser | null> {
-  const result = await runLoadSession();
-  return result.user;
+  const generation = sessionAuthGeneration;
+  const user = await runLoadSession();
+  return generation === sessionAuthGeneration ? user ?? null : null;
 }
 
 export async function login(credentials: LoginCredentials): Promise<AuthUser> {
-  sessionAuthGeneration += 1;
-  inFlightSessionLoad = null;
-  inFlightSessionLoadGeneration = -1;
+  invalidateSession();
   if (credentials.provider) {
     startLogin(credentials.provider);
     throw new Error("Redirecting to login provider");
@@ -332,33 +327,48 @@ export async function login(credentials: LoginCredentials): Promise<AuthUser> {
   throw new Error("Session transport requires a provider id for login");
 }
 
-export async function logout(): Promise<void> {
-  const headers = { ...csrfHeaders("POST") };
-  pendingLogoutCount += 1;
-  sessionLogoutCount += 1;
-  sessionAuthGeneration += 1;
-  inFlightSessionLoad = null;
-  inFlightSessionLoadGeneration = -1;
+async function performLogout(): Promise<string | undefined> {
+  const token = getCsrfToken();
+  const headers = csrfHeaders("POST");
+  invalidateSession();
+  const generation = sessionAuthGeneration;
   setCsrfToken(null);
   try {
-    const response = await fetch("${logoutUrl}", {
+    const response = await fetch(${JSON.stringify(logoutUrl)}, {
       method: "POST",
       credentials: "include",
       headers,
-    }).catch(() => undefined);
-    if (response?.ok) {
-      const data = await response.json().catch(() => ({})) as { providerLogoutUrl?: string };
-      if (data.providerLogoutUrl && typeof window !== "undefined") {
-        window.location.assign(data.providerLogoutUrl);
-      }
+    });
+    if (!response.ok || response.redirected) {
+      throw new Error("Logout failed (HTTP " + response.status + ")");
     }
-  } finally {
-    pendingLogoutCount -= 1;
-    sessionAuthGeneration += 1;
-    inFlightSessionLoad = null;
-    inFlightSessionLoadGeneration = -1;
-    setCsrfToken(null);
+    const data: { loggedOut?: boolean; providerLogoutUrl?: string } | null =
+      response.status === 204 ? { loggedOut: true } : await response.json().catch(() => null);
+    if (data?.loggedOut !== true) throw new Error("Logout failed");
+    return data.providerLogoutUrl;
+  } catch (error) {
+    if (generation === sessionAuthGeneration) setCsrfToken(token);
+    throw error;
   }
+}
+
+export function logout(): Promise<void> {
+  if (inFlightLogout) return inFlightLogout;
+  inFlightLogout = performLogout().then(
+    (providerLogoutUrl) => {
+      confirmedLogouts += 1;
+      inFlightLogout = null;
+      setCsrfToken(null);
+      if (providerLogoutUrl && typeof window !== "undefined") {
+        window.location.assign(providerLogoutUrl);
+      }
+    },
+    (error) => {
+      inFlightLogout = null;
+      throw error;
+    },
+  );
+  return inFlightLogout;
 }
 
 export async function refreshSession(): Promise<AuthUser | null> {
@@ -539,61 +549,44 @@ export function generateUseAuthHook(transport: AuthTransport = 'bearer'): string
       ? `  const syncSessionAuth = useCallback(
     async (
       actionVersion: number,
-      options: { isCancelled?: () => boolean; catchErrors?: boolean } = {},
+      options: { isCancelled?: () => boolean; catchErrors?: boolean; logoutError?: Error } = {},
     ) => {
       const isStopped = () =>
         Boolean(options.isCancelled?.()) || actionVersion !== actionVersionRef.current;
-      const startLogoutCount = sessionLogoutCount;
-      if (pendingLogoutCount > 0) {
-        if (!isStopped()) {
-          setState({ user: null, isAuthenticated: false, isLoading: false, error: null });
-        }
-        return;
-      }
-      for (let attempt = 0; attempt <= 1; attempt += 1) {
-        if (isStopped()) return;
-        const startGeneration = sessionAuthGeneration;
-        try {
-          const result = await runLoadSession();
+      const startLogouts = confirmedLogouts;
+      for (let attempt = 0; !isStopped(); attempt += 1) {
+        // An attempted logout invalidates earlier reads, but only a confirmed one signs us out.
+        while (inFlightLogout && startLogouts === confirmedLogouts) {
+          await inFlightLogout.catch(() => undefined);
           if (isStopped()) return;
-          if (pendingLogoutCount > 0 || startLogoutCount !== sessionLogoutCount) {
-            setState({ user: null, isAuthenticated: false, isLoading: false, error: null });
-            return;
+        }
+        if (startLogouts !== confirmedLogouts) {
+          setState({ user: null, isAuthenticated: false, isLoading: false, error: null });
+          return;
+        }
+        if (attempt >= 2) {
+          setState((s) => ({ ...s, isLoading: false }));
+          return;
+        }
+        const generation = sessionAuthGeneration;
+        try {
+          const user = await runLoadSession();
+          if (isStopped()) return;
+          if (generation !== sessionAuthGeneration) continue;
+          const error = options.logoutError ?? null;
+          if (user === undefined) {
+            setState((s) => ({ ...s, isLoading: false, error: error ?? s.error }));
+          } else {
+            setState({ user, isAuthenticated: !!user, isLoading: false, error });
           }
-          if (!result.stale && result.generation === sessionAuthGeneration) {
-            setState({
-              user: result.user,
-              isAuthenticated: !!result.user,
-              isLoading: false,
-              error: null,
-            });
-            return;
-          }
+          return;
         } catch (err) {
           if (isStopped()) return;
-          if (pendingLogoutCount > 0 || startLogoutCount !== sessionLogoutCount) {
-            setState({ user: null, isAuthenticated: false, isLoading: false, error: null });
-            return;
-          }
-          if (startGeneration === sessionAuthGeneration) {
-            if (options.catchErrors) {
-              setState({
-                user: null,
-                isAuthenticated: false,
-                isLoading: false,
-                error: err instanceof Error ? err : new Error(String(err)),
-              });
-              return;
-            }
-            throw err;
-          }
-        }
-      }
-      if (!isStopped()) {
-        if (pendingLogoutCount > 0 || startLogoutCount !== sessionLogoutCount) {
-          setState({ user: null, isAuthenticated: false, isLoading: false, error: null });
-        } else {
-          setState((s) => ({ ...s, isLoading: false }));
+          if (generation !== sessionAuthGeneration) continue;
+          if (!options.catchErrors && !options.logoutError) throw err;
+          const error = options.logoutError ?? (err instanceof Error ? err : new Error(String(err)));
+          setState((s) => ({ ...s, isLoading: false, error }));
+          return;
         }
       }
     },
@@ -756,11 +749,22 @@ export function generateUseAuthHook(transport: AuthTransport = 'bearer'): string
   const handleLogoutBody =
     transport === 'session'
       ? `    const actionVersion = ++actionVersionRef.current;
-    const done = logout();
-    setState({ user: null, isAuthenticated: false, isLoading: false, error: null });
-    await done;
-    if (actionVersion !== actionVersionRef.current) return;
-    setState({ user: null, isAuthenticated: false, isLoading: false, error: null });`
+    const startLogouts = confirmedLogouts;
+    try {
+      await logout();
+      if (actionVersion === actionVersionRef.current) {
+        setState({ user: null, isAuthenticated: false, isLoading: false, error: null });
+      }
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      if (startLogouts === confirmedLogouts) {
+        await syncSessionAuth(actionVersion, { logoutError: error });
+      } else if (actionVersion === actionVersionRef.current) {
+        // Provider navigation can fail after the server confirmed logout.
+        setState({ user: null, isAuthenticated: false, isLoading: false, error });
+      }
+      throw error;
+    }`
       : `    const actionVersion = ++actionVersionRef.current;
     const done = logout();
     const generation = credentialGeneration;
@@ -793,8 +797,6 @@ export function generateUseAuthHook(transport: AuthTransport = 'bearer'): string
     }`;
 
   const handleRefreshDeps = transport === 'session' ? '[syncSessionAuth]' : '[syncBearerAuth]';
-
-  const getTokenFn = 'getStoredToken';
 
   return `const AuthContext = createContext<(AuthState & AuthActions) | null>(null);
 
@@ -830,7 +832,7 @@ ${handleLoginBody}
 
   const handleLogout = useCallback(async () => {
 ${handleLogoutBody}
-  }, []);
+  }, ${transport === 'session' ? '[syncSessionAuth]' : '[]'});
 
   const handleRefreshSession = useCallback(async () => {
 ${handleRefreshBody}
@@ -842,7 +844,7 @@ ${handleRefreshBody}
       login: handleLogin,
       logout: handleLogout,
       refreshSession: handleRefreshSession,
-      getToken: ${getTokenFn},
+      getToken: getStoredToken,
     }),
     [state, handleLogin, handleLogout, handleRefreshSession],
   );

@@ -1,10 +1,11 @@
-import { describe, expect, it } from 'vitest';
-import { z } from '@plumbus/core/zod';
 import { type CapabilityContract, defineCapability, type ExecutionContext } from '@plumbus/core';
 import { zodToProviderJsonSchema } from '@plumbus/core';
 import { createTestContext } from '@plumbus/core/testing';
+import { z } from '@plumbus/core/zod';
+import { describe, expect, it } from 'vitest';
 import { capabilityInputSchemaHashV2 } from '../../policy/action-schema-hash.js';
 import { bindChatCapabilityTools, ChatToolBindError, resolveToolBinding } from '../bind-tools.js';
+import { ctxWithCaps } from './tool-context.js';
 
 function makeCap(name: string, overrides: Partial<CapabilityContract> = {}): CapabilityContract {
   return {
@@ -19,20 +20,6 @@ function makeCap(name: string, overrides: Partial<CapabilityContract> = {}): Cap
     handler: async () => ({ ok: true }),
     ...overrides,
   } as CapabilityContract;
-}
-
-/** Tool names are portable (no dots); resolve by short capability.name. */
-function ctxWithCaps(caps: CapabilityContract[]): ExecutionContext {
-  const byName = new Map(caps.map((c) => [c.name, c]));
-  const ctx = createTestContext({ capabilities: caps });
-  return {
-    ...ctx,
-    __runtime: {
-      ...ctx.__runtime,
-      resolveCapability: (name: string) =>
-        byName.get(name) ?? ctx.__runtime?.resolveCapability?.(name),
-    },
-  };
 }
 
 describe('bindChatCapabilityTools', () => {
@@ -66,14 +53,8 @@ describe('bindChatCapabilityTools', () => {
     const cap = makeCap('flow__bad');
     const ctx = ctxWithCaps([cap]);
     expect(() => bindChatCapabilityTools(ctx, ['flow__bad'], { maxTools: 32 })).toThrow(
-      ChatToolBindError,
+      expect.objectContaining({ constructor: ChatToolBindError, code: 'chat.tool_name_invalid' }),
     );
-    try {
-      bindChatCapabilityTools(ctx, ['flow__bad'], { maxTools: 32 });
-    } catch (err) {
-      expect(err).toBeInstanceOf(ChatToolBindError);
-      expect((err as ChatToolBindError).code).toBe('chat.tool_name_invalid');
-    }
   });
 
   it('throws chat.tool_unknown_capability when resolve returns undefined', () => {
@@ -86,25 +67,21 @@ describe('bindChatCapabilityTools', () => {
       },
     };
     expect(() => bindChatCapabilityTools(ctx, ['missing'], { maxTools: 32 })).toThrow(
-      ChatToolBindError,
+      expect.objectContaining({
+        constructor: ChatToolBindError,
+        code: 'chat.tool_unknown_capability',
+      }),
     );
-    try {
-      bindChatCapabilityTools(ctx, ['missing'], { maxTools: 32 });
-    } catch (err) {
-      expect((err as ChatToolBindError).code).toBe('chat.tool_unknown_capability');
-    }
   });
 
   it('throws chat.tools_runtime_unavailable without resolveCapability', () => {
     const ctx = createTestContext();
     expect(() => bindChatCapabilityTools(ctx, ['readThing'], { maxTools: 32 })).toThrow(
-      ChatToolBindError,
+      expect.objectContaining({
+        constructor: ChatToolBindError,
+        code: 'chat.tools_runtime_unavailable',
+      }),
     );
-    try {
-      bindChatCapabilityTools(ctx, ['readThing'], { maxTools: 32 });
-    } catch (err) {
-      expect((err as ChatToolBindError).code).toBe('chat.tools_runtime_unavailable');
-    }
   });
 
   describe('with the runtime resolver (canonical names only, as over HTTP)', () => {

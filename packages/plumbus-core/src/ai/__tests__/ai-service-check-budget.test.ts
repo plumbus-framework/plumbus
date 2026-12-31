@@ -1,19 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { createCostTracker } from '@plumbus/core';
 import { createAIService, singleProviderConfig } from '../ai-service.js';
-import { createMockProvider } from './provider.test.js';
+import { createMockProvider } from './mock-provider.js';
 
 describe('checkProviderCostBudget', () => {
   it('throws when CostTracker rejects estimatedCostUsd', () => {
     const costTracker = createCostTracker({ dailyCostLimit: 0.01 });
-    costTracker.record({
-      model: 'gpt-4o',
-      provider: 'mock',
-      operation: 'generate',
-      usage: { inputTokens: 1000, outputTokens: 500, totalTokens: 1500 },
-      cost: 0.01,
-      latencyMs: 200,
-    });
 
     const provider = createMockProvider();
     const service = createAIService(
@@ -23,6 +15,7 @@ describe('checkProviderCostBudget', () => {
       }),
     );
 
+    expect(() => service.checkProviderCostBudget({ estimatedCostUsd: 0 })).not.toThrow();
     expect(() => service.checkProviderCostBudget({ estimatedCostUsd: 0.05 })).toThrow(
       'AI budget exceeded',
     );

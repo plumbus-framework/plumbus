@@ -10,13 +10,9 @@ import {
   type DatabaseConnection,
 } from '../../data/connection.js';
 import { deadLetterTable, outboxTable } from '../../events/outbox.js';
-import { PromptRegistry } from '../../ai/prompt-registry.js';
 import { loadAppConfig, validateConfig } from '../../config/index.js';
-import { EntityRegistry } from '../../data/registry.js';
+import { createRuntimeRegistries } from '../../runtime/registries.js';
 import { ConsumerRegistry } from '../../events/consumer-registry.js';
-import { EventRegistry } from '../../events/registry.js';
-import { CapabilityRegistry } from '../../execution/capability-registry.js';
-import { FlowRegistry } from '../../flows/registry.js';
 import {
   discoverRuntimeResources,
   needsWorkerPool,
@@ -28,7 +24,7 @@ import { startWorkerPool } from '../../runtime/start-worker-pool.js';
 import { createWorkerHealthServer } from '../../runtime/worker-health.js';
 import { createPlumbusMetrics } from '../../observability/metrics.js';
 import type { WorkerPool } from '../../worker/bootstrap.js';
-import { logHookError } from '../../errors/hook-log.js';
+import { registerProcessLifecycle } from '../process-lifecycle.js';
 import { info, error as logError } from '../utils.js';
 
 export interface WorkerStartOptions {
@@ -60,19 +56,9 @@ export async function startWorkerProcess(
     info('No background work detected — worker will still drain outbox if events exist');
   }
 
-  const capabilities = new CapabilityRegistry();
-  capabilities.registerAll(resources.capabilities);
-  const entities = new EntityRegistry();
-  entities.registerAll(resources.entities);
-  const events = new EventRegistry();
-  events.registerAll(resources.events);
-  const flows = new FlowRegistry();
-  flows.registerAll(resources.flows);
+  const { capabilities, entities, events, flows, promptRegistry } =
+    createRuntimeRegistries(resources);
   const consumers = new ConsumerRegistry();
-  const promptRegistry = new PromptRegistry();
-  for (const prompt of resources.prompts) {
-    promptRegistry.register(prompt);
-  }
 
   const dbConnection = await resolveDatabaseConnection(config.database, options);
   const db = dbConnection.db;
@@ -108,69 +94,22 @@ export async function startWorkerProcess(
     host: healthHost,
     db,
     queues,
-    workerPool,
     metrics,
   });
   const healthAddress = await health.start();
   info(`Worker health: ${healthAddress}/health`);
   info(`Worker metrics: ${healthAddress}/metrics`);
 
-  let shuttingDown = false;
-  const shutdown = async () => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    info('Graceful shutdown initiated...');
-    // In-flight work can hang indefinitely (e.g. a wedged provider socket
-    // inside a flow step keeps workerPool.stop() waiting forever). Never let
-    // that turn a termination signal into a headless zombie worker that
-    // keeps polling the shared DB: force-exit after a hard deadline.
-    const deadline = setTimeout(() => {
-      logError('Graceful shutdown timed out after 10s — forcing exit');
-      process.exit(1);
-    }, 10_000);
-    deadline.unref();
-    await health.stop();
-    await workerPool.stop();
-    await closeDatabaseConnection(dbConnection);
-    clearTimeout(deadline);
-    info('Worker stopped');
-  };
-
-  const onSignal = () => {
-    if (shuttingDown) {
-      logError('Second signal received during shutdown — forcing exit');
-      process.exit(130);
-    }
-    void shutdown();
-  };
-  process.on('SIGINT', onSignal);
-  process.on('SIGTERM', onSignal);
-
-  if (extensions.onProcessError) {
-    const errorHook = extensions.onProcessError;
-    process.on('uncaughtException', (err) => {
-      logError(`Uncaught exception: ${err.message}`);
-      Promise.resolve(
-        errorHook({ source: 'uncaughtException', message: err.message, stack: err.stack }),
-      ).catch((hookErr) => {
-        logHookError('onProcessError', hookErr);
-      });
-    });
-    process.on('unhandledRejection', (reason) => {
-      const message =
-        reason instanceof Error ? reason.message : String(reason ?? 'Unknown rejection');
-      logError(`Unhandled rejection: ${message}`);
-      Promise.resolve(
-        errorHook({
-          source: 'unhandledRejection',
-          message,
-          stack: reason instanceof Error ? reason.stack : undefined,
-        }),
-      ).catch((hookErr) => {
-        logHookError('onProcessError', hookErr);
-      });
-    });
-  }
+  const shutdown = registerProcessLifecycle({
+    onProcessError: extensions.onProcessError,
+    worker: { shutdownTimeoutMs: config.queue.shutdownTimeoutMs, durable: queues.isDurable },
+    stop: async () => {
+      await health.stop();
+      await workerPool.stop();
+      await closeDatabaseConnection(dbConnection);
+      info('Worker stopped');
+    },
+  });
 
   return { shutdown };
 }
@@ -183,12 +122,9 @@ export function registerWorkerCommand(program: Command): void {
     .description('Start the worker pool (default)')
     .option('--health-port <port>', 'Health/metrics HTTP port', '3001')
     .option('-H, --host <host>', 'Health server host', '0.0.0.0')
-    .action(async (opts: WorkerStartOptions & { healthPort?: string }) => {
+    .action(async (opts: WorkerStartOptions) => {
       try {
-        await startWorkerProcess({
-          healthPort: opts.healthPort,
-          host: opts.host,
-        });
+        await startWorkerProcess(opts);
       } catch (err) {
         logError(`Failed to start worker: ${err instanceof Error ? err.message : String(err)}`);
         process.exit(1);
@@ -203,7 +139,6 @@ export function registerWorkerCommand(program: Command): void {
       const config = await loadAppConfig();
       const resources = await discoverRuntimeResources();
       const role = resolveRuntimeRole('worker');
-      const queues = await resolveRuntimeQueues(config, { preferInMemory: true });
       const configuredDurable = shouldUseRedisBackend(config);
 
       let dbProbes: {
@@ -268,7 +203,6 @@ export function registerWorkerCommand(program: Command): void {
         events: resources.events.length,
         probes: dbProbes,
       };
-      await queues.close();
       if (opts.json) {
         console.log(JSON.stringify(summary, null, 2));
         return;

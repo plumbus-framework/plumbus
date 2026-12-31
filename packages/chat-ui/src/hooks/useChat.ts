@@ -145,6 +145,19 @@ function readCsrfCookie(): string | undefined {
   return undefined;
 }
 
+function requestHeaders(): Record<string, string> {
+  const csrf = readCsrfCookie();
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (csrf) headers[CHAT_CSRF_HEADER_NAME] = csrf;
+  return headers;
+}
+
+function updateTerminalStatus(sawTerminalEvent: boolean, evt: ChatEvent): boolean {
+  if (TERMINAL_STREAM_EVENT_TYPES.has(evt.type)) return true;
+  if (evt.type === 'turn.started' || evt.type === 'message.delta') return false;
+  return sawTerminalEvent;
+}
+
 export function useChat(args: {
   chatName: string;
   sessionId: string;
@@ -341,7 +354,7 @@ export function useChat(args: {
     [cancelAllPendingTimers, updateOwnedState],
   );
 
-  const consumeEventStream = useCallback(
+  const consumeResponse = useCallback(
     async (
       res: Response,
       options: {
@@ -349,10 +362,18 @@ export function useChat(args: {
         isStale: () => boolean;
         registerFlush: boolean;
         canRegisterFlush?: () => boolean;
-        applyEvents?: (events: readonly ChatEvent[]) => void;
+        applyEvents: (events: readonly ChatEvent[]) => void;
       },
     ): Promise<{ sawTerminalEvent: boolean }> => {
       const { controller, isStale, registerFlush, canRegisterFlush, applyEvents } = options;
+      if (res.headers.get('content-type')?.startsWith('application/json')) {
+        const { events } = (await res.json()) as { events: ChatEvent[] };
+        if (controller?.signal.aborted || isStale()) return { sawTerminalEvent: false };
+        const sawTerminalEvent = events.reduce(updateTerminalStatus, false);
+        applyEvents(events);
+        return { sawTerminalEvent };
+      }
+
       let queued: ChatEvent[] = [];
       let cancelScheduledFlush: (() => void) | null = null;
       let sawTerminalEvent = false;
@@ -374,11 +395,7 @@ export function useChat(args: {
         }
         const batch = queued;
         queued = [];
-        if (applyEvents) {
-          applyEvents(batch);
-        } else {
-          updateState((prev) => applyChatEventsToStreamState(prev, batch));
-        }
+        applyEvents(batch);
       };
 
       const onAbort = () => {
@@ -402,11 +419,7 @@ export function useChat(args: {
       try {
         for await (const evt of readChatStream(res)) {
           if (controller?.signal.aborted || isStale()) break;
-          if (TERMINAL_STREAM_EVENT_TYPES.has(evt.type)) {
-            sawTerminalEvent = true;
-          } else if (evt.type === 'turn.started' || evt.type === 'message.delta') {
-            sawTerminalEvent = false;
-          }
+          sawTerminalEvent = updateTerminalStatus(sawTerminalEvent, evt);
           queued.push(evt);
           if (IMMEDIATE_FLUSH_EVENT_TYPES.has(evt.type)) {
             flush();
@@ -439,7 +452,7 @@ export function useChat(args: {
 
       return { sawTerminalEvent };
     },
-    [updateState],
+    [],
   );
 
   const send = useCallback(
@@ -499,27 +512,23 @@ export function useChat(args: {
       const failSend = (prev: ChatStreamState) =>
         reconcileSendStatus(commitStreamingMessage(prev, 'error'));
 
-      const turnBody = buildTurnRequestBody({
-        sessionId: effectiveSessionId,
-        userMessage: text,
-        audience,
-        locale: extras?.locale ?? locale,
-        persistence,
-        currentMessages: snapshot,
-      });
-      const body: Record<string, unknown> = {
-        ...turnBody,
-        ...(extras?.extraBody ?? {}),
-      };
-
-      const csrf = readCsrfCookie();
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (csrf) headers[CHAT_CSRF_HEADER_NAME] = csrf;
-
       try {
+        const turnBody = buildTurnRequestBody({
+          sessionId: effectiveSessionId,
+          userMessage: text,
+          audience,
+          locale: extras?.locale ?? locale,
+          persistence,
+          currentMessages: snapshot,
+        });
+        const body: Record<string, unknown> = {
+          ...turnBody,
+          ...extras?.extraBody,
+        };
+
         const res = await fetch(turnUrl ?? `/chat/${chatName}/turn`, {
           method: 'POST',
-          headers,
+          headers: requestHeaders(),
           credentials: 'include',
           body: JSON.stringify(body),
           signal: controller.signal,
@@ -550,15 +559,7 @@ export function useChat(args: {
           return;
         }
 
-        const contentType = res.headers.get('content-type') ?? '';
-        if (contentType.startsWith('application/json')) {
-          const payload = (await res.json()) as { events: ChatEvent[] };
-          if (controller.signal.aborted || isStale()) return;
-          applySendEvents(payload.events);
-          return;
-        }
-
-        const { sawTerminalEvent } = await consumeEventStream(res, {
+        const { sawTerminalEvent } = await consumeResponse(res, {
           controller,
           isStale,
           registerFlush: true,
@@ -584,7 +585,7 @@ export function useChat(args: {
       audience,
       beginRequest,
       chatName,
-      consumeEventStream,
+      consumeResponse,
       hasUnansweredPendingConfirmation,
       locale,
       persistence,
@@ -912,15 +913,34 @@ export function useChat(args: {
         });
       };
 
-      const csrf = readCsrfCookie();
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (csrf) headers[CHAT_CSRF_HEADER_NAME] = csrf;
+      // A server resolution remains authoritative after cancel() or send(),
+      // but a late transport failure must not replace the newer UI outcome.
+      const failDecision = () => {
+        flushRemainingSupersededBuffer();
+        const active = requestGenRef.current === confirmRequestGen;
+        updateState((prev) => {
+          const matchesPending = prev.pendingConfirmation?.actionId === actionId;
+          if (hasSupersededByNewerSend()) {
+            return matchesPending ? { ...prev, pendingConfirmation: null } : prev;
+          }
+          const status = hasUnansweredPendingConfirmation(prev)
+            ? 'awaiting_confirmation'
+            : active
+              ? 'error'
+              : 'idle';
+          return {
+            ...commitStreamingMessage(prev, status),
+            pendingConfirmation: matchesPending ? null : prev.pendingConfirmation,
+          };
+        });
+        return active;
+      };
 
       try {
         // Keep the server decision independent of /turn cancellation.
         const res = await fetch(confirmUrl ?? `/chat/${chatName}/confirm`, {
           method: 'POST',
-          headers,
+          headers: requestHeaders(),
           credentials: 'include',
           body: JSON.stringify({ actionId, inputSchemaHash: pc.inputSchemaHash, decision }),
         });
@@ -932,81 +952,21 @@ export function useChat(args: {
 
         if (!res.ok) {
           await res.body?.cancel?.().catch(() => {});
-          if (!isStale()) {
-            updateState((prev) => {
-              const matchesPending = prev.pendingConfirmation?.actionId === actionId;
-              if (hasSupersededByNewerSend()) {
-                return matchesPending ? { ...prev, pendingConfirmation: null } : prev;
-              }
-              return {
-                ...commitStreamingMessage(prev, 'error'),
-                pendingConfirmation: matchesPending ? null : prev.pendingConfirmation,
-              };
-            });
-          }
+          if (!isStale()) failDecision();
           return;
         }
 
-        const contentType = res.headers.get('content-type') ?? '';
-        if (contentType.startsWith('application/json')) {
-          const payload = (await res.json()) as { events: ChatEvent[] };
-          if (isStale()) return;
-          applyConfirmEvents(payload.events);
-          flushRemainingSupersededBuffer();
-          return;
-        }
-
-        const { sawTerminalEvent } = await consumeEventStream(res, {
+        const { sawTerminalEvent } = await consumeResponse(res, {
           isStale,
           registerFlush: true,
           canRegisterFlush: () => requestGenRef.current === confirmRequestGen,
           applyEvents: applyConfirmEvents,
         });
-        if (!isStale()) {
-          flushRemainingSupersededBuffer();
-          if (!sawTerminalEvent) {
-            if (!hasSupersededByNewerSend()) {
-              updateState((prev) =>
-                commitStreamingMessage(
-                  prev,
-                  hasUnansweredPendingConfirmation(prev) ? 'awaiting_confirmation' : 'error',
-                ),
-              );
-            } else if (!hasNewerActiveTurn()) {
-              updateState((prev) => {
-                const hasOtherPending =
-                  prev.pendingConfirmation !== null &&
-                  prev.pendingConfirmation.actionId !== actionId;
-                return hasOtherPending
-                  ? prev.status === 'awaiting_confirmation'
-                    ? prev
-                    : { ...prev, status: 'awaiting_confirmation' }
-                  : { ...prev, status: 'error' };
-              });
-            }
-          }
-        }
-      } catch (err) {
         if (isStale()) return;
-        flushRemainingSupersededBuffer();
-        if (!hasSupersededByNewerSend()) {
-          updateState((prev) =>
-            commitStreamingMessage(
-              prev,
-              hasUnansweredPendingConfirmation(prev) ? 'awaiting_confirmation' : 'error',
-            ),
-          );
-        } else if (!hasNewerActiveTurn()) {
-          updateState((prev) => {
-            const hasOtherPending =
-              prev.pendingConfirmation !== null && prev.pendingConfirmation.actionId !== actionId;
-            return hasOtherPending
-              ? prev.status === 'awaiting_confirmation'
-                ? prev
-                : { ...prev, status: 'awaiting_confirmation' }
-              : { ...prev, status: 'error' };
-          });
-        }
+        if (sawTerminalEvent) flushRemainingSupersededBuffer();
+        else failDecision();
+      } catch (err) {
+        if (isStale() || !failDecision()) return;
         throw err;
       } finally {
         if (activeConfirmRef.current === confirmAnchor) {
@@ -1014,7 +974,7 @@ export function useChat(args: {
         }
       }
     },
-    [chatName, confirmUrl, consumeEventStream, hasUnansweredPendingConfirmation, updateState],
+    [chatName, confirmUrl, consumeResponse, hasUnansweredPendingConfirmation, updateState],
   );
 
   const confirm = useCallback(

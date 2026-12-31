@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { minimalResume } from '../../session/__tests__/pending-fixtures.js';
+import type { ChatPendingActionV2 } from '../../session/pending-action-v2.js';
 import {
   confirmingReapPredicate,
   fenceExpiredSessionLease,
@@ -8,7 +10,6 @@ import {
   shouldReapConfirming,
   staleConfirmingReason,
 } from '../confirming-reaper.js';
-import type { ChatPendingActionV2 } from '../../session/pending-action-v2.js';
 
 function confirmingRow(overrides: Partial<ChatPendingActionV2> = {}): ChatPendingActionV2 {
   return {
@@ -25,25 +26,13 @@ function confirmingRow(overrides: Partial<ChatPendingActionV2> = {}): ChatPendin
     attemptId: 'attempt-1',
     claimedAt: new Date().toISOString(),
     expiresAt: new Date(Date.now() + 60_000).toISOString(),
-    resumePayload: {
-      version: 1,
-      chatName: 'help',
+    resumePayload: minimalResume({
       logicalTurnId: 'lt',
       proposalAssistantTurnId: 'lt',
       toolCallId: 'tc',
       toolName: 'testAction',
       messages: [],
-      counters: {
-        toolRoundsUsed: 0,
-        flowStartsUsed: 0,
-        flowAwaitMsUsed: 0,
-        inputTokensUsed: 0,
-        outputTokensUsed: 0,
-        costUsed: 0,
-      },
-      toolsExecuted: [],
-      sourceRefs: [],
-    },
+    }),
     ...overrides,
   };
 }

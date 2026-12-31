@@ -6,14 +6,6 @@ import { createProviderRegistry } from '../../providers/registry.js';
 describe('voice runtime structured errors', () => {
   it('createSTTProvider throws PlumbusError for unregistered provider ids', () => {
     const registry = createProviderRegistry();
-    expect(() =>
-      createSTTProvider({
-        registry,
-        providers: { providers: { soniox: { apiKey: 'k' } } },
-        voiceSlice: { provider: 'soniox' },
-      }),
-    ).toThrow(PlumbusError);
-
     try {
       createSTTProvider({
         registry,

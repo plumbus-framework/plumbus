@@ -4,6 +4,7 @@
 import { type ParseError, parse as parseJsonc } from 'jsonc-parser';
 import { z } from 'zod';
 import type { AIValidationOptions } from '../types/context.js';
+import { firstModel } from './model-name.js';
 import { estimateModelCost } from './model-pricing.js';
 import type {
   AIProviderAdapter,
@@ -23,8 +24,8 @@ export interface ValidatedResponse<T> {
   /**
    * Sum of per-attempt costs: each attempt's `ProviderResponse.cost`, else the
    * catalog price of that attempt's own usage, so long-context tiers apply per
-   * request. Omitted when an attempt's cost is unknown so callers fall back to
-   * `calculateModelCost`.
+   * request. Omitted when an attempt's cost is unknown. Repricing the combined
+   * usage could apply the wrong model or long-context tier.
    */
   cost?: number;
 }
@@ -33,13 +34,7 @@ export class AIValidationError extends Error {
   readonly attempts: number;
   readonly rawOutput: string | null;
   readonly validationMessage: string | null;
-  /**
-   * Accumulated token usage across all retry attempts the provider actually
-   * ran before this error was thrown. Present when the caller threaded
-   * provider metadata through `generateWithValidation`; otherwise a zero
-   * record (kept non-optional so failure-path cost recording does not need
-   * null-checks).
-   */
+  /** Total usage across all completed attempts, regardless of provider metadata. */
   readonly usage: TokenUsage;
   /** Resolved model name when the error was thrown (empty string if unknown). */
   readonly model: string;
@@ -155,15 +150,11 @@ function parseJsonCandidate(candidate: string): unknown {
     disallowComments: false,
   });
 
-  if (errors.length > 0) {
-    const firstError = errors[0];
-    if (firstError) {
-      throw new SyntaxError(
-        `JSONC parse failed with code ${firstError.error} at offset ${firstError.offset}`,
-      );
-    }
-
-    throw new SyntaxError('JSONC parse failed');
+  const firstError = errors[0];
+  if (firstError) {
+    throw new SyntaxError(
+      `JSONC parse failed with code ${firstError.error} at offset ${firstError.offset}`,
+    );
   }
 
   return parsed;
@@ -238,16 +229,21 @@ function parseStructuredResponse(content: string): unknown {
       (sanitized.startsWith('{') && sanitized.includes('}')) ||
       (sanitized.startsWith('[') && sanitized.includes(']'));
 
-    if (completeJsonLikeObject) {
-      try {
-        return parseJsonCandidate(sanitized);
-      } catch (jsoncError) {
-        lastError = jsoncError instanceof Error ? jsoncError : new Error(String(jsoncError));
-      }
-    }
-
+    if (completeJsonLikeObject) return parseJsonCandidate(sanitized);
     throw lastError;
   }
+}
+
+export function sumUsage(a: TokenUsage | undefined, b: TokenUsage | undefined): TokenUsage {
+  const left = a ?? { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+  const right = b ?? { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+  return {
+    inputTokens: left.inputTokens + right.inputTokens,
+    outputTokens: left.outputTokens + right.outputTokens,
+    totalTokens: left.totalTokens + right.totalTokens,
+    cachedInputTokens: (left.cachedInputTokens ?? 0) + (right.cachedInputTokens ?? 0),
+    cacheWriteTokens: (left.cacheWriteTokens ?? 0) + (right.cacheWriteTokens ?? 0),
+  };
 }
 
 export async function generateWithValidation<T>(
@@ -255,29 +251,22 @@ export async function generateWithValidation<T>(
   request: ProviderRequest,
   schema: z.ZodType<T>,
   config?: ValidationRetryConfig & {
-    /**
-     * Optional resolved model + provider metadata attached to any
-     * `AIValidationError` thrown from this call. Used by the AI service
-     * failure-path cost recorder so it can bill the sunk spend against the
-     * right model. Omitted = error is thrown with empty strings (still
-     * compiles and still carries `usage`).
-     */
+    /** Fallback when the request omits a model. */
     model?: string;
+    /** Defaults to the adapter name on validation errors. */
     provider?: string;
   },
 ): Promise<ValidatedResponse<T>> {
   const maxRetries = config?.maxRetries ?? 2;
   const feedbackOnError = config?.feedbackOnError ?? true;
-  // Prompts with `output: z.string()` want raw text (e.g. a pipe-separated
-  // line format parsed by the capability). Forcing JSON mode on those
-  // would make the model wrap the text in a JSON object and shatter
-  // schema validation, so we switch to text mode and skip JSON parsing.
   const textOutput = isStringOutputSchema(schema);
 
   let totalUsage: TokenUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
   let totalCost: number | undefined = 0;
   let lastError: Error | null = null;
   let lastRawOutput: string | null = null;
+  const requestedModel = firstModel(request.model, config?.model);
+  let lastModel = requestedModel ?? firstModel(provider.defaultModel) ?? provider.name;
   let currentPrompt = request.prompt;
 
   for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
@@ -293,32 +282,27 @@ export async function generateWithValidation<T>(
 
     const response: ProviderResponse = await provider.complete({
       ...request,
+      model: requestedModel,
       prompt: promptForRequest,
       responseFormat: textOutput ? 'text' : 'json',
     });
     lastRawOutput = response.content;
 
+    lastModel = firstModel(requestedModel, response.model, provider.defaultModel) ?? provider.name;
+    totalUsage = sumUsage(totalUsage, response.usage);
     if (
       !textOutput &&
       (response.finishReason === 'length' || response.finishReason === 'max_tokens')
     ) {
       throw new AIIncompleteOutputError({
         provider: config?.provider ?? provider.name,
-        model: config?.model ?? response.model,
+        model: lastModel,
         partialText: response.content,
-        usage: response.usage,
+        usage: totalUsage,
         finishReason: response.finishReason,
       });
     }
 
-    totalUsage = {
-      inputTokens: totalUsage.inputTokens + response.usage.inputTokens,
-      outputTokens: totalUsage.outputTokens + response.usage.outputTokens,
-      totalTokens: totalUsage.totalTokens + response.usage.totalTokens,
-      cachedInputTokens:
-        (totalUsage.cachedInputTokens ?? 0) + (response.usage.cachedInputTokens ?? 0),
-      cacheWriteTokens: (totalUsage.cacheWriteTokens ?? 0) + (response.usage.cacheWriteTokens ?? 0),
-    };
     // Price each attempt on its own usage: a long-context threshold applies per
     // request, so pricing the summed usage once could cross one no request crossed.
     const attemptCost =
@@ -326,7 +310,7 @@ export async function generateWithValidation<T>(
       estimateModelCost(
         response.usage.inputTokens,
         response.usage.outputTokens,
-        config?.model ?? response.model,
+        lastModel,
         response.usage,
       );
     totalCost = totalCost == null || attemptCost == null ? undefined : totalCost + attemptCost;
@@ -356,7 +340,14 @@ export async function generateWithValidation<T>(
     rawOutput: lastRawOutput,
     lastError,
     usage: totalUsage,
-    model: config?.model ?? '',
+    // Keep the legacy standalone contract when no model or provider metadata was supplied.
+    model:
+      config?.provider == null &&
+      config?.model == null &&
+      request.model == null &&
+      !provider.defaultModel
+        ? ''
+        : lastModel,
     provider: config?.provider ?? provider.name,
     cost: totalCost,
   });

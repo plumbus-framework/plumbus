@@ -6,18 +6,7 @@ import { createIdempotencyService } from '../idempotency.js';
 import { createInMemoryQueue } from '../queue.js';
 import { createEventWorker } from '../worker.js';
 
-function makeEnvelope(overrides?: Partial<EventEnvelope>): EventEnvelope {
-  return {
-    id: 'evt-1',
-    eventType: 'order.created',
-    version: '1',
-    occurredAt: new Date(),
-    actor: 'user-1',
-    correlationId: 'corr-1',
-    payload: { orderId: '123' },
-    ...overrides,
-  };
-}
+import { makeEnvelope } from './envelope.js';
 
 function mockIdempotency() {
   const processed = new Set<string>();
@@ -234,33 +223,17 @@ describe('EventWorker', () => {
   });
 
   it('createIdempotencyService.markProcessed inserts without ON CONFLICT and ignores 23505 duplicates', async () => {
-    const plainDb = {
-      insert: vi.fn().mockReturnValue({
-        values: vi.fn().mockResolvedValue(undefined),
-      }),
-    } as any;
-    const svc = createIdempotencyService(plainDb);
+    const values = vi.fn().mockResolvedValue(undefined);
+    const svc = createIdempotencyService({ insert: () => ({ values }) } as never);
     await expect(svc.markProcessed('evt-1', 'c1')).resolves.toBeUndefined();
 
     const dupErr = Object.assign(new Error('duplicate key'), { code: '23505' });
-    const dupDb = {
-      insert: vi.fn().mockReturnValue({
-        values: vi.fn().mockRejectedValue(dupErr),
-      }),
-    } as any;
-    await expect(
-      createIdempotencyService(dupDb).markProcessed('evt-1', 'c1'),
-    ).resolves.toBeUndefined();
+    values.mockRejectedValueOnce(dupErr);
+    await expect(svc.markProcessed('evt-1', 'c1')).resolves.toBeUndefined();
 
     const otherErr = Object.assign(new Error('connection reset'), { code: '08006' });
-    const errDb = {
-      insert: vi.fn().mockReturnValue({
-        values: vi.fn().mockRejectedValue(otherErr),
-      }),
-    } as any;
-    await expect(createIdempotencyService(errDb).markProcessed('evt-1', 'c1')).rejects.toThrow(
-      'connection reset',
-    );
+    values.mockRejectedValueOnce(otherErr);
+    await expect(svc.markProcessed('evt-1', 'c1')).rejects.toThrow('connection reset');
   });
 
   it('dispatches multiple matching consumers concurrently', async () => {

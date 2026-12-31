@@ -6,80 +6,72 @@ import { createProviderRegistry, createTTSProvider } from '@plumbus/voice';
 import { resolveTtsWebSocketFactory } from '@plumbus/voice/provider-kit';
 import { describe, expect, it, vi } from 'vitest';
 import { MINIMAX_TTS_REGISTRATION } from '../minimax-tts.js';
-
-function createHttpProvider(
-  fetcher: ReturnType<typeof vi.fn>,
-  credentialsOptions: Record<string, unknown> = {},
-) {
-  const registry = createProviderRegistry({
-    tts: { minimax: MINIMAX_TTS_REGISTRATION },
-  });
-  return createTTSProvider({
-    registry,
-    providers: {
-      providers: {
-        minimax: {
-          apiKey: 'minimax-key',
-          baseUrl: 'https://api.minimax.test',
-          options: { fetch: fetcher, streamingMode: 'http', ...credentialsOptions },
-        },
-      },
-    },
-    voiceSlice: {
-      provider: 'minimax',
-      model: 'speech-2.8-turbo',
-      voiceId: 'voice-1',
-      options: { streamingMode: 'http' },
-    },
-  });
-}
+import { createMiniMaxProvider } from './minimax-provider.js';
 
 describe('MiniMax TTS wire protocol', () => {
+  it('merges partial parameters over the configured HTTP voice and rejects bad fields', async () => {
+    const bodies: unknown[] = [];
+    const fetch = vi.fn(async (_url: string, init: { body: string }) => {
+      bodies.push(JSON.parse(init.body));
+      return new Response('');
+    });
+    const provider = MINIMAX_TTS_REGISTRATION.create(
+      { apiKey: 'test', options: { fetch } },
+      { provider: 'minimax', model: 'speech-2.8-hd', voiceId: 'hd-voice', locale: 'he-IL' },
+    );
+    for (const params of [{}, { pitch: 4, voiceId: undefined }]) {
+      for await (const _chunk of provider.synthesizeStream('Hello', params)) {
+        // Drain the response.
+      }
+    }
+    expect(bodies).toMatchObject(
+      [0, 4].map((pitch) => ({
+        model: 'speech-2.8-hd',
+        language_boost: 'Hebrew',
+        voice_setting: { voice_id: 'hd-voice', pitch, speed: 1, vol: 1 },
+      })),
+    );
+    for (const params of [{ pitch: 'high' }, { voiceId: 123 }, { speed: NaN }]) {
+      await expect(provider.synthesizeStream('Hello', params).next()).rejects.toMatchObject({
+        code: ErrorCode.Validation,
+      });
+    }
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
   it('streams audio over HTTP SSE', async () => {
-    const fetcher = vi.fn(async (url: string, init?: { method?: string; body?: string }) => {
+    const fetch = vi.fn(async (url: string, init?: { method?: string; body?: string }) => {
       expect(url).toContain('/v1/t2a_v2');
       expect(init?.method).toBe('POST');
       const body = JSON.parse(init?.body ?? '{}') as { stream?: boolean; text?: string };
-      expect(body.stream).toBe(true);
+      expect(body).toMatchObject({
+        stream: true,
+        output_format: 'hex',
+        stream_options: { exclude_aggregated_audio: true },
+      });
       expect(body.text).toBe('Shalom');
 
-      const audioHex = Buffer.from([1, 2, 3, 4]).toString('hex');
-      return {
-        ok: true,
-        status: 200,
-        async text() {
-          return '';
-        },
-        async json() {
-          return {};
-        },
-        body: {
-          async *[Symbol.asyncIterator]() {
-            yield Buffer.from(
-              `data: ${JSON.stringify({
-                data: { audio: audioHex, status: 1 },
-                base_resp: { status_code: 0, status_msg: 'success' },
-              })}\n\n`,
-            );
-          },
-        },
+      const event = {
+        data: { audio: '01020304', status: 1 },
+        base_resp: { status_code: 0, status_msg: 'success' },
       };
+      return new Response(`data: ${JSON.stringify(event)}\n\n`);
     });
 
-    const provider = createHttpProvider(fetcher);
+    const provider = createMiniMaxProvider({ options: { streamingMode: 'http' } }, { fetch });
     const chunks: Uint8Array[] = [];
     for await (const chunk of provider.synthesizeStream('Shalom', provider.mapDeliveryTone({}))) {
       chunks.push(chunk);
     }
 
-    expect(fetcher).toHaveBeenCalled();
-    expect(chunks.length).toBeGreaterThan(0);
+    expect(fetch).toHaveBeenCalled();
+    expect(Buffer.concat(chunks)).toEqual(Buffer.from([1, 2, 3, 4]));
   });
 
   it('plays only status=1 audio and prefers usage_characters from status=2', async () => {
     const playableHex = Buffer.from([1, 2, 3, 4]).toString('hex');
     const aggregatedHex = Buffer.from([9, 9, 9, 9]).toString('hex');
-    const fetcher = vi.fn(async () => ({
+    const fetch = vi.fn(async () => ({
       ok: true,
       status: 200,
       async text() {
@@ -107,7 +99,7 @@ describe('MiniMax TTS wire protocol', () => {
       },
     }));
 
-    const provider = createHttpProvider(fetcher);
+    const provider = createMiniMaxProvider({ options: { streamingMode: 'http' } }, { fetch });
     const chunks: Uint8Array[] = [];
     for await (const chunk of provider.synthesizeStream('Shalom', provider.mapDeliveryTone({}))) {
       chunks.push(chunk);
@@ -120,50 +112,24 @@ describe('MiniMax TTS wire protocol', () => {
   });
 
   it('appends GroupId to the HTTP request URL when configured', async () => {
-    const fetcher = vi.fn(async (url: string) => {
+    const fetch = vi.fn(async (url: string) => {
       expect(url).toBe('https://api.minimax.test/v1/t2a_v2?GroupId=group-123');
-      return {
-        ok: true,
-        status: 200,
-        async text() {
-          return '';
-        },
-        async json() {
-          return {};
-        },
-        body: {
-          async *[Symbol.asyncIterator]() {},
-        },
-      };
+      return new Response('');
     });
 
-    const provider = createHttpProvider(fetcher, { groupId: 'group-123' });
+    const provider = createMiniMaxProvider(
+      { options: { streamingMode: 'http' } },
+      { fetch, groupId: 'group-123' },
+    );
     for await (const _chunk of provider.synthesizeStream('hi', provider.mapDeliveryTone({}))) {
       // drain
     }
-    expect(fetcher).toHaveBeenCalled();
+    expect(fetch).toHaveBeenCalled();
   });
 
   it('ignores incomplete trailing SSE frames without a blank-line terminator', async () => {
-    const audioHex = Buffer.from([9, 8, 7, 6]).toString('hex');
-    const fetcher = vi.fn(async () => ({
-      ok: true,
-      status: 200,
-      async text() {
-        return '';
-      },
-      async json() {
-        return {};
-      },
-      body: {
-        async *[Symbol.asyncIterator]() {
-          // Spec-compliant SSE requires a blank line; eventsource-parser drops incomplete events.
-          yield Buffer.from(`data: ${JSON.stringify({ data: { audio: audioHex, status: 1 } })}`);
-        },
-      },
-    }));
-
-    const provider = createHttpProvider(fetcher);
+    const fetch = async () => new Response('data: {"data":{"audio":"09080706","status":1}}');
+    const provider = createMiniMaxProvider({ options: { streamingMode: 'http' } }, { fetch });
     const chunks: Uint8Array[] = [];
     for await (const chunk of provider.synthesizeStream('Shalom', provider.mapDeliveryTone({}))) {
       chunks.push(chunk);
@@ -172,84 +138,66 @@ describe('MiniMax TTS wire protocol', () => {
     expect(chunks).toEqual([]);
   });
 
-  it('throws when HTTP SSE reports a non-zero base_resp.status_code', async () => {
-    const fetcher = vi.fn(async () => ({
-      ok: true,
-      status: 200,
-      async text() {
-        return '';
-      },
-      async json() {
-        return {};
-      },
-      body: {
-        async *[Symbol.asyncIterator]() {
-          yield Buffer.from(
-            `data: ${JSON.stringify({
-              data: { audio: '', status: 1 },
-              base_resp: { status_code: 1004, status_msg: 'rate limited' },
-              trace_id: 'trace-abc',
-            })}\n\n`,
-          );
-        },
-      },
-    }));
-
-    const provider = createHttpProvider(fetcher);
-    await expect(async () => {
-      for await (const _chunk of provider.synthesizeStream(
-        'Shalom',
-        provider.mapDeliveryTone({}),
-      )) {
-        // drain
-      }
-    }).rejects.toSatisfy(
+  it.each([
+    {
+      statusCode: 1004,
+      details: 'invalid API key',
+      category: 'auth',
+      code: ErrorCode.Unauthorized,
+      traceId: 'trace-abc',
+    },
+    {
+      statusCode: 1002,
+      details: 'rate limited',
+      category: 'rateLimit',
+      code: ErrorCode.Internal,
+      traceId: undefined,
+    },
+  ])('reports HTTP SSE $category failure for status $statusCode', async ({
+    statusCode,
+    details,
+    category,
+    code,
+    traceId,
+  }) => {
+    const event = {
+      data: { audio: '', status: 1 },
+      base_resp: { status_code: statusCode, status_msg: details },
+      trace_id: traceId,
+    };
+    const fetch = async () => new Response(`data: ${JSON.stringify(event)}\n\n`);
+    const provider = createMiniMaxProvider({ options: { streamingMode: 'http' } }, { fetch });
+    await expect(
+      Array.fromAsync(provider.synthesizeStream('Shalom', provider.mapDeliveryTone({}))),
+    ).rejects.toSatisfy(
       (error: unknown) =>
         error instanceof PlumbusError &&
-        error.code === ErrorCode.Unauthorized &&
-        error.metadata?.statusCode === 1004 &&
-        error.metadata?.category === 'auth' &&
-        error.metadata?.traceId === 'trace-abc',
+        error.code === code &&
+        error.metadata?.statusCode === statusCode &&
+        error.metadata?.details === details &&
+        error.metadata?.category === category &&
+        error.metadata?.traceId === traceId,
     );
   });
 
-  it('maps rate-limit status codes with category metadata', async () => {
-    const fetcher = vi.fn(async () => ({
-      ok: true,
-      status: 200,
-      async text() {
-        return '';
+  it('stops queued SSE events and further reads when aborted between chunks', async () => {
+    const controller = new AbortController();
+    const body = {
+      async *[Symbol.asyncIterator]() {
+        const frame = 'data: {"data":{"audio":"0102","status":1}}\n\n';
+        yield Buffer.from(`data: [DONE]\n\n${frame}${frame}`);
+        expect.fail('Read past abort');
       },
-      async json() {
-        return {};
-      },
-      body: {
-        async *[Symbol.asyncIterator]() {
-          yield Buffer.from(
-            `data: ${JSON.stringify({
-              data: { audio: '', status: 1 },
-              base_resp: { status_code: 1002, status_msg: 'rate limited' },
-            })}\n\n`,
-          );
-        },
-      },
-    }));
-
-    const provider = createHttpProvider(fetcher);
-    await expect(async () => {
-      for await (const _chunk of provider.synthesizeStream(
-        'Shalom',
-        provider.mapDeliveryTone({}),
-      )) {
-        // drain
-      }
-    }).rejects.toSatisfy(
-      (error: unknown) =>
-        error instanceof PlumbusError &&
-        error.code === ErrorCode.Internal &&
-        error.metadata?.statusCode === 1002 &&
-        error.metadata?.category === 'rateLimit',
-    );
+    };
+    const fetch = async () => ({ ok: true, status: 200, body });
+    const provider = createMiniMaxProvider({ options: { streamingMode: 'http' } }, { fetch });
+    const chunks: Uint8Array[] = [];
+    for await (const chunk of provider.synthesizeStream('hi', {}, controller.signal)) {
+      chunks.push(chunk);
+      controller.abort();
+    }
+    expect(chunks).toHaveLength(1);
+    expect(Buffer.concat(chunks)).toEqual(Buffer.from([1, 2]));
   });
 
   it('reuses a persistent WebSocket across matching sentences and sends task_finish on flush', async () => {
@@ -321,29 +269,12 @@ describe('MiniMax TTS wire protocol', () => {
       return socket;
     });
 
-    const registry = createProviderRegistry({
-      tts: { minimax: MINIMAX_TTS_REGISTRATION },
-    });
-    const provider = createTTSProvider({
-      registry,
-      providers: {
-        providers: {
-          minimax: {
-            apiKey: 'minimax-key',
-            baseUrl: 'https://api.minimax.test',
-            options: { webSocketFactory, groupId: 'group-ws' },
-          },
-        },
-      },
-      voiceSlice: {
-        provider: 'minimax',
-        model: 'speech-2.8-turbo',
-        voiceId: 'voice-1',
-        options: { streamingMode: 'websocket' },
-      },
-    });
+    const provider = createMiniMaxProvider(
+      { model: 'speech-2.8-hd', options: { streamingMode: 'websocket' } },
+      { webSocketFactory, groupId: 'group-ws' },
+    );
 
-    const tone = provider.mapDeliveryTone({});
+    const tone = { pitch: -3 };
     const chunks1: Uint8Array[] = [];
     for await (const chunk of provider.synthesizeStream('Shalom', tone)) {
       chunks1.push(chunk);
@@ -354,6 +285,12 @@ describe('MiniMax TTS wire protocol', () => {
       chunks2.push(chunk);
     }
 
+    expect(JSON.parse(sent[0] ?? '{}')).toMatchObject({
+      event: 'task_start',
+      model: 'speech-2.8-hd',
+      voice_setting: { voice_id: 'voice-1', pitch: -3, speed: 1, vol: 1 },
+    });
+    expect(JSON.parse(sent[0] ?? '{}')).not.toHaveProperty('stream');
     // Reused one persistent socket and one task_start across both sentences.
     expect(webSocketFactory).toHaveBeenCalledTimes(1);
     expect(sent.filter((message) => message.includes('"task_start"'))).toHaveLength(1);
@@ -705,14 +642,10 @@ describe('MiniMax TTS wire protocol', () => {
 
   it('throws on WebSocket task_failed / non-zero base_resp', async () => {
     const webSocketFactory = vi.fn((_url: string) => {
-      const listeners = new Map<string, Array<(data?: unknown) => void>>();
       return {
         send() {},
         close() {},
         on(event: string, listener: (data?: unknown) => void) {
-          const bucket = listeners.get(event) ?? [];
-          bucket.push(listener);
-          listeners.set(event, bucket);
           if (event === 'open') {
             queueMicrotask(() => listener());
           }
@@ -721,7 +654,7 @@ describe('MiniMax TTS wire protocol', () => {
               listener(
                 JSON.stringify({
                   event: 'task_failed',
-                  base_resp: { status_code: 1004, status_msg: 'rate limited' },
+                  base_resp: { status_code: 1004, status_msg: 'invalid API key' },
                   trace_id: 'ws-trace',
                 }),
               ),
@@ -731,27 +664,10 @@ describe('MiniMax TTS wire protocol', () => {
       };
     });
 
-    const registry = createProviderRegistry({
-      tts: { minimax: MINIMAX_TTS_REGISTRATION },
-    });
-    const provider = createTTSProvider({
-      registry,
-      providers: {
-        providers: {
-          minimax: {
-            apiKey: 'minimax-key',
-            baseUrl: 'https://api.minimax.test',
-            options: { webSocketFactory },
-          },
-        },
-      },
-      voiceSlice: {
-        provider: 'minimax',
-        model: 'speech-2.8-turbo',
-        voiceId: 'voice-1',
-        options: { streamingMode: 'websocket' },
-      },
-    });
+    const provider = createMiniMaxProvider(
+      { options: { streamingMode: 'websocket' } },
+      { webSocketFactory },
+    );
 
     await expect(async () => {
       for await (const _chunk of provider.synthesizeStream(
@@ -797,26 +713,7 @@ describe('MiniMax TTS wire protocol', () => {
       };
     });
 
-    const registry = createProviderRegistry({
-      tts: { minimax: MINIMAX_TTS_REGISTRATION },
-    });
-    const provider = createTTSProvider({
-      registry,
-      providers: {
-        providers: {
-          minimax: {
-            apiKey: 'minimax-key',
-            baseUrl: 'https://api.minimax.test',
-            options: { fetch: fetchMock },
-          },
-        },
-      },
-      voiceSlice: {
-        provider: 'minimax',
-        model: 'speech-2.8-turbo',
-        voiceId: 'voice-1',
-      },
-    });
+    const provider = createMiniMaxProvider({}, { fetch: fetchMock });
 
     const abortController = new AbortController();
     const chunks: Uint8Array[] = [];

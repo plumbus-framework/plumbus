@@ -1,30 +1,28 @@
-// Edge cases found by probing the implementation: retries, races, provider
-// quirks, and inputs the happy-path tests never send. Each test states the
-// behavior that must hold.
-
 import { randomUUID } from 'node:crypto';
 import { executeCapability } from '@plumbus/core';
 import type { TestContextOptions } from '@plumbus/core/testing';
 import { describe, expect, it, vi } from 'vitest';
-import { serializeChange } from '../capabilities/schemas.js';
+import { serializeChange, stateChangeSchema } from '../capabilities/schemas.js';
 import { PaymentEventName } from '../events/index.js';
 import { paymentsServiceAuth } from '../runtime/ingest.js';
 import { fillUrl, percentOf } from '../runtime/runtime.js';
 import { deliverTestWebhook, withAuth } from '../testing/index.js';
 import type { PaymentsConfig } from '../types/config.js';
-import { onboardedSeller, tickingClock } from './helpers.js';
+import { onboardedSeller, only, tickingClock } from './helpers.js';
+
+it('isolates provider feature lists when validating worker changes', () => {
+  const features = ['ai'];
+  const input = { kind: 'entitlements' as const, customerId: 'cus_1', features };
+  const parsed = stateChangeSchema.parse(serializeChange(input));
+  features.push('extra');
+  expect(parsed).toEqual({ ...input, features: ['ai'] });
+});
 
 /** The `metadata.reason` of a failed capability result. */
 function reasonOf(result: { success: boolean }): unknown {
   return 'error' in result
     ? (result.error as { metadata?: { reason?: unknown } }).metadata?.reason
     : undefined;
-}
-
-function only<T>(map: Map<string, T>): T {
-  const values = [...map.values()];
-  if (values.length !== 1) throw new Error(`expected one entry, found ${values.length}`);
-  return values[0] as T;
 }
 
 async function openCharge(
@@ -38,17 +36,12 @@ async function openCharge(
     description: 'Session',
   });
   const providerCharge = only(env.fake.charges);
-  const data = env.ctx.data as any;
-  const deliver = (objectType: 'account' | 'charge' | 'refund', id: string) =>
-    deliverTestWebhook(env.payments, env.ctx, env.fake.event(objectType, id));
   env.events.clear();
   return {
     ...env,
     charge,
     providerCharge,
-    data,
-    deliver,
-    row: () => data.PaymentCharge.findById(charge.id),
+    row: () => env.data.PaymentCharge.findById(charge.id),
   };
 }
 
@@ -150,8 +143,6 @@ describe('webhook processing', () => {
     env.fake.charges.set('cs_elsewhere', {
       ...env.providerCharge,
       id: 'cs_elsewhere',
-      amountSubtotal: 50,
-      amountTotal: 50,
       status: 'paid',
       paymentId: 'pi_elsewhere',
       paidAt: new Date(),
@@ -430,7 +421,11 @@ describe('charges', () => {
 });
 
 /** What a crash between saving a refund and hearing back from the provider leaves behind. */
-async function refundLostInCrash(env: Awaited<ReturnType<typeof paidCharge>>, amount: number) {
+async function refundLostInCrash(
+  env: Awaited<ReturnType<typeof paidCharge>>,
+  amount: number,
+  { requestId, stale = true }: { requestId?: string; stale?: boolean } = {},
+) {
   const id = randomUUID();
   await env.data.PaymentRefund.create({
     id,
@@ -439,7 +434,7 @@ async function refundLostInCrash(env: Awaited<ReturnType<typeof paidCharge>>, am
     merchantAccountId: env.charge.merchantAccountId,
     provider: 'fake',
     providerRefundId: `pending:${id}`,
-    requestId: null,
+    requestId: requestId ?? null,
     amount,
     currency: 'usd',
     status: 'pending',
@@ -448,7 +443,7 @@ async function refundLostInCrash(env: Awaited<ReturnType<typeof paidCharge>>, am
     requestedBy: 'seller-1',
     syncedAt: null,
     // An hour before the test clock: long after any provider call would have ended.
-    createdAt: new Date(env.ctx.time.now().getTime() - 3_600_000),
+    ...(stale && { createdAt: new Date(env.ctx.time.now().getTime() - 3_600_000) }),
   });
   return id;
 }
@@ -490,7 +485,7 @@ describe('refunds', () => {
     expect(rest.refund.amount).toBe(1200);
   });
 
-  it('asks the provider for the same refund when a requestId is retried after a lost response', async () => {
+  async function refundWithLostResponse() {
     const env = await paidCharge();
     const createRefund = env.fake.createRefund.bind(env.fake);
     vi.spyOn(env.fake, 'createRefund').mockImplementationOnce(async (input) => {
@@ -499,6 +494,11 @@ describe('refunds', () => {
     });
     const input = { chargeId: env.charge.id, amount: 500, requestId: 'refund-1' };
     expect((await env.tryRun('refundCharge', input)).success).toBe(false);
+    return { env, input };
+  }
+
+  it('asks the provider for the same refund when a requestId is retried after a lost response', async () => {
+    const { env, input } = await refundWithLostResponse();
     const retry = await env.run<any>('refundCharge', input);
 
     const sent = env.fake.calls.filter((c) => c.method === 'createRefund').map((c) => c.input);
@@ -513,14 +513,7 @@ describe('refunds', () => {
   });
 
   it('keeps the webhook-recorded refund when its webhook lands before the retry', async () => {
-    const env = await paidCharge();
-    const createRefund = env.fake.createRefund.bind(env.fake);
-    vi.spyOn(env.fake, 'createRefund').mockImplementationOnce(async (input) => {
-      await createRefund(input);
-      throw new Error('socket hang up');
-    });
-    const input = { chargeId: env.charge.id, amount: 500, requestId: 'refund-1' };
-    expect((await env.tryRun('refundCharge', input)).success).toBe(false);
+    const { env, input } = await refundWithLostResponse();
     await env.deliver('refund', only(env.fake.refunds).id);
 
     const retry = await env.run<any>('refundCharge', input);
@@ -533,23 +526,7 @@ describe('refunds', () => {
 
   it('sends a refund a crash left unsent when its requestId is retried', async () => {
     const env = await paidCharge();
-    const refundId = randomUUID();
-    await env.data.PaymentRefund.create({
-      id: refundId,
-      tenantId: 'tenant-a',
-      chargeId: env.charge.id,
-      merchantAccountId: env.charge.merchantAccountId,
-      provider: 'fake',
-      providerRefundId: `pending:${refundId}`,
-      requestId: 'refund-9',
-      amount: 300,
-      currency: 'usd',
-      status: 'pending',
-      reason: null,
-      failureReason: null,
-      requestedBy: 'seller-1',
-      syncedAt: null,
-    });
+    const refundId = await refundLostInCrash(env, 300, { requestId: 'refund-9', stale: false });
 
     const retry = await env.run<any>('refundCharge', {
       chargeId: env.charge.id,

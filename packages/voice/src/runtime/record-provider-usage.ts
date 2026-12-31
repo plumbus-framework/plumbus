@@ -15,13 +15,67 @@ export type DirectUtteranceCostOperation =
   | 'voice.hearing_repair'
   | 'voice.replay';
 
+type UsageProvider = Pick<
+  STTProvider | TTSProvider,
+  'usage' | 'usageIsCumulative' | 'capabilities'
+>;
+
+// Released add-ons predate usageMode. Their usage() is a non-destructive lifetime
+// snapshot. Preserve the existing incremental contract for other adapters.
+const cumulativeProviders = new Set([
+  'openai-whisper',
+  'openai-realtime',
+  'openai',
+  'soniox',
+  'elevenlabs',
+  'minimax',
+  'deepdub',
+]);
+
+// Counters belong to the provider instance, including when runVoiceTurn is used
+// directly. A session's providers and their cursors can be collected together.
+const usageCursors = new WeakMap<UsageProvider, Map<string, number>>();
+
+function hasCumulativeUsage(provider: UsageProvider, id: string): boolean {
+  const mode = provider.capabilities.usageMode;
+  if (mode !== undefined) return mode === 'cumulative';
+  return provider.usageIsCumulative ?? cumulativeProviders.has(id);
+}
+
+function takeProviderUsage(
+  provider: UsageProvider,
+  records = provider.usage?.() ?? [],
+): VoiceUsageRecord[] {
+  const deltas: VoiceUsageRecord[] = [];
+  for (const record of records) {
+    if (!hasCumulativeUsage(provider, record.provider)) {
+      deltas.push(record);
+      continue;
+    }
+    let cursor = usageCursors.get(provider);
+    if (!cursor) {
+      cursor = new Map();
+      usageCursors.set(provider, cursor);
+    }
+    const key = JSON.stringify([record.provider, record.kind, record.model, record.unit]);
+    const previous = cursor.get(key) ?? 0;
+    cursor.set(key, record.quantity);
+    // A lower snapshot starts a fresh counter after e.g. a reconnect.
+    const quantity = record.quantity < previous ? record.quantity : record.quantity - previous;
+    if (quantity > 0) deltas.push({ ...record, quantity: Math.round(quantity * 1e6) / 1e6 });
+  }
+  return deltas;
+}
+
 export async function recordProviderUsage(
   ctx: ExecutionContext,
-  provider: Pick<STTProvider | TTSProvider, 'usage' | 'usageIsCumulative' | 'capabilities'>,
+  provider: UsageProvider,
   billable: boolean,
   args: {
     sessionId: string;
-    turnId: string;
+    turnId?: string;
+    operationName?: DirectUtteranceCostOperation;
+    records?: VoiceUsageRecord[];
     text?: string;
     projectId?: string;
     stt?: VoiceSttConfig;
@@ -29,14 +83,13 @@ export async function recordProviderUsage(
   },
 ): Promise<void> {
   if (!billable) {
-    // What a non-billable turn used must not be billed as part of the next one.
-    if (provider.usageIsCumulative) usageSinceLastTurn(provider);
+    // Exclude non-billable usage from the next delta without draining incremental providers.
+    if (hasCumulativeUsage(provider, provider.capabilities.id)) takeProviderUsage(provider);
     return;
   }
 
-  const usageRecords = usageSinceLastTurn(provider);
-  const capabilities = provider.capabilities as { knownModels?: readonly VoiceModelOption[] };
-  const knownModels = capabilities.knownModels;
+  const usageRecords = args.records ?? takeProviderUsage(provider);
+  const knownModels = provider.capabilities.knownModels;
   for (const record of usageRecords) {
     const operation = mapUsageKind(record.kind);
     const mediaUsage = mapMediaUsage(record, args.text);
@@ -52,34 +105,12 @@ export async function recordProviderUsage(
       costContext: {
         projectId: args.projectId,
         serviceArea: 'voice',
-        operationName: resolveOperationName(operation),
+        operationName: args.operationName ?? resolveOperationName(operation),
         relatedEntityType: 'InterviewSession',
         relatedEntityId: args.sessionId,
       },
     });
   }
-}
-
-const recordedTotals = new WeakMap<object, Map<string, number>>();
-
-/** A provider's usage since it was last recorded. Reported as is unless it keeps a running total. */
-function usageSinceLastTurn(
-  provider: Pick<STTProvider | TTSProvider, 'usage' | 'usageIsCumulative'>,
-): VoiceUsageRecord[] {
-  const records = provider.usage?.() ?? [];
-  if (!provider.usageIsCumulative) return records;
-  const totals = recordedTotals.get(provider) ?? new Map<string, number>();
-  recordedTotals.set(provider, totals);
-  const added: VoiceUsageRecord[] = [];
-  for (const record of records) {
-    const key = JSON.stringify([record.provider, record.kind, record.unit, record.model]);
-    const before = totals.get(key) ?? 0;
-    totals.set(key, record.quantity);
-    // A smaller total means the provider started counting again, e.g. after a reconnect.
-    const quantity = record.quantity < before ? record.quantity : record.quantity - before;
-    if (quantity > 0) added.push({ ...record, quantity: Math.round(quantity * 1e6) / 1e6 });
-  }
-  return added;
 }
 
 export async function recordDirectUtteranceCost(
@@ -90,22 +121,34 @@ export async function recordDirectUtteranceCost(
     sessionId: string;
     operationName: DirectUtteranceCostOperation;
     tts: VoiceTtsConfig;
-    provider: string;
+    ttsProvider: TTSProvider;
+    completed: boolean;
   },
 ): Promise<void> {
+  const records = args.ttsProvider.usage?.() ?? [];
+  if (records.length > 0) {
+    // An unchanged lifetime counter is a real reading of zero additional usage.
+    await recordProviderUsage(ctx, args.ttsProvider, true, {
+      ...args,
+      records: takeProviderUsage(args.ttsProvider, records),
+    });
+    return;
+  }
+  if (!args.completed) return;
   const characters = args.text.trim().length;
   if (characters === 0) {
     return;
   }
 
-  const model = resolveTtsCostModelKey(args.tts) ?? args.tts.model;
+  const model =
+    resolveTtsCostModelKey(args.tts, args.ttsProvider.capabilities.knownModels) ?? args.tts.model;
   if (!model) {
     return;
   }
 
   await recordVoiceCost(ctx, {
     operation: 'synthesize',
-    provider: args.provider,
+    provider: args.tts.provider,
     model,
     mediaUsage: { characters },
     latencyMs: 0,

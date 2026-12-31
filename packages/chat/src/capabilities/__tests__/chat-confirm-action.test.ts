@@ -1,108 +1,117 @@
-import { describe, expect, it, vi } from 'vitest';
-import { z } from '@plumbus/core/zod';
 import {
-  CapabilityRegistry,
-  buildCapabilityRuntimeDeps,
   createExecutionContext,
-  defineCapability,
+  createInMemoryIdempotencyStore,
   executeCapability,
 } from '@plumbus/core';
 import { createTestContext, mockEvents } from '@plumbus/core/testing';
-import { chatConfirmAction } from '../chat-confirm-action.js';
-import type {
-  ChatPendingActionV2,
-  ChatToolResumePayloadV1,
-} from '../../session/pending-action-v2.js';
+import { z } from '@plumbus/core/zod';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  pendingRow as makePendingRow,
+  minimalResume,
+} from '../../session/__tests__/pending-fixtures.js';
+import { seedSession } from '../../session/__tests__/session-fixtures.js';
+import type { ChatPendingActionV2 } from '../../session/pending-action-v2.js';
 import { createSession } from '../../session/service.js';
+import { chatConfirmAction } from '../chat-confirm-action.js';
+import { orderAction } from './order-action.js';
 
-function minimalResume(): ChatToolResumePayloadV1 {
-  return {
-    version: 1,
-    chatName: 'help',
-    logicalTurnId: 'lt-1',
-    proposalAssistantTurnId: 'lt-1',
-    toolCallId: 'tc-1',
-    toolName: 'orders.ship',
-    messages: [{ role: 'user', content: 'go' }],
-    counters: {
-      toolRoundsUsed: 0,
-      flowStartsUsed: 0,
-      flowAwaitMsUsed: 0,
-      inputTokensUsed: 0,
-      outputTokensUsed: 0,
-      costUsed: 0,
-    },
-    toolsExecuted: [],
-    sourceRefs: [],
-  };
-}
-
-function pendingRow(
-  sessionId: string,
-  overrides: Partial<ChatPendingActionV2> = {},
-): ChatPendingActionV2 {
-  return {
-    version: 2,
+function pendingRow(sessionId: string, overrides: Partial<ChatPendingActionV2> = {}) {
+  return makePendingRow(sessionId, {
     id: '00000000-0000-4000-8000-000000000301',
-    sessionId,
-    expectedSessionRevision: 0,
-    capabilityName: 'orders.ship',
     input: { orderId: 'stored-o-1', priority: 1 },
-    inputSchemaHash: 'hash-a',
-    toolBindingHash: 'bind-a',
-    confirmationMessage: 'Ship?',
-    status: 'pending',
-    expiresAt: new Date(Date.now() + 60_000).toISOString(),
-    resumePayload: minimalResume(),
+    resumePayload: minimalResume({ counters: { toolRoundsUsed: 1 } }),
     ...overrides,
-  };
-}
-
-function ctxWithCaps(
-  caps: ReturnType<typeof defineCapability>[],
-  shared?: ReturnType<typeof createTestContext>,
-) {
-  const base = shared ?? createTestContext();
-  const registry = new CapabilityRegistry();
-  for (const cap of caps) registry.register(cap);
-  return createExecutionContext({
-    auth: base.auth,
-    data: base.data,
-    events: base.events,
-    audit: base.audit,
-    logger: base.logger,
-    time: base.time,
-    ...buildCapabilityRuntimeDeps(registry),
   });
 }
 
+async function seedPending(
+  ctx: ReturnType<typeof createTestContext>,
+  overrides: Partial<ChatPendingActionV2> = {},
+) {
+  const session = await seedSession(ctx, 'help');
+  const pending = pendingRow(session.id, overrides);
+  await ctx.data.ChatPendingAction?.create(pending);
+  return pending;
+}
+
 describe('chatConfirmAction', () => {
+  it('keeps keyed external child writes when the confirmation rolls back after the tool ran', async () => {
+    const charge = orderAction({
+      name: 'charge',
+      input: z.object({ orderId: z.string() }),
+      access: {},
+      effects: { data: ['Charge'], events: [], external: ['payments'], ai: false },
+      handler: async (ctx, input) => {
+        await ctx.data.Charge?.create(input);
+        return { ok: true };
+      },
+    });
+    const ship = orderAction({
+      name: 'ship',
+      input: z.object({ orderId: z.string(), priority: z.number() }),
+      access: {},
+      effects: { data: [], events: [], external: [], ai: false, capabilities: ['orders.charge'] },
+      handler: async (ctx, input) => {
+        await ctx.capabilities.invoke('orders.charge', input, { idempotencyKey: input.orderId });
+        return { ok: true };
+      },
+    });
+    const ctx = createTestContext({ capabilities: [ship, charge] });
+    const session = await seedSession(ctx, 'help');
+    const pending = pendingRow(session.id);
+    const events = mockEvents();
+    vi.spyOn(events, 'emit').mockRejectedValueOnce(ctx.errors.validation('confirmation failed'));
+    ctx.__runtime = {
+      ...ctx.__runtime,
+      idempotencyStore: createInMemoryIdempotencyStore(),
+      withTransaction: async (work) => {
+        // Each attempt starts from the original pending proposal. Writes to this
+        // snapshot disappear on failure. The external child uses the outer data.
+        const tx = createTestContext();
+        await tx.data.ChatSession?.create(session);
+        await tx.data.ChatPendingAction?.create(pending);
+        const deferred: Array<() => Promise<void>> = [];
+        const result = await work({ data: tx.data, events, deferred, rollback: [] });
+        for (const callback of deferred) await callback();
+        return result;
+      },
+    };
+    const confirm = () =>
+      executeCapability(chatConfirmAction, ctx, {
+        actionId: pending.id,
+        chatName: 'help',
+        decision: 'confirm',
+        inputSchemaHash: pending.inputSchemaHash,
+        toolBindingHash: pending.toolBindingHash,
+        execute: true,
+      });
+    expect(await confirm()).toMatchObject({
+      success: false,
+      error: { message: 'confirmation failed' },
+    });
+    expect(await ctx.data.Charge?.findMany({})).toMatchObject([{ orderId: 'stored-o-1' }]);
+    expect(await confirm()).toMatchObject({
+      success: true,
+      data: { executionStatus: 'succeeded' },
+    });
+    expect(await ctx.data.Charge?.findMany({})).toHaveLength(1);
+  });
+
   it('confirm executes the capability through executeCapability using stored normalized input, not client input', async () => {
     let received: unknown;
-    const shipCap = defineCapability({
+    const shipCap = orderAction({
       name: 'ship',
-      kind: 'action',
-      domain: 'orders',
       input: z.object({ orderId: z.string(), priority: z.number().default(1) }),
-      output: z.object({ ok: z.boolean() }),
       access: {},
-      effects: { data: [], events: [], external: [], ai: false },
       handler: async (_ctx, input) => {
         received = input;
         return { ok: true };
       },
     });
 
-    const base = createTestContext();
-    const ctx = ctxWithCaps([shipCap], base);
-    const session = await createSession(ctx, {
-      chatName: 'help',
-      userId: ctx.auth.userId ?? 'u1',
-      audience: 'user',
-      locale: 'en',
-    });
-    const pending = pendingRow(session.id);
-    await ctx.data.ChatPendingAction?.create(pending);
+    const ctx = createTestContext({ capabilities: [shipCap] });
+    const pending = await seedPending(ctx);
 
     const result = await executeCapability(chatConfirmAction, ctx, {
       actionId: pending.id,
@@ -120,6 +129,47 @@ describe('chatConfirmAction', () => {
     }
   });
 
+  it.each([
+    'action',
+    'denied',
+    'tool',
+  ] as const)('never executes a changed normalized input or an action proposal (%s)', async (proposalKind) => {
+    const handler = vi.fn(async () => ({ ok: true }));
+    const cap = orderAction({
+      name: 'ship',
+      access: proposalKind === 'denied' ? { roles: ['not-granted'] } : {},
+      input: z.object({
+        orderId: z.string(),
+        priority: proposalKind === 'tool' ? z.number().transform((n) => n * 100) : z.number(),
+      }),
+      effects: { data: ['orders:write'], events: [], external: [], ai: false },
+      handler,
+    });
+    const ctx = createTestContext({ capabilities: [cap] });
+    const pending = await seedPending(ctx, {
+      resumePayload: minimalResume({
+        counters: { toolRoundsUsed: 1 },
+        proposalKind: proposalKind === 'tool' ? 'tool' : 'action',
+      }),
+    });
+    const result = await executeCapability(chatConfirmAction, ctx, {
+      actionId: pending.id,
+      chatName: 'help',
+      decision: 'confirm',
+      inputSchemaHash: pending.inputSchemaHash,
+      toolBindingHash: pending.toolBindingHash,
+      execute: true,
+    });
+    expect(handler).not.toHaveBeenCalled();
+    expect(result).toMatchObject({
+      success: true,
+      data: {
+        pendingStatus: proposalKind === 'action' ? 'confirmed' : 'failed',
+        executionStatus: proposalKind === 'tool' ? 'failed' : 'not_requested',
+      },
+    });
+  });
+
   it('renews the session lease while a long-running capability executes (so the reaper does not reap it)', async () => {
     vi.useFakeTimers();
     try {
@@ -127,22 +177,17 @@ describe('chatConfirmAction', () => {
       const gate = new Promise<void>((resolve) => {
         releaseCap = resolve;
       });
-      const slowCap = defineCapability({
+      const slowCap = orderAction({
         name: 'ship',
-        kind: 'action',
-        domain: 'orders',
         input: z.object({ orderId: z.string(), priority: z.number().default(1) }),
-        output: z.object({ ok: z.boolean() }),
         access: {},
-        effects: { data: [], events: [], external: [], ai: false },
         handler: async () => {
           await gate;
           return { ok: true };
         },
       });
 
-      const base = createTestContext();
-      const ctx = ctxWithCaps([slowCap], base);
+      const ctx = createTestContext({ capabilities: [slowCap] });
 
       // Count lease RENEWALS: a renew is an updateWhere on ChatSession whose updates set
       // leaseExpiresAt without touching leaseToken (acquire/release both set leaseToken).
@@ -156,14 +201,7 @@ describe('chatConfirmAction', () => {
         return origUpdateWhere(id, predicate, updates);
       };
 
-      const session = await createSession(ctx, {
-        chatName: 'help',
-        userId: ctx.auth.userId ?? 'u1',
-        audience: 'user',
-        locale: 'en',
-      });
-      const pending = pendingRow(session.id);
-      await ctx.data.ChatPendingAction?.create(pending);
+      const pending = await seedPending(ctx);
 
       const resultPromise = executeCapability(chatConfirmAction, ctx, {
         actionId: pending.id,
@@ -188,14 +226,7 @@ describe('chatConfirmAction', () => {
 
   it('confirm with execute:false records decision-only (executionStatus not_requested, pendingStatus confirmed)', async () => {
     const ctx = createTestContext();
-    const session = await createSession(ctx, {
-      chatName: 'help',
-      userId: ctx.auth.userId ?? 'u1',
-      audience: 'user',
-      locale: 'en',
-    });
-    const pending = pendingRow(session.id);
-    await ctx.data.ChatPendingAction?.create(pending);
+    const pending = await seedPending(ctx);
 
     const result = await executeCapability(chatConfirmAction, ctx, {
       actionId: pending.id,
@@ -214,29 +245,17 @@ describe('chatConfirmAction', () => {
   });
 
   it('confirm maps access-denied to chat.tool_access_denied and marks pending failed', async () => {
-    const deniedCap = defineCapability({
+    const deniedCap = orderAction({
       name: 'ship',
-      kind: 'action',
-      domain: 'orders',
       input: z.object({ orderId: z.string() }),
-      output: z.object({ ok: z.boolean() }),
       access: { roles: ['admin'] },
-      effects: { data: [], events: [], external: [], ai: false },
-      handler: async () => ({ ok: true }),
     });
 
-    const base = createTestContext({
+    const ctx = createTestContext({
+      capabilities: [deniedCap],
       auth: { userId: 'u1', roles: ['user'], scopes: [], provider: 'test' },
     });
-    const ctx = ctxWithCaps([deniedCap], base);
-    const session = await createSession(ctx, {
-      chatName: 'help',
-      userId: 'u1',
-      audience: 'user',
-      locale: 'en',
-    });
-    const pending = pendingRow(session.id, { input: { orderId: 'o-1' } });
-    await ctx.data.ChatPendingAction?.create(pending);
+    const pending = await seedPending(ctx, { input: { orderId: 'o-1' } });
 
     const result = await executeCapability(chatConfirmAction, ctx, {
       actionId: pending.id,
@@ -254,21 +273,17 @@ describe('chatConfirmAction', () => {
         (e) =>
           typeof e === 'object' && e !== null && (e as { type?: string }).type === 'tool.failed',
       ) as { code?: string } | undefined;
-      expect(toolFailed?.code).toBe('chat.tool_access_denied');
+      expect(toolFailed).toMatchObject({
+        code: 'chat.tool_access_denied',
+        message: 'Access denied',
+      });
     }
   });
 
   it('reject flips pending→rejected once and emits chatActionRejectedEvent', async () => {
     const events = mockEvents();
     const ctx = createTestContext({ events });
-    const session = await createSession(ctx, {
-      chatName: 'help',
-      userId: ctx.auth.userId ?? 'u1',
-      audience: 'user',
-      locale: 'en',
-    });
-    const pending = pendingRow(session.id);
-    await ctx.data.ChatPendingAction?.create(pending);
+    const pending = await seedPending(ctx);
 
     const result = await executeCapability(chatConfirmAction, ctx, {
       actionId: pending.id,
@@ -280,22 +295,15 @@ describe('chatConfirmAction', () => {
     });
 
     expect(result.success).toBe(true);
-    expect(ctx.events.emitted.some((e) => e.eventName === 'chat.action.rejected')).toBe(true);
+    expect(events.emitted.some((e) => e.eventName === 'chat.action.rejected')).toBe(true);
   });
 
   it('claim losing the race surfaces chat.action_already_claimed', async () => {
     const ctx = createTestContext();
-    const session = await createSession(ctx, {
-      chatName: 'help',
-      userId: ctx.auth.userId ?? 'u1',
-      audience: 'user',
-      locale: 'en',
-    });
-    const pending = pendingRow(session.id, {
+    const pending = await seedPending(ctx, {
       status: 'confirming',
       attemptId: 'other-attempt',
     });
-    await ctx.data.ChatPendingAction?.create(pending);
 
     const result = await executeCapability(chatConfirmAction, ctx, {
       actionId: pending.id,

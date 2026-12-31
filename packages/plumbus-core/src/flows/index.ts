@@ -7,6 +7,8 @@
 
 // ── Flow Registry ──
 export { FlowRegistry } from './registry.js';
+export { collectBranchNames, mergeExecutionState } from './step-state.js';
+export { validateFlowSteps } from './step-validation.js';
 
 // ── Flow State Machine ──
 export {

@@ -9,6 +9,7 @@ import { getTableConfig, PgDialect, pgTable, uuid } from 'drizzle-orm/pg-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { field } from '../../fields/index.js';
 import type { EntityDefinition } from '../../types/entity.js';
+import { FRAMEWORK_TABLE_NAMES } from '../drift-inspector.js';
 import {
   applyMigrations,
   collectSchemas,
@@ -70,6 +71,20 @@ function sha256(input: string): string {
 
 const tempDirs: string[] = [];
 
+function makeMigrationDir() {
+  const migrationsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'plumbus-migrations-'));
+  tempDirs.push(migrationsDir);
+  return migrationsDir;
+}
+
+function migrationExecute() {
+  return vi
+    .fn()
+    .mockResolvedValueOnce([]) // CREATE SCHEMA
+    .mockResolvedValueOnce([]) // CREATE TABLE
+    .mockResolvedValueOnce([]); // legacy table probe
+}
+
 afterEach(() => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
@@ -86,35 +101,29 @@ describe('collectSchemas', () => {
     expect(schemas.Customer).toBeDefined();
   });
 
-  it('includes the audit_records framework table', () => {
-    const schemas = collectSchemas([]);
-    expect(getTableName(getSchema(schemas, '__audit_records'))).toBe('audit_records');
+  const frameworkTables = [
+    'audit_records',
+    'event_outbox',
+    'event_idempotency',
+    'event_dead_letter',
+    'flow_executions',
+    'flow_dead_letter',
+    'flow_schedules',
+    'flow_schedule_ticks',
+    'job_executions',
+    'documents',
+    'document_chunks',
+  ];
+
+  it('keeps the drift inspector and migration snapshot in sync', () => {
+    expect([...FRAMEWORK_TABLE_NAMES].sort()).toEqual([...frameworkTables].sort());
+    expect(Object.keys(collectSchemas([])).sort()).toEqual(
+      frameworkTables.map((name) => `__${name}`).sort(),
+    );
   });
 
-  it('includes event outbox framework tables', () => {
-    const schemas = collectSchemas([]);
-    expect(getTableName(getSchema(schemas, '__event_outbox'))).toBe('event_outbox');
-    expect(getTableName(getSchema(schemas, '__event_idempotency'))).toBe('event_idempotency');
-    expect(getTableName(getSchema(schemas, '__event_dead_letter'))).toBe('event_dead_letter');
-  });
-
-  it('includes flow framework tables', () => {
-    const schemas = collectSchemas([]);
-    expect(getTableName(getSchema(schemas, '__flow_executions'))).toBe('flow_executions');
-    expect(getTableName(getSchema(schemas, '__flow_dead_letter'))).toBe('flow_dead_letter');
-    expect(getTableName(getSchema(schemas, '__flow_schedules'))).toBe('flow_schedules');
-  });
-
-  it('includes RAG document tables', () => {
-    const schemas = collectSchemas([]);
-    expect(getTableName(getSchema(schemas, '__documents'))).toBe('documents');
-    expect(getTableName(getSchema(schemas, '__document_chunks'))).toBe('document_chunks');
-  });
-
-  it('includes all 11 framework tables with zero entities', () => {
-    const schemas = collectSchemas([]);
-    const frameworkKeys = Object.keys(schemas).filter((k) => k.startsWith('__'));
-    expect(frameworkKeys).toHaveLength(11);
+  it.each(frameworkTables)('maps the snapshot key to %s', (name) => {
+    expect(getTableName(getSchema(collectSchemas([]), `__${name}`))).toBe(name);
   });
 
   it('defines secondary performance indexes on framework tables', () => {
@@ -197,8 +206,7 @@ describe('collectSchemas', () => {
 
 describe('migration history helpers', () => {
   it('reads only unapplied migrations from the journal', async () => {
-    const migrationsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'plumbus-migrations-'));
-    tempDirs.push(migrationsDir);
+    const migrationsDir = makeMigrationDir();
 
     const firstSql = 'CREATE TABLE "orders" ("id" uuid PRIMARY KEY);';
     const secondSql = [
@@ -213,12 +221,7 @@ describe('migration history helpers', () => {
     ]);
 
     const db = {
-      execute: vi
-        .fn()
-        .mockResolvedValueOnce([]) // CREATE SCHEMA IF NOT EXISTS "drizzle"
-        .mockResolvedValueOnce([]) // CREATE TABLE IF NOT EXISTS "drizzle"."__drizzle_migrations"
-        .mockResolvedValueOnce([]) // legacy public.__drizzle_migrations existence check
-        .mockResolvedValueOnce([{ hash: sha256(firstSql) }]),
+      execute: migrationExecute().mockResolvedValueOnce([{ hash: sha256(firstSql) }]),
     };
 
     const pending = await readPendingMigrations({
@@ -232,18 +235,12 @@ describe('migration history helpers', () => {
   });
 
   it('skips legacy migration adoption when public tracking table is absent', async () => {
-    const migrationsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'plumbus-migrations-'));
-    tempDirs.push(migrationsDir);
+    const migrationsDir = makeMigrationDir();
 
     const firstSql = 'CREATE TABLE "orders" ("id" uuid PRIMARY KEY);';
     writeMigrationFixture(migrationsDir, [{ tag: '0001_init', sql: firstSql, when: 1000 }]);
 
-    const execute = vi
-      .fn()
-      .mockResolvedValueOnce([]) // CREATE SCHEMA IF NOT EXISTS "drizzle"
-      .mockResolvedValueOnce([]) // CREATE TABLE IF NOT EXISTS "drizzle"."__drizzle_migrations"
-      .mockResolvedValueOnce([]) // legacy public.__drizzle_migrations existence check (absent)
-      .mockResolvedValueOnce([]); // applied hashes
+    const execute = migrationExecute().mockResolvedValueOnce([]); // applied hashes
 
     const pending = await readPendingMigrations({
       db: { execute } as any,
@@ -255,8 +252,7 @@ describe('migration history helpers', () => {
   });
 
   it('reconciles only missing migration records', async () => {
-    const migrationsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'plumbus-migrations-'));
-    tempDirs.push(migrationsDir);
+    const migrationsDir = makeMigrationDir();
 
     const firstSql = 'CREATE TABLE "orders" ("id" uuid PRIMARY KEY);';
     const secondSql = 'ALTER TABLE "orders" ADD COLUMN "slug" text;';
@@ -270,12 +266,7 @@ describe('migration history helpers', () => {
       execute: vi.fn(async () => []),
     };
     const db = {
-      execute: vi
-        .fn()
-        .mockResolvedValueOnce([]) // CREATE SCHEMA IF NOT EXISTS "drizzle"
-        .mockResolvedValueOnce([]) // CREATE TABLE IF NOT EXISTS "drizzle"."__drizzle_migrations"
-        .mockResolvedValueOnce([]) // legacy public.__drizzle_migrations existence check
-        .mockResolvedValueOnce([{ hash: sha256(firstSql) }]),
+      execute: migrationExecute().mockResolvedValueOnce([{ hash: sha256(firstSql) }]),
       transaction: vi.fn(async (callback: (client: typeof tx) => Promise<void>) => callback(tx)),
     };
 
@@ -293,16 +284,97 @@ describe('migration history helpers', () => {
   });
 });
 
+describe('repeated migration SQL', () => {
+  const add = 'CREATE INDEX "orders_slug_idx" ON "orders" ("slug");';
+  const drop = 'DROP INDEX "orders_slug_idx";';
+  const first = { id: 1, hash: sha256(add), created_at: '1000' };
+  const second = { id: 2, hash: sha256(drop), created_at: '2000' };
+  const third = { id: 3, hash: sha256(add), created_at: '3000' };
+
+  function fixture(history: Array<{ id: number; hash: string; created_at: string | null }>) {
+    const migrationsFolder = makeMigrationDir();
+    writeMigrationFixture(migrationsFolder, [
+      { tag: '0001_add', sql: add, when: 1000 },
+      { tag: '0002_drop', sql: drop, when: 2000 },
+      { tag: '0003_restore', sql: add, when: 3000 },
+    ]);
+
+    const dialect = new PgDialect();
+    const executed: Array<{ sql: string; params: unknown[] }> = [];
+    const tx = { execute: async (query: SQL) => executed.push(dialect.sqlToQuery(query)) };
+    const db = {
+      execute: async (query: SQL) => {
+        const { sql, params } = dialect.sqlToQuery(query);
+        if (sql.startsWith('SELECT') && sql.includes('FROM "drizzle"."__drizzle_migrations"')) {
+          expect(sql).toContain('created_at');
+          return history;
+        }
+        if (sql.startsWith('DELETE')) {
+          expect(params).toEqual([history[0]?.id]);
+          history.shift();
+        }
+        return [];
+      },
+      transaction: async (callback: (client: typeof tx) => Promise<void>) => callback(tx),
+    };
+    return { config: { db: db as any, migrationsFolder }, executed };
+  }
+
+  it('applies the same final index creation on fresh and incremental installs', async () => {
+    const fresh = fixture([]);
+    expect((await applyMigrations(fresh.config)).tags).toEqual([
+      '0001_add',
+      '0002_drop',
+      '0003_restore',
+    ]);
+    const upgrade = fixture([second, first]);
+    expect(await applyMigrations(upgrade.config)).toEqual({ applied: 1, tags: ['0003_restore'] });
+    expect(upgrade.executed).toEqual(fresh.executed.slice(-2));
+    expect(upgrade.executed[0]?.sql).toBe(add);
+    expect(upgrade.executed[1]?.params).toEqual([third.hash, 3000]);
+  });
+
+  it('reconciles only the missing occurrence even if the later one is already recorded', async () => {
+    const { config, executed } = fixture([third, second]);
+    expect(await reconcileMigrationHistory(config)).toEqual({
+      adopted: 1,
+      alreadyApplied: 2,
+      adoptedTags: ['0001_add'],
+    });
+    expect(executed.map((query) => query.params)).toEqual([[first.hash, 1000]]);
+  });
+
+  it('uses a legacy row without a timestamp once, in journal order', async () => {
+    const { config } = fixture([second, { ...first, created_at: null }]);
+    expect((await readPendingMigrations(config)).map((entry) => entry.tag)).toEqual([
+      '0003_restore',
+    ]);
+  });
+
+  it('matches timestamp ties by occurrence, including legacy rows without timestamps', async () => {
+    const { config } = fixture([
+      { ...third, created_at: null },
+      { ...second, created_at: null },
+      { ...first, created_at: null },
+    ]);
+    expect(await readPendingMigrations(config)).toEqual([]);
+    expect((await rollbackLastMigration(config)).tag).toBe('0003_restore');
+    expect((await readPendingMigrations(config)).map((entry) => entry.tag)).toEqual([
+      '0003_restore',
+    ]);
+  });
+
+  it('reports the rolled-back tag and makes only that occurrence pending again', async () => {
+    const { config } = fixture([third, second, first]);
+    expect((await rollbackLastMigration(config)).tag).toBe('0003_restore');
+    expect((await readPendingMigrations(config)).map((entry) => entry.tag)).toEqual([
+      '0003_restore',
+    ]);
+  });
+});
+
 describe('rollbackLastMigration', () => {
   const dialect = new PgDialect();
-
-  /**
-   * `ensureMigrationsTable` issues three statements before any caller query:
-   * CREATE SCHEMA, CREATE TABLE, and the legacy-table existence probe.
-   */
-  function ensureMigrationsTableCalls() {
-    return [[], [], []] as const;
-  }
 
   function buildQuery(query: unknown) {
     // Mirrors what PgDatabase.execute does with its argument. A plain
@@ -312,8 +384,7 @@ describe('rollbackLastMigration', () => {
   }
 
   it('deletes the newest history row and reports its journal tag', async () => {
-    const migrationsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'plumbus-migrations-'));
-    tempDirs.push(migrationsDir);
+    const migrationsDir = makeMigrationDir();
 
     const firstSql = 'CREATE TABLE "orders" ("id" uuid PRIMARY KEY);';
     const secondSql = 'ALTER TABLE "orders" ADD COLUMN "slug" text;';
@@ -322,10 +393,7 @@ describe('rollbackLastMigration', () => {
       { tag: '0002_slug', sql: secondSql, when: 2000 },
     ]);
 
-    const execute = vi.fn();
-    for (const call of ensureMigrationsTableCalls()) {
-      execute.mockResolvedValueOnce(call);
-    }
+    const execute = migrationExecute();
     execute
       .mockResolvedValueOnce([{ id: 7, hash: sha256(secondSql) }]) // newest history row
       .mockResolvedValueOnce([]); // DELETE
@@ -354,16 +422,12 @@ describe('rollbackLastMigration', () => {
   });
 
   it('reports no_migrations on an empty history without issuing a delete', async () => {
-    const migrationsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'plumbus-migrations-'));
-    tempDirs.push(migrationsDir);
+    const migrationsDir = makeMigrationDir();
     writeMigrationFixture(migrationsDir, [
       { tag: '0001_init', sql: 'CREATE TABLE "orders" ("id" uuid PRIMARY KEY);', when: 1000 },
     ]);
 
-    const execute = vi.fn();
-    for (const call of ensureMigrationsTableCalls()) {
-      execute.mockResolvedValueOnce(call);
-    }
+    const execute = migrationExecute();
     execute.mockResolvedValueOnce([]); // no history rows
 
     const result = await rollbackLastMigration({
@@ -381,15 +445,11 @@ describe('rollbackLastMigration', () => {
   });
 
   it('falls back to the hash when the journal no longer describes the migration', async () => {
-    const migrationsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'plumbus-migrations-'));
-    tempDirs.push(migrationsDir);
+    const migrationsDir = makeMigrationDir();
     // No journal written at all — history rows outlive the files that made them.
 
     const orphanHash = sha256('CREATE TABLE "gone" ("id" uuid PRIMARY KEY);');
-    const execute = vi.fn();
-    for (const call of ensureMigrationsTableCalls()) {
-      execute.mockResolvedValueOnce(call);
-    }
+    const execute = migrationExecute();
     execute.mockResolvedValueOnce([{ id: 3, hash: orphanHash }]).mockResolvedValueOnce([]);
 
     const result = await rollbackLastMigration({
@@ -406,8 +466,7 @@ describe('rollbackLastMigration', () => {
   });
 
   it('creates the history table first so an unmigrated database does not error', async () => {
-    const migrationsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'plumbus-migrations-'));
-    tempDirs.push(migrationsDir);
+    const migrationsDir = makeMigrationDir();
 
     const execute = vi.fn().mockResolvedValue([]);
 
@@ -425,18 +484,12 @@ describe('rollbackLastMigration', () => {
 describe('applyMigrations extension SQLSTATE hints', () => {
   it('attaches managed-Postgres hint on SQLSTATE 42501 for CREATE EXTENSION and 42704 for gin_trgm_ops, not unrelated errors', async () => {
     const runWithError = async (sqlText: string, err: Error) => {
-      const migrationsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'plumbus-migrations-'));
-      tempDirs.push(migrationsDir);
+      const migrationsDir = makeMigrationDir();
       writeMigrationFixture(migrationsDir, [{ tag: '0001_ext', sql: sqlText, when: 1000 }]);
 
       const tx = { execute: vi.fn().mockRejectedValueOnce(err) };
       const db = {
-        execute: vi
-          .fn()
-          .mockResolvedValueOnce([]) // CREATE SCHEMA
-          .mockResolvedValueOnce([]) // CREATE TABLE
-          .mockResolvedValueOnce([]) // legacy table check
-          .mockResolvedValueOnce([]), // applied hashes
+        execute: migrationExecute().mockResolvedValueOnce([]), // applied hashes
         transaction: vi.fn(async (cb: (client: typeof tx) => Promise<void>) => cb(tx)),
       };
       return applyMigrations({ db: db as any, migrationsFolder: migrationsDir });

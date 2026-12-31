@@ -3,10 +3,11 @@
  * (mirrors helpers emitted into `i18n/keys.ts` + `i18n/index.ts` + `i18n/translated-text.ts`).
  *
  * Outside package `src/` (Biome + build ignore this folder);
- * checked by scripts/check-catalog-translation-types.mjs.
+ * checked by the second tsc invocation in pnpm typecheck.
  * Must typecheck clean: positive calls are valid; negatives use @ts-expect-error.
  */
 import type { ICUArgs } from 'next-intl';
+import { expectTypeOf } from 'vitest';
 
 type FixtureMessages = {
   common: {
@@ -75,6 +76,20 @@ type TranslationsFor<N extends Namespace> = <K extends MessageKeyOf<N>>(
 ) => TranslatedText;
 
 declare const t: TranslationsFor<'common'>;
+
+// Check exact ICU argument shapes and call signatures.
+expectTypeOf<MessageArgsOf<'common', 'save'>>().toEqualTypeOf<Record<never, never>>();
+expectTypeOf<MessageArgsOf<'common', 'hello'>>().toEqualTypeOf<{ name: string }>();
+expectTypeOf<MessageArgsOf<'common', 'items'>>().toEqualTypeOf<{
+  count: number | bigint;
+}>();
+expectTypeOf<TranslateValuesArgs<MessageArgsOf<'common', 'save'>>>().toEqualTypeOf<[]>();
+expectTypeOf<TranslateValuesArgs<MessageArgsOf<'common', 'hello'>>>().toEqualTypeOf<
+  [values: { name: string }]
+>();
+expectTypeOf<TranslateValuesArgs<MessageArgsOf<'common', 'items'>>>().toEqualTypeOf<
+  [values: { count: number | bigint }]
+>();
 
 // ── Positive (must accept) ──────────────────────────────────────────────
 t('save');

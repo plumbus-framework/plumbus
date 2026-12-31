@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { ErrorCode, PlumbusError } from '@plumbus/core/errors';
+import { resolveRegisteredProvider } from '../providers/factory.js';
 import type {
   VoiceCatalogSource,
   VoiceModelOption,
@@ -7,11 +7,7 @@ import type {
   VoiceProviderOptionsResult,
   VoiceProvidersConfig,
 } from '../types/provider.js';
-import type {
-  STTProviderRegistration,
-  TTSProviderRegistration,
-  VoiceCatalogFetch,
-} from '../providers/base/provider-registration.js';
+import type { VoiceCatalogFetch } from '../providers/base/provider-registration.js';
 import type { VoiceProviderRegistry } from '../providers/registry.js';
 import { createProviderRegistry } from '../providers/registry.js';
 
@@ -71,8 +67,8 @@ export async function fetchVoiceProviderOptions(
 
   const result =
     args.kind === 'stt'
-      ? await fetchSttProviderOptions(args, registry.stt.get(args.providerId), credentials)
-      : await fetchTtsProviderOptions(args, registry.tts.get(args.providerId), credentials);
+      ? await fetchSttProviderOptions(args, registry.stt, credentials)
+      : await fetchTtsProviderOptions(args, registry.tts, credentials);
 
   const writeTime = Date.now();
   if (providerOptionsCache.size >= MAX_PROVIDER_OPTIONS_CACHE_ENTRIES) {
@@ -124,20 +120,10 @@ function createCacheKey(
 
 async function fetchSttProviderOptions(
   args: FetchVoiceProviderOptionsArgs,
-  registration: STTProviderRegistration | undefined,
+  providers: VoiceProviderRegistry['stt'],
   credentials: VoiceProvidersConfig['providers'][string],
 ): Promise<VoiceProviderOptionsResult> {
-  if (!registration) {
-    throw new PlumbusError(
-      ErrorCode.NotFound,
-      `Voice stt provider "${args.providerId}" is not registered — pass its *_REGISTRATION to createProviderRegistry()`,
-      {
-        providerId: args.providerId,
-        kind: args.kind,
-      },
-    );
-  }
-
+  const registration = resolveRegisteredProvider(providers, args.providerId, 'stt');
   const fallback = {
     providerId: args.providerId,
     kind: 'stt' as const,
@@ -169,20 +155,10 @@ async function fetchSttProviderOptions(
 
 async function fetchTtsProviderOptions(
   args: FetchVoiceProviderOptionsArgs,
-  registration: TTSProviderRegistration | undefined,
+  providers: VoiceProviderRegistry['tts'],
   credentials: VoiceProvidersConfig['providers'][string],
 ): Promise<VoiceProviderOptionsResult> {
-  if (!registration) {
-    throw new PlumbusError(
-      ErrorCode.NotFound,
-      `Voice tts provider "${args.providerId}" is not registered — pass its *_REGISTRATION to createProviderRegistry()`,
-      {
-        providerId: args.providerId,
-        kind: args.kind,
-      },
-    );
-  }
-
+  const registration = resolveRegisteredProvider(providers, args.providerId, 'tts');
   const fallback = {
     providerId: args.providerId,
     kind: 'tts' as const,

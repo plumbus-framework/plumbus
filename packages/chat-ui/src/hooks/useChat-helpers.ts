@@ -21,13 +21,9 @@ export type ChatUiPendingConfirmation = {
   capabilityName: string;
   confirmationMessage: string;
   expiresAt: string;
-  /** Echo this back to `chatConfirmAction` so the server can detect schema
-   * drift between propose and confirm. May be missing when talking to a
-   * pre-0.1.4 server — apps that wire confirmation should treat that as a
-   * configuration error. */
+  /** Legacy schema hash. Confirmation requests require inputSchemaHash. */
   schemaHash?: string;
-  /** Path B: echoed back to `POST /chat/:name/confirm` as `inputSchemaHash`.
-   * Required to confirm a tool-calling action; absence is a config error. */
+  /** Echo this hash to POST /chat/:name/confirm for both decisions. */
   inputSchemaHash?: string;
   /** Path B: validated, redacted projection for rendering the confirmation. */
   projection?: unknown;
@@ -673,6 +669,7 @@ export interface BuildTurnBodyArgs {
   audience: string;
   locale: string;
   persistence?: 'server' | 'client';
+  /** Prior messages only. The server appends userMessage separately. */
   currentMessages: ChatUiMessage[];
 }
 
@@ -699,9 +696,8 @@ export interface TurnRequestBody {
 /**
  * Builds the POST body for `/chat/:name/turn`.
  *
- * In `client` persistence mode the body carries the last 20 messages plus the
- * about-to-send user message as `clientHistory` — the server has no message
- * content of its own and uses this to give the model conversational context
+ * In `client` persistence mode, `clientHistory` carries the last 20 prior
+ * messages. The server appends `userMessage` when building model context
  * (Decision 0009). Assistant messages also carry their `refusalReason` when
  * applicable so server-side behavioral cooldowns can run without DB state
  * (`defineChat({ persistence: { saveToDb: false } })`). In `server` mode
@@ -721,7 +717,7 @@ export function buildTurnRequestBody(args: BuildTurnBodyArgs): TurnRequestBody {
   if (args.persistence === 'client') {
     const msgs = args.currentMessages;
     const len = msgs.length;
-    const start = len > 19 ? len - 19 : 0;
+    const start = Math.max(0, len - 20);
     const wire: WireHistoryMessage[] = [];
     for (let i = start; i < len; i++) {
       const m = msgs[i];
@@ -732,7 +728,6 @@ export function buildTurnRequestBody(args: BuildTurnBodyArgs): TurnRequestBody {
           : { role: m.role, content: m.content },
       );
     }
-    wire.push({ role: 'user', content: args.userMessage });
     body.clientHistory = wire;
   }
   return body;

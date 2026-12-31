@@ -96,11 +96,8 @@ export function mergePathParamsIntoInput(
 }
 
 export class PathParamCollisionError extends Error {
-  readonly param: string;
-
   constructor(param: string) {
     super(`Path parameter collision for "${param}"`);
     this.name = 'PathParamCollisionError';
-    this.param = param;
   }
 }

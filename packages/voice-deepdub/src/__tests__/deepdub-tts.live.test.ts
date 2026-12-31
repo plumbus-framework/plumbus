@@ -2,16 +2,12 @@ import { createProviderRegistry, createTTSProvider } from '@plumbus/voice';
 import { describe, expect, it } from 'vitest';
 import { DEEPDUB_TTS_REGISTRATION } from '../deepdub-tts.js';
 
-const live = process.env.VOICE_LIVE_TEST === '1';
+const apiKey = process.env.DEEPDUB_API_KEY;
+const voiceId = process.env.DEEPDUB_VOICE_ID;
+const live = process.env.VOICE_LIVE_TEST === '1' && Boolean(apiKey && voiceId);
 
 describe.runIf(live)('Deepdub TTS live smoke', () => {
   it('synthesizes a short utterance when configured', async () => {
-    const apiKey = process.env.DEEPDUB_API_KEY;
-    const voiceId = process.env.DEEPDUB_VOICE_ID;
-    if (!apiKey || !voiceId) {
-      return;
-    }
-
     const registry = createProviderRegistry({
       tts: { deepdub: DEEPDUB_TTS_REGISTRATION },
     });
@@ -38,10 +34,4 @@ describe.runIf(live)('Deepdub TTS live smoke', () => {
     expect(chunks.length).toBeGreaterThan(0);
     expect(chunks.reduce((n, c) => n + c.byteLength, 0)).toBeGreaterThan(0);
   }, 60_000);
-});
-
-describe.skipIf(live)('Deepdub TTS live smoke', () => {
-  it('is skipped unless VOICE_LIVE_TEST=1', () => {
-    expect(process.env.VOICE_LIVE_TEST).not.toBe('1');
-  });
 });

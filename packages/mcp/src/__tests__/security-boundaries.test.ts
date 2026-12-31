@@ -3,6 +3,7 @@ import { createTestContext } from '@plumbus/core/testing';
 import { z } from '@plumbus/core/zod';
 import Fastify from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
+import { mcpTaskEntity } from '../tasks/mcp-task-entity.js';
 import { createMcpJobCompletionSync } from '../tasks/job-completion.js';
 import { createTestMcpServer } from '../testing/create-test-mcp-server.js';
 import { registerMcpOnFastify } from '../transports/http.js';
@@ -109,10 +110,37 @@ it('rejects invalid task input before creating task storage or executing a job',
 
 describe('worker task completion scopes', () => {
   it.each([
+    'completed',
+    'failed',
+  ] as const)('ignores a late %s worker result, even with a stale read', async (result) => {
+    const ctx = createTestContext({ entities: [mcpTaskEntity] });
+    const repo = (ctx.data as Record<string, any>).McpTask;
+    const row = await repo.create({ id: 'job', status: 'working', tenantId: null });
+    const sync = createMcpJobCompletionSync(ctx);
+    await repo.update(row.id, { status: 'cancelled' });
+    vi.spyOn(repo, 'findById').mockResolvedValueOnce(row);
+    await sync(row.id, result, { done: true });
+    expect(await repo.findById(row.id)).toEqual({ ...row, status: 'cancelled' });
+  });
+
+  it('keeps the first worker result and only updates working rows of the job tenant', async () => {
+    const ctx = createTestContext({ entities: [mcpTaskEntity] });
+    const repo = (ctx.data as Record<string, any>).McpTask;
+    await repo.create({ id: 'job', status: 'working', tenantId: 'a' });
+    const sync = createMcpJobCompletionSync(ctx);
+    await sync('job', 'failed', undefined, undefined, 'a');
+    await sync('job', 'completed', { done: true }, undefined, 'a');
+    const row = await repo.findById('job');
+    expect(row.status).toBe('failed');
+    expect(row.errorJson.code).toBe('failed');
+    expect(row.payloadJson).toBeUndefined();
+  });
+
+  it.each([
     undefined,
     'tenant-a',
   ])('binds repositories to job tenant %s and refuses mismatches', async (tenantId) => {
-    const update = vi.fn(async () => ({}));
+    const updateWhere = vi.fn(async () => ({ matched: true }));
     let rowTenant = tenantId;
     const factory = vi.fn((tenantId?: string) => {
       const ctx = createTestContext({
@@ -121,16 +149,19 @@ describe('worker task completion scopes', () => {
       return {
         ...ctx,
         data: {
-          McpTask: { findById: async () => ({ id: 'job', tenantId: rowTenant }), update },
+          McpTask: {
+            findById: async () => ({ id: 'job', tenantId: rowTenant, status: 'working' }),
+            updateWhere,
+          },
         } as any,
       };
     });
     const sync = createMcpJobCompletionSync(factory);
     await sync('job', 'completed', { ok: true }, undefined, tenantId);
     expect(factory).toHaveBeenCalledWith(tenantId);
-    expect(update).toHaveBeenCalledTimes(1);
+    expect(updateWhere).toHaveBeenCalledTimes(1);
     rowTenant = 'different';
     await sync('job', 'completed', {}, undefined, tenantId);
-    expect(update).toHaveBeenCalledTimes(1);
+    expect(updateWhere).toHaveBeenCalledTimes(1);
   });
 });

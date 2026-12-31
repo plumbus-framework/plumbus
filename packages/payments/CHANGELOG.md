@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Retry pending charges, transfers and subscription checkouts with the same request ID. If releasing a claim fails, callers receive the original error and can retry after the 15-minute lease expires.
+- Upgrade the runtime and provider together. Generate and apply the migration for the new nullable subscription checkout fields before enabling retries.
+- Billing operations keep the authenticated tenant when an explicit owner is supplied.
+
 ## 0.3.4 — 2026-12-30
 
 ### Performance

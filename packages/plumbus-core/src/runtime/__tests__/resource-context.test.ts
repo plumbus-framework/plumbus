@@ -67,6 +67,16 @@ beforeEach(() => {
 });
 
 describe('scoped resource context', () => {
+  it('keeps separately discovered capability sets isolated', async () => {
+    const first = await buildResourceContext(options());
+    const other = options();
+    other.resources.capabilities = [];
+    const second = await buildResourceContext(other);
+    expect(first.capabilities.get('interview.privateTurn')).toBe(privateCapability);
+    expect(second.capabilities.get('interview.privateTurn')).toBeUndefined();
+    await Promise.all([first.closeDb(), second.closeDb()]);
+  });
+
   it('retains identity, data, audit, transactional events and capability authorization without opening queues', async () => {
     const runtime = await buildResourceContext(options());
     const deps = runtime.routeConfig.createDependencies(auth);

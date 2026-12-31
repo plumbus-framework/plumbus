@@ -1,95 +1,91 @@
-import { describe, expect, it } from 'vitest';
+import { executeCapability } from '@plumbus/core';
+import { createTestContext, mockAI } from '@plumbus/core/testing';
 import { z } from '@plumbus/core/zod';
-import { createTestContext } from '@plumbus/core/testing';
-import {
-  CapabilityRegistry,
-  buildCapabilityRuntimeDeps,
-  createExecutionContext,
-  defineCapability,
-  executeCapability,
-} from '@plumbus/core';
-import type { ExecutionContext } from '@plumbus/core';
-import { capabilityActionHashV2 } from '../../policy/action-schema-hash.js';
-import { actionGuard } from '../../policy/action-guard.js';
+import { describe, expect, it } from 'vitest';
+import { orderAction } from '../../capabilities/__tests__/order-action.js';
 import { chatConfirmAction } from '../../capabilities/chat-confirm-action.js';
+import { defineChat } from '../../define/defineChat.js';
 import { chatPendingActionRepo } from '../../internal/chat-repos.js';
+import { guardTurn } from '../../policy/__tests__/guard-turn.js';
+import { actionGuard } from '../../policy/action-guard.js';
+import { capabilityActionHashV2 } from '../../policy/action-schema-hash.js';
+import { pendingRow as makePendingRow } from '../../session/__tests__/pending-fixtures.js';
+import type { ChatPendingActionV2 } from '../../session/pending-action-v2.js';
 import { createSession } from '../../session/service.js';
-import type {
-  ChatPendingActionV2,
-  ChatToolResumePayloadV1,
-} from '../../session/pending-action-v2.js';
+import type { Guard } from '../../types/policy.js';
+import { collectTurnEvents } from './collect-turn-events.js';
 
-function ctxWithRegistry(registry: CapabilityRegistry): ExecutionContext {
-  const base = createTestContext();
-  return createExecutionContext({
-    auth: base.auth,
-    data: base.data,
-    events: base.events,
-    audit: base.audit,
-    logger: base.logger,
-    time: base.time,
-    ...buildCapabilityRuntimeDeps(registry),
+function pendingRow(sessionId: string, overrides: Partial<ChatPendingActionV2> = {}) {
+  return makePendingRow(sessionId, {
+    id: '00000000-0000-4000-8000-000000000002',
+    confirmationMessage: 'Ship order?',
+    ...overrides,
   });
 }
 
-function minimalResume(): ChatToolResumePayloadV1 {
-  return {
-    version: 1,
-    chatName: 'help',
-    logicalTurnId: 'lt-1',
-    proposalAssistantTurnId: 'lt-1',
-    toolCallId: 'tc-1',
-    toolName: 'orders.ship',
-    messages: [{ role: 'user', content: 'go' }],
-    counters: {
-      toolRoundsUsed: 0,
-      flowStartsUsed: 0,
-      flowAwaitMsUsed: 0,
-      inputTokensUsed: 0,
-      outputTokensUsed: 0,
-      costUsed: 0,
-    },
-    toolsExecuted: [],
-    sourceRefs: [],
-  };
-}
-
-function pendingRow(
-  sessionId: string,
-  overrides: Partial<ChatPendingActionV2> = {},
-): ChatPendingActionV2 {
-  return {
-    version: 2,
-    id: '00000000-0000-4000-8000-000000000002',
-    sessionId,
-    expectedSessionRevision: 0,
-    capabilityName: 'orders.ship',
-    input: { orderId: 'o-1' },
-    inputSchemaHash: 'hash-a',
-    toolBindingHash: 'bind-a',
-    confirmationMessage: 'Ship order?',
-    status: 'pending',
-    expiresAt: new Date(Date.now() + 60_000).toISOString(),
-    resumePayload: minimalResume(),
-    ...overrides,
-  };
-}
-
 describe('C6 action-confirm matrix', () => {
-  it('uses real core describe + v2 hash binding at claim time', async () => {
-    const cap = defineCapability({
+  it.each([
+    false,
+    true,
+  ])('ignores unlisted model requests and honors trusted guard decisions (guard=%s)', async (custom) => {
+    const cap = orderAction({
       name: 'ship',
-      kind: 'action',
-      domain: 'orders',
+      access: {},
       input: z.object({ orderId: z.string() }),
-      output: z.object({ ok: z.boolean() }),
-      effects: { data: [], events: [], external: [], ai: false },
-      handler: async () => ({ ok: true }),
+      effects: { data: ['orders:write'], events: [], external: [], ai: false },
+    });
+    const ctx = createTestContext({
+      capabilities: [cap],
+      ai: mockAI({
+        generate: {
+          answer: 'Ready.',
+          inScope: true,
+          citedSources: [],
+          requestedAction: {
+            capabilityName: 'orders.ship',
+            input: { orderId: 'model' },
+            confirmationMessage: 'Ship?',
+          },
+        },
+      }),
+    });
+    const sessionId = crypto.randomUUID();
+    const guard: Guard = async () => ({
+      decision: 'require_confirmation',
+      pendingAction: {
+        id: crypto.randomUUID(),
+        sessionId,
+        capabilityName: 'orders.ship',
+        input: { orderId: 'guard' },
+        schemaHash: 'hash',
+        confirmationMessage: 'Ship?',
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        status: 'pending',
+      },
+    });
+    const chat = defineChat({
+      name: 'help',
+      access: {},
+      instructions: ['help'],
+      policy: custom ? { customPostTurn: [guard] } : undefined,
+    });
+    const events = await collectTurnEvents(ctx, chat, { sessionId, userMessage: 'Ship' });
+    expect(events.some((evt) => evt.type === 'turn.failed')).toBe(false);
+    expect(events.filter((evt) => evt.type === 'confirmation_required')).toHaveLength(
+      custom ? 1 : 0,
+    );
+    const pending = await ctx.data.ChatPendingAction?.findMany({ sessionId });
+    expect(pending?.map((row) => row.input)).toEqual(custom ? [{ orderId: 'guard' }] : []);
+  });
+
+  it('keeps an unmarked zero-round proposal decision-only after checking its v2 binding', async () => {
+    const cap = orderAction({
+      name: 'ship',
+      access: {},
+      input: z.object({ orderId: z.string() }),
     });
 
-    const registry = new CapabilityRegistry();
-    registry.register(cap);
-    const ctx = ctxWithRegistry(registry);
+    const ctx = createTestContext({ capabilities: [cap] });
 
     const described = ctx.capabilities.describe?.('orders.ship');
     expect(described).toBeDefined();
@@ -114,11 +110,14 @@ describe('C6 action-confirm matrix', () => {
       toolBindingHash: hash,
       execute: true,
     });
-    expect(result.success).toBe(true);
+    expect(result).toMatchObject({
+      success: true,
+      data: { pendingStatus: 'confirmed', executionStatus: 'not_requested' },
+    });
   });
 
-  it('action-guard blocks when pending cap excludes expired rows', async () => {
-    const ctx = ctxWithRegistry(new CapabilityRegistry());
+  it('action-guard excludes expired rows from the pending cap', async () => {
+    const ctx = createTestContext();
     const session = await createSession(ctx, {
       chatName: 'help',
       userId: ctx.auth.userId ?? 'test-user',
@@ -134,30 +133,21 @@ describe('C6 action-confirm matrix', () => {
       }),
     );
 
-    const verdict = await actionGuard(
-      {
-        sessionId: session.id,
-        userId: ctx.auth.userId ?? 'test-user',
-        ordinal: 0,
-        audience: 'user',
-        locale: 'en',
-      },
-      {
-        ctx,
-        chatName: 'help',
-        policy: {},
-        resolvedSources: new Set(),
-        saveToDb: true,
-        budgetActionsPerSession: 1,
-        modelOutput: {
-          requestedAction: {
-            capabilityName: 'testAction',
-            input: {},
-            confirmationMessage: 'new',
-          },
+    const verdict = await actionGuard(guardTurn(session.id, ctx.auth.userId ?? 'test-user'), {
+      ctx,
+      chatName: 'help',
+      policy: { action: { allowedCapabilities: ['testAction'] } },
+      resolvedSources: new Set(),
+      saveToDb: true,
+      budgetActionsPerSession: 1,
+      modelOutput: {
+        requestedAction: {
+          capabilityName: 'testAction',
+          input: {},
+          confirmationMessage: 'new',
         },
       },
-    );
+    });
 
     expect(verdict.decision).toBe('require_confirmation');
   });

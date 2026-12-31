@@ -48,18 +48,21 @@ function matches(row: Record<string, unknown>, where: SQL | undefined): boolean 
   return true;
 }
 
-function memoryDb(rows: Record<string, unknown>[]) {
+function memoryDb(rows: Record<string, unknown>[], onWaitingLimit?: (limit: number) => void) {
   return {
-    select: vi.fn().mockReturnValue({
+    select: vi.fn((fields?: Record<string, unknown>) => ({
       from: vi.fn().mockReturnValue({
         where: vi.fn().mockImplementation((where: SQL) => {
           const found = rows.filter((row) => matches(row, where));
           return Object.assign(Promise.resolve(found), {
-            limit: (n: number) => Promise.resolve(found.slice(0, n)),
+            limit: (n: number) => {
+              if (fields && 'leaseToken' in fields) onWaitingLimit?.(n);
+              return Promise.resolve(found.slice(0, n));
+            },
           });
         }),
       }),
-    }),
+    })),
     update: vi.fn().mockReturnValue({
       set: vi.fn().mockImplementation((values: Record<string, unknown>) => ({
         where: vi.fn().mockImplementation((where: SQL) => {
@@ -107,6 +110,7 @@ function waitingRow(id: string, tenantId: string | null, actor = 'user-a') {
 function setup(
   rows: Record<string, unknown>[],
   options: { enforceExecutionOwnership?: boolean } = {},
+  onWaitingLimit?: (limit: number) => void,
 ) {
   const registry = new FlowRegistry();
   registry.register(
@@ -121,14 +125,15 @@ function setup(
     }),
   );
   const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+  const db = memoryDb(rows, onWaitingLimit);
   const engine = createFlowEngine({
-    db: memoryDb(rows),
+    db,
     registry,
     logger,
     stepDeps: { executeCapability: vi.fn(), evaluateCondition: () => true },
     ...options,
   });
-  return { engine, registry, logger };
+  return { engine, registry, logger, db };
 }
 
 function envelope(tenantId?: string) {
@@ -194,21 +199,7 @@ describe('event-driven resume is tenant-scoped', () => {
 
   it('the atomic update carries the tenant predicate', async () => {
     const rows = [waitingRow('exec-a', 'tenant-a')];
-    const db = memoryDb(rows);
-    const registry = new FlowRegistry();
-    registry.register(
-      defineFlow({
-        name: 'approval',
-        domain: 'orders',
-        input: z.object({}),
-        steps: [{ name: 'await', type: FlowStepType.Wait, event: 'order.approved' }],
-      }),
-    );
-    const engine = createFlowEngine({
-      db,
-      registry,
-      stepDeps: { executeCapability: vi.fn(), evaluateCondition: () => true },
-    });
+    const { engine, db } = setup(rows);
     await engine.resumeWaitingByEvent('order.approved', {}, { tenantId: 'tenant-a' });
     const setCall = db.update.mock.results[0].value.set.mock.results[0].value;
     const where = render(setCall.where.mock.calls[0][0]);
@@ -232,44 +223,7 @@ describe('event-driven resume is tenant-scoped', () => {
       waitingRow('lim-3', 'tenant-a'),
     ];
     const waitingQueryLimits: number[] = [];
-    const db = memoryDb(rows);
-    const origSelect = db.select;
-    db.select = vi.fn().mockImplementation((fields?: Record<string, unknown>) => {
-      const isWaitingQuery = fields !== undefined && 'leaseToken' in fields;
-      const chain = origSelect();
-      const origFrom = chain.from;
-      chain.from = vi.fn().mockImplementation(() => {
-        const fromChain = origFrom();
-        const origWhere = fromChain.where;
-        fromChain.where = vi.fn().mockImplementation((where: SQL) => {
-          const result = origWhere(where);
-          return Object.assign(result, {
-            limit: (n: number) => {
-              if (isWaitingQuery) waitingQueryLimits.push(n);
-              return result.then((found: Record<string, unknown>[]) => found.slice(0, n));
-            },
-          });
-        });
-        return fromChain;
-      });
-      return chain;
-    });
-
-    const registry = new FlowRegistry();
-    registry.register(
-      defineFlow({
-        name: 'approval',
-        domain: 'orders',
-        input: z.object({}),
-        steps: [{ name: 'await', type: FlowStepType.Wait, event: 'order.approved' }],
-      }),
-    );
-    const engine = createFlowEngine({
-      db,
-      registry,
-      stepDeps: { executeCapability: vi.fn(), evaluateCondition: () => true },
-    });
-
+    const { engine } = setup(rows, {}, (n) => waitingQueryLimits.push(n));
     const resumedAll = await engine.resumeWaitingByEvent(
       'order.approved',
       {},

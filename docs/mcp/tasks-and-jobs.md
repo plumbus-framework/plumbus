@@ -7,12 +7,14 @@ Plumbus exposes `kind: 'job'` capabilities to AI agents using the MCP Tasks mode
 There is no separate `tasks/call` method — task mode is always `tools/call` with `_meta: { taskMetadata: {} }`. The object can be empty; no fields are required.
 
 ```ts
-await client.callTool({
+const result = await client.callTool({
   name: 'reports.generateReport',
   arguments: { scope: 'q1' },
   _meta: { taskMetadata: {}, progressToken: 'report-1' },
 });
 ```
+
+Read the task ID from `result.task.taskId` on both execution paths. For compatibility, queued responses also carry the same task object as JSON in `result.content[0].text`. Task handles, reads, lists and status notifications omit `statusMessage` when the database has no message. A null `ttl` means the task has no automatic expiry.
 
 See the [MCP Tasks specification](https://modelcontextprotocol.io/specification/tasks).
 
@@ -26,7 +28,7 @@ client                          server                          worker
   ├──────────────────────────────▶
   │                              │  createTask → mcp_task row
   │                              ├──▶ dispatchQueuedJob → jobs queue
-  │  CreateTaskResult { taskId } │
+  │  { task: { taskId, ... } }   │
   ◀──────────────────────────────┤
   │                              │              ◀── dequeue + executeCapability
 ```
@@ -39,7 +41,7 @@ client                          server                          worker
   ├──────────────────────────────▶
   │                              │  createTask → mcp_task row
   │                              ├──▶ executeCapability (background)
-  │  CreateTaskResult { taskId } │
+  │  { task: { taskId, ... } }   │
   ◀──────────────────────────────┤
   │                              │              ◀── ctx.progress.report
   │  notifications/progress      │
@@ -143,13 +145,21 @@ If the client does **not** send `_meta.progressToken` on the original `tools/cal
 
 ## Cancellation
 
-`tasks/cancel` sets the task `status='cancelled'` and aborts the running handler via `ctx.signal`. Handlers that honor cancellation check `ctx.signal?.aborted` between work units and return early. The runtime discards the final return value of a cancelled handler.
+For a job running in the same process, `tasks/cancel` changes `working` to `cancelled` and aborts the handler via `ctx.signal`. Handlers should check `ctx.signal?.aborted` between work units and return early. Cancellation cannot undo effects already performed.
+
+The first terminal write wins. If the handler finishes first, cancellation returns the existing outcome. If cancellation wins, the runtime discards late results and errors. Custom task repositories must support atomic [`updateWhere`](../sdk-reference/data-layer.md#updatewhereid-predicate-updates). The built-in PostgreSQL and in-memory repositories support it.
+
+A server with `jobQueue` omits the `tasks.cancel` capability. A cancellation request for a working task with no local handler (including queued jobs and tasks running on another replica) returns JSON-RPC `InvalidRequest` with `task.cancel_unsupported`. The job can still run. Poll `tasks/get` for its outcome.
 
 ## Idempotency keys
 
 A `kind: 'job'` capability may declare an `idempotency` policy. On the **inline** path (no `taskMetadata`) the key is honored like for any action: a retry with the same key returns the stored result. On the **task** path (`_meta.taskMetadata`) the server strips the `idempotencyKey` argument and still refuses calls without a key when `mode: 'required'`, but it does **not** deduplicate: each call creates a new task. A replay would have to return the original task reference rather than a result, which the task model does not support yet. Clients that need at-most-once jobs over tasks should track the `taskId` they received and poll it instead of re-submitting. See [Idempotency](../core-concepts/idempotency.md#limitations).
 
 ## Persistence and TTL
+
+Both `McpTask` entity variants keep tenant scoping enabled. An authenticated caller without a tenant can run a job whose access policy permits it. The task stores SQL `NULL` in `tenant_id` and belongs only to that user in the tenantless namespace. No tenant string is reserved.
+
+**Upgrading an existing table** — before enabling tenantless jobs, run `plumbus migrate generate`, review the migration for `ALTER TABLE "mcp_task" ALTER COLUMN "tenant_id" DROP NOT NULL`, then run `plumbus migrate apply`. Existing tenant IDs stay unchanged. Deployments that only create tenant-bound tasks can keep the old constraint.
 
 Task rows live in the `mcp_task` table. `ttlMs` is reserved for future cleanup; v1 keeps tasks indefinitely. Apps that need cleanup can run a periodic job that deletes `mcp_task` rows older than N days.
 
@@ -167,11 +177,11 @@ Task-mode calls validate capability input and access before creating task rows o
 
 ### Session binding (default: in process memory, optional index migration)
 
-The binding is held in server memory; the `McpTask` columns are unchanged, so existing deployments keep working without migrating. To activate the new `['userId', 'status']` composite index on `mcpTaskEntity` (which speeds up live-task checks), generate and apply a migration (`plumbus migrate generate`, then `plumbus migrate apply`). On large production tables, consider creating the index `CONCURRENTLY` outside a transaction because plain `CREATE INDEX` takes a `SHARE` lock that blocks concurrent writes while the index builds. Sessions are per process too, so multi-instance deployments already need session affinity; a replica that did not create the task does not know the binding and applies the user + tenant check.
+The binding is held in server memory and needs no additional database column. To activate the new `['userId', 'status']` composite index on `mcpTaskEntity` (which speeds up live-task checks), generate and apply a migration (`plumbus migrate generate`, then `plumbus migrate apply`). On large production tables, consider creating the index `CONCURRENTLY` outside a transaction because plain `CREATE INDEX` takes a `SHARE` lock that blocks concurrent writes while the index builds. Sessions are per process too, so multi-instance deployments already need session affinity; a replica that did not create the task does not know the binding and applies the user + tenant check.
 
 - **Clean session end** — client `DELETE`, `sessionIdleTimeoutMs` expiry, or app shutdown: the session's bindings are released and its tasks fall back to the user + tenant check, so a reconnecting client can still collect results.
 - **Eviction caused by another principal** (the server was at `maxSessions` and another user or tenant's `initialize` evicted this idle session): released like a clean end — that principal never had access, and the owner can reconnect and collect results (as in 0.7.3).
-- **Forced eviction by a sibling** (the `initialize` came from the same user + tenant): the tasks stay hidden from every other session — including the sibling that caused the eviction — for `evictedTaskRetentionMs` (option on `registerMcpOnFastify` / `startHttpServer`, default 24 hours), then fall back to the user + tenant check. `evictedTaskRetentionMs: 0` releases them at once (the 0.7.3 behaviour). Bindings retained for evicted sessions are capped at 100,000 per process (earliest evicted released first).
+- **Forced eviction by a sibling** (the `initialize` came from the same user + tenant): the tasks stay hidden from every other session — including the sibling that caused the eviction — for `evictedTaskRetentionMs` (option on `registerMcpOnFastify` / `startHttpServer`, default 24 hours), then fall back to the user + tenant check. Retention starts at eviction. A request at the exact expiry time uses the normal owner and tenant checks. `evictedTaskRetentionMs: 0` releases them at once (the 0.7.3 behaviour). Bindings retained for evicted sessions are capped at 100,000 per process (earliest evicted released first).
 - **Bounded per session.** A session holds at most 1,000 bindings by default (`MAX_LIVE_TASKS_PER_SESSION`); set `McpServerConfig.maxLiveTasksPerSession` (a positive integer, or `Infinity`) to raise it when one session legitimately keeps more long-running tasks open (each costs a small in-memory binding). At the cap, bindings of finished tasks are released first — those whose outcome the session already collected (`tasks/result`, or `tasks/get` of a failed/cancelled task) in collection order, then other finished tasks in the order the server learned they finished — so those tasks fall back to the user + tenant check. In-process tasks are known finished at their terminal transition; queued tasks finish in a worker, so at the cap **every** unfinished queued binding is re-read by id (100 per query). A running task's binding is never released: if every bound task is running, the new `tools/call` fails with JSON-RPC `InvalidRequest` `task.session_capacity: ...` (a failed read also refuses).
 
 ### Durable session binding (opt-in)
@@ -179,7 +189,7 @@ The binding is held in server memory; the `McpTask` columns are unchanged, so ex
 Set `durableTaskSessionBinding: true` on `McpServerConfig` to store the binding on the row, so it holds on every replica and across restarts:
 
 1. Register `mcpTaskEntityWithSessionBinding` **instead of** `mcpTaskEntity` (same `McpTask` name, plus a nullable `sessionBinding` column and composite indexes on `['userId', 'status']` and `['userId', 'sessionBinding']`).
-2. Generate and apply the migration (`plumbus migrate generate`, then `plumbus migrate apply`) — it adds the nullable `sessionBinding` column and the composite indexes (on large production tables, prefer `CREATE INDEX CONCURRENTLY` to avoid blocking concurrent writes).
+2. Generate and apply the migration (`plumbus migrate generate`, then `plumbus migrate apply`) — it adds the nullable `sessionBinding` column and the composite indexes (on large production tables, prefer `CREATE INDEX CONCURRENTLY` to avoid blocking concurrent writes). Check the [tenantless migration](#persistence-and-ttl) separately if upgrading an older table.
 3. Pass `durableTaskSessionBinding: true` in the MCP config.
 
 The column holds `sha256:<hex>` of the creating `mcp-session-id` (a hash, so a reader of the table cannot use it as a session id). Rows without a value (older rows, no session, released) keep the user + tenant check. A clean session end clears the column on that session's rows (best effort; on failure they stay bound); an eviction caused by another principal, or by a sibling with `evictedTaskRetentionMs: 0`, clears it the same way; after a forced eviction by a sibling they stay bound (unreachable from other sessions; `evictedTaskRetentionMs` applies to the in-memory binding only). Enabling the flag without the migration makes task creation in stateful sessions fail with a database error.

@@ -77,6 +77,7 @@ function engineFor(
   capability: ReturnType<typeof saveResult>,
   fenceWrites: boolean,
   db = pg.db,
+  options: { heartbeatMs?: number; leaseMs?: number } = {},
 ) {
   const registry = new FlowRegistry();
   registry.register(
@@ -94,7 +95,8 @@ function engineFor(
     workerId,
     logger,
     // The stalled worker's timers do not run either.
-    flowHeartbeatIntervalMs: 60_000,
+    flowHeartbeatIntervalMs: options.heartbeatMs ?? 60_000,
+    ...(options.leaseMs ? { flowLeaseDurationMs: options.leaseMs } : {}),
     stepDeps: {
       executeCapability: (_name, ctx, input) => executeCapability(capability, ctx, input) as never,
       evaluateCondition: () => true,
@@ -135,6 +137,30 @@ async function stallAndTakeOver(options: {
   expect((await stale.status(executionId)).status).toBe('completed');
   return { outcome, values: rows.map((row) => row.value as string) };
 }
+
+it('persists the child ID reserved by a transactional flow step', async () => {
+  let childId = '';
+  const engine = engineFor(
+    'worker',
+    saveResult('parent', async (ctx) => {
+      const child = await ctx.flows.start('test', {});
+      expect(child.status).toBe('pending');
+      childId = child.id;
+    }),
+    true,
+  );
+  const parent = await engine.start('test', {}, auth, { correlationId: 'trace' });
+  expect((await engine.runNext(parent.id, transactionalContext())).status).toBe('completed');
+  expect(await engine.status(childId)).toMatchObject({ id: childId, status: 'created' });
+  const [child] =
+    await pg.sql`SELECT trigger_event_id, correlation_id, actor, tenant_id FROM flow_executions WHERE id = ${childId}`;
+  expect(child).toMatchObject({
+    trigger_event_id: parent.id,
+    correlation_id: 'trace',
+    actor: auth.userId,
+    tenant_id: auth.tenantId,
+  });
+});
 
 describe('a worker that lost its step while it was stalled', () => {
   it('commits its old result without fencing (the reported problem)', async () => {
@@ -189,28 +215,13 @@ async function runStep(
     onEngine?: (engine: ReturnType<typeof createFlowEngine>, id: string) => void;
   } = {},
 ) {
-  const registry = new FlowRegistry();
-  registry.register(
-    defineFlow({
-      name: 'test',
-      domain: 'test',
-      input: z.object({}),
-      steps: [{ name: 'save', type: 'capability' }],
-      ...(options.fenceWrites ? { fenceWrites: true } : {}),
-    }),
+  const engine = engineFor(
+    'A',
+    capability,
+    options.fenceWrites ?? false,
+    pg.connect({ max: 4 }).db,
+    options,
   );
-  const engine = createFlowEngine({
-    db: pg.connect({ max: 4 }).db,
-    registry,
-    workerId: 'A',
-    logger,
-    flowHeartbeatIntervalMs: options.heartbeatMs ?? 60_000,
-    ...(options.leaseMs ? { flowLeaseDurationMs: options.leaseMs } : {}),
-    stepDeps: {
-      executeCapability: (_name, ctx, input) => executeCapability(capability, ctx, input) as never,
-      evaluateCondition: () => true,
-    },
-  });
   const { id } = await engine.start('test', {}, auth);
   await engine.claimExecution(id);
   options.onEngine?.(engine, id);

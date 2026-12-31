@@ -1,38 +1,10 @@
+import { makeCapability } from '../../testing/__tests__/user-capability.js';
 import { describe, expect, it, vi } from 'vitest';
-import { z } from 'zod';
 import { ProviderAPIError } from '../../ai/provider.js';
-import type { CapabilityContract } from '../../types/capability.js';
 import type { AuthContext } from '../../types/security.js';
 import { executeCapability } from '../capability-executor.js';
 import { createExecutionContext } from '../context-factory.js';
-
-function makeAuth(overrides: Partial<AuthContext> = {}): AuthContext {
-  return {
-    userId: 'user-1',
-    roles: ['admin'],
-    scopes: ['read', 'write'],
-    provider: 'test',
-    tenantId: 'tenant-1',
-    ...overrides,
-  };
-}
-
-function makeCapability(overrides: Partial<CapabilityContract> = {}): CapabilityContract {
-  return {
-    name: 'getUser',
-    kind: 'query',
-    domain: 'users',
-    input: z.object({ id: z.string() }),
-    output: z.object({ id: z.string(), name: z.string() }),
-    effects: { data: ['User'], events: [], external: [], ai: false },
-    access: { roles: ['admin'] },
-    handler: async (_ctx, input) => ({
-      id: input.id,
-      name: 'Test User',
-    }),
-    ...overrides,
-  } as CapabilityContract;
-}
+import { makeAuth } from './auth-fixture.js';
 
 function makeCtx(authOverrides: Partial<AuthContext> = {}) {
   const audit = { record: vi.fn().mockResolvedValue(undefined) };

@@ -1,5 +1,4 @@
 import type {
-  ConsumedLoginTransaction,
   LoginTransactionStore,
   ProtectedLoginTransaction,
   ProtectedSessionRecord,
@@ -52,6 +51,10 @@ export function isMemoryLoginTransactionStore(store: unknown): boolean {
   );
 }
 
+function scopedKey(applicationId: string, hash: string): string {
+  return `${applicationId}:${hash}`;
+}
+
 export function createMemorySessionStore(options?: MemoryStoreOptions): SessionStore {
   const maxEntries = Math.max(1, Math.floor(options?.maxEntries ?? DEFAULT_MAX_MEMORY_ENTRIES));
   const sessions = new Map<string, ProtectedSessionRecord>();
@@ -65,10 +68,6 @@ export function createMemorySessionStore(options?: MemoryStoreOptions): SessionS
    * Lets `makeRoomFor` and `deleteExpired` skip O(N) scans in O(1) when `now < minExpiresAt`.
    */
   let minExpiresAt = Number.POSITIVE_INFINITY;
-
-  function key(applicationId: string, sessionIdHash: string): string {
-    return `${applicationId}:${sessionIdHash}`;
-  }
 
   function users(applicationId: string): GroupIndex {
     let index = usersByApp.get(applicationId);
@@ -128,21 +127,7 @@ export function createMemorySessionStore(options?: MemoryStoreOptions): SessionS
     return deleted;
   }
 
-  /**
-   * Make room for one new session of `record`'s user when the store is full.
-   *
-   * Order:
-   * 1. sweep expired sessions;
-   * 2. evict the oldest session of the *same* application and user;
-   * 3. fair share: a user with no session yet takes the least recently used session of
-   *    the user holding the most sessions in the *same* application, if that user holds
-   *    strictly more than one;
-   * 4. otherwise evict the least recently used session of the *same* application (the
-   *    0.3.2 eviction, scoped to the application);
-   * 5. only when the application holds no session at all (the store is full of other
-   *    applications' sessions) evict the store-wide oldest session (0.3.2 behaviour);
-   * 6. `AuthStoreCapacityError` only if nothing at all can be evicted.
-   */
+  /** Prefer the same user, then the same app. Count evictions, excluding expired sessions. */
   function makeRoomFor(record: ProtectedSessionRecord): number {
     if (sessions.size < maxEntries) return 0;
     sweepExpired(record.createdAt);
@@ -176,7 +161,7 @@ export function createMemorySessionStore(options?: MemoryStoreOptions): SessionS
 
   function insert(record: ProtectedSessionRecord): void {
     const copy = cloneSessionRecord(record);
-    const mapKey = key(copy.applicationId, copy.sessionIdHash);
+    const mapKey = scopedKey(copy.applicationId, copy.sessionIdHash);
     sessions.set(mapKey, copy);
     users(copy.applicationId).add(copy.userLookup, mapKey);
     byApp.add(copy.applicationId, mapKey);
@@ -189,16 +174,12 @@ export function createMemorySessionStore(options?: MemoryStoreOptions): SessionS
   const store: SessionStore & { [MEMORY_SESSION_STORE_BRAND]: true } = {
     [MEMORY_SESSION_STORE_BRAND]: true,
     async create(record) {
-      const mapKey = key(record.applicationId, record.sessionIdHash);
-      if (sessions.has(mapKey)) {
-        removeEntry(mapKey);
-      } else {
-        makeRoomFor(record);
-      }
+      const mapKey = scopedKey(record.applicationId, record.sessionIdHash);
+      if (!removeEntry(mapKey)) makeRoomFor(record);
       insert(record);
     },
     async createWithSessionCap(record, keep) {
-      const mapKey = key(record.applicationId, record.sessionIdHash);
+      const mapKey = scopedKey(record.applicationId, record.sessionIdHash);
       removeEntry(mapKey);
       // Per-user cap first: the user's own oldest sessions make room before the global cap is considered.
       let evicted = evictUserOverflow(
@@ -211,7 +192,7 @@ export function createMemorySessionStore(options?: MemoryStoreOptions): SessionS
       return evicted;
     },
     async getByIdHash(q) {
-      const mapKey = key(q.applicationId, q.sessionIdHash);
+      const mapKey = scopedKey(q.applicationId, q.sessionIdHash);
       const record = sessions.get(mapKey);
       if (!record) return null;
       // Track use so fair-share eviction takes the least recently used session.
@@ -220,7 +201,7 @@ export function createMemorySessionStore(options?: MemoryStoreOptions): SessionS
       return cloneSessionRecord(record);
     },
     async deleteByIdHash(q) {
-      return removeEntry(key(q.applicationId, q.sessionIdHash));
+      return removeEntry(scopedKey(q.applicationId, q.sessionIdHash));
     },
     async deleteForUser(q) {
       const keys = usersByApp.get(q.applicationId)?.members(q.userLookup);
@@ -253,14 +234,6 @@ export function createMemoryLoginTransactionStore(
   /** Client bucket → transaction map keys, oldest first. */
   const byClient = new GroupIndex();
 
-  function key(applicationId: string, stateHash: string): string {
-    return `${applicationId}:${stateHash}`;
-  }
-
-  function bindingKey(applicationId: string, browserBindingHash: string): string {
-    return `${applicationId}:${browserBindingHash}`;
-  }
-
   /** Transactions without a client bucket are each their own bucket. */
   function clientKey(record: ProtectedLoginTransaction, mapKey: string): string {
     return record.clientBucket ? `client:${record.clientBucket}` : `tx:${mapKey}`;
@@ -270,7 +243,7 @@ export function createMemoryLoginTransactionStore(
     const existing = transactions.get(mapKey);
     if (!existing) return false;
     transactions.delete(mapKey);
-    byBinding.remove(bindingKey(existing.applicationId, existing.browserBindingHash), mapKey);
+    byBinding.remove(scopedKey(existing.applicationId, existing.browserBindingHash), mapKey);
     byClient.remove(clientKey(existing, mapKey), mapKey);
     return true;
   }
@@ -317,19 +290,15 @@ export function createMemoryLoginTransactionStore(
     [MEMORY_TRANSACTION_STORE_BRAND]: true,
     supportsClientBucket: true,
     async create(record) {
-      const mapKey = key(record.applicationId, record.stateHash);
-      if (transactions.has(mapKey)) {
-        removeEntry(mapKey);
-      } else {
-        makeRoom(record.createdAt);
-      }
+      const mapKey = scopedKey(record.applicationId, record.stateHash);
+      if (!removeEntry(mapKey)) makeRoom(record.createdAt);
       const copy = cloneLoginTransaction(record);
       transactions.set(mapKey, copy);
-      byBinding.add(bindingKey(copy.applicationId, copy.browserBindingHash), mapKey);
+      byBinding.add(scopedKey(copy.applicationId, copy.browserBindingHash), mapKey);
       byClient.add(clientKey(copy, mapKey), mapKey);
     },
     async consume(q) {
-      const mapKey = key(q.applicationId, q.stateHash);
+      const mapKey = scopedKey(q.applicationId, q.stateHash);
       const record = transactions.get(mapKey);
       if (!record) return null;
       if (record.providerId !== q.providerId) return null;
@@ -339,13 +308,13 @@ export function createMemoryLoginTransactionStore(
         return null;
       }
       removeEntry(mapKey);
-      return cloneLoginTransaction(record) as ConsumedLoginTransaction;
+      return cloneLoginTransaction(record);
     },
     async countForBinding(q) {
-      return byBinding.size(bindingKey(q.applicationId, q.browserBindingHash));
+      return byBinding.size(scopedKey(q.applicationId, q.browserBindingHash));
     },
     async evictOldestForBinding(q) {
-      const keys = byBinding.members(bindingKey(q.applicationId, q.browserBindingHash));
+      const keys = byBinding.members(scopedKey(q.applicationId, q.browserBindingHash));
       if (!keys || keys.size <= q.keep) return 0;
       const rows: ProtectedLoginTransaction[] = [];
       for (const mapKey of keys) {
@@ -355,7 +324,7 @@ export function createMemoryLoginTransactionStore(
       rows.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
       const toDelete = rows.slice(0, Math.max(0, rows.length - q.keep));
       for (const record of toDelete) {
-        removeEntry(key(record.applicationId, record.stateHash));
+        removeEntry(scopedKey(record.applicationId, record.stateHash));
       }
       return toDelete.length;
     },

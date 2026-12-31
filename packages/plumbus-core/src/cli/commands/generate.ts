@@ -1,4 +1,3 @@
-import { assertPathSegment } from '../scaffold-validation.js';
 import { type GeneratedFile, writeGeneratedFiles } from '../scaffold-write.js';
 
 // ── plumbus generate ──
@@ -10,12 +9,10 @@ import type { Command } from 'commander';
 import * as JSONC from 'jsonc-parser';
 import { z } from 'zod';
 import { getCanonicalCapabilityName } from '../../execution/canonical-name.js';
-import { CapabilityRegistry } from '../../execution/capability-registry.js';
+import { generateMcpArtifacts } from '../mcp-artifacts.js';
 import { jobEventType } from '../../jobs/types.js';
-import { buildMcpManifest, isMcpExposed, renderSkillFile } from '../../mcp/index.js';
 import type { CapabilityContract } from '../../types/capability.js';
 import type { EntityDefinition } from '../../types/entity.js';
-import type { CapabilityKind } from '../../types/enums.js';
 import type { EventDefinition } from '../../types/event.js';
 import type { FieldDescriptor } from '../../types/fields.js';
 import type { FlowDefinition } from '../../types/flow.js';
@@ -83,7 +80,6 @@ export function zodTypeToString(schema: z.ZodTypeAny): string {
   if (schema instanceof z.ZodUndefined) return 'undefined';
   if (schema instanceof z.ZodNull) return 'null';
   if (schema instanceof z.ZodAny) return 'any';
-  if (schema instanceof z.ZodUnknown) return 'unknown';
   return 'unknown';
 }
 
@@ -102,24 +98,6 @@ export function generateCapabilityNameType(capabilities: CapabilityContract[]): 
   }
   const names = capabilities.map((c) => `"${getCanonicalCapabilityName(c)}"`).join(' | ');
   return `export type CapabilityName = ${names};`;
-}
-
-/** Generate a union type of all event names */
-export function generateEventNameType(events: EventDefinition[]): string {
-  if (events.length === 0) {
-    return 'export type EventName = never;';
-  }
-  const names = events.map((e) => `"${e.name}"`).join(' | ');
-  return `export type EventName = ${names};`;
-}
-
-/** Generate a union type of all flow names */
-export function generateFlowNameType(flows: FlowDefinition[]): string {
-  if (flows.length === 0) {
-    return 'export type FlowName = never;';
-  }
-  const names = flows.map((f) => `"${f.name}"`).join(' | ');
-  return `export type FlowName = ${names};`;
 }
 
 /**
@@ -214,12 +192,20 @@ export function generatePlumbusDeclaration(
 /** Generate a typed API client function for a capability */
 export function generateClientFunction(cap: CapabilityContract): string {
   const fnName = toCamelCase(cap.name);
-  const kind = cap.kind as CapabilityKind;
+  const pascal = toPascalCase(cap.name);
+  const kind = cap.kind;
+  // Jobs run inline without a queue. A queued job returns an HTTP 202 receipt instead.
+  const resultType =
+    kind === 'job' ? `${pascal}Output | { jobId: string; status: "accepted" }` : `${pascal}Output`;
   const method = kind === 'query' ? 'GET' : 'POST';
   const urlPath = `/api/${cap.domain}/${toKebabCase(cap.name)}`;
 
+  const decodeResponse = `  if (!response.ok) throw new Error(\`Request failed: \${response.status}\`);
+  const { data } = (await response.json()) as { data: ${resultType} };
+  return data;`;
+
   if (method === 'GET') {
-    return `export async function ${fnName}(input: ${toPascalCase(cap.name)}Input): Promise<${toPascalCase(cap.name)}Output> {
+    return `export async function ${fnName}(input: ${pascal}Input): Promise<${resultType}> {
   const params = new URLSearchParams();
   for (const [k, v] of Object.entries(input)) {
     if (v !== undefined && v !== null) params.set(k, String(v));
@@ -229,19 +215,17 @@ export function generateClientFunction(cap: CapabilityContract): string {
     method: "GET",
     headers: { "Content-Type": "application/json" },
   });
-  if (!response.ok) throw new Error(\`Request failed: \${response.status}\`);
-  return response.json() as Promise<${toPascalCase(cap.name)}Output>;
+${decodeResponse}
 }`;
   }
 
-  return `export async function ${fnName}(input: ${toPascalCase(cap.name)}Input): Promise<${toPascalCase(cap.name)}Output> {
+  return `export async function ${fnName}(input: ${pascal}Input): Promise<${resultType}> {
   const response = await fetch("${urlPath}", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
   });
-  if (!response.ok) throw new Error(\`Request failed: \${response.status}\`);
-  return response.json() as Promise<${toPascalCase(cap.name)}Output>;
+${decodeResponse}
 }`;
 }
 
@@ -249,7 +233,7 @@ export function generateClientFunction(cap: CapabilityContract): string {
 export function generateReactHook(cap: CapabilityContract): string {
   const hookName = `use${toPascalCase(cap.name)}`;
   const fnName = toCamelCase(cap.name);
-  const kind = cap.kind as CapabilityKind;
+  const kind = cap.kind;
 
   if (kind === 'query') {
     return `export function ${hookName}(input: ${toPascalCase(cap.name)}Input) {
@@ -289,7 +273,7 @@ export function generateReactHook(cap: CapabilityContract): string {
 
 /** Generate an OpenAPI path entry for a capability */
 export function generateOpenApiPath(cap: CapabilityContract): Record<string, unknown> {
-  const kind = cap.kind as CapabilityKind;
+  const kind = cap.kind;
   const method = kind === 'query' ? 'get' : 'post';
   const urlPath = `/api/${cap.domain}/${toKebabCase(cap.name)}`;
 
@@ -360,28 +344,17 @@ export function generateCapabilityGraphMarkdown(capabilities: CapabilityContract
       lines.push(`  ${sanitizeMermaidId(from)} --> ${sanitizeMermaidId(dep)}`);
     }
 
-    for (const entity of cap.effects.data ?? []) {
-      const targetId = sanitizeMermaidId(`data_${entity}`);
-      ensureNode(targetId, `data:${entity}`);
-      lines.push(`  ${sanitizeMermaidId(from)} -.->|data| ${targetId}`);
-    }
-
-    for (const eventName of cap.effects.events ?? []) {
-      const targetId = sanitizeMermaidId(`event_${eventName}`);
-      ensureNode(targetId, `event:${eventName}`);
-      lines.push(`  ${sanitizeMermaidId(from)} -.->|event| ${targetId}`);
-    }
-
-    for (const flowName of cap.effects.flows ?? []) {
-      const targetId = sanitizeMermaidId(`flow_${flowName}`);
-      ensureNode(targetId, `flow:${flowName}`);
-      lines.push(`  ${sanitizeMermaidId(from)} -.->|flow| ${targetId}`);
-    }
-
-    for (const external of cap.effects.external ?? []) {
-      const targetId = sanitizeMermaidId(`external_${external}`);
-      ensureNode(targetId, `external:${external}`);
-      lines.push(`  ${sanitizeMermaidId(from)} -.->|external| ${targetId}`);
+    for (const [label, targets] of [
+      ['data', cap.effects.data],
+      ['event', cap.effects.events],
+      ['flow', cap.effects.flows],
+      ['external', cap.effects.external],
+    ] as const) {
+      for (const target of targets ?? []) {
+        const targetId = sanitizeMermaidId(`${label}_${target}`);
+        ensureNode(targetId, `${label}:${target}`);
+        lines.push(`  ${sanitizeMermaidId(from)} -.->|${label}| ${targetId}`);
+      }
     }
 
     if (cap.effects.ai) {
@@ -574,14 +547,16 @@ export function generateAll(
   outputFiles.push({ path: 'capability-types.ts', content: capabilityTypesContent });
   generated.push('capability-types.ts');
 
+  const typeImports = capabilities.map(
+    (c) =>
+      `import type { ${toPascalCase(c.name)}Input, ${toPascalCase(c.name)}Output } from "../capability-types.js";`,
+  );
+
   // Client functions
   const clientLines = [
     '// Auto-generated by `plumbus generate` — do not edit',
     '',
-    ...capabilities.map(
-      (c) =>
-        `import type { ${toPascalCase(c.name)}Input, ${toPascalCase(c.name)}Output } from "../capability-types.js";`,
-    ),
+    ...typeImports,
     '',
     ...capabilities.map(generateClientFunction),
   ];
@@ -594,10 +569,7 @@ export function generateAll(
     '// biome-ignore-all lint/correctness/noUnusedImports: generated code',
     '// @ts-nocheck',
     'import { useState, useEffect } from "react";',
-    ...capabilities.map(
-      (c) =>
-        `import type { ${toPascalCase(c.name)}Input, ${toPascalCase(c.name)}Output } from "../capability-types.js";`,
-    ),
+    ...typeImports,
     '',
     ...capabilities.map((c) => {
       const fnName = toCamelCase(c.name);
@@ -647,25 +619,9 @@ export function generateAll(
   });
   generated.push('consumers-manifest.json');
 
-  // MCP manifest + skill files
-  const mcpRegistry = new CapabilityRegistry();
-  const mcpCapabilities: CapabilityContract[] = [];
-  for (const cap of capabilities) {
-    if (isMcpExposed(cap)) {
-      mcpRegistry.register(cap);
-      mcpCapabilities.push(cap);
-    }
-  }
-  const mcpManifest = buildMcpManifest(mcpRegistry);
-  outputFiles.push({ path: 'mcp-manifest.json', content: JSON.stringify(mcpManifest, null, 2) });
-  generated.push('mcp-manifest.json');
-
-  for (const cap of mcpCapabilities) {
-    assertPathSegment(cap.domain);
-    assertPathSegment(cap.name);
-    const skillRelPath = path.join('skills', cap.domain, `${toKebabCase(cap.name)}.md`);
-    outputFiles.push({ path: skillRelPath, content: renderSkillFile(cap) });
-    generated.push(skillRelPath);
+  for (const file of generateMcpArtifacts(capabilities)) {
+    outputFiles.push(file);
+    generated.push(file.path);
   }
 
   // Entity types

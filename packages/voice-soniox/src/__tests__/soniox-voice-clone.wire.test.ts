@@ -18,16 +18,12 @@ describe('Soniox voice cloning', () => {
             options: {
               sonioxClientFactory: () => ({
                 tts: {
-                  generateStream: async function* () {},
                   voices: {
                     async create(options: { name: string }) {
                       return {
                         id: '11111111-1111-1111-1111-111111111111',
                         name: options.name,
                         models: [{ model: 'tts-rt-v1', status: 'processing' }],
-                        isReady() {
-                          return status === 'ready';
-                        },
                       };
                     },
                     async get(id: string) {
@@ -40,21 +36,8 @@ describe('Soniox voice cloning', () => {
                         },
                       };
                     },
-                    async list() {
-                      return { voices: [], next_page_cursor: null };
-                    },
                     async delete(id: string) {
                       deleted.push(id);
-                    },
-                    async recompute(id: string) {
-                      return {
-                        id,
-                        name: 'clone',
-                        models: [{ model: 'tts-rt-v1', status: 'ready' }],
-                        isReady() {
-                          return true;
-                        },
-                      };
                     },
                   },
                 },

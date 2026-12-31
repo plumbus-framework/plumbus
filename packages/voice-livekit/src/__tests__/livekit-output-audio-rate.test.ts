@@ -56,7 +56,14 @@ vi.mock('@livekit/rtc-node', () => {
 });
 
 describe('createRoomTransport output audio rate', () => {
-  it('uses outputAudioFormat for the agent track while keeping mic format separate', async () => {
+  it.each([
+    { outputAudioFormat: 'pcm16;rate=48000;channels=1', sampleRate: 48000, bytes: 960 },
+    { outputAudioFormat: undefined, sampleRate: 16000, bytes: 640 },
+  ])('publishes at $sampleRate Hz with output format $outputAudioFormat', async ({
+    outputAudioFormat,
+    sampleRate,
+    bytes,
+  }) => {
     audioSourceCalls.length = 0;
     audioFrameCalls.length = 0;
 
@@ -69,35 +76,11 @@ describe('createRoomTransport output audio rate', () => {
       room as never,
       'pcm16-16k',
       'agent-voice',
-      'pcm16;rate=48000;channels=1',
+      outputAudioFormat,
     );
+    for (let i = 0; i < 3; i++) await transport.publishAudio?.(new Uint8Array(bytes));
 
-    await transport.publishAudio?.(new Uint8Array(960));
-    await transport.publishAudio?.(new Uint8Array(960));
-    await transport.publishAudio?.(new Uint8Array(960));
-
-    expect(audioSourceCalls).toEqual([{ sampleRate: 48000, channels: 1 }]);
-    expect(audioFrameCalls).toEqual([
-      { sampleRate: 48000, channels: 1 },
-      { sampleRate: 48000, channels: 1 },
-      { sampleRate: 48000, channels: 1 },
-    ]);
-  });
-
-  it('defaults output rate to the transport audioFormat when outputAudioFormat is omitted', async () => {
-    audioSourceCalls.length = 0;
-    audioFrameCalls.length = 0;
-
-    const room = new EventEmitter() as EventEmitter & {
-      localParticipant?: { publishTrack: () => Promise<void> };
-    };
-    room.localParticipant = { publishTrack: async () => {} };
-
-    const transport = createRoomTransport(room as never, 'pcm16-16k', 'agent-voice');
-
-    await transport.publishAudio?.(new Uint8Array(640));
-
-    expect(audioSourceCalls).toEqual([{ sampleRate: 16000, channels: 1 }]);
-    expect(audioFrameCalls).toEqual([{ sampleRate: 16000, channels: 1 }]);
+    expect(audioSourceCalls).toEqual([{ sampleRate, channels: 1 }]);
+    expect(audioFrameCalls).toEqual(Array(3).fill({ sampleRate, channels: 1 }));
   });
 });

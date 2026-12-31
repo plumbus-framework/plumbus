@@ -135,10 +135,8 @@ describe('simulateFlow', () => {
       },
     );
     expect(result.status).toBe(FlowStatus.Completed);
-    // Should have navigated to "proceed" step
-    const stepNames = result.history.map((h) => h.step);
-    expect(stepNames).toContain('check');
-    expect(stepNames).toContain('proceed');
+    // Without an explicit jump the next step still runs after "proceed".
+    expect(result.history.map((h) => h.step)).toEqual(['check', 'proceed', 'fallback']);
   });
 
   it('handles conditional branching (else branch)', async () => {
@@ -150,9 +148,7 @@ describe('simulateFlow', () => {
       },
     );
     expect(result.status).toBe(FlowStatus.Completed);
-    const stepNames = result.history.map((h) => h.step);
-    expect(stepNames).toContain('check');
-    expect(stepNames).toContain('fallback');
+    expect(result.history.map((h) => h.step)).toEqual(['check', 'fallback']);
   });
 
   it('skips delays in simulation', async () => {
@@ -170,23 +166,12 @@ describe('simulateFlow', () => {
     expect(result.history[1]?.step).toBe('waitForApproval');
   });
 
-  it('executes parallel branches', async () => {
-    const result = await simulateFlow(parallelFlow(), {});
-    expect(result.status).toBe(FlowStatus.Completed);
-    const stepNames = result.history.map((h) => h.step);
-    expect(stepNames).toContain('branchA');
-    expect(stepNames).toContain('branchB');
-  });
-
   it('does not double-execute parallel branch steps', async () => {
     const result = await simulateFlow(parallelFlow(), {});
     expect(result.status).toBe(FlowStatus.Completed);
     const stepNames = result.history.map((h) => h.step);
     // fanout + branchA + branchB + merge = 4 entries
     expect(stepNames).toEqual(['fanout', 'branchA', 'branchB', 'merge']);
-    // Branches should appear exactly once each
-    expect(stepNames.filter((n) => n === 'branchA')).toHaveLength(1);
-    expect(stepNames.filter((n) => n === 'branchB')).toHaveLength(1);
   });
 
   it('fails when parallel branch fails', async () => {

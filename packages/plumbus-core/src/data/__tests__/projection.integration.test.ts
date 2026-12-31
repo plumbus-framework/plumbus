@@ -92,6 +92,14 @@ describe('repository field projection', () => {
     expect(full[0]).toMatchObject({ title: 'A', secret: 'first', body: 'unneeded'.repeat(1000) });
   });
 
+  it('matches null equality filters across reads, projections and aggregates', async () => {
+    const query = { deletedAt: null };
+    expect(await repo.findMany(query)).toHaveLength(2);
+    expect(await repo.findManyFields(query, ['title'])).toHaveLength(2);
+    expect(await repo.count(query)).toBe(2);
+    expect(await repo.aggregate(query, { count: true })).toEqual([{ count: 2 }]);
+  });
+
   it('decrypts selected secrets and does not load or decrypt an omitted corrupt secret', async () => {
     expect(await repo.findManyFields({ title: 'A' }, ['secret'])).toEqual([{ secret: 'first' }]);
     await pg.sql`UPDATE projection_document SET secret = 'plumbus:enc:v1:invalid' WHERE title = 'A'`;

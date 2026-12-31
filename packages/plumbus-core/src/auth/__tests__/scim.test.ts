@@ -53,6 +53,16 @@ function createMockRepo(initial: ScimUser[] = []): ScimUserRepository {
 const AUTH = 'Bearer scim-secret-token';
 const BASE_URL = 'https://app.example.com/scim/v2';
 
+function aliceUser(active = true): ScimUser {
+  return {
+    externalId: 'ext-1',
+    userName: 'alice@example.com',
+    displayName: 'Alice',
+    emails: [],
+    active,
+  };
+}
+
 function createService(initial: ScimUser[] = []) {
   const repo = createMockRepo(initial);
   const service = createScimService({ bearerToken: 'scim-secret-token', baseUrl: BASE_URL }, repo);
@@ -123,15 +133,7 @@ describe('SCIM Service', () => {
     });
 
     it('rejects duplicate externalId', async () => {
-      const { service } = createService([
-        {
-          externalId: 'ext-1',
-          userName: 'alice@example.com',
-          displayName: 'Alice',
-          emails: [],
-          active: true,
-        },
-      ]);
+      const { service } = createService([aliceUser()]);
       const result = await service.createUser(AUTH, {
         externalId: 'ext-1',
         userName: 'bob@example.com',
@@ -152,28 +154,16 @@ describe('SCIM Service', () => {
         userName: 'bob@example.com',
       });
       expect(result.status).toBe(201);
-      if ('displayName' in result.body) {
-        expect(result.body.displayName).toBe('bob@example.com');
-      }
+      expect(result.body).toMatchObject({ displayName: 'bob@example.com' });
     });
   });
 
   describe('getUser', () => {
     it('returns user by ID', async () => {
-      const { service } = createService([
-        {
-          externalId: 'ext-1',
-          userName: 'alice@example.com',
-          displayName: 'Alice',
-          emails: [],
-          active: true,
-        },
-      ]);
+      const { service } = createService([aliceUser()]);
       const result = await service.getUser(AUTH, '1');
       expect(result.status).toBe(200);
-      if ('userName' in result.body) {
-        expect(result.body.userName).toBe('alice@example.com');
-      }
+      expect(result.body).toMatchObject({ userName: 'alice@example.com' });
     });
 
     it('returns 404 for missing user', async () => {
@@ -185,15 +175,7 @@ describe('SCIM Service', () => {
 
   describe('replaceUser', () => {
     it('updates all fields and returns 200', async () => {
-      const { service } = createService([
-        {
-          externalId: 'ext-1',
-          userName: 'alice@example.com',
-          displayName: 'Alice',
-          emails: [],
-          active: true,
-        },
-      ]);
+      const { service } = createService([aliceUser()]);
       const result = await service.replaceUser(AUTH, '1', {
         externalId: 'ext-1',
         userName: 'alice-new@example.com',
@@ -202,10 +184,10 @@ describe('SCIM Service', () => {
         active: true,
       });
       expect(result.status).toBe(200);
-      if ('userName' in result.body) {
-        expect(result.body.userName).toBe('alice-new@example.com');
-        expect(result.body.displayName).toBe('Alice New');
-      }
+      expect(result.body).toMatchObject({
+        userName: 'alice-new@example.com',
+        displayName: 'Alice New',
+      });
     });
 
     it('returns 404 for missing user', async () => {
@@ -215,56 +197,93 @@ describe('SCIM Service', () => {
     });
   });
 
+  describe('write validation', () => {
+    it.each(['false', 'False', 0, null])('rejects active=%j on POST and PUT', async (active) => {
+      const { service, repo } = createService([aliceUser(false)]);
+      const body = { externalId: 'ext-2', userName: 'bob@example.com', active };
+      expect((await service.createUser(AUTH, body)).status).toBe(400);
+      expect((await service.replaceUser(AUTH, '1', body)).status).toBe(400);
+      expect(repo.create).not.toHaveBeenCalled();
+      expect(repo.update).not.toHaveBeenCalled();
+    });
+
+    it('keeps false on creation and when active is omitted on replacement', async () => {
+      const { service } = createService();
+      expect((await service.createUser(AUTH, aliceUser(false))).body).toMatchObject({
+        active: false,
+      });
+      expect((await service.replaceUser(AUTH, '1', { displayName: 'Al' })).body).toMatchObject({
+        active: false,
+      });
+    });
+
+    it.each([
+      { Operations: [] },
+      { Operations: [null] },
+      { Operations: [{}] },
+      { Operations: [{ op: 'remove', path: 'active' }] },
+      { Operations: [{ op: 'replace', path: 'active' }] },
+      { Operations: [{ op: 'replace', path: 'active', value: 'false' }] },
+      { Operations: [{ op: 'replace', value: { active: 'False' } }] },
+      { Operations: [{ op: 'replace', value: {} }] },
+      { Operations: [{ op: 'replace', path: 'userName', value: 42 }] },
+      { Operations: [{ op: 'replace', path: 'displayName', value: null }] },
+      { Operations: [{ op: 'replace', path: 'unknown', value: true }] },
+      {
+        Operations: [
+          { op: 'replace', path: 'active', value: false },
+          { op: 'replace', path: 'displayName' },
+        ],
+      },
+    ])('rejects invalid PATCH %j before any write', async (body) => {
+      const { service, repo } = createService([aliceUser(false)]);
+      expect(await service.patchUser(AUTH, '1', body)).toMatchObject({
+        status: 400,
+        body: { status: '400', schemas: ['urn:ietf:params:scim:api:messages:2.0:Error'] },
+      });
+      expect(repo.update).not.toHaveBeenCalled();
+      expect(repo.deactivate).not.toHaveBeenCalled();
+    });
+
+    it('accepts mixed-case replace and boolean activation with and without a path', async () => {
+      const { service, repo } = createService([aliceUser(false)]);
+      const enabled = await service.patchUser(AUTH, '1', {
+        Operations: [
+          { op: 'REPLACE', path: 'active', value: true },
+          { op: 'replace', path: 'userName', value: 'new@example.com' },
+        ],
+      });
+      expect(enabled.body).toMatchObject({ active: true, userName: 'new@example.com' });
+      const disabled = await service.patchUser(AUTH, '1', {
+        Operations: [{ op: 'Replace', value: { active: false } }],
+      });
+      expect(disabled.body).toMatchObject({ active: false });
+      expect(repo.deactivate).toHaveBeenCalledWith('1');
+    });
+  });
+
   describe('patchUser', () => {
     it('deactivates user via SCIM PATCH replace', async () => {
-      const { service } = createService([
-        {
-          externalId: 'ext-1',
-          userName: 'alice@example.com',
-          displayName: 'Alice',
-          emails: [],
-          active: true,
-        },
-      ]);
+      const { service } = createService([aliceUser()]);
       const result = await service.patchUser(AUTH, '1', {
         schemas: ['urn:ietf:params:scim:api:messages:2.0:PatchOp'],
         Operations: [{ op: 'replace', path: 'active', value: false }],
       });
       expect(result.status).toBe(200);
-      if ('active' in result.body) {
-        expect(result.body.active).toBe(false);
-      }
+      expect(result.body).toMatchObject({ active: false });
     });
 
     it('updates displayName via PATCH', async () => {
-      const { service } = createService([
-        {
-          externalId: 'ext-1',
-          userName: 'alice@example.com',
-          displayName: 'Alice',
-          emails: [],
-          active: true,
-        },
-      ]);
+      const { service } = createService([aliceUser()]);
       const result = await service.patchUser(AUTH, '1', {
         Operations: [{ op: 'replace', path: 'displayName', value: 'Alice Updated' }],
       });
       expect(result.status).toBe(200);
-      if ('displayName' in result.body) {
-        expect(result.body.displayName).toBe('Alice Updated');
-      }
+      expect(result.body).toMatchObject({ displayName: 'Alice Updated' });
     });
 
     it('rejects missing Operations array', async () => {
-      const { service } = createService([
-        {
-          externalId: 'ext-1',
-          userName: 'alice@example.com',
-          displayName: 'Alice',
-          emails: [],
-          active: true,
-        },
-      ]);
+      const { service } = createService([aliceUser()]);
       const result = await service.patchUser(AUTH, '1', {});
       expect(result.status).toBe(400);
     });
@@ -280,15 +299,7 @@ describe('SCIM Service', () => {
 
   describe('deleteUser', () => {
     it('deactivates user and returns 204', async () => {
-      const { service, repo } = createService([
-        {
-          externalId: 'ext-1',
-          userName: 'alice@example.com',
-          displayName: 'Alice',
-          emails: [],
-          active: true,
-        },
-      ]);
+      const { service, repo } = createService([aliceUser()]);
       const result = await service.deleteUser(AUTH, '1');
       expect(result.status).toBe(204);
       expect(result.body).toBeUndefined();
@@ -305,13 +316,7 @@ describe('SCIM Service', () => {
   describe('listUsers', () => {
     it('returns paginated user list', async () => {
       const { service } = createService([
-        {
-          externalId: 'ext-1',
-          userName: 'alice@example.com',
-          displayName: 'Alice',
-          emails: [],
-          active: true,
-        },
+        aliceUser(),
         {
           externalId: 'ext-2',
           userName: 'bob@example.com',
@@ -322,11 +327,11 @@ describe('SCIM Service', () => {
       ]);
       const result = await service.listUsers(AUTH, { startIndex: 1, count: 10 });
       expect(result.status).toBe(200);
-      if ('totalResults' in result.body) {
-        expect(result.body.totalResults).toBe(2);
-        expect(result.body.Resources).toHaveLength(2);
-        expect(result.body.startIndex).toBe(1);
-      }
+      expect(result.body).toMatchObject({
+        totalResults: 2,
+        startIndex: 1,
+        Resources: [{ userName: 'alice@example.com' }, { userName: 'bob@example.com' }],
+      });
     });
 
     it('caps count at 200', async () => {

@@ -4,10 +4,10 @@ import { evaluateBudgetPreflight } from '../budget/enforcer.js';
 import { createTurnTimeout, type TurnTimeoutHandle } from '../budget/timeout.js';
 import { resolveContextSources } from '../context/resolver.js';
 import type { TraceRecorder } from '../eval/trace.js';
-import { chatRefusalRecordedEvent, chatTurnCompletedEvent } from '../events/chat-events.js';
+import { chatTurnCompletedEvent } from '../events/chat-events.js';
 import { maybeSummarize } from '../history/summarizer.js';
 import { loadHistoryWindow, selectHistoryWindow } from '../history/window.js';
-import { runBehavioralPostGuard } from '../policy/behavioral-guard.js';
+import { behavioralPostGuard } from '../policy/behavioral-guard.js';
 import { buildNormalizedPending } from '../policy/pending-action-factory.js';
 import { compilePolicy } from '../policy/registry.js';
 import { buildSystemPrompt } from '../prompt/build-system-prompt.js';
@@ -15,7 +15,11 @@ import { chatScopeCheckPrompt } from '../prompt/chat-scope-check.prompt.js';
 import { chatToolRoundPrompt } from '../prompt/chat-tool-round.prompt.js';
 import type { ChatTurnModelOutput } from '../prompt/chat-turn.prompt.js';
 import { chatTurnPrompt } from '../prompt/chat-turn.prompt.js';
-import type { ChatPendingActionV2, ChatToolResumePayloadV1 } from '../session/pending-action-v2.js';
+import {
+  CLIENT_CONFIRMATION_UNSUPPORTED,
+  type ChatPendingActionV2,
+  type ChatToolResumePayloadV1,
+} from '../session/pending-action-v2.js';
 import type { loadSession } from '../session/service.js';
 import { type ChatSessionStore, resolveChatSessionStore } from '../session/session-store.js';
 import type { ChatDefinition } from '../types/chat.js';
@@ -39,8 +43,9 @@ import {
 import type { ChatRegistry } from './chat-registry.js';
 import { clientSafeErrorMessage } from './client-error.js';
 import { type ClientHistoryMessage, capClientHistory } from './constants.js';
-import { ChatEventEmitter, emitterToIterable } from './events.js';
-import { runToolPhase } from './tool-phase.js';
+import { ChatEventEmitter } from './events.js';
+import { guardAnswer } from './guard-answer.js';
+import { runToolPhase, toolAiOverrides } from './tool-phase.js';
 
 export interface RunChatTurnArgs {
   chatDefinition: ChatDefinition;
@@ -106,6 +111,20 @@ const defaultModelOutput = (): ChatTurnModelOutput => ({
   requestedAction: null,
 });
 
+/** Validate the JSON representation core will receive after the action executes.
+ * Keep the validator's input because core parses it again on resume. */
+function snapshotResumeInput(
+  chat: ChatDefinition,
+  input: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  try {
+    const snapshot = JSON.parse(JSON.stringify(input));
+    return (chat.prompt ?? chatTurnPrompt).input.safeParse(snapshot).success ? snapshot : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function hasToolAiOverride(chat: ChatDefinition): boolean {
   if (chat.policy?.toolCalling?.enabled !== true) return false;
   const ai = chat.policy?.toolCalling?.ai;
@@ -155,7 +174,6 @@ export async function* runChatTurn(
   opts?: RunChatTurnOpts,
 ): AsyncIterable<ChatEvent> {
   const emitter = new ChatEventEmitter();
-  const iterable = emitterToIterable(emitter);
   const trace = args.traceRecorder;
 
   // Wrap emit so every event also lands in the trace. Keeps run-turn pipeline
@@ -401,10 +419,8 @@ export async function* runChatTurn(
       let toolPhaseTokensIn = 0;
       let toolPhaseTokensOut = 0;
       let toolPhaseCost = 0;
-      let scopeInScope: boolean | undefined =
-        toolCallingEnabled && !scopePreflightEnabled ? true : undefined;
+      let scopeInScope: boolean | undefined;
       let skipAnswerGeneration = false;
-      let proposalCommitted = false;
       const { preTurnGuards, postTurnGuards } = compilePolicy(policy);
       const turnCtx = {
         sessionId: args.sessionId,
@@ -447,7 +463,7 @@ export async function* runChatTurn(
             } else {
               guardState.lastBudgetOrGuardSignal = 'guardFailure';
             }
-            await runBehavioralPostGuard(turnCtx, guardState);
+            await behavioralPostGuard(turnCtx, guardState);
           }
           emit({
             type: 'turn.failed',
@@ -546,6 +562,117 @@ export async function* runChatTurn(
       let model = 'unknown';
       let provider = 'unknown';
       let cost = 0;
+
+      // Failed turns can still have billable scope and tool calls.
+      const recordTurn = async (
+        assistant: Pick<ChatTurnRow, 'content' | 'inScope' | 'sources' | 'refusalReason'>,
+      ) => {
+        if (!saveToDb) return;
+        await persistTurnPair(
+          sessionStore,
+          ctx,
+          {
+            sessionId: args.sessionId,
+            ...(session.tenantId ? { tenantId: session.tenantId } : {}),
+            ordinal: 0,
+            role: 'user',
+            content: args.userMessage,
+            inScope: true,
+            sources: [],
+            tokensIn: 0,
+            tokensOut: 0,
+            costUsd: 0,
+            model: '',
+            latencyMs: 0,
+            recordedAt: ctx.time.now(),
+            userId: session.userId,
+          },
+          {
+            sessionId: args.sessionId,
+            ...(session.tenantId ? { tenantId: session.tenantId } : {}),
+            ordinal: 0,
+            role: 'assistant',
+            ...assistant,
+            toolsExecuted: toolsExecuted.length > 0 ? toolsExecuted : undefined,
+            tokensIn: usage.tokensIn,
+            tokensOut: usage.tokensOut,
+            costUsd: cost,
+            model,
+            latencyMs: 0,
+            recordedAt: ctx.time.now(),
+            userId: session.userId,
+          },
+          { persistContent: persistence !== 'client' },
+        );
+      };
+
+      const commitProposal = async (
+        pending: ChatPendingActionV2,
+        assistant: Pick<ChatTurnWrite, 'inScope' | 'sources' | 'model' | 'toolsExecuted'>,
+      ) => {
+        const store = resolveConversationStore();
+        if (!store) {
+          return {
+            code: 'chat.storage_unsupported',
+            message:
+              'Confirmations require a conversation store with atomic writes; none was injected',
+          };
+        }
+        const acquired = await store.acquireSessionMutation({
+          sessionId: args.sessionId,
+          ownerToken: crypto.randomUUID(),
+          leaseMs: 30_000,
+        });
+        if (!acquired.acquired) {
+          return { code: 'chat.session_busy', message: 'Session is busy' };
+        }
+        const { lease } = acquired;
+        try {
+          await store.commitProposal({
+            lease,
+            expectedRevision: lease.sessionRevision,
+            userTurn: {
+              role: 'user',
+              content: args.userMessage,
+              inScope: true,
+              sources: [],
+              logicalTurnId: turnId,
+              tokensIn: 0,
+              tokensOut: 0,
+              costUsd: 0,
+              model: '',
+              latencyMs: 0,
+            },
+            assistantTurn: {
+              role: 'assistant',
+              content: pending.confirmationMessage,
+              ...assistant,
+              logicalTurnId: turnId,
+              tokensIn: usage.tokensIn,
+              tokensOut: usage.tokensOut,
+              costUsd: cost,
+              latencyMs: 0,
+              actionRequested: { capabilityName: pending.capabilityName, input: pending.input },
+            },
+            pending: { ...pending, expectedSessionRevision: lease.sessionRevision + 1 },
+          });
+          emit({
+            type: 'confirmation_required',
+            actionId: pending.id,
+            capabilityName: pending.capabilityName,
+            confirmationMessage: pending.confirmationMessage,
+            expiresAt: pending.expiresAt,
+            schemaHash: pending.inputSchemaHash,
+            inputSchemaHash: pending.inputSchemaHash,
+            projection: pending.confirmationProjection,
+          });
+        } finally {
+          await store.releaseSessionMutation({
+            sessionId: args.sessionId,
+            leaseToken: lease.leaseToken,
+          });
+        }
+      };
 
       // Track whether streaming actually delivered a validated `done` payload.
       // We MUST NOT fall back to non-streaming `generateWithUsage` just because
@@ -734,20 +861,51 @@ export async function* runChatTurn(
 
           if (toolPhase.status === 'paused') {
             skipAnswerGeneration = true;
-            if (!saveToDb) {
+            usage = { tokensIn: toolPhaseTokensIn, tokensOut: toolPhaseTokensOut };
+            cost = toolPhaseCost;
+            const pause = toolPhase.pause;
+            const rejectProposal = ({ code, message }: { code: string; message: string }) => {
               emit({
-                type: 'notice',
+                type: 'tool.failed',
+                toolCallId: pause.toolCallId,
+                name: pause.bound.tool.name,
+                kind: pause.bound.kind,
+                code,
+                message,
+              });
+              toolsExecuted = toolsExecuted.map((record) =>
+                record.status === 'confirm_pending' && record.toolCallId === pause.toolCallId
+                  ? { ...record, status: 'not_executed', errorCode: code }
+                  : record,
+              );
+            };
+            if (!saveToDb) {
+              rejectProposal({
                 code: 'chat.tool_arguments_invalid',
                 message: 'Confirmation requires a durable session',
               });
+            } else if (persistence === 'client') {
+              // Refuse before building or handing a transcript to any store.
+              rejectProposal(CLIENT_CONFIRMATION_UNSUPPORTED);
             } else {
-              const pause = toolPhase.pause;
               const sourceRefsForResume: ChatSourceRef[] = resolvedRaw.sourceRefs;
+              const promptInput = snapshotResumeInput(chat, userPayload);
+              if (!promptInput) {
+                const failure = {
+                  code: 'chat.resume_payload_invalid',
+                  message: 'Invalid answer prompt input for confirmation',
+                };
+                rejectProposal(failure);
+                await recordTurn({ content: '', inScope: false, sources: [] });
+                emit({ type: 'turn.failed', ...failure });
+                return;
+              }
               const resumePayload: ChatToolResumePayloadV1 = {
                 version: 1,
                 chatName: chat.name,
                 logicalTurnId: turnId,
                 proposalAssistantTurnId: turnId,
+                proposalKind: 'tool',
                 toolCallId: pause.toolCallId,
                 toolName: pause.bound.tool.name,
                 messages: [
@@ -765,7 +923,15 @@ export async function* runChatTurn(
                 },
                 toolsExecuted: toolPhase.toolsExecuted,
                 sourceRefs: sourceRefsForResume,
-                ...(toolOrchestration === 'agent' ? { agentPromptInput: userPayload } : {}),
+                turnContext: {
+                  audience: turnCtx.audience,
+                  locale: turnCtx.locale,
+                  ordinal,
+                  scopePreflightPassed: scopePreflightEnabled && scopeInScope === true,
+                },
+                ...(toolOrchestration === 'agent'
+                  ? { agentPromptInput: promptInput }
+                  : { stagedPromptInput: promptInput }),
               };
               const built = buildNormalizedPending({
                 ctx,
@@ -780,93 +946,20 @@ export async function* runChatTurn(
                 resumePayload,
               });
               if (!built.ok) {
-                emit({
-                  type: 'notice',
+                rejectProposal({
                   code: built.code,
                   message: 'Requested action could not be prepared',
                 });
               } else {
-                const store = resolveConversationStore();
-                if (!store) {
-                  // Tier-1 store injected without the atomic tier: refuse rather
-                  // than commit a proposal that cannot be made atomic.
-                  emit({
-                    type: 'notice',
-                    code: 'chat.storage_unsupported',
-                    message:
-                      'Confirmations require a conversation store with atomic writes; none was injected',
-                  });
-                } else {
-                  const leaseRes = await store.acquireSessionMutation({
-                    sessionId: args.sessionId,
-                    ownerToken: crypto.randomUUID(),
-                    leaseMs: 30_000,
-                  });
-                  if (!leaseRes.acquired) {
-                    emit({ type: 'notice', code: 'chat.session_busy', message: 'Session is busy' });
-                  } else {
-                    try {
-                      await store.commitProposal({
-                        lease: leaseRes.lease,
-                        expectedRevision: leaseRes.lease.sessionRevision,
-                        userTurn: {
-                          role: 'user',
-                          content: args.userMessage,
-                          inScope: true,
-                          sources: [],
-                          logicalTurnId: turnId,
-                          tokensIn: 0,
-                          tokensOut: 0,
-                          costUsd: 0,
-                          model: '',
-                          latencyMs: 0,
-                        },
-                        assistantTurn: {
-                          role: 'assistant',
-                          content: built.pending.confirmationMessage,
-                          inScope: true,
-                          sources: sourceRefsForResume,
-                          logicalTurnId: turnId,
-                          tokensIn: toolPhaseTokensIn,
-                          tokensOut: toolPhaseTokensOut,
-                          costUsd: toolPhaseCost,
-                          model: '',
-                          latencyMs: 0,
-                          toolsExecuted: toolPhase.toolsExecuted,
-                          actionRequested: {
-                            capabilityName: built.pending.capabilityName,
-                            input: built.pending.input,
-                          },
-                        },
-                        pending: {
-                          ...built.pending,
-                          expectedSessionRevision: leaseRes.lease.sessionRevision + 1,
-                        },
-                      });
-                      emit({
-                        type: 'confirmation_required',
-                        actionId: built.pending.id,
-                        capabilityName: built.pending.capabilityName,
-                        confirmationMessage: built.pending.confirmationMessage,
-                        expiresAt: built.pending.expiresAt,
-                        schemaHash: built.pending.inputSchemaHash,
-                        inputSchemaHash: built.pending.inputSchemaHash,
-                        projection: built.pending.confirmationProjection,
-                      });
-                      proposalCommitted = true;
-                    } finally {
-                      await store.releaseSessionMutation({
-                        sessionId: args.sessionId,
-                        leaseToken: leaseRes.lease.leaseToken,
-                      });
-                    }
-                  }
-                }
+                const failure = await commitProposal(built.pending, {
+                  inScope: true,
+                  sources: sourceRefsForResume,
+                  model: '',
+                  toolsExecuted: toolPhase.toolsExecuted,
+                });
+                if (!failure) return;
+                rejectProposal(failure);
               }
-            }
-            if (proposalCommitted) {
-              emitter.end();
-              return;
             }
           }
 
@@ -890,11 +983,6 @@ export async function* runChatTurn(
         }
       }
 
-      if (proposalCommitted) {
-        emitter.end();
-        return;
-      }
-
       try {
         const stream = skipAnswerGeneration
           ? []
@@ -911,8 +999,8 @@ export async function* runChatTurn(
           // structured-output ChatTurnModelOutput schema, `chunk.text` is the
           // raw JSON serialization in progress (e.g. `{"inScope":false,"answe`)
           // — emitting it would dump JSON into the user-facing message bubble.
-          // We emit one synthetic message.delta with `modelOutput.answer` after
-          // `done` instead. (Token-level streaming of the `answer` field would
+          // We emit one synthetic message.delta after post-turn moderation
+          // instead. (Token-level streaming of the `answer` field would
           // require diffing partial JSON snapshots — out of scope for v0.1.)
           if (chunk.type === 'done') {
             streamCompleted = true;
@@ -965,14 +1053,6 @@ export async function* runChatTurn(
         cost += toolPhaseCost;
       }
 
-      // Emit the user-facing answer text as a single delta — same shape both
-      // paths (streaming + fallback) so applyChatEvent's accumulator produces
-      // clean message content. ALWAYS emit (even when answer is empty) so the
-      // accumulator creates an assistant message that turn.completed can then
-      // tag with inScope/refusalReason. Without this, empty-answer refusals
-      // leave no assistant message in chat-ui state and the refusal bubble
-      // never renders client-side — the user sees nothing despite the server
-      // having recorded a refusal (and the cooldown counter incrementing).
       const perTurnBudget = chat.budget?.perTurn;
       const turnTokens = usage.tokensIn + usage.tokensOut;
       const perTurnTokensExceeded =
@@ -985,46 +1065,8 @@ export async function* runChatTurn(
           ? `Per-turn token cap exceeded (${perTurnBudget?.tokens})`
           : `Per-turn cost cap exceeded (${perTurnBudget?.costUsd})`;
         guardState.lastBudgetOrGuardSignal = 'budget';
-        if (saveToDb) {
-          await persistTurnPair(
-            sessionStore,
-            ctx,
-            {
-              sessionId: args.sessionId,
-              ...(session.tenantId ? { tenantId: session.tenantId } : {}),
-              ordinal: 0,
-              role: 'user',
-              content: args.userMessage,
-              inScope: true,
-              sources: [],
-              tokensIn: 0,
-              tokensOut: 0,
-              costUsd: 0,
-              model: '',
-              latencyMs: 0,
-              recordedAt: ctx.time.now(),
-              userId: session.userId,
-            },
-            {
-              sessionId: args.sessionId,
-              ...(session.tenantId ? { tenantId: session.tenantId } : {}),
-              ordinal: 0,
-              role: 'assistant',
-              content: '',
-              inScope: false,
-              sources: [],
-              tokensIn: usage.tokensIn,
-              tokensOut: usage.tokensOut,
-              costUsd: cost,
-              model,
-              latencyMs: 0,
-              recordedAt: ctx.time.now(),
-              userId: session.userId,
-            },
-            { persistContent: persistence !== 'client' },
-          );
-        }
-        await runBehavioralPostGuard(turnCtx, guardState);
+        await recordTurn({ content: '', inScope: false, sources: [] });
+        await behavioralPostGuard(turnCtx, guardState);
         emit({
           type: 'notice',
           code: 'chat.budget_exceeded',
@@ -1039,201 +1081,82 @@ export async function* runChatTurn(
         return;
       }
 
-      emit({ type: 'message.delta', text: modelOutput.answer ?? '' });
+      const guarded = await guardAnswer({
+        turnCtx,
+        state: guardState,
+        guards: postTurnGuards,
+        output: modelOutput,
+        sourceRefs: resolvedRaw.sourceRefs,
+        scopePreflightPassed: toolCallingEnabled && scopePreflightEnabled && scopeInScope === true,
+        emit,
+        trace,
+      });
+      const { answer: finalAnswer, citedSourceRefs } = guarded;
+      // Even an empty refusal needs a delta to create the UI's assistant message.
+      emit({ type: 'message.delta', text: finalAnswer });
 
-      guardState.modelOutput = modelOutput as unknown as Record<string, unknown>;
-      if (toolCallingEnabled && guardState.modelOutput) {
-        // Tools replace requestedAction in Path B; strip it so action-guard is a no-op.
-        guardState.modelOutput.requestedAction = null;
-      }
-      trace?.recordModelOutput(guardState.modelOutput);
-
-      // Persist only the sources the model actually cited (validated by the
-      // provenance guard above), not every source we retrieved. The retrieved
-      // set is debugging data; the cited set is the audit trail.
-      const allowedHandles = guardState.resolvedSources ?? new Set<string>();
-      const citedHandles: string[] = Array.isArray(guardState.modelOutput?.citedSources)
-        ? (guardState.modelOutput.citedSources as string[]).filter((id) => allowedHandles.has(id))
-        : [];
-      const citedSourceRefs: ChatSourceRef[] = resolvedRaw.sourceRefs.filter((src) =>
-        citedHandles.includes(src.id),
-      );
-
-      for (const guard of postTurnGuards) {
-        const verdict = await guard(turnCtx, guardState);
-        trace?.recordGuard(guard.name || 'anonymous', verdict);
-        if (verdict.decision === 'block') {
-          if (verdict.emit) emit(verdict.emit as ChatEvent);
-          if (
-            verdict.reason === 'provenance_missing' ||
-            verdict.reason === 'provenance_insufficient' ||
-            verdict.reason === 'action_budget_exceeded'
-          ) {
-            guardState.lastBudgetOrGuardSignal = 'budget';
-          } else {
-            guardState.lastBudgetOrGuardSignal = 'guardFailure';
-          }
-          if (verdict.reason === 'out_of_scope') {
-            await ctx.events.emit(chatRefusalRecordedEvent.name, {
-              chatName: chat.name,
-              sessionId: args.sessionId,
-              refusalReason:
-                typeof modelOutput.refusalReason === 'string'
-                  ? modelOutput.refusalReason
-                  : 'off_topic',
-            });
-          }
-        }
-        if (verdict.decision === 'require_confirmation') {
-          if (!saveToDb) {
-            // Pending actions require DB durability (defineChat already rejects
-            // saveToDb:false + allowedCapabilities). Defensive skip.
+      let proposalCommitted = false;
+      for (const va of guarded.confirmations) {
+        if (!saveToDb) {
+          // Pending actions require DB durability (defineChat already rejects
+          // saveToDb:false + allowedCapabilities). Defensive skip.
+          emit({
+            type: 'notice',
+            code: 'chat.tool_arguments_invalid',
+            message: 'Confirmation requires a durable session',
+          });
+        } else if (persistence === 'client') {
+          emit({ type: 'notice', ...CLIENT_CONFIRMATION_UNSUPPORTED });
+        } else {
+          const binding = await resolveToolBinding(ctx, 'capability', va.capabilityName);
+          const resumePayload: ChatToolResumePayloadV1 = {
+            version: 1,
+            chatName: chat.name,
+            logicalTurnId: turnId,
+            proposalAssistantTurnId: turnId,
+            proposalKind: 'action',
+            toolCallId: va.id,
+            toolName: va.capabilityName,
+            messages: [{ role: 'user', content: args.userMessage }],
+            counters: {
+              toolRoundsUsed: 0,
+              flowStartsUsed: 0,
+              flowAwaitMsUsed: 0,
+              inputTokensUsed: usage.tokensIn,
+              outputTokensUsed: usage.tokensOut,
+              costUsed: cost,
+            },
+            toolsExecuted: [],
+            sourceRefs: citedSourceRefs,
+          };
+          const built = buildNormalizedPending({
+            ctx,
+            sessionId: args.sessionId,
+            expectedSessionRevision: session.revision ?? 0,
+            capabilityName: va.capabilityName,
+            rawInput: va.input,
+            confirmationMessage: va.confirmationMessage,
+            bindingInputSchemaHash: binding.ok ? binding.inputSchemaHash : undefined,
+            toolBindingHash: binding.ok ? binding.toolBindingHash : undefined,
+            ttlMs: 15 * 60 * 1000,
+            resumePayload,
+          });
+          if (!built.ok) {
+            // C3: no pending, no confirmation_required — one safe observation.
             emit({
               type: 'notice',
-              code: 'chat.tool_arguments_invalid',
-              message: 'Confirmation requires a durable session',
+              code: built.code,
+              message: 'Requested action could not be prepared',
             });
           } else {
-            const va = verdict.pendingAction;
-            const binding = await resolveToolBinding(ctx, 'capability', va.capabilityName);
-            const resumePayload: ChatToolResumePayloadV1 = {
-              version: 1,
-              chatName: chat.name,
-              logicalTurnId: turnId,
-              proposalAssistantTurnId: turnId,
-              toolCallId: va.id,
-              toolName: va.capabilityName,
-              messages: [{ role: 'user', content: args.userMessage }],
-              counters: {
-                toolRoundsUsed: 0,
-                flowStartsUsed: 0,
-                flowAwaitMsUsed: 0,
-                inputTokensUsed: usage.tokensIn,
-                outputTokensUsed: usage.tokensOut,
-                costUsed: cost,
-              },
-              toolsExecuted: [],
-              sourceRefs: citedSourceRefs,
-            };
-            const built = buildNormalizedPending({
-              ctx,
-              sessionId: args.sessionId,
-              expectedSessionRevision: session.revision ?? 0,
-              capabilityName: va.capabilityName,
-              rawInput: va.input,
-              confirmationMessage: va.confirmationMessage,
-              bindingInputSchemaHash: binding.ok ? binding.inputSchemaHash : undefined,
-              toolBindingHash: binding.ok ? binding.toolBindingHash : undefined,
-              ttlMs: 15 * 60 * 1000,
-              resumePayload,
+            const failure = await commitProposal(built.pending, {
+              inScope: guarded.inScope,
+              sources: citedSourceRefs,
+              model,
             });
-            if (!built.ok) {
-              // C3: no pending, no confirmation_required — one safe observation.
-              emit({
-                type: 'notice',
-                code: built.code,
-                message: 'Requested action could not be prepared',
-              });
-            } else {
-              const store = resolveConversationStore();
-              if (!store) {
-                // Tier-1 store injected without the atomic tier: refuse rather
-                // than commit a proposal that cannot be made atomic.
-                emit({
-                  type: 'notice',
-                  code: 'chat.storage_unsupported',
-                  message:
-                    'Confirmations require a conversation store with atomic writes; none was injected',
-                });
-              } else {
-                const leaseRes = await store.acquireSessionMutation({
-                  sessionId: args.sessionId,
-                  ownerToken: crypto.randomUUID(),
-                  leaseMs: 30_000,
-                });
-                if (!leaseRes.acquired) {
-                  emit({ type: 'notice', code: 'chat.session_busy', message: 'Session is busy' });
-                } else {
-                  try {
-                    await store.commitProposal({
-                      lease: leaseRes.lease,
-                      expectedRevision: leaseRes.lease.sessionRevision,
-                      userTurn: {
-                        role: 'user',
-                        content: args.userMessage,
-                        inScope: true,
-                        sources: [],
-                        logicalTurnId: turnId,
-                        tokensIn: 0,
-                        tokensOut: 0,
-                        costUsd: 0,
-                        model: '',
-                        latencyMs: 0,
-                      },
-                      assistantTurn: {
-                        role: 'assistant',
-                        content: built.pending.confirmationMessage,
-                        inScope: modelOutput.inScope,
-                        sources: citedSourceRefs,
-                        logicalTurnId: turnId,
-                        tokensIn: usage.tokensIn,
-                        tokensOut: usage.tokensOut,
-                        costUsd: cost,
-                        model,
-                        latencyMs: 0,
-                        actionRequested: {
-                          capabilityName: built.pending.capabilityName,
-                          input: built.pending.input,
-                        },
-                      },
-                      pending: {
-                        ...built.pending,
-                        expectedSessionRevision: leaseRes.lease.sessionRevision + 1,
-                      },
-                    });
-                    emit({
-                      type: 'confirmation_required',
-                      actionId: built.pending.id,
-                      capabilityName: built.pending.capabilityName,
-                      confirmationMessage: built.pending.confirmationMessage,
-                      expiresAt: built.pending.expiresAt,
-                      schemaHash: built.pending.inputSchemaHash,
-                      inputSchemaHash: built.pending.inputSchemaHash,
-                      projection: built.pending.confirmationProjection,
-                    });
-                    proposalCommitted = true;
-                  } finally {
-                    await store.releaseSessionMutation({
-                      sessionId: args.sessionId,
-                      leaseToken: leaseRes.lease.leaseToken,
-                    });
-                  }
-                }
-              }
-            }
+            if (failure) emit({ type: 'notice', ...failure });
+            else proposalCommitted = true;
           }
-        }
-      }
-
-      // Scope coherence (Path B): the answer phase already passed the preflight
-      // scope gate. If it contradicts with `off_topic`, coerce back to in-scope.
-      // Only when a preflight actually ran: with `scopePreflight: false` the
-      // answer's own `off_topic` is the only scope decision, so it stands
-      // (coercing it left an empty, in-scope answer). NEVER coerce
-      // `unsafe`/`pii_request` in either direction — honor those.
-      if (
-        toolCallingEnabled &&
-        scopePreflightEnabled &&
-        scopeInScope === true &&
-        modelOutput.refusalReason === 'off_topic'
-      ) {
-        modelOutput = { ...modelOutput, inScope: true, refusalReason: null };
-        if (guardState.modelOutput) {
-          guardState.modelOutput = {
-            ...guardState.modelOutput,
-            inScope: true,
-            refusalReason: null,
-          };
         }
       }
 
@@ -1242,56 +1165,12 @@ export async function* runChatTurn(
         return;
       }
 
-      const finalAnswer =
-        typeof guardState.modelOutput?.answer === 'string'
-          ? guardState.modelOutput.answer
-          : modelOutput.answer;
-
-      // Ephemeral mode: no chat_session anchor row exists, so we can't FK
-      // chat_turn rows to it. Cost still flows to onAICostRecorded via the AI
-      // service's AICostContext (independent of this code path). Behavioral
-      // state lives in clientHistory which the client re-sends each turn.
-      if (saveToDb && !proposalCommitted) {
-        await persistTurnPair(
-          sessionStore,
-          ctx,
-          {
-            sessionId: args.sessionId,
-            ...(session.tenantId ? { tenantId: session.tenantId } : {}),
-            ordinal: 0,
-            role: 'user',
-            content: args.userMessage,
-            inScope: true,
-            sources: [],
-            tokensIn: 0,
-            tokensOut: 0,
-            costUsd: 0,
-            model: '',
-            latencyMs: 0,
-            recordedAt: ctx.time.now(),
-            userId: session.userId,
-          },
-          {
-            sessionId: args.sessionId,
-            ...(session.tenantId ? { tenantId: session.tenantId } : {}),
-            ordinal: 0,
-            role: 'assistant',
-            content: finalAnswer,
-            inScope: modelOutput.inScope,
-            refusalReason: modelOutput.refusalReason ?? undefined,
-            sources: citedSourceRefs,
-            toolsExecuted: toolsExecuted.length > 0 ? toolsExecuted : undefined,
-            tokensIn: usage.tokensIn,
-            tokensOut: usage.tokensOut,
-            costUsd: cost,
-            model,
-            latencyMs: 0,
-            recordedAt: ctx.time.now(),
-            userId: session.userId,
-          },
-          { persistContent: persistence !== 'client' },
-        );
-      }
+      await recordTurn({
+        content: finalAnswer,
+        inScope: guarded.inScope,
+        refusalReason: guarded.refusalReason ?? undefined,
+        sources: citedSourceRefs,
+      });
 
       await ctx.events.emit(chatTurnCompletedEvent.name, {
         chatName: chat.name,
@@ -1306,8 +1185,8 @@ export async function* runChatTurn(
         cost,
         model,
         provider,
-        inScope: modelOutput.inScope,
-        refusalReason: modelOutput.refusalReason ?? null,
+        inScope: guarded.inScope,
+        refusalReason: guarded.refusalReason ?? null,
         sources: citedSourceRefs,
       });
     } catch (err) {
@@ -1320,7 +1199,7 @@ export async function* runChatTurn(
     }
   })();
 
-  yield* iterable;
+  for await (const event of emitter) yield event;
 }
 
 export interface ResumeToolLoopArgs {
@@ -1332,7 +1211,10 @@ export interface ResumeToolLoopArgs {
   logicalTurnId: string;
   emit: (evt: ChatEvent) => void;
   signal?: AbortSignal;
-  /** Restored server-owned prompt fields for agent orchestration. */
+  sessionId: string;
+  sessionStore?: ChatSessionStore;
+  turnContext?: ChatToolResumePayloadV1['turnContext'];
+  /** Restored server-owned fields for either orchestration mode. */
   promptInput?: Record<string, unknown>;
 }
 
@@ -1352,26 +1234,11 @@ export type ResumeToolLoopResult =
   | {
       kind: 'failed';
       failure: ChatTurnFailedEvent;
-    }
-  | {
-      kind: 'paused';
-      newPending: ChatPendingActionV2;
-      assistantTurn: ChatTurnWrite;
-      confirmation: {
-        actionId: string;
-        capabilityName: string;
-        confirmationMessage: string;
-        expiresAt: string;
-        inputSchemaHash: string;
-        projection?: unknown;
-      };
-      sourceRefs: ChatSourceRef[];
-      toolsExecuted: ToolExecutionRecord[];
     };
 
 /**
- * Continuation driver after a confirmed tool: resume the bounded tool phase from
- * restored messages/counters, then run the answer phase. Mutates `counters` in place.
+ * Generate and moderate one answer after a confirmed tool. No further tool
+ * calls or confirmations are allowed. Mutates `counters` in place.
  */
 export async function resumeToolLoop(
   ctx: ExecutionContext,
@@ -1384,24 +1251,33 @@ export async function resumeToolLoop(
   if (compatibilityFailure) {
     return { kind: 'failed', failure: compatibilityFailure };
   }
+  // Pre-snapshot v1 rows still have the native transcript. Recover what we can
+  // without retrieving new context or running another tool round.
+  const legacySession = args.turnContext
+    ? undefined
+    : await resolveChatSessionStore(args.sessionStore).loadSession(ctx, args.sessionId);
+  const audience = args.turnContext?.audience ?? legacySession?.audience ?? '';
+  const locale = args.turnContext?.locale ?? legacySession?.locale ?? '';
+  const userMessage =
+    args.messages.filter((message) => message.role === 'user').at(-1)?.content ?? '';
+  const handles = args.sourceRefs.map((src) => src.id);
   const gen = await ctx.ai.generateWithUsage({
     prompt: promptName,
-    input:
-      agentOrchestration && args.promptInput
-        ? args.promptInput
-        : { userMessage: 'Continue after tool execution' },
+    input: args.promptInput ?? {
+      userMessage,
+      systemPrompt: buildSystemPrompt({
+        chatInstructions: (chat.instructions ?? []).join('\n'),
+        audience,
+        locale,
+        replyLocale: chat.policy?.reply?.locale,
+        scopeDescription: chat.policy?.scope?.description,
+        resolvedContext: { items: [], sources: args.sourceRefs, estimatedTokens: 0 },
+        allowedSourceHandles: handles,
+      }),
+    },
     messages: args.messages,
     ...(agentOrchestration ? { outputValidation: 'none' as const } : {}),
-    ...(chat.policy?.toolCalling?.ai?.provider
-      ? { provider: chat.policy.toolCalling.ai.provider }
-      : {}),
-    ...(chat.policy?.toolCalling?.ai?.model ? { model: chat.policy.toolCalling.ai.model } : {}),
-    ...(chat.policy?.toolCalling?.ai?.reasoning !== undefined
-      ? { reasoning: chat.policy.toolCalling.ai.reasoning }
-      : {}),
-    ...(chat.policy?.toolCalling?.ai?.reasoningEffort !== undefined
-      ? { reasoningEffort: chat.policy.toolCalling.ai.reasoningEffort }
-      : {}),
+    ...toolAiOverrides(chat.policy?.toolCalling?.ai),
     signal: args.signal,
     costContext: { serviceArea: 'chat', operationName: `chat.${chat.name}.resume` },
   });
@@ -1414,11 +1290,42 @@ export async function resumeToolLoop(
   args.counters.inputTokensUsed += gen.usage?.inputTokens ?? 0;
   args.counters.outputTokensUsed += gen.usage?.outputTokens ?? 0;
   args.counters.costUsed += gen.cost ?? 0;
+  const policy = chat.policy ?? {};
+  const guarded = await guardAnswer({
+    turnCtx: {
+      sessionId: args.sessionId,
+      ordinal: args.turnContext?.ordinal ?? 0,
+      userId: ctx.auth.userId ?? '',
+      tenantId: ctx.auth.tenantId,
+      audience,
+      locale,
+      userMessage,
+      signal: args.signal ?? new AbortController().signal,
+      traceId: args.logicalTurnId,
+      contextTokenBudget: chat.budget?.contextTokens,
+      applyDefaultAudienceFilter: policy.audience !== undefined,
+    },
+    state: {
+      ctx,
+      chatName: chat.name,
+      policy,
+      resolvedSources: new Set(handles),
+      saveToDb: true,
+      sessionStore: args.sessionStore,
+      budgetActionsPerSession: chat.budget?.actions?.perSession,
+    },
+    guards: compilePolicy(policy).postTurnGuards,
+    output: modelOutput,
+    sourceRefs: args.sourceRefs,
+    scopePreflightPassed: args.turnContext?.scopePreflightPassed ?? false,
+    emit: args.emit,
+  });
+  // Only the guarded answer is consumed. A custom guard cannot start a nested confirmation.
   return {
     kind: 'answer',
-    answer: modelOutput.answer ?? '',
-    inScope: modelOutput.inScope !== false,
-    refusalReason: modelOutput.refusalReason ?? null,
+    answer: guarded.answer,
+    inScope: guarded.inScope !== false,
+    refusalReason: guarded.refusalReason ?? null,
     model: gen.model ?? 'unknown',
     provider: gen.provider ?? 'unknown',
     usage: {
@@ -1426,7 +1333,7 @@ export async function resumeToolLoop(
       tokensOut: gen.usage?.outputTokens ?? 0,
     },
     cost: gen.cost ?? 0,
-    sourceRefs: args.sourceRefs,
+    sourceRefs: guarded.citedSourceRefs,
     toolsExecuted: args.toolsExecuted,
   };
 }

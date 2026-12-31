@@ -1,47 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import type {
-  ChatPendingActionV2,
-  ChatToolResumePayloadV1,
-} from '../../session/pending-action-v2.js';
+import { pendingRow as makePendingRow } from '../../session/__tests__/pending-fixtures.js';
 import { createInMemoryChatConversationStore } from '../in-memory-conversation-store.js';
 
-function minimalResume(): ChatToolResumePayloadV1 {
-  return {
-    version: 1,
-    chatName: 'help',
-    logicalTurnId: 'lt-1',
-    proposalAssistantTurnId: 'lt-1',
-    toolCallId: 'tc-1',
-    toolName: 'orders.ship',
-    messages: [{ role: 'user', content: 'go' }],
-    counters: {
-      toolRoundsUsed: 0,
-      flowStartsUsed: 0,
-      flowAwaitMsUsed: 0,
-      inputTokensUsed: 0,
-      outputTokensUsed: 0,
-      costUsed: 0,
-    },
-    toolsExecuted: [],
-    sourceRefs: [],
-  };
-}
-
-function pending(sessionId: string): ChatPendingActionV2 {
-  return {
-    version: 2,
+function pending(sessionId: string) {
+  return makePendingRow(sessionId, {
     id: '00000000-0000-4000-8000-000000000201',
-    sessionId,
     expectedSessionRevision: 1,
-    capabilityName: 'orders.ship',
-    input: { orderId: 'o-1' },
-    inputSchemaHash: 'hash-a',
-    toolBindingHash: 'bind-a',
-    confirmationMessage: 'Ship?',
-    status: 'pending',
-    expiresAt: new Date(Date.now() + 60_000).toISOString(),
-    resumePayload: minimalResume(),
-  };
+  });
 }
 
 describe('createInMemoryChatConversationStore', () => {

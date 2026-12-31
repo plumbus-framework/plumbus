@@ -12,11 +12,6 @@ import { runCapability } from './run-capability.js';
 
 // ── Access Policy Assertions ──
 
-export interface AccessTestResult {
-  allowed: boolean;
-  reason?: string;
-}
-
 /** Assert that a given auth context IS allowed by an access policy */
 export function assertAccessAllowed(policy: AccessPolicy | undefined, auth: AuthContext): void {
   const result = evaluateAccess(policy, auth);
@@ -135,11 +130,7 @@ export function assertValidationError(result: CapabilityResult): void {
   if (result.success) {
     throw new Error('Expected validation error but capability succeeded');
   }
-  if (result.error.code !== 'validation') {
-    throw new Error(
-      `Expected "validation" error but got "${result.error.code}": ${result.error.message}`,
-    );
-  }
+  assertPlumbusError(result, 'validation');
 }
 
 /** Assert a capability result is a specific error code */

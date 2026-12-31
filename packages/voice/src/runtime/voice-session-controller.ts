@@ -4,6 +4,7 @@ import type { ExecutionContext } from '@plumbus/core';
 import type { STTProvider, STTProviderTranscriptEvent } from '../providers/base/stt-provider.js';
 import type { TTSProvider } from '../providers/base/tts-provider.js';
 import type { TransportProvider } from '../providers/base/transport-provider.js';
+import { estimateVoiceTurnCost } from '../cost/estimate-voice-turn-cost.js';
 import type { VoiceSessionBudget } from '../cost/session-budget.js';
 import {
   normalizeAudioFrame,
@@ -21,10 +22,14 @@ import {
   analyzePcm16Levels,
   resolvePcm16InputGainOptions,
 } from './pcm-input-gain.js';
-import { runVoiceTurn } from './run-turn.js';
+import { readBrainProjectId, runVoiceTurn } from './run-turn.js';
 import { resetTransportAudioOutput } from './streaming-turn-pipeline.js';
 import { VOICE_TURN_SUPERSEDED_REASON } from './turn-superseded.js';
-import { recordDirectUtteranceCost } from './record-provider-usage.js';
+import {
+  type DirectUtteranceCostOperation,
+  recordDirectUtteranceCost,
+  recordProviderUsage,
+} from './record-provider-usage.js';
 import {
   createVoiceRuntimeSession,
   setVoiceSessionState,
@@ -90,6 +95,8 @@ export interface VoiceSessionControllerOptions {
   onEvent: (event: VoiceEvent) => Promise<void> | void;
   onAudioChunk?: (chunk: Uint8Array) => Promise<void> | void;
   onActivity?: () => void;
+  /** Serialized transports take ownership of admitted turns so interrupts can follow. */
+  onControlTurn?: (turn: Promise<void>) => void;
   brainInput?: Record<string, unknown>;
 }
 
@@ -101,6 +108,7 @@ export class VoiceSessionController {
   #turnInFlight = false;
   #repairInFlight = false;
   #directSpeakInFlight = false;
+  #directSpeakAbort?: AbortController;
   #pendingTranscript: string | undefined;
   #pendingLanguage: string | undefined;
   #pendingConfidence: number | undefined;
@@ -130,10 +138,10 @@ export class VoiceSessionController {
   #backchannelInFlight = false;
   #backchannelAbort?: AbortController;
   #backchannelTimer?: ReturnType<typeof setTimeout>;
-  #cachedSessionAudioFormatSpec?: ReturnType<typeof parseAudioFormatSpec>;
+  readonly #cachedSessionAudioFormatSpec: ReturnType<typeof parseAudioFormatSpec>;
   #cachedSourceContentType?: string;
   #cachedSourceFormatSpec?: ReturnType<typeof parseAudioFormatSpec>;
-  #cachedGainOptions?: ReturnType<typeof resolvePcm16InputGainOptions>;
+  readonly #cachedGainOptions: ReturnType<typeof resolvePcm16InputGainOptions>;
   #cachedWireSampleRate?: number;
   #cachedWireChannels?: number;
   #cachedWireContentType?: string;
@@ -169,41 +177,51 @@ export class VoiceSessionController {
   }
 
   async #connectServerStt(): Promise<void> {
-    if (this.sttMode === 'client' || this.#sttConnected) {
-      return;
-    }
-
     const context = await resolveSttContext(this.options.ctx, this.options.voice, {
       sessionId: this.session.id,
       input: this.options.brainInput,
       language: this.#getSessionLanguage(),
     });
     if (this.#disposed) return;
-    await this.options.sttProvider.connect?.({
-      sessionId: this.session.id,
-      context,
-      onTranscript: async (event) => {
-        await this.#handleServerTranscript(event);
-      },
-      onEndpoint: async () => {
-        await this.#handleEndpoint();
-      },
-      onError: async () => {
-        if (this.#disposed) return;
-        this.#clearServerTurnTimer();
-        this.#clearEndpointGraceTimer();
-        // Do not promote an unfinished transcript to a final answer.
-        try {
-          await this.options.onEvent({
-            type: 'error',
-            code: 'voice.stt_failed',
-            message: 'Speech recognition stopped; review the captured text before reconnecting.',
-          });
-        } finally {
-          await this.dispose();
-        }
-      },
-    });
+    try {
+      await this.options.sttProvider.connect?.({
+        sessionId: this.session.id,
+        context,
+        onTranscript: async (event) => {
+          await this.#handleServerTranscript(event);
+        },
+        onEndpoint: async () => {
+          await this.#handleEndpoint();
+        },
+        onError: async () => {
+          if (this.#disposed) return;
+          this.#clearServerTurnTimer();
+          this.#clearEndpointGraceTimer();
+          // Do not promote an unfinished transcript to a final answer.
+          try {
+            await this.options.onEvent({
+              type: 'error',
+              code: 'voice.stt_failed',
+              message: 'Speech recognition stopped; review the captured text before reconnecting.',
+            });
+          } finally {
+            await this.dispose();
+          }
+        },
+      });
+    } catch (error) {
+      await recordProviderUsage(
+        this.options.ctx,
+        this.options.sttProvider,
+        this.options.sttProvider.capabilities.execution === 'server',
+        {
+          projectId: readBrainProjectId(this.options.brainInput),
+          sessionId: this.session.id,
+          stt: this.options.voice.stt,
+        },
+      );
+      throw error;
+    }
     this.#sttConnected = true;
 
     const endpointOnly = this.#serverEndpointIsReliable();
@@ -315,7 +333,7 @@ export class VoiceSessionController {
           // with no hook): the transcript stands — proceed with the turn.
         }
         this.#resetListeningWindow();
-        await this.runTurn();
+        await this.#startControlTurn();
       }
       return;
     }
@@ -499,40 +517,25 @@ export class VoiceSessionController {
 
   #backchannelPhrasesForLanguage(language?: string): string[] {
     const configured = this.options.voice.stt.options?.backchannelPhrases;
+    const candidates: unknown[] = [];
     if (Array.isArray(configured)) {
-      const phrases = configured.filter((value): value is string => typeof value === 'string');
-      const trimmed = phrases.map((phrase) => phrase.trim()).filter((phrase) => phrase.length > 0);
-      if (trimmed.length > 0) {
-        return trimmed;
-      }
-      return [...DEFAULT_BACKCHANNEL_PHRASES];
-    }
-
-    if (configured && typeof configured === 'object' && !Array.isArray(configured)) {
+      candidates.push(configured);
+    } else if (configured && typeof configured === 'object') {
       const map = configured as Record<string, unknown>;
       const prefix = language?.trim().toLowerCase().slice(0, 2);
-      const candidates: unknown[] = [];
-      if (prefix) {
-        candidates.push(map[prefix]);
-      }
+      if (prefix) candidates.push(map[prefix]);
       candidates.push(map.default);
-      for (const value of Object.values(map)) {
-        candidates.push(value);
-      }
-      for (const candidate of candidates) {
-        if (!Array.isArray(candidate)) {
-          continue;
-        }
-        const phrases = candidate.filter((value): value is string => typeof value === 'string');
-        const trimmed = phrases
-          .map((phrase) => phrase.trim())
-          .filter((phrase) => phrase.length > 0);
-        if (trimmed.length > 0) {
-          return trimmed;
-        }
-      }
+      for (const value of Object.values(map)) candidates.push(value);
     }
 
+    for (const candidate of candidates) {
+      if (!Array.isArray(candidate)) continue;
+      const phrases = candidate
+        .filter((value): value is string => typeof value === 'string')
+        .map((phrase) => phrase.trim())
+        .filter((phrase) => phrase.length > 0);
+      if (phrases.length > 0) return phrases;
+    }
     return [...DEFAULT_BACKCHANNEL_PHRASES];
   }
 
@@ -633,6 +636,7 @@ export class VoiceSessionController {
       return;
     }
 
+    if (!this.#checkTtsBudget(phrase)) return this.#reportTtsBudgetExceeded();
     this.#backchannelInFlight = true;
     this.#backchannelAbort = new AbortController();
     const abortSignal = this.#backchannelAbort.signal;
@@ -645,19 +649,13 @@ export class VoiceSessionController {
     });
 
     try {
-      await speakDirectUtterance({
-        text: phrase,
-        ttsProvider: this.options.ttsProvider,
-        transportProvider: this.options.transportProvider,
-        onEvent: this.options.onEvent,
-        onAudioChunk: this.options.onAudioChunk,
+      await this.#speakAuxiliaryTts('voice.backchannel', phrase, {
         abortSignal,
         emitAssistantText: false,
         announcePlaying: false,
       });
       if (!abortSignal.aborted && !this.#disposed) {
         this.#lastBackchannelAt = Date.now();
-        await this.#recordAuxiliaryTtsCost(phrase, 'voice.backchannel');
       }
     } finally {
       if (this.#backchannelAbort?.signal === abortSignal) {
@@ -839,8 +837,7 @@ export class VoiceSessionController {
       await this.options.onEvent(createAgentStateEvent('Listening'));
     }
 
-    const sessionFormat =
-      this.#cachedSessionAudioFormatSpec ?? parseAudioFormatSpec(this.session.audioFormat);
+    const sessionFormat = this.#cachedSessionAudioFormatSpec;
     let sourceFormat = sessionFormat;
     if (contentType && contentType !== this.session.audioFormat) {
       if (contentType === this.#cachedSourceContentType && this.#cachedSourceFormatSpec) {
@@ -857,8 +854,7 @@ export class VoiceSessionController {
       { ...targetFormat, format: 'pcm16' },
     );
 
-    const gainOptions =
-      this.#cachedGainOptions ?? resolvePcm16InputGainOptions(this.options.voice.stt.options);
+    const gainOptions = this.#cachedGainOptions;
     const inputLevels = analyzePcm16Levels(normalized.data);
 
     const gained =
@@ -966,23 +962,62 @@ export class VoiceSessionController {
     return typeof language === 'string' ? language : undefined;
   }
 
-  #getBrainProjectId(): string | undefined {
-    const projectId = this.options.brainInput?.projectId;
-    return typeof projectId === 'string' && projectId.length > 0 ? projectId : undefined;
+  #checkTtsBudget(text: string): boolean {
+    const { ttsCostUsd } = estimateVoiceTurnCost({
+      voice: this.options.voice,
+      ttsModels: this.options.ttsProvider.capabilities.knownModels,
+      estimatedResponseCharacters: text.length,
+      estimatedAudioInputSeconds: 0,
+    });
+    try {
+      this.options.ctx.ai.checkProviderCostBudget({ estimatedCostUsd: ttsCostUsd });
+    } catch {
+      return false;
+    }
+    return true;
   }
 
-  async #recordAuxiliaryTtsCost(
-    text: string,
-    operationName: 'voice.backchannel' | 'voice.hearing_repair' | 'voice.replay',
-  ): Promise<void> {
-    await recordDirectUtteranceCost(this.options.ctx, {
-      text,
-      projectId: this.#getBrainProjectId(),
-      sessionId: this.session.id,
-      operationName,
-      tts: this.options.voice.tts,
-      provider: this.options.voice.tts.provider,
+  async #reportTtsBudgetExceeded(): Promise<void> {
+    await this.options.onEvent({
+      type: 'error',
+      code: 'voice.session_budget_exceeded',
+      message: 'Voice synthesis exceeds the AI budget',
     });
+  }
+
+  async #speakAuxiliaryTts(
+    operationName: DirectUtteranceCostOperation,
+    text: string,
+    options: {
+      abortSignal: AbortSignal;
+      ttsParams?: unknown;
+      emitAssistantText?: boolean;
+      announcePlaying?: boolean;
+    },
+  ): Promise<void> {
+    if (options.abortSignal.aborted || this.#disposed) return;
+    let completed = false;
+    try {
+      await speakDirectUtterance({
+        ...options,
+        text,
+        ttsProvider: this.options.ttsProvider,
+        transportProvider: this.options.transportProvider,
+        onEvent: this.options.onEvent,
+        onAudioChunk: this.options.onAudioChunk,
+      });
+      completed = !options.abortSignal.aborted && !this.#disposed;
+    } finally {
+      await recordDirectUtteranceCost(this.options.ctx, {
+        text,
+        projectId: readBrainProjectId(this.options.brainInput),
+        sessionId: this.session.id,
+        operationName,
+        tts: this.options.voice.tts,
+        ttsProvider: this.options.ttsProvider,
+        completed,
+      });
+    }
   }
 
   /**
@@ -1050,7 +1085,10 @@ export class VoiceSessionController {
       return;
     }
 
+    if (!this.#checkTtsBudget(utterance.text)) return this.#reportTtsBudgetExceeded();
     this.#repairInFlight = true;
+    const abort = new AbortController();
+    this.#directSpeakAbort = abort;
     this.#listening = false;
 
     try {
@@ -1061,17 +1099,12 @@ export class VoiceSessionController {
       });
       setVoiceSessionState(this.session, 'Synthesizing');
       await this.options.onEvent(createAgentStateEvent('Synthesizing'));
-      await speakDirectUtterance({
-        text: utterance.text,
-        ttsProvider: this.options.ttsProvider,
-        transportProvider: this.options.transportProvider,
-        onEvent: this.options.onEvent,
-        onAudioChunk: this.options.onAudioChunk,
-        abortSignal: this.#turnAbort?.signal,
+      await this.#speakAuxiliaryTts('voice.hearing_repair', utterance.text, {
+        abortSignal: abort.signal,
         ttsParams: utterance.ttsParams,
       });
-      await this.#recordAuxiliaryTtsCost(utterance.text, 'voice.hearing_repair');
     } finally {
+      if (this.#directSpeakAbort === abort) this.#directSpeakAbort = undefined;
       this.#repairInFlight = false;
       const queued = this.#turnQueuedWhileInFlight;
       this.#turnQueuedWhileInFlight = false;
@@ -1096,11 +1129,15 @@ export class VoiceSessionController {
       return;
     }
 
+    if (!this.#checkTtsBudget(text)) return this.#reportTtsBudgetExceeded();
+
     if (this.#turnInFlight) {
       await this.bargeIn('Client replay interrupted active turn');
     }
 
     this.#directSpeakInFlight = true;
+    const abort = new AbortController();
+    this.#directSpeakAbort = abort;
     this.#listening = false;
 
     try {
@@ -1112,16 +1149,12 @@ export class VoiceSessionController {
         sessionId: this.session.id,
       });
       const mappedTone = mapDeliveryToneForProvider(this.options.ttsProvider, resolvedTone);
-      await speakDirectUtterance({
-        text,
-        ttsProvider: this.options.ttsProvider,
-        transportProvider: this.options.transportProvider,
-        onEvent: this.options.onEvent,
-        onAudioChunk: this.options.onAudioChunk,
+      await this.#speakAuxiliaryTts('voice.replay', text, {
+        abortSignal: abort.signal,
         ttsParams: mappedTone.providerParams,
       });
-      await this.#recordAuxiliaryTtsCost(text, 'voice.replay');
     } finally {
+      if (this.#directSpeakAbort === abort) this.#directSpeakAbort = undefined;
       this.#directSpeakInFlight = false;
       if (this.continuousMode) {
         setVoiceSessionState(this.session, 'Listening');
@@ -1132,6 +1165,7 @@ export class VoiceSessionController {
   }
 
   async handleControlMessage(payload: Record<string, unknown>): Promise<void> {
+    if (this.#disposed) return;
     this.options.onActivity?.();
     const type = typeof payload.type === 'string' ? payload.type : '';
 
@@ -1195,8 +1229,15 @@ export class VoiceSessionController {
     }
 
     if (type === 'ptt.up') {
-      await this.runTurn(payload);
+      await this.#startControlTurn(payload);
     }
+  }
+
+  #startControlTurn(payload?: Record<string, unknown>): Promise<void> | void {
+    if (this.#disposed) return;
+    const turn = this.runTurn(payload);
+    if (!this.options.onControlTurn) return turn;
+    this.options.onControlTurn(turn);
   }
 
   async bargeIn(reason = 'User interrupted assistant playback'): Promise<void> {
@@ -1210,6 +1251,7 @@ export class VoiceSessionController {
     this.#clearEndpointGraceTimer();
     this.#clearDeferredEndpointTranscript();
     this.#clearBackchannelState();
+    this.#directSpeakAbort?.abort();
 
     if (!this.#turnInFlight) {
       this.#pendingTranscript = undefined;
@@ -1249,7 +1291,7 @@ export class VoiceSessionController {
   }
 
   async runTurn(payload: Record<string, unknown> = {}): Promise<void> {
-    if (this.#turnInFlight) {
+    if (this.#disposed || this.#turnInFlight) {
       return;
     }
 
@@ -1279,8 +1321,10 @@ export class VoiceSessionController {
         pendingLanguage ?? (typeof payload.language === 'string' ? payload.language : undefined);
       const input =
         typeof payload.input === 'object' && payload.input !== null
-          ? (payload.input as Record<string, unknown>)
-          : undefined;
+          ? { ...(payload.input as Record<string, unknown>) }
+          : {};
+      // Control frames cannot supply identity or override server-owned brain context.
+      for (const key of ['projectId', 'sessionId', 'tenantId', 'userId']) delete input[key];
 
       for await (const _event of runVoiceTurn(this.options.ctx, {
         voiceDefinition: this.options.voice,
@@ -1292,8 +1336,8 @@ export class VoiceSessionController {
           this.options.voice.stt.provider === 'web-speech' ? 'client-stt' : 'server-stt',
         language,
         input: {
-          ...(this.options.brainInput ?? {}),
           ...input,
+          ...this.options.brainInput,
         },
         sttProvider: this.options.sttProvider,
         ttsProvider: this.options.ttsProvider,
@@ -1302,20 +1346,18 @@ export class VoiceSessionController {
         abortSignal,
         supersededTurnId,
         onEvent: async (event) => {
+          if (abortSignal.aborted) return;
           if (event.type === 'agent.state') {
             setVoiceSessionState(this.session, event.state);
             if (event.state === 'Synthesizing' || event.state === 'Playing') {
               this.#turnWriting = false;
             }
           }
-          // A superseded turn may still emit while its brain unwinds; its
-          // events must not reach the client after the replacement started.
-          if (abortSignal.reason === VOICE_TURN_SUPERSEDED_REASON) return;
           await this.options.onEvent(event);
         },
         onAudioChunk: this.options.onAudioChunk,
         onAssistantDelta: async (delta) => {
-          if (abortSignal.reason === VOICE_TURN_SUPERSEDED_REASON) return;
+          if (abortSignal.aborted) return;
           await this.options.onEvent({ type: 'assistant.delta', text: delta });
         },
       })) {
@@ -1371,6 +1413,7 @@ export class VoiceSessionController {
     this.#clearEndpointGraceTimer();
     this.#clearDeferredEndpointTranscript();
     this.#clearBackchannelState();
+    this.#directSpeakAbort?.abort();
     this.#turnAbort?.abort();
     await this.options.sttProvider.disconnect?.();
     await this.options.ttsProvider.flush?.();
@@ -1390,6 +1433,7 @@ export class VoiceSessionController {
     this.#clearServerTurnTimer();
     this.#clearDeferredEndpointTranscript();
     this.#clearBackchannelState();
+    this.#directSpeakAbort?.abort();
     this.#turnAbort?.abort();
     setVoiceSessionState(this.session, 'Idle');
     await this.options.onEvent({

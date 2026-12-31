@@ -4,7 +4,6 @@
 // payment method the client saved. Amounts and your platform fee are decided
 // here on the server, never by the browser.
 
-import { randomUUID } from 'node:crypto';
 import type { ExecutionContext } from '@plumbus/core';
 import { defineCapability } from '@plumbus/core';
 import { z } from '@plumbus/core/zod';
@@ -16,24 +15,18 @@ import {
   cancelOpen,
   captureHeld,
   checkoutOptions,
-  emitChargeCreated,
-  emitChargeStatus,
-  insertCharge,
+  checkChargeRequest,
+  createOrResumeCharge,
+  findChargeRequest,
   itemsTotal,
   refundCharge as refundChargeEngine,
-  sendCharge,
 } from '../runtime/charge-engine.js';
-import { canonicalJson, type ClientInput, ensureClient, findClient } from '../runtime/clients.js';
+import { ensureClient, findClient } from '../runtime/clients.js';
+import { creationPending } from '../runtime/pending-creation.js';
+import { charges, clients, paymentMethods, refunds } from '../runtime/repos.js';
 import {
-  charges,
-  clients,
-  findOne,
-  isPendingProviderId,
-  paymentMethods,
-  refunds,
-} from '../runtime/repos.js';
-import {
-  canTakePayments,
+  requireReadyMerchant,
+  requireCurrency,
   chargeView,
   computePlatformFee,
   feeMerchant,
@@ -45,11 +38,7 @@ import {
   sellerRouting,
 } from '../runtime/runtime.js';
 import type { ChargeItem, CheckoutOptions, CustomAmount } from '../types/provider.js';
-import type {
-  PaymentChargeRow,
-  PaymentClientRow,
-  PaymentMerchantAccountRow,
-} from '../types/records.js';
+import type { PaymentChargeRow, PaymentMerchantAccountRow } from '../types/records.js';
 import {
   amountSchema,
   chargeStatusSchema,
@@ -144,57 +133,6 @@ export function createChargeCapabilities(runtime: PaymentsRuntime) {
     };
   }
 
-  async function requireReadyMerchant(ctx: ExecutionContext) {
-    const { owner, merchant } = await requireOwnMerchant(ctx, runtime);
-    if (!canTakePayments(runtime, merchant)) {
-      throw ctx.errors.conflict('This payment account cannot take payments yet', {
-        reason: 'payments_charges_disabled',
-        status: merchant.status,
-      });
-    }
-    return { owner, merchant };
-  }
-
-  function requireCurrency(ctx: ExecutionContext, currency: string) {
-    if (config.currencies && !config.currencies.includes(currency)) {
-      throw ctx.errors.validation(`Charges in ${currency} are not supported`, {
-        reason: 'payments_currency_not_allowed',
-      });
-    }
-  }
-
-  /** The same requestId must mean the same charge: what, how, for whom, metadata. */
-  async function sameChargeRequest(
-    ctx: ExecutionContext,
-    existing: PaymentChargeRow,
-    wanted: Pick<
-      ChargeRequest,
-      | 'items'
-      | 'currency'
-      | 'description'
-      | 'collection'
-      | 'capture'
-      | 'saveMethod'
-      | 'customAmount'
-    > & { metadata?: Record<string, string>; client?: ClientInput; clientId?: string | null },
-    party: ChargeParty,
-  ): Promise<boolean> {
-    const sameWhat =
-      itemsKey(existing.items ?? []) === itemsKey(wanted.items) &&
-      existing.currency === wanted.currency &&
-      existing.description === wanted.description &&
-      (existing.collection ?? 'checkout') === wanted.collection &&
-      (existing.capture ?? 'automatic') === wanted.capture &&
-      (existing.saveMethod ?? false) === wanted.saveMethod &&
-      (existing.customAmount ?? false) === (wanted.customAmount !== null) &&
-      canonicalJson(existing.metadata ?? {}) === canonicalJson(wanted.metadata ?? {});
-    if (!sameWhat) return false;
-    if (wanted.clientId !== undefined) return existing.clientId === wanted.clientId;
-    if (!wanted.client) return existing.clientId == null;
-    const client = await findClient(ctx, clientScope(party), wanted.client);
-    return client !== null && client.id === existing.clientId;
-  }
-
   function clientScope(party: ChargeParty) {
     return {
       tenantId: party.tenantId,
@@ -202,83 +140,6 @@ export function createChargeCapabilities(runtime: PaymentsRuntime) {
       onPlatform: party.routing.flow !== 'direct',
       owner: party.owner,
     };
-  }
-
-  /** Return, or finish, the charge an earlier call with this requestId made. */
-  async function existingForRequest(
-    ctx: ExecutionContext,
-    party: ChargeParty,
-    requestId: string,
-    wanted: Parameters<typeof sameChargeRequest>[2],
-    request: () => Promise<ChargeRequest>,
-  ): Promise<{ charge: PaymentChargeRow; created: false } | null> {
-    const existing = await findOne(charges(ctx), {
-      tenantId: party.tenantId,
-      merchantAccountId: party.merchant?.id ?? null,
-      requestId,
-    });
-    if (!existing) return null;
-    if (!(await sameChargeRequest(ctx, existing, wanted, party))) {
-      throw ctx.errors.conflict('requestId was already used for a different charge', {
-        reason: 'payments_request_id_reused',
-      });
-    }
-    if (!isPendingProviderId(existing.providerChargeId))
-      return { charge: existing, created: false };
-    // Saved, but the provider call never finished (a crash or a lost response): finish
-    // it now. A page the first attempt may have opened is never shown to anyone, and
-    // its webhooks no longer match this charge.
-    const now = ctx.time.now();
-    const refreshed =
-      existing.collection === 'checkout'
-        ? await charges(ctx).update(existing.id, {
-            expiresAt: new Date(now.getTime() + config.checkout.expiresAfterMinutes * 60_000),
-          })
-        : existing;
-    const { row, matched } = await sendCharge(
-      ctx,
-      runtime,
-      party,
-      refreshed,
-      await request(),
-      `plumbus-charge:${existing.id}:${randomUUID()}`,
-    );
-    await emitChargeCreated(ctx, row, party.merchant);
-    if (matched) await emitChargeStatus(ctx, row, 'open', party.merchant);
-    return { charge: row, created: false };
-  }
-
-  /** Save, send, and announce a charge; a rejected provider call leaves no row. */
-  async function createAndSend(
-    ctx: ExecutionContext,
-    party: ChargeParty,
-    request: ChargeRequest,
-  ): Promise<{ charge: PaymentChargeRow; created: boolean }> {
-    let row: PaymentChargeRow;
-    try {
-      row = await insertCharge(ctx, runtime, party, request);
-    } catch (err) {
-      // A concurrent call with the same requestId inserted first: return its charge.
-      const winner = request.requestId
-        ? await findOne(charges(ctx), {
-            tenantId: party.tenantId,
-            merchantAccountId: party.merchant?.id ?? null,
-            requestId: request.requestId,
-          })
-        : null;
-      if (winner) return { charge: winner, created: false };
-      throw err;
-    }
-    let sent: Awaited<ReturnType<typeof sendCharge>>;
-    try {
-      sent = await sendCharge(ctx, runtime, party, row, request, `plumbus-charge:${row.id}`);
-    } catch (err) {
-      await charges(ctx).delete(row.id);
-      throw err;
-    }
-    await emitChargeCreated(ctx, sent.row, party.merchant);
-    if (sent.matched) await emitChargeStatus(ctx, sent.row, 'open', party.merchant);
-    return { charge: sent.row, created: true };
   }
 
   const createCharge = defineCapability({
@@ -326,8 +187,8 @@ export function createChargeCapabilities(runtime: PaymentsRuntime) {
       includeOutput: ['created'],
     },
     async handler(ctx, input) {
-      const { owner, merchant } = await requireReadyMerchant(ctx);
-      requireCurrency(ctx, input.currency);
+      const { owner, merchant } = await requireReadyMerchant(ctx, runtime);
+      requireCurrency(ctx, config, input.currency);
       const items = chargeItems(ctx, input);
       const collection = input.collection ?? 'checkout';
       const capture = input.capture ?? 'automatic';
@@ -360,7 +221,13 @@ export function createChargeCapabilities(runtime: PaymentsRuntime) {
       const customAmount = input.customAmount ?? null;
       const options = checkoutOptions(runtime, input.options);
 
-      const buildRequest = async (client: PaymentClientRow | null): Promise<ChargeRequest> => ({
+      const existing = await findChargeRequest(ctx, party, input.requestId);
+      const client = input.client
+        ? existing
+          ? await findClient(ctx, clientScope(party), input.client)
+          : await ensureClient(ctx, runtime, clientScope(party), input.client)
+        : null;
+      const terms = {
         collection,
         ui,
         capture,
@@ -369,59 +236,40 @@ export function createChargeCapabilities(runtime: PaymentsRuntime) {
         customAmount,
         description: input.description,
         currency: input.currency,
-        platformFeeAmount: await computePlatformFee(ctx, runtime, {
-          amount: customAmount ? (customAmount.minimum ?? 0) : itemsTotal(items),
-          currency: input.currency,
-          kind: collection,
-          flow: party.routing.flow,
-          merchant: feeMerchant(merchant),
-        }),
+        metadata: input.metadata ?? null,
+      };
+      if (existing) {
+        checkChargeRequest(ctx, party, existing, terms, client?.id ?? null);
+        if (input.client && !client) {
+          throw ctx.errors.conflict('requestId was already used for a different client', {
+            reason: 'payments_request_id_reused',
+          });
+        }
+        if (!creationPending(ctx, existing.providerChargeId)) {
+          return { charge: chargeView(existing, viewContext(merchant)), created: false };
+        }
+      }
+      const request: ChargeRequest = {
+        ...terms,
+        platformFeeAmount:
+          existing?.platformFeeAmount ??
+          (await computePlatformFee(ctx, runtime, {
+            amount: customAmount ? (customAmount.minimum ?? 0) : itemsTotal(items),
+            currency: input.currency,
+            kind: collection,
+            flow: party.routing.flow,
+            merchant: feeMerchant(merchant),
+          })),
         client,
         clientEmail: input.client?.email ?? null,
         requestId: input.requestId ?? null,
-        metadata: input.metadata ?? null,
         options,
         dueInDays:
           collection === 'invoice' ? (input.dueInDays ?? config.invoices.daysUntilDue) : null,
         paymentMethod: null,
         createdBy: ctx.auth.userId ?? null,
-      });
-
-      if (input.requestId) {
-        const done = await existingForRequest(
-          ctx,
-          party,
-          input.requestId,
-          {
-            items,
-            currency: input.currency,
-            description: input.description,
-            collection,
-            capture,
-            saveMethod,
-            customAmount,
-            ...(input.metadata ? { metadata: input.metadata } : {}),
-            ...(input.client ? { client: input.client } : {}),
-          },
-          async () => {
-            const existing = await findOne(charges(ctx), {
-              tenantId: owner.tenantId,
-              merchantAccountId: merchant.id,
-              requestId: input.requestId,
-            });
-            const client = existing?.clientId
-              ? await clients(ctx).findById(existing.clientId)
-              : null;
-            return buildRequest(client);
-          },
-        );
-        if (done) return { charge: chargeView(done.charge, viewContext(merchant)), created: false };
-      }
-
-      const client = input.client
-        ? await ensureClient(ctx, runtime, clientScope(party), input.client)
-        : null;
-      const result = await createAndSend(ctx, party, await buildRequest(client));
+      };
+      const result = await createOrResumeCharge(ctx, runtime, party, request, existing);
       return { charge: chargeView(result.charge, viewContext(merchant)), created: result.created };
     },
   });
@@ -468,39 +316,18 @@ export function createChargeCapabilities(runtime: PaymentsRuntime) {
       includeOutput: ['created'],
     },
     async handler(ctx, input) {
-      const { owner, merchant } = await requireReadyMerchant(ctx);
-      requireCurrency(ctx, input.currency);
+      const { owner, merchant } = await requireReadyMerchant(ctx, runtime);
+      requireCurrency(ctx, config, input.currency);
       const items = chargeItems(ctx, input);
       const client = await clients(ctx).findById(input.clientId);
       if (!client || client.merchantAccountId !== merchant.id) {
         throw ctx.errors.notFound('Client not found', { reason: 'payments_client_not_found' });
       }
-      const method = input.paymentMethodId
-        ? await paymentMethods(ctx).findById(input.paymentMethodId)
-        : ((
-            await paymentMethods(ctx).findMany(
-              { tenantId: owner.tenantId, clientId: client.id, status: 'active' },
-              {
-                orderBy: [
-                  { column: 'createdAt', dir: 'desc' },
-                  { column: 'id', dir: 'desc' },
-                ],
-                limit: 1,
-              },
-            )
-          )[0] ?? null);
-      if (!method || method.clientId !== client.id || method.status !== 'active') {
-        throw ctx.errors.conflict('The client has no saved payment method to charge', {
-          reason: 'payments_payment_method_required',
-        });
-      }
       const party = partyOf(owner, merchant);
       const capture = input.capture ?? 'automatic';
-      const options: CheckoutOptions = input.statementDescriptorSuffix
-        ? { statementDescriptorSuffix: input.statementDescriptorSuffix }
-        : {};
-      const request: ChargeRequest = {
-        collection: 'saved_method',
+      const existing = await findChargeRequest(ctx, party, input.requestId);
+      const terms = {
+        collection: 'saved_method' as const,
         ui: null,
         capture,
         saveMethod: false,
@@ -508,43 +335,65 @@ export function createChargeCapabilities(runtime: PaymentsRuntime) {
         customAmount: null,
         description: input.description,
         currency: input.currency,
-        platformFeeAmount: await computePlatformFee(ctx, runtime, {
-          amount: itemsTotal(items),
-          currency: input.currency,
-          kind: 'saved_method',
-          flow: party.routing.flow,
-          merchant: feeMerchant(merchant),
-        }),
+        metadata: input.metadata ?? null,
+      };
+      if (existing) {
+        checkChargeRequest(ctx, party, existing, terms, client.id);
+        if (input.paymentMethodId && input.paymentMethodId !== existing.paymentMethodId) {
+          throw ctx.errors.conflict('requestId was already used with a different payment method', {
+            reason: 'payments_request_id_reused',
+          });
+        }
+        if (!creationPending(ctx, existing.providerChargeId)) {
+          return { charge: chargeView(existing, viewContext(merchant)), created: false };
+        }
+      }
+      // A retry must never switch to a card saved after the original request.
+      const methodId = existing ? existing.paymentMethodId : input.paymentMethodId;
+      const method = methodId
+        ? await paymentMethods(ctx).findById(methodId)
+        : existing
+          ? null
+          : ((
+              await paymentMethods(ctx).findMany(
+                { tenantId: owner.tenantId, clientId: client.id, status: 'active' },
+                {
+                  orderBy: [
+                    { column: 'createdAt', dir: 'desc' },
+                    { column: 'id', dir: 'desc' },
+                  ],
+                  limit: 1,
+                },
+              )
+            )[0] ?? null);
+      if (!method || method.clientId !== client.id || method.status !== 'active') {
+        throw ctx.errors.conflict('The client has no saved payment method to charge', {
+          reason: 'payments_payment_method_required',
+        });
+      }
+      const options: CheckoutOptions = input.statementDescriptorSuffix
+        ? { statementDescriptorSuffix: input.statementDescriptorSuffix }
+        : {};
+      const request: ChargeRequest = {
+        ...terms,
+        platformFeeAmount:
+          existing?.platformFeeAmount ??
+          (await computePlatformFee(ctx, runtime, {
+            amount: itemsTotal(items),
+            currency: input.currency,
+            kind: 'saved_method',
+            flow: party.routing.flow,
+            merchant: feeMerchant(merchant),
+          })),
         client,
         clientEmail: null,
         requestId: input.requestId ?? null,
-        metadata: input.metadata ?? null,
         options,
         dueInDays: null,
         paymentMethod: method,
         createdBy: ctx.auth.userId ?? null,
       };
-      if (input.requestId) {
-        const done = await existingForRequest(
-          ctx,
-          party,
-          input.requestId,
-          {
-            items,
-            currency: input.currency,
-            description: input.description,
-            collection: 'saved_method',
-            capture,
-            saveMethod: false,
-            customAmount: null,
-            ...(input.metadata ? { metadata: input.metadata } : {}),
-            clientId: client.id,
-          },
-          async () => request,
-        );
-        if (done) return { charge: chargeView(done.charge, viewContext(merchant)), created: false };
-      }
-      const result = await createAndSend(ctx, party, request);
+      const result = await createOrResumeCharge(ctx, runtime, party, request, existing);
       return { charge: chargeView(result.charge, viewContext(merchant)), created: result.created };
     },
   });
@@ -723,13 +572,6 @@ export function createChargeCapabilities(runtime: PaymentsRuntime) {
     captureCharge,
     cancelCharge,
   };
-}
-
-/** Line items compared by value (stored JSON may reorder object keys). */
-function itemsKey(items: readonly ChargeItem[]): string {
-  return JSON.stringify(
-    items.map((item) => [item.name, item.description ?? null, item.unitAmount, item.quantity]),
-  );
 }
 
 export async function requireOwnCharge(

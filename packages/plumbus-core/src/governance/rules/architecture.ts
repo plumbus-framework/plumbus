@@ -12,23 +12,18 @@ export const ruleExcessiveEffects: GovernanceRule = {
   severity: GovernanceSeverity.Warning,
   description: 'Capabilities should not have excessive side effects',
   evaluate(inventory) {
-    return inventory.capabilities
-      .filter((cap) => {
-        const e = cap.effects;
-        const total = (e.data?.length ?? 0) + (e.events?.length ?? 0) + (e.external?.length ?? 0);
-        return total > 10;
-      })
-      .map((cap) => {
-        const e = cap.effects;
-        const total = (e.data?.length ?? 0) + (e.events?.length ?? 0) + (e.external?.length ?? 0);
-        return {
-          severity: GovernanceSeverity.Warning,
-          rule: 'architecture.excessive-effects',
-          description: `Capability "${cap.name}" declares ${total} effects — consider splitting`,
-          affectedComponent: `capability:${cap.name}`,
-          remediation: 'Break the capability into smaller, focused capabilities',
-        };
-      });
+    return inventory.capabilities.flatMap((cap) => {
+      const e = cap.effects;
+      const total = (e.data?.length ?? 0) + (e.events?.length ?? 0) + (e.external?.length ?? 0);
+      if (total <= 10) return [];
+      return {
+        severity: GovernanceSeverity.Warning,
+        rule: 'architecture.excessive-effects',
+        description: `Capability "${cap.name}" declares ${total} effects — consider splitting`,
+        affectedComponent: `capability:${cap.name}`,
+        remediation: 'Break the capability into smaller, focused capabilities',
+      };
+    });
   },
 };
 
@@ -39,21 +34,17 @@ export const ruleExcessiveFlowBranching: GovernanceRule = {
   severity: GovernanceSeverity.Warning,
   description: 'Flows should not have excessive conditional branching',
   evaluate(inventory) {
-    return inventory.flows
-      .filter((flow) => {
-        const conditionalCount = flow.steps.filter((s) => s.type === 'conditional').length;
-        return conditionalCount > 5;
-      })
-      .map((flow) => {
-        const conditionalCount = flow.steps.filter((s) => s.type === 'conditional').length;
-        return {
-          severity: GovernanceSeverity.Warning,
-          rule: 'architecture.excessive-flow-branching',
-          description: `Flow "${flow.name}" has ${conditionalCount} conditional branches — consider simplifying`,
-          affectedComponent: `flow:${flow.name}`,
-          remediation: 'Break the flow into smaller sub-flows or reduce conditional complexity',
-        };
-      });
+    return inventory.flows.flatMap((flow) => {
+      const conditionalCount = flow.steps.filter((s) => s.type === 'conditional').length;
+      if (conditionalCount <= 5) return [];
+      return {
+        severity: GovernanceSeverity.Warning,
+        rule: 'architecture.excessive-flow-branching',
+        description: `Flow "${flow.name}" has ${conditionalCount} conditional branches — consider simplifying`,
+        affectedComponent: `flow:${flow.name}`,
+        remediation: 'Break the flow into smaller sub-flows or reduce conditional complexity',
+      };
+    });
   },
 };
 

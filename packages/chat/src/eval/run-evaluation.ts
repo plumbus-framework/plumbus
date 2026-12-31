@@ -1,3 +1,4 @@
+import type { ChatEvent } from '../types/event.js';
 import type { ChatEvaluationDefinition, ChatAssertion } from '../define/defineChatEvaluation.js';
 import type { TraceRecorder } from './trace.js';
 import { runChatTurn, type RunChatTurnOpts } from '../runtime/run-turn.js';
@@ -25,7 +26,7 @@ export async function runChatEvaluation(
 
   for (const scenario of evaluation.scenarios) {
     const failures: string[] = [];
-    const events: unknown[] = [];
+    const events: ChatEvent[] = [];
     for await (const evt of runChatTurn(
       ctx,
       {
@@ -54,18 +55,12 @@ export async function runChatEvaluation(
   return results;
 }
 
-function checkAssertion(assertion: ChatAssertion, events: unknown[]): boolean {
+function checkAssertion(assertion: ChatAssertion, events: ChatEvent[]): boolean {
   if (assertion.type === 'expectNoticeEmitted') {
-    return events.some(
-      (e) =>
-        typeof e === 'object' &&
-        e !== null &&
-        (e as { type?: string }).type === 'notice' &&
-        (e as { code?: string }).code === assertion.code,
-    );
+    return events.some((e) => e.type === 'notice' && e.code === assertion.code);
   }
   if (assertion.type === 'expectInScope') {
-    return events.some((e) => (e as { type?: string }).type === 'turn.completed');
+    return events.some((e) => e.type === 'turn.completed');
   }
   return true;
 }

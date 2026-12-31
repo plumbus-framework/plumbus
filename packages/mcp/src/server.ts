@@ -27,6 +27,7 @@ import {
   type IdempotencyStore,
   isInMemoryIdempotencyStore,
   JobExecutionSource,
+  type Repository,
   requiresTransactionalIdempotency,
 } from '@plumbus/core';
 import { errorToHttpResponse } from '@plumbus/core/errors';
@@ -45,7 +46,6 @@ import {
 } from './server-identity.js';
 import {
   abandonSessionBindings,
-  configureTaskSessionBindingsForTests,
   dropTaskBinding,
   getTaskSessionBindingStats,
   isTaskVisibleToSession,
@@ -79,23 +79,10 @@ const PACKAGE_VERSION: string = (() => {
   }
 })();
 
-/**
- * Maps active taskId → its AbortController for cooperative cancellation.
- *
- * Known limitation: module-scope shared across every `createMcpServer(...)`
- * instance in the process. Acceptable for the single-process / pinned-LB
- * topology that is currently the only supported deployment. Multi-instance
- * servers must add a per-`Server` registry (passed via closure or attached
- * to the Server object) — tracked as a follow-up; do NOT change in this plan.
- */
+// Stateless requests create fresh servers. Cancellation must reach the process holding the controller.
 const taskAbortRegistry = new Map<string, AbortController>();
 
 export { MAX_LIVE_TASKS_PER_SESSION } from './tasks/session-binding.js';
-
-/** @internal Test hook: lower the per-session task cap (`undefined` restores the default). */
-export function setMcpMaxLiveTasksPerSessionForTests(value: number | undefined): void {
-  configureTaskSessionBindingsForTests({ maxPerSession: value });
-}
 
 /**
  * Durable session binding written on the task row when
@@ -231,7 +218,7 @@ function countToolInputElements(value: unknown, max: number): number {
 /** Default in-memory store per config object, so every HTTP session of one server shares it. */
 const defaultIdempotencyStores = new WeakMap<McpServerConfig, IdempotencyStore>();
 
-function resolveIdempotencyStore(config: McpServerConfig): IdempotencyStore {
+export function resolveIdempotencyStore(config: McpServerConfig): IdempotencyStore {
   if (config.idempotencyStore) return config.idempotencyStore;
   let store = defaultIdempotencyStores.get(config);
   if (!store) {
@@ -239,19 +226,6 @@ function resolveIdempotencyStore(config: McpServerConfig): IdempotencyStore {
     defaultIdempotencyStores.set(config, store);
   }
   return store;
-}
-
-/**
- * Pin the default idempotency store on `config`: returns `config` unchanged when it already
- * has a store, else a copy carrying the one in-memory store resolved for `config` (the same
- * store on every call with the same object). Transports that derive per-request configs
- * (stateless HTTP spreads a new config per request) call this at each derivation, so every
- * request shares one store (a retried key replays instead of running twice) while fields of
- * the caller's config object are still read live.
- */
-export function withResolvedIdempotencyStore(config: McpServerConfig): McpServerConfig {
-  if (config.idempotencyStore) return config;
-  return { ...config, idempotencyStore: resolveIdempotencyStore(config) };
 }
 
 let inMemoryIdempotencyProductionWarned = false;
@@ -464,7 +438,7 @@ function taskRowToWire(task: McpTaskRow): {
   return {
     taskId: task.id,
     status: task.status,
-    statusMessage: task.statusMessage,
+    ...(task.statusMessage != null && { statusMessage: task.statusMessage }),
     createdAt: task.createdAt.toISOString(),
     lastUpdatedAt: task.updatedAt.toISOString(),
     ttl: task.ttlMs ?? null,
@@ -556,7 +530,7 @@ export function createMcpServer(
         tools: { listChanged: false },
         tasks: {
           list: {},
-          cancel: {},
+          ...(!config.jobQueue && { cancel: {} }),
           requests: { tools: { call: {} } },
         },
       },
@@ -651,7 +625,7 @@ export function createMcpServer(
       }
       // The task path does not deduplicate by idempotency key (see docs/mcp/tasks-and-jobs.md).
       // Access was checked above (a denied caller got `not_found`); only the input remains.
-      const parsedInput = cap.input.safeParse(args);
+      const parsedInput = cap.input.safeParse(structuredClone(args));
       if (!parsedInput.success) {
         const body = errorToHttpResponse(ctx.errors.validation('Invalid input')).body.error;
         const issues = toMcpValidationIssues(parsedInput.error.issues);
@@ -699,6 +673,7 @@ export function createMcpServer(
         throw err;
       }
       markTaskCreated(taskId);
+      const handle = taskRowToWire(task);
 
       if (config.jobQueue) {
         // A queued task finishes in a worker: it stays counted until its row is seen terminal.
@@ -707,34 +682,24 @@ export function createMcpServer(
             db: config.db,
             jobQueue: config.jobQueue,
             capability: cap as CapabilityContract,
-            input: parsedInput.data as Record<string, unknown>,
+            input: args,
             auth: authContext,
             jobId: taskId,
             source: JobExecutionSource.Mcp,
             correlationId: taskId,
           });
           return {
-            content: [{ type: 'text', text: JSON.stringify(taskRowToWire(task)) }],
+            task: handle,
+            // Keep the text block for clients that predate the queued task envelope.
+            content: [{ type: 'text', text: JSON.stringify(handle) }],
           };
         } catch (err) {
           ctx.logger.error('MCP job dispatch failed', { error: err });
-          await markStatus(taskCtx, taskId, 'failed', {
-            errorJson: {
-              code: 'dispatch_failed',
-              message: 'An internal error occurred',
-            },
-          }).catch(() => {});
+          const errorJson = { code: 'dispatch_failed', message: 'An internal error occurred' };
+          await markStatus(taskCtx, taskId, 'failed', { errorJson }).catch(() => {});
           markTaskTerminal(taskId);
           return {
-            content: [
-              {
-                type: 'text',
-                text: JSON.stringify({
-                  code: 'dispatch_failed',
-                  message: 'An internal error occurred',
-                }),
-              },
-            ],
+            content: [{ type: 'text', text: JSON.stringify(errorJson) }],
             isError: true,
           };
         }
@@ -770,11 +735,7 @@ export function createMcpServer(
         let finalErrorCode: string | undefined;
         try {
           const result = await executeCapability(cap as CapabilityContract, bgCtx, args);
-          if (abortController.signal.aborted) {
-            finalStatus = 'error';
-            finalErrorCode = 'cancelled';
-            return;
-          }
+          if (abortController.signal.aborted) return;
           if (result.success) {
             await markStatus(taskCtx, taskId, 'completed', { payloadJson: result.data });
           } else {
@@ -799,6 +760,11 @@ export function createMcpServer(
             /* swallow — best-effort */
           }
         } finally {
+          // Cancellation may have won while the terminal write was pending.
+          if (abortController.signal.aborted) {
+            finalStatus = 'error';
+            finalErrorCode = 'cancelled';
+          }
           taskAbortRegistry.delete(taskId);
           markTaskTerminal(taskId);
           if (config.onMcpToolCall) {
@@ -833,15 +799,7 @@ export function createMcpServer(
         }
       })();
 
-      return {
-        task: {
-          taskId,
-          status: task.status,
-          createdAt: task.createdAt.toISOString(),
-          lastUpdatedAt: task.updatedAt.toISOString(),
-          ttl: task.ttlMs ?? null,
-        },
-      };
+      return { task: handle };
     }
 
     // ── Inline (synchronous) path: unchanged behavior + onMcpToolCall hook ──
@@ -940,53 +898,77 @@ export function createMcpServer(
     const { ctx, authContext } = await resolveCtx(config, extra as McpExtra, { taskAccess: true });
     const task = await getVisibleTask(config, ctx, request.params.taskId, extra as McpExtra);
     assertTaskOwnership(task, authContext);
-    let updated: McpTaskRow = task;
-    if (task.status === 'working') {
-      const result = await markStatus(ctx, task.id, 'cancelled');
-      const controller = taskAbortRegistry.get(task.id);
-      if (controller) {
+    if (task.status !== 'working') return taskRowToWire(task);
+    const controller = taskAbortRegistry.get(task.id);
+    if (controller) {
+      const { matched, row } = await markStatus(ctx, task.id, 'cancelled');
+      if (matched) {
         taskAbortRegistry.delete(task.id);
         controller.abort();
+        markTaskTerminal(task.id);
+        if (row && row.createdAt instanceof Date && row.updatedAt instanceof Date) {
+          if (
+            row.id !== task.id ||
+            !isRowVisibleToSession(config, row, (extra as McpExtra).sessionId)
+          ) {
+            throw new McpError(ErrorCode.InvalidRequest, 'task.not_found');
+          }
+          assertTaskOwnership(row, authContext);
+          return taskRowToWire(row);
+        }
       }
-      markTaskTerminal(task.id);
-      updated =
-        result && result.createdAt instanceof Date && result.updatedAt instanceof Date
-          ? result
-          : ((await getByIdScoped(ctx, request.params.taskId)) ?? task);
+    }
+    // Completion can win even between the first read and the controller lookup.
+    const updated = await getVisibleTask(config, ctx, task.id, extra as McpExtra);
+    assertTaskOwnership(updated, authContext);
+    if (!controller && updated.status === 'working') {
+      throw new McpError(
+        ErrorCode.InvalidRequest,
+        'task.cancel_unsupported: task is not running in this process',
+      );
     }
     return taskRowToWire(updated);
   });
 
   server.setRequestHandler(ListTasksRequestSchema, async (_request, extra) => {
     const { ctx, authContext } = await resolveCtx(config, extra as McpExtra, { taskAccess: true });
-    const mcpTaskData = ctx.data as Record<
-      string,
-      { findMany: (q?: Record<string, unknown>, o?: { limit?: number }) => Promise<unknown[]> }
-    >;
-    const mcpTask = mcpTaskData.McpTask;
+    const mcpTask = (ctx.data as Record<string, Repository<McpTaskRow>>).McpTask;
     if (!mcpTask) {
       throw new McpError(ErrorCode.InvalidRequest, 'McpTask entity not registered');
     }
     const sessionId = (extra as McpExtra).sessionId;
-    const owner = { userId: authContext.userId, tenantId: authContext.tenantId ?? null };
+    // Core 0.8.12 binds null equality as "= NULL". For that peer version PostgreSQL
+    // sorts NULL first for DESC. Keep the bounded page and check exact ownership below.
+    const owner = {
+      userId: authContext.userId,
+      ...(authContext.tenantId != null && { tenantId: authContext.tenantId }),
+    };
+    const page =
+      authContext.tenantId == null
+        ? { limit: 100, orderBy: 'tenantId', orderDir: 'desc' as const }
+        : { limit: 100 };
     // Durable mode: the session's own rows may be crowded out of the principal's first page
     // by other sessions' rows, so they are read separately and listed first — run both
     // queries concurrently when durable session binding is active.
     const sessionBinding = durableBinding ? mcpSessionBinding(sessionId) : undefined;
     const [rows, own] =
       sessionBinding !== undefined
-        ? ((await Promise.all([
-            mcpTask.findMany(owner, { limit: 100 }),
-            mcpTask.findMany({ ...owner, sessionBinding }, { limit: 100 }),
-          ])) as [McpTaskRow[], McpTaskRow[]])
-        : [(await mcpTask.findMany(owner, { limit: 100 })) as McpTaskRow[], [] as McpTaskRow[]];
+        ? await Promise.all([
+            mcpTask.findMany(owner, page),
+            mcpTask.findMany({ ...owner, sessionBinding }, page),
+          ])
+        : [await mcpTask.findMany(owner, page), []];
     const seen = new Set<string>();
     const tasks: ReturnType<typeof taskRowToWire>[] = [];
     for (const row of [...own, ...rows]) {
       if (tasks.length >= 100) break;
       if (seen.has(row.id)) continue;
       seen.add(row.id);
-      if ((row.tenantId ?? undefined) !== (authContext.tenantId ?? undefined)) continue;
+      if (
+        row.userId !== authContext.userId ||
+        (row.tenantId ?? undefined) !== (authContext.tenantId ?? undefined)
+      )
+        continue;
       if (!isRowVisibleToSession(config, row, sessionId)) continue;
       tasks.push(taskRowToWire(row));
     }
