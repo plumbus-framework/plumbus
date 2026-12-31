@@ -174,7 +174,9 @@ When structured-output validation still fails, Plumbus throws an `AIValidationEr
 
 `ctx.ai.streamGenerate({ prompt, input, ... })` yields `AIStreamEvent` values (`delta` with partial text, then `done` with validated `data` and usage, or `error`). Token accounting and optional `onAICostRecorded` behave like non-streaming calls. Streaming uses the same prompt registry, substitution, validation, and structured-output paths as `generate()`, and frames incoming SSE lines incrementally across decoded chunks to avoid quadratic buffer reallocation on fragmented or large streams.
 
-A provider must emit `done` to complete a stream. Its finish reason is optional. The service also collects usage sent after a finish reason. If the stream ends without `done`, iteration throws `AIIncompleteOutputError` with the partial text and records an incomplete call. An OpenAI or Anthropic error inside an HTTP 200 stream yields an `error` event and records a failed call. Neither case triggers a validation retry.
+A custom `AIProviderAdapter.stream()` must yield `{ type: 'done' }` when the provider confirms completion, even for plain text. A finish reason is optional. The service also collects usage sent after `done`. A generator's return value and a `done: true` property on a text chunk do not signal completion.
+
+If the adapter finishes iterating without a `done` or `error` event, `streamGenerate()` throws `AIIncompleteOutputError` with the partial text and records an incomplete call. Report provider failures by throwing or yielding an `error` event. For example, an OpenAI or Anthropic error inside an HTTP 200 stream yields an `error` event and records a failed call. Neither a missing completion event nor a provider error triggers a validation retry.
 
 ### Native multi-turn (`messages`)
 

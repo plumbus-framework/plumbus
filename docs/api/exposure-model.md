@@ -205,7 +205,9 @@ Reuse of a key with a different body returns `409 idempotency_conflict` (`Idempo
 
 ### Upgrading routes with input transforms
 
-Live routes pass the merged request to core for validation, with or without a key. The handler receives the result of one transformation. For example, `z.number().transform(n => n * 2)` maps `7` to `14`. Earlier partner routes passed the parsed value back through the schema, giving `28` or rejecting a valid type-changing transform. Keep transforms and defaults deterministic because core can validate the original input separately for hashing and execution.
+The partner route validates the merged input once, before checking for a required idempotency key. Invalid input returns `400 validation_failed` without a capability audit entry or a claim on the key. For valid live requests, core reuses the route's parsed value for execution and, when applicable, the payload hash.
+
+For example, `z.number().transform(n => n * 2)` maps `7` to `14` with or without a key. Earlier partner routes could apply the schema twice, giving `28` or rejecting a valid type-changing transform. Keep transforms and defaults deterministic across requests so retries produce the same hash.
 
 For deployments already using canonical capability keys and a single-parse hash, the key and hash stay unchanged. A retry still returns the original stored result, even if an earlier handler saw `28`. Keep those records for their configured lifetime, including permanent records. Deleting them or changing keys on retries can repeat side effects. Review any workarounds for double transforms, drain in-flight requests, and switch affected HTTP instances together so new operations use consistent semantics. Reconcile past side effects separately.
 

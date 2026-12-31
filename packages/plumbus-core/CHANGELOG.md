@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Custom AI streaming adapters must yield `{ type: 'done' }` on success. A stream that ends without a completion or error event now raises `AIIncompleteOutputError`, including for plain text.
+- Workers apply the job input schema once per attempt. Drain jobs queued by older producers before switching workers if repeated transforms change the result.
 - Queued jobs now verify that the worker can reproduce validated input from JSON. Move random IDs and timestamps out of schema transforms and into submitted fields. A mismatch rejects dispatch before any job is written.
 - Multi-statement `createMany` requires a transaction, including in database test doubles. Literal null equality filters now match SQL `IS NULL`. Scoped updates reject a different tenant ID.
 - Startup rejects ambiguous event handler names. Flow definitions reject blank or repeated step names and unsupported parallel branches.

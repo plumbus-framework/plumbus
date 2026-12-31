@@ -409,7 +409,11 @@ export interface AIProviderAdapter {
   /** Send a completion request */
   complete(request: ProviderRequest): Promise<ProviderResponse>;
 
-  /** Stream a completion request, yielding incremental events */
+  /**
+   * Yield { type: 'done' } on confirmed completion, even for plain text.
+   * Usage can follow it. Ending without a completion or error event causes
+   * streamGenerate() to throw AIIncompleteOutputError.
+   */
   stream(request: ProviderRequest): AsyncIterable<ProviderStreamEvent>;
 
   /** Generate embeddings for texts */

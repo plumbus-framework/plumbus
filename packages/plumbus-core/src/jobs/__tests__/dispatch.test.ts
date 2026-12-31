@@ -91,6 +91,25 @@ describe('dispatchQueuedJob', () => {
     expect(input.parse(expected)).toEqual(input.parse(raw));
   });
 
+  it('persists a generated default so parsing the queued input does not generate it again', async () => {
+    const orderId = 'generated-order';
+    const nextId = vi.fn(() => orderId);
+    const input = z.object({ orderId: z.string().default(nextId) });
+    const values = vi.fn((_row: { inputJson: unknown }) => ({
+      onConflictDoNothing: () => ({ returning: async () => [{ id: 'job-1' }] }),
+    }));
+    await persistJobIntent({
+      db: { insert: () => ({ values }) } as never,
+      capability: { ...jobCap, input },
+      input: {},
+      auth: { roles: [], scopes: [], provider: 'test' },
+    });
+    const stored = values.mock.calls[0]?.[0].inputJson;
+    expect(stored).toEqual({ orderId });
+    expect(input.parse(stored)).toEqual({ orderId });
+    expect(nextId).toHaveBeenCalledTimes(1);
+  });
+
   it('rejects a transform that generates a new value on each parse before persisting a job', async () => {
     let sequence = 0;
     const input = z.object({ orderId: z.string() }).transform((order) => ({
