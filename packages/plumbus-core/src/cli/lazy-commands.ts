@@ -824,6 +824,10 @@ export function registerLazyCommands(program: Command): void {
           'Resolve locale from the plumbus-ui-locale cookie in the request config (dynamic rendering; not compatible with output: export)',
         )
         .option(
+          '--lazy-locales',
+          'Bundle only the default locale with the client and load others when shown; pass initialMessages with a non-default initialLocale (implies --split-locale-bundles)',
+        )
+        .option(
           '--server-messages',
           'Keep message catalogs out of the browser bundle: the root layout passes initialMessages, other locales load on switch (implies --split-locale-bundles)',
         )

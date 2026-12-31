@@ -53,6 +53,7 @@ describe.each(['api', 'worker'])('%s AI configuration', (role) => {
     t: TestContext,
     env: Record<string, string>,
     resolveAiOverrides?: ServerConfig['resolveAiOverrides'],
+    aiOverridesCacheTtlMs?: number,
   ) {
     dispatch.mockClear();
     const entities = new EntityRegistry();
@@ -70,6 +71,7 @@ describe.each(['api', 'worker'])('%s AI configuration', (role) => {
     const options = {
       db: {} as never,
       resolveAiOverrides,
+      aiOverridesCacheTtlMs,
       entities,
       promptRegistry,
       onAICostRecorded,
@@ -137,7 +139,7 @@ describe.each(['api', 'worker'])('%s AI configuration', (role) => {
     expect(dispatch).toHaveBeenCalledTimes(1);
   });
 
-  it('coalesces concurrent lookups and refreshes the provider and model together', async (t) => {
+  it('isolates concurrent provider and model overrides by default', async (t) => {
     const resolver = vi
       .fn()
       .mockResolvedValueOnce({ defaultProvider: 'openai', defaultModel: 'first' })
@@ -147,7 +149,29 @@ describe.each(['api', 'worker'])('%s AI configuration', (role) => {
       ai.generate({ prompt: 'first', input: {} }),
       ai.generateWithUsage({ prompt: 'second', input: {} }),
     ]);
+    expect(resolver).toHaveBeenCalledTimes(2);
+    expect(dispatch.mock.calls).toEqual([
+      ['openai', 'first'],
+      ['anthropic', 'second'],
+    ]);
+  });
+
+  it('shares lookups with caching enabled and refreshes both defaults at expiry', async (t) => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1000);
+    t.onTestFinished(() => {
+      clock.mockRestore();
+    });
+    const resolver = vi
+      .fn()
+      .mockResolvedValueOnce({ defaultProvider: 'openai', defaultModel: 'first' })
+      .mockResolvedValueOnce({ defaultProvider: 'anthropic', defaultModel: 'second' });
+    const { ai } = setup(t, providers, resolver, 500);
+    await Promise.all([
+      ai.generate({ prompt: 'first', input: {} }),
+      ai.generateWithUsage({ prompt: 'second', input: {} }),
+    ]);
     expect(resolver).toHaveBeenCalledTimes(1);
+    clock.mockReturnValue(1500);
     await ai.generate({ prompt: 'third', input: {} });
     expect(resolver).toHaveBeenCalledTimes(2);
     expect(dispatch.mock.calls).toEqual([

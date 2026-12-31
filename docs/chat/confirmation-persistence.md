@@ -50,6 +50,6 @@ plumbus migrate generate && plumbus migrate apply
 
 ## Storage requirements
 
-`ChatConversationStore` requires `Repository.updateWhere` on `ChatSession` and `ChatPendingAction`. Adapters without conditional writes fail closed on the first turn/confirmation with `chat.storage_unsupported` (the check runs in the turn/confirm handlers, not at server boot). `dbChatSessionStore.countActivePendingActions` likewise requires `Repository.updateWhere` when retiring lapsed pending rows.
+`ChatConversationStore` requires `Repository.updateWhere` on `ChatSession` and `ChatPendingAction`. Adapters without conditional writes fail closed on the first turn/confirmation with `chat.storage_unsupported` (the check runs in the turn/confirm handlers, not at server boot). When counting pending actions, `dbChatSessionStore` uses a conditional status update to retire expired rows. Older adapters that only implement `update` can still count and retire rows, but cannot protect a concurrent claim. Use an adapter with conditional writes for confirmations.
 
 The built-in repository adapter converts `expiresAt`, `claimedAt`, `executionStartedAt` and `completedAt` between ISO strings in `ChatPendingActionV2` and JavaScript `Date` values in the PostgreSQL timestamp columns. Custom `ChatConversationStore` implementations continue to exchange ISO strings. This conversion requires no schema migration.

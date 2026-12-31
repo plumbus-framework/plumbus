@@ -4,7 +4,7 @@ import { memo } from 'react';
 import type { ChatUiMessage } from '../hooks/useChat.js';
 import { SourceCitation } from './SourceCitation.js';
 
-const ChatMessageItem = memo(function ChatMessageItem({ message }: { message: ChatUiMessage }) {
+function ChatMessageItem({ message }: { message: ChatUiMessage }) {
   return (
     <div data-role={message.role}>
       <p>{message.content}</p>
@@ -13,7 +13,9 @@ const ChatMessageItem = memo(function ChatMessageItem({ message }: { message: Ch
       ))}
     </div>
   );
-});
+}
+
+const MemoChatMessageItem = memo(ChatMessageItem);
 
 const CommittedMessageList = memo(function CommittedMessageList({
   messages,
@@ -23,13 +25,33 @@ const CommittedMessageList = memo(function CommittedMessageList({
   return (
     <>
       {messages.map((m, i) => (
-        <ChatMessageItem key={`${m.role}-${i}`} message={m} />
+        <MemoChatMessageItem key={`${m.role}-${i}`} message={m} />
       ))}
     </>
   );
 });
 
-export const ChatMessages = memo(function ChatMessages({
+export function ChatMessages({
+  messages,
+  streamingMessage,
+  className,
+}: {
+  messages: ChatUiMessage[];
+  streamingMessage?: ChatUiMessage | null;
+  className?: string;
+}) {
+  return (
+    <div className={className}>
+      {messages.map((m, i) => (
+        <ChatMessageItem key={`${m.role}-${i}`} message={m} />
+      ))}
+      {streamingMessage ? <ChatMessageItem message={streamingMessage} /> : null}
+    </div>
+  );
+}
+
+/** For `ChatPanel`, which replaces message objects and arrays whenever they change. */
+export const MemoChatMessages = memo(function MemoChatMessages({
   messages,
   streamingMessage,
   className,
@@ -39,13 +61,13 @@ export const ChatMessages = memo(function ChatMessages({
   className?: string;
 }) {
   // Keep committed history inside a memoized sibling component separate from
-  // the live streaming bubble so ChatMessages reconciles at most 2 children per
+  // the live streaming bubble so it reconciles at most 2 children per
   // streaming frame (true O(1) allocation and React fiber work). On
   // turn.completed the final bubble commits into CommittedMessageList.
   return (
     <div className={className}>
       <CommittedMessageList messages={messages} />
-      {streamingMessage ? <ChatMessageItem message={streamingMessage} /> : null}
+      {streamingMessage ? <MemoChatMessageItem message={streamingMessage} /> : null}
     </div>
   );
 });

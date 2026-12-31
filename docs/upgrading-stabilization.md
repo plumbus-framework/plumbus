@@ -36,6 +36,8 @@ Validation/access/dependency errors or errors explicitly marked `metadata.retrya
 
 ## Flows and jobs
 
+Before upgrading existing job producers, check schema transforms and defaults for calls to the clock, random number generators or other stateful code. Dispatch verifies that a worker can reproduce the validated value from the stored JSON. A mismatch rejects the job before it is queued. Generate stable values once in the producer and submit them as fields, including on retries. See [job dispatch](./architecture/workers-and-queues.md#kind-job).
+
 Every claim has a unique token. State transitions require current ownership, active status, and a valid lease. Cancellation clears ownership; stale runners stop without finalizing another worker's execution. Cancellation is cooperative through `ctx.signal` and cannot undo external effects already performed.
 
 Retries persist a deadline, release the worker, and resume the failed step after the deadline. The budget resets on advancement to another step activation. Existing executions retain their consumed counter for the current step during upgrade; their next successful advancement resets it. New flow policies use `maxAttempts`; legacy `attempts: N` continues to permit the initial call plus N retries. Fixed/exponential backoff has a bounded maximum.

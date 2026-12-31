@@ -1018,11 +1018,33 @@ export function getCachedToolDefinition(
   cap: CapabilityContract,
   outputSchemas: boolean,
 ): McpToolDefinition {
+  return cloneToolDefinition(getSharedToolDefinition(snapshot, cap, outputSchemas));
+}
+
+function freezeSchema(value: unknown): void {
+  if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return;
+  const proto = Object.getPrototypeOf(value);
+  // Anything else in a schema (a `Date` default) belongs to the application.
+  if (proto !== Object.prototype && proto !== Array.prototype && proto !== null) return;
+  Object.freeze(value);
+  for (const child of Object.values(value)) freezeSchema(child);
+}
+
+/**
+ * As {@link getCachedToolDefinition} without the copy: one frozen definition for every caller.
+ * For `tools/list`, whose result is only serialized.
+ */
+export function getSharedToolDefinition(
+  snapshot: McpRegistrySnapshot,
+  cap: CapabilityContract,
+  outputSchemas: boolean,
+): McpToolDefinition {
   const cache = outputSchemas ? snapshot.definitionWithOutput : snapshot.definitionWithoutOutput;
   let def = cache.get(cap);
   if (def === undefined) {
     def = buildMcpToolDefinition(cap, { outputSchema: outputSchemas });
+    freezeSchema(def);
     cache.set(cap, def);
   }
-  return cloneToolDefinition(def);
+  return def;
 }

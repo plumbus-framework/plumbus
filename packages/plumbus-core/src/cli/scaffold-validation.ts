@@ -1,17 +1,14 @@
 import * as path from 'node:path';
-import { z } from 'zod';
 import { createErrorService } from '../errors/index.js';
 import { assertNoSymlinkPath } from './symlink-guard.js';
 
 export { assertNoSymlinkPath };
 
+const SCAFFOLD_NAME_RE = /^[A-Za-z][A-Za-z0-9]*(?:[ _-][A-Za-z0-9]+)*$/;
+const PATH_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+
 export function assertScaffoldName(name: string): void {
-  if (
-    !z
-      .string()
-      .regex(/^[A-Za-z][A-Za-z0-9]*(?:[ _-][A-Za-z0-9]+)*$/)
-      .safeParse(name).success
-  ) {
+  if (typeof name !== 'string' || !SCAFFOLD_NAME_RE.test(name)) {
     throw createErrorService().validation(
       'Invalid scaffold name: use letters, numbers, spaces, hyphens, or underscores',
     );
@@ -19,18 +16,16 @@ export function assertScaffoldName(name: string): void {
 }
 
 export function assertPathSegment(value: string): void {
-  if (
-    !z
-      .string()
-      .regex(/^[A-Za-z0-9][A-Za-z0-9_.-]*$/)
-      .refine((part) => !part.includes('..'))
-      .safeParse(value).success
-  ) {
+  if (typeof value !== 'string' || !PATH_SEGMENT_RE.test(value) || value.includes('..')) {
     throw createErrorService().validation('Invalid generated path segment');
   }
 }
 
-export function resolveGeneratedPath(outputRoot: string, filePath: string): string {
+/**
+ * Validate that `filePath` is relative and stays strictly within `absRoot` without
+ * checking symlinks (callers verify symlinks separately or via `resolveGeneratedPath`).
+ */
+export function assertPathWithinRoot(absRoot: string, filePath: string): string {
   const components = filePath.replaceAll('\\', '/').split('/');
   if (
     path.isAbsolute(filePath) ||
@@ -40,15 +35,25 @@ export function resolveGeneratedPath(outputRoot: string, filePath: string): stri
   ) {
     throw createErrorService().validation('Generated path must stay within its output directory');
   }
-  const resolved = path.resolve(outputRoot, filePath);
-  const relative = path.relative(path.resolve(outputRoot), resolved);
+  const resolved = path.resolve(absRoot, filePath);
+  const relative = path.relative(absRoot, resolved);
   if (
     !relative ||
     relative === '..' ||
     relative.startsWith(`..${path.sep}`) ||
     path.isAbsolute(relative)
-  )
+  ) {
     throw createErrorService().validation('Generated path must stay within its output directory');
-  assertNoSymlinkPath(resolved);
+  }
+  return resolved;
+}
+
+export function resolveGeneratedPath(
+  outputRoot: string,
+  filePath: string,
+  verifiedDirs?: Set<string>,
+): string {
+  const resolved = assertPathWithinRoot(path.resolve(outputRoot), filePath);
+  assertNoSymlinkPath(resolved, verifiedDirs);
   return resolved;
 }

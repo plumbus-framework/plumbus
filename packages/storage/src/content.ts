@@ -32,6 +32,10 @@ export async function writeAll(file: Pick<FileHandle, 'write'>, bytes: Uint8Arra
   }
 }
 
+async function* chunksOf(chunks: Iterable<Uint8Array>): AsyncGenerator<Uint8Array> {
+  yield* chunks;
+}
+
 /**
  * Read the whole body, enforcing the size limit and the expected checksum, so that a source
  * that fails halfway, is too large or is wrong never reaches the store.
@@ -74,7 +78,10 @@ export async function receive(
     if (filePath !== undefined) await rm(filePath, { force: true });
   };
 
-  const iterator = body[Symbol.asyncIterator]();
+  // Untyped callers may pass a plain iterable (an array of chunks), as `for await` accepts.
+  const iterator =
+    (body as Partial<AsyncIterable<Uint8Array>>)[Symbol.asyncIterator]?.() ??
+    chunksOf(body as unknown as Iterable<Uint8Array>);
   let rejectPending: ((reason: unknown) => void) | undefined;
   let onAbort: (() => void) | undefined;
   if (signal) {

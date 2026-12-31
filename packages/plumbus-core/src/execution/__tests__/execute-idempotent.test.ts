@@ -1518,8 +1518,8 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       data: { len: 65_536 },
     });
 
-    // 5. Legacy v1 fallback reads getter-backed non-detachable inputs only once so primary
-    //    and fallback hashes agree and never replay a record for a different payload.
+    // 5. An input whose getters change between reads is no longer the claimed payload, so the
+    //    legacy v1 fallback never replays a record for a different payload.
     const getterLegacyCap = defineCapability({
       name: 'getterLegacy',
       domain: 'billing',
@@ -1569,9 +1569,8 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       key: 'getter-legacy-key',
       store: legacyStore,
     });
-    // Must conflict (primary and fallback both hashed { n: 1 }), NEVER replay { tag: 'wrong-v1-record-for-2' }.
+    // Must conflict, NEVER replay { tag: 'wrong-v1-record-for-2' }.
     expect(legacyRes.success === false && legacyRes.error.code).toBe('idempotency_conflict');
-    expect(reads).toBe(1);
 
     // 6. Frozen non-detachable inputs (.readonly() objects/arrays, self-freezing classes),
     //    toJSON(key) distinguishing undefined vs '', Map/Set legacy fallback, custom props on
@@ -1657,7 +1656,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     });
     expect(ksRes).toMatchObject({ success: true, replayed: false, data: { ok: true } });
 
-    // Map/Set wrapping flipping getters must also read once across primary + legacy v1 fallback
+    // Map/Set wrapping flipping getters must not match either
     const mapSeedKey = buildIdempotencyStoreKey(
       'billing.getterLegacy',
       { tenantId: ctx.auth.tenantId ?? null, userId: ctx.auth.userId ?? null },
@@ -1694,7 +1693,6 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       store: legacyStore,
     });
     expect(mapRes.success === false && mapRes.error.code).toBe('idempotency_conflict');
-    expect(mapReads).toBe(1);
 
     // Buffers > 1024 bytes preserve custom own properties, and sibling views preserve backing buffer + byteOffset
     const customBufCap = defineCapability({
@@ -1806,7 +1804,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     });
     expect(cimRes).toMatchObject({ success: true, replayed: false, data: { val: 11 } });
 
-    // Error subclass with flipping toJSON() must read once across primary + legacy v1 fallback
+    // Error subclass with flipping toJSON() must not match either
     class FlippingError extends Error {
       reads = 0;
       toJSON() {
@@ -1839,7 +1837,6 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       store: legacyStore,
     });
     expect(errRes.success === false && errRes.error.code).toBe('idempotency_conflict');
-    expect(flipErr.reads).toBe(1);
 
     // Deeply nested Set/Map returns a validation failure cleanly instead of throwing RangeError
     let deepSet: Set<unknown> = new Set([1]);
@@ -1896,7 +1893,6 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       { key: 'submap-legacy-key', store: legacyStore },
     );
     expect(subMapRes.success === false && subMapRes.error.code).toBe('idempotency_conflict');
-    expect(subMapReads).toBe(1);
 
     const subSetKey = buildIdempotencyStoreKey(
       'billing.getterLegacy',
@@ -1931,7 +1927,6 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       { key: 'subset-legacy-key', store: legacyStore },
     );
     expect(subSetRes.success === false && subSetRes.error.code).toBe('idempotency_conflict');
-    expect(subSetReads).toBe(1);
 
     // 1,025-byte Buffer mutated during handler await stays isolated and replays the original byte
     let resumeLargeBuf!: () => void;
@@ -2055,13 +2050,12 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
         { leaseToken: tzSeedClaim.leaseToken, ttlMs: 60_000 },
       );
     }
-    // Date subclass with custom toISOString/toJSON fails closed on cross-version v1 replay
-    // (no second pass through custom hooks), while same-version fresh/replay still succeeds.
+    // A Date subclass with custom toISOString/toJSON replays its v1 record, and works in one version.
     const tzReplay = await executeIdempotent(tzCap, ctxFor(), tzIso, {
       key: 'tz-v1-replay',
       store: r9Store,
     });
-    expect(tzReplay.success === false && tzReplay.error.code).toBe('idempotency_conflict');
+    expect(tzReplay).toMatchObject({ success: true, replayed: true });
 
     const prevHashEnv = process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION;
     process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION = 'v1';
@@ -2143,7 +2137,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       key: 'sab-tagged-v1',
       store: r9Store,
     });
-    expect(sabReplay.success === false && sabReplay.error.code).toBe('idempotency_conflict');
+    expect(sabReplay).toMatchObject({ success: true, replayed: true });
 
     // Map with throwing custom entries() still succeeds on fresh v2 call
     class ThrowingEntriesMap<K, V> extends Map<K, V> {
@@ -2210,8 +2204,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     );
 
     // 11. R10 regressions:
-    //   a) >16 KiB mutation-during-claim probes (tagged Uint8Array, custom Buffer.toJSON in v2
-    //      and v1 modes, custom Map.entries alongside 16,385-byte view) all conflict.
+    //   a) >16 KiB of binary data and >100,000 values replay across hash versions.
     //   b) Mixed graph { meta, bytes, byBytes: Map([[bytes, 'ok']]) } preserves BOTH reference
     //      integrity AND mutation isolation during async handler execution.
     //   c) Cumulative >16 KiB views (16 × 16 KiB), 1 MiB TypedArray subclass, and 1 MiB Buffer
@@ -2241,91 +2234,42 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       }
     };
 
-    // 11a-1: Tagged 16,385-byte Uint8Array mutated from tag 'a' to 'b' during claim (v2 primary)
-    const taggedB = Object.assign(new Uint8Array(16_385), { tag: 'b' });
-    await seedRecord('r10-tagged-16k', legacyIdempotencyPayloadHash(taggedB), { tag: 'wrong-b' });
-    const taggedA = Object.assign(new Uint8Array(16_385), { tag: 'a' });
-    const taggedRace = executeIdempotent(getterLegacyCap, ctx, taggedA, {
-      key: 'r10-tagged-16k',
-      store: r10Store,
+    // Just under the size up to which both hashes are taken before the claim.
+    const largeSibling = new Uint8Array(16_000);
+    // 11a: inputs too costly to hash twice up front still replay a record of the other version.
+    const large = () => ({
+      bytes: Object.assign(Buffer.alloc(16_385, 5), { toJSON: () => ({ meta: 'constant' }) }),
     });
-    taggedA.tag = 'b';
-    const taggedRaceRes = await taggedRace;
-    expect(taggedRaceRes.success === false && taggedRaceRes.error.code).toBe(
-      'idempotency_conflict',
-    );
-
-    // 11a-2: Custom Buffer.toJSON (16,385 bytes) mutated during claim (v2 primary)
-    let largeBufMeta = 'meta-a';
-    const largeCustomBuf = Object.assign(Buffer.alloc(16_385, 5), {
-      toJSON() {
-        return { meta: largeBufMeta };
-      },
+    const manyNodes = () => ({
+      amount: { toJSON: () => '1.23' },
+      rows: new Array(100_001).fill(shared),
     });
-    await seedRecord('r10-buf-tojson-v2', legacyIdempotencyPayloadHash({ meta: 'meta-b' }), {
-      tag: 'wrong-meta-b',
-    });
-    const largeBufRaceV2 = executeIdempotent(getterLegacyCap, ctx, largeCustomBuf, {
-      key: 'r10-buf-tojson-v2',
-      store: r10Store,
-    });
-    largeBufMeta = 'meta-b';
-    const largeBufRaceV2Res = await largeBufRaceV2;
-    expect(largeBufRaceV2Res.success === false && largeBufRaceV2Res.error.code).toBe(
-      'idempotency_conflict',
-    );
-
-    // 11a-3: Custom Buffer.toJSON (16,385 bytes) raw bytes mutated during claim (v1 primary)
+    const shared = {};
     const prevHashVer = process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION;
-    process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION = 'v1';
     try {
-      const seedBytesB = Buffer.alloc(16_385, 2);
-      await seedRecord('r10-buf-tojson-v1', hashIdempotencyPayload(seedBytesB), {
-        tag: 'wrong-v2-bytes',
-      });
-      const racingBufV1 = Object.assign(Buffer.alloc(16_385, 1), {
-        toJSON() {
-          return { meta: 'constant' };
-        },
-      });
-      const largeBufRaceV1 = executeIdempotent(getterLegacyCap, ctx, racingBufV1, {
-        key: 'r10-buf-tojson-v1',
-        store: r10Store,
-      });
-      racingBufV1.fill(2);
-      const largeBufRaceV1Res = await largeBufRaceV1;
-      expect(largeBufRaceV1Res.success === false && largeBufRaceV1Res.error.code).toBe(
-        'idempotency_conflict',
-      );
+      for (const [name, build] of [
+        ['large', large],
+        ['many-nodes', manyNodes],
+      ] as const) {
+        await seedRecord(`r10-${name}-v1`, legacyIdempotencyPayloadHash(build()), { tag: 'old' });
+        await seedRecord(`r10-${name}-v2`, hashIdempotencyPayload(build()), { tag: 'old' });
+        for (const [primary, stored] of [
+          [undefined, 'v1'],
+          ['v1', 'v2'],
+        ] as const) {
+          if (primary) process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION = primary;
+          else delete process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION;
+          const res = await executeIdempotent(getterLegacyCap, ctx, build(), {
+            key: `r10-${name}-${stored}`,
+            store: r10Store,
+          });
+          expect(res).toMatchObject({ success: true, replayed: true });
+        }
+      }
     } finally {
-      if (prevHashVer === undefined) {
-        delete process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION;
-      } else {
-        process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION = prevHashVer;
-      }
+      if (prevHashVer === undefined) delete process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION;
+      else process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION = prevHashVer;
     }
-
-    // 11a-4: Custom Map.entries() alongside 16,385-byte Uint8Array mutated during claim (v2 primary)
-    let mapEntryVal = 'a';
-    class MutatingEntriesMap extends Map<string, string> {
-      override *entries(): MapIterator<[string, string]> {
-        yield ['k', mapEntryVal];
-      }
-    }
-    const largeSibling = new Uint8Array(16_385);
-    await seedRecord(
-      'r10-map-entries-16k',
-      legacyIdempotencyPayloadHash({ m: new Map([['k', 'b']]), bytes: largeSibling }),
-      { tag: 'wrong-map-b' },
-    );
-    const mapRaceInput = { m: new MutatingEntriesMap([['k', 'iter']]), bytes: largeSibling };
-    const mapRacePromise = executeIdempotent(getterLegacyCap, ctx, mapRaceInput, {
-      key: 'r10-map-entries-16k',
-      store: r10Store,
-    });
-    mapEntryVal = 'b';
-    const mapRaceRes = await mapRacePromise;
-    expect(mapRaceRes.success === false && mapRaceRes.error.code).toBe('idempotency_conflict');
 
     // 11b: Non-isolated mixed graphs preserve object/private-field/symbol/custom-Map/shared-buffer
     //      identity AND allow handlers to mutate their own parsed input (e.g. sort/trim/lazy cache)
@@ -2374,20 +2318,20 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     }
     expect(sortRuns).toBe(1);
 
-    // R12 cross-version probes: tagged boxed primitive / WeakMap alongside >16 KiB view, and
+    // R12 cross-version probes: tagged boxed primitive / WeakMap alongside a view of almost 16 KiB, and
     // v1-primary enumerable symbol key mutated during claim all conflict instead of replaying.
     const boxedB = Object.assign(new Number(1), { tag: 'b' });
     await seedRecord(
-      'r12-boxed-16k',
-      legacyIdempotencyPayloadHash({ b: boxedB, pad: new Uint8Array(16_385) }),
+      'r12-boxed',
+      legacyIdempotencyPayloadHash({ b: boxedB, pad: new Uint8Array(16_000) }),
       { tag: 'wrong-boxed' },
     );
     const boxedA = Object.assign(new Number(1), { tag: 'a' });
     const boxedRace = executeIdempotent(
       getterLegacyCap,
       ctx,
-      { b: boxedA, pad: new Uint8Array(16_385) },
-      { key: 'r12-boxed-16k', store: r10Store },
+      { b: boxedA, pad: new Uint8Array(16_000) },
+      { key: 'r12-boxed', store: r10Store },
     );
     boxedA.tag = 'b';
     const boxedRes = await boxedRace;
@@ -2397,9 +2341,9 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     process.env.PLUMBUS_IDEMPOTENCY_HASH_VERSION = 'v1';
     try {
       const sym = Symbol.for('r12-sym');
-      const symObjB = { pad: new Uint8Array(16_385), [sym]: 'b' };
+      const symObjB = { pad: new Uint8Array(16_000), [sym]: 'b' };
       await seedRecord('r12-v1-sym', hashIdempotencyPayload(symObjB), { tag: 'wrong-sym-v2' });
-      const symObjA = { pad: new Uint8Array(16_385), [sym]: 'a' };
+      const symObjA = { pad: new Uint8Array(16_000), [sym]: 'a' };
       const symRace = executeIdempotent(getterLegacyCap, ctx, symObjA, {
         key: 'r12-v1-sym',
         store: r10Store,
@@ -2478,7 +2422,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     // R11 >16 KiB nested mutation probes: nested object in Buffer.toJSON(), nested object in
     // Map.entries(), second Date subclass, and array-valued tag all conflict rather than replay.
     const nestedBufMeta = { nested: 'a' };
-    const largeNestedBuf = Object.assign(Buffer.alloc(16_385, 6), {
+    const largeNestedBuf = Object.assign(Buffer.alloc(16_000, 6), {
       toJSON() {
         return nestedBufMeta;
       },
@@ -2494,11 +2438,11 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     const nestedBufRes = await nestedBufPromise;
     expect(nestedBufRes.success === false && nestedBufRes.error.code).toBe('idempotency_conflict');
 
-    const arrTagB = Object.assign(new Uint8Array(16_385), { tag: ['b'] });
+    const arrTagB = Object.assign(new Uint8Array(16_000), { tag: ['b'] });
     await seedRecord('r11-arr-tag-16k', legacyIdempotencyPayloadHash(arrTagB), {
       tag: 'wrong-arr-tag',
     });
-    const arrTagA = Object.assign(new Uint8Array(16_385), { tag: ['a'] });
+    const arrTagA = Object.assign(new Uint8Array(16_000), { tag: ['a'] });
     const arrTagPromise = executeIdempotent(getterLegacyCap, ctx, arrTagA, {
       key: 'r11-arr-tag-16k',
       store: r10Store,
@@ -2508,7 +2452,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     expect(arrTagRes.success === false && arrTagRes.error.code).toBe('idempotency_conflict');
 
     // R13: frozen Array subclass with custom `map()` and plain object with `toJSON()`
-    // alongside a >16 KiB binary view cannot replay a mutated v1 record.
+    // alongside a binary view of almost 16 KiB cannot replay a mutated v1 record.
     let mapLimit = 1;
     class CustomMapArray extends Array<number> {
       override map<U>(fn: (value: number, index: number, array: number[]) => U): U[] {
@@ -2577,8 +2521,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       'idempotency_conflict',
     );
 
-    // Plain-object `toJSON()` fails closed on cross-version v1 fallback (never runs custom
-    // `toJSON()` twice or mismatches canonical receiver), while same-version v1 replay works.
+    // Plain-object `toJSON()` replays its v1 record, and works within one version.
     await seedRecord(
       'r14-plain-tojson-canonical',
       legacyIdempotencyPayloadHash(canonicalReceiverInput),
@@ -2590,12 +2533,10 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       canonicalReceiverInput,
       { key: 'r14-plain-tojson-canonical', store: r10Store },
     );
-    expect(canonicalReplayRes.success === false && canonicalReplayRes.error.code).toBe(
-      'idempotency_conflict',
-    );
+    expect(canonicalReplayRes).toMatchObject({ success: true, replayed: true });
 
     // R14 #2: function with custom `toJSON()` and array with own `constructor[Symbol.species]`
-    // alongside a >16 KiB binary view cannot replay a mutated v1 record.
+    // alongside a binary view of almost 16 KiB cannot replay a mutated v1 record.
     let fnState = 'a';
     const fnWithToJson = Object.assign(() => {}, {
       toJSON() {
@@ -2728,8 +2669,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       'idempotency_conflict',
     );
 
-    // R15 #4 (Astra): plain-object `toJSON()` fails closed on cross-version fallback; same-version
-    // v1-primary preserves `this.toJSON.version` cleanly.
+    // R15 #4: plain-object `toJSON()` sees its own receiver (`this.toJSON.version`) in both versions.
     const versionedToJson = Object.assign(
       function (this: { toJSON: { version?: number } }) {
         return { v: this.toJSON?.version ?? 0 };
@@ -2744,12 +2684,10 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       key: 'r15-plain-tojson-meta',
       store: r10Store,
     });
-    expect(versionedReplay.success === false && versionedReplay.error.code).toBe(
-      'idempotency_conflict',
-    );
+    expect(versionedReplay).toMatchObject({ success: true, replayed: true });
 
-    // R16 #1: frozen array subclass whose custom `map()` checks `Object.isFrozen(this)` fails closed
-    // on cross-version v1 fallback (never replays wrong unfrozen record or runs custom `map()` twice).
+    // R16 #1: frozen array subclass whose custom `map()` checks `Object.isFrozen(this)` replays its
+    // own v1 record, never the one of an unfrozen array.
     class FrozenAwareArray extends Array<number> {
       override map<U>(fn: (v: number, i: number, a: number[]) => U): U[] {
         const subset = Object.isFrozen(this) ? [this[0] as number] : Array.from(this);
@@ -2772,7 +2710,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       key: 'r16-frozen-arr-one',
       store: r10Store,
     });
-    expect(frozenRight.success === false && frozenRight.error.code).toBe('idempotency_conflict');
+    expect(frozenRight).toMatchObject({ success: true, replayed: true });
 
     // R16 #2: non-enumerable hidden function & detached ArrayBuffer do not block >16 KiB v1 replay.
     const hiddenUpload = new Upload('hidden.bin', new Uint8Array(20 * 1024).fill(3));
@@ -2888,9 +2826,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       key: 'r17-argcount-v1',
       store: r10Store,
     });
-    expect(argCountReplay.success === false && argCountReplay.error.code).toBe(
-      'idempotency_conflict',
-    );
+    expect(argCountReplay).toMatchObject({ success: true, replayed: true });
 
     class CustomMapGetterArray extends Array<unknown> {
       override map<U>(cb: (v: unknown, i: number, a: unknown[]) => U): U[] {
@@ -3005,8 +2941,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     expect(nestedRepeatedRes.success).toBe(true);
     expect(nestedRepeatedV1Count).toBe(0);
 
-    // R18 #5: Custom-map array subclass and cross-realm vm array fail closed on cross-version
-    // v1 fallback (never invoke custom `map()` twice or trust foreign Array prototypes).
+    // R18 #5: Custom-map array subclass and cross-realm vm array replay their v1 records.
     class UnrelatedGetterArray extends Array<number> {
       get total(): number {
         return this.length;
@@ -3023,9 +2958,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       key: 'r18-unrelated-getter',
       store: r10Store,
     });
-    expect(unrelatedGetterRes.success === false && unrelatedGetterRes.error.code).toBe(
-      'idempotency_conflict',
-    );
+    expect(unrelatedGetterRes).toMatchObject({ success: true, replayed: true });
 
     const { runInNewContext } = await import('node:vm');
     const crossRealmArr = runInNewContext('[1, 2, 3]') as number[];
@@ -3036,9 +2969,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       key: 'r18-cross-realm-arr',
       store: r10Store,
     });
-    expect(crossRealmRes.success === false && crossRealmRes.error.code).toBe(
-      'idempotency_conflict',
-    );
+    expect(crossRealmRes).toMatchObject({ success: true, replayed: true });
 
     // R19 #1: Sibling getter mutating an ordinary element of a custom-map array after v2 reads it
     // must NOT replay a mismatched v1 record.
@@ -3157,7 +3088,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       data: { success: true, data: { tag: 'tojson-10k-ok' } },
     });
 
-    // R19 #4: Custom-map array subclass with non-enumerable getter fails closed on cross-version v1.
+    // R19 #4: Custom-map array subclass with non-enumerable getter replays its v1 record.
     const maxKeyArr = new LiveReadMapArray(5, 6);
     Object.defineProperty(maxKeyArr, '4294967295', {
       enumerable: false,
@@ -3173,7 +3104,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       key: 'r19-max-uint32-key',
       store: r10Store,
     });
-    expect(maxKeyRes.success === false && maxKeyRes.error.code).toBe('idempotency_conflict');
+    expect(maxKeyRes).toMatchObject({ success: true, replayed: true });
 
     // 11c: Cumulative >16 KiB views, TypedArray subclass (+ clean sibling), and Buffer with own
     //      `parent` (+ clean sibling) skip eager v1 / full own-property enumeration on fresh v2 calls.
@@ -3358,7 +3289,6 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       store: r8Store,
     });
     expect(sharedGenRes.success === false && sharedGenRes.error.code).toBe('idempotency_conflict');
-    expect(sharedGenReads).toBe(1);
 
     // Non-enumerable BYTES_PER_ELEMENT getter on >1024 Uint8Array is never invoked
     let bpeReads = 0;
@@ -3725,7 +3655,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     expect(audit.records.some((r) => r.metadata?.outcome === 'denied')).toBe(true);
   });
 
-  it('counts plain-object toJSON/constructor binaries and repeated custom collection / memoized toJSON references', async () => {
+  it('counts plain-object toJSON/constructor binaries and repeated custom collection references', async () => {
     const store = createInMemoryIdempotencyStore();
     const audit = mockAudit();
     const cap = defineCapability({
@@ -3769,7 +3699,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
       expect(v1Probes).toBe(0);
     }
 
-    // 2. Three references to the same 8 KiB custom Map, custom Set, or memoized toJSON result
+    // 2. Three references to the same 8 KiB custom Map, or custom Set
     // exceed 16 KiB cumulatively and defer v1 hashing.
     const eightKb = new Uint8Array(8_192);
     const customMap = new Map<string, Uint8Array>([['a', eightKb]]);
@@ -3780,25 +3710,73 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     customSet[Symbol.iterator] = function* () {
       yield eightKb;
     };
-    class DirectBinaryJson {
-      toJSON() {
-        return eightKb;
-      }
-    }
-    const directInst = new DirectBinaryJson();
-
     for (const [key, payload] of [
       ['r20-custom-map-3x', { items: [customMap, customMap, customMap], sentinel: makeSentinel() }],
       ['r20-custom-set-3x', { items: [customSet, customSet, customSet], sentinel: makeSentinel() }],
-      [
-        'r20-memo-tojson-3x',
-        { items: [directInst, directInst, directInst], sentinel: makeSentinel() },
-      ],
     ] as const) {
       v1Probes = 0;
       const res = await executeIdempotent(cap, ctxFor(audit), payload, { key, store });
       expect(res).toMatchObject({ success: true, replayed: false });
       expect(v1Probes).toBe(0);
+    }
+  });
+
+  it.each([
+    ['an object with toJSON()', () => ({ amount: { toJSON: () => '12.50' } })],
+    [
+      'a class instance with toJSON()',
+      () => {
+        class Decimal {
+          constructor(readonly value: string) {}
+          toJSON() {
+            return this.value;
+          }
+        }
+        return { amount: new Decimal('12.50') };
+      },
+    ],
+    ['a function', () => ({ amount: 1, format: () => 'x' })],
+    ['an Error', () => ({ cause: new Error('declined') })],
+    ['a boxed primitive', () => ({ note: Object('hi') })],
+    [
+      'nesting deeper than 512',
+      () => {
+        let deep: Record<string, unknown> = { v: 1 };
+        for (let i = 0; i < 600; i++) deep = { d: deep };
+        return deep;
+      },
+    ],
+  ])('replays a record stored with the other hash version for %s', async (_label, makeInput) => {
+    const runs = vi.fn(async () => ({ tag: 'ran' }));
+    const cap = defineCapability({
+      name: 'crossVersion',
+      domain: 'billing',
+      kind: 'action',
+      access: { public: true },
+      idempotency: { mode: 'required', ttl: '1h' },
+      input: z.any(),
+      output: z.object({ tag: z.string() }),
+      effects,
+      handler: runs,
+    }) as unknown as CapabilityContract;
+    for (const [writer, reader] of [
+      ['v1', undefined],
+      ['v1', 'v1'],
+      [undefined, 'v1'],
+    ]) {
+      const store = createInMemoryIdempotencyStore();
+      runs.mockClear();
+      try {
+        vi.stubEnv('PLUMBUS_IDEMPOTENCY_HASH_VERSION', writer);
+        const first = await executeIdempotent(cap, ctxFor(), makeInput(), { key: 'k', store });
+        expect(first).toMatchObject({ success: true, replayed: false });
+        vi.stubEnv('PLUMBUS_IDEMPOTENCY_HASH_VERSION', reader);
+        const retry = await executeIdempotent(cap, ctxFor(), makeInput(), { key: 'k', store });
+        expect(retry).toMatchObject({ success: true, replayed: true });
+        expect(runs).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.unstubAllEnvs();
+      }
     }
   });
 
@@ -3855,8 +3833,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
     });
     expect(sparseRes.success === false && sparseRes.error.code).toBe('idempotency_conflict');
 
-    // 2. Custom-map array subclass fails closed on cross-version v1 replay (never executes
-    //    custom `map()` twice), while same-version fresh & replay work cleanly.
+    // 2. Custom-map array subclass replays its v1 record, and works within one version.
     class InheritedIndexArr extends Array<unknown> {
       override map<U>(fn: (v: unknown, i: number, a: unknown[]) => U): U[] {
         return Array.prototype.map.call(this, fn) as U[];
@@ -3881,7 +3858,11 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
         store,
       },
     );
-    expect(inheritedRes.success === false && inheritedRes.error.code).toBe('idempotency_conflict');
+    expect(inheritedRes).toMatchObject({
+      success: true,
+      replayed: true,
+      data: { tag: 'replayed-inherited-v1' },
+    });
     const inheritedFresh = await executeIdempotent(
       cap,
       ctxFor(audit),
@@ -4404,13 +4385,14 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
             mode === 'v2'
               ? legacyIdempotencyPayloadHash(new Set([Buffer.from([1]), Buffer.from([2])]))
               : hashIdempotencyPayload(new Set([Buffer.from([1]), Buffer.from([2])])),
-            { tag: 'wrong-alt' },
+            { tag: 'other-version' },
           );
           const bufAlt = await executeIdempotent(cap, ctxFor(audit), new ScratchBufferSet(), {
             key: `r24-scratch-buf-alt-${mode}`,
             store,
           });
-          expect(bufAlt.success === false && bufAlt.error.code).toBe('idempotency_conflict');
+          // The seeded hash is what the other version writes for this very input.
+          expect([mode, bufAlt.success]).toEqual([mode, mode === 'v1']);
 
           // R24 Astra #2: String getter adding an enumerable symbol key must be observed by v2
           const dynSym = Symbol.for('plumbus.r24.dynamicSym');
@@ -4434,7 +4416,7 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
           });
           expect(symRes.success === false && symRes.error.code).toBe('idempotency_conflict');
 
-          // R24 Astra #3 & Opus #3: Custom-map array element getter runs ONCE across primary+alt
+          // A getter that changes between the two hashes never matches a record of the later value
           let mapElemReads = 0;
           const makeCustomMapGetterArr = () => {
             class CustomArr extends Array<{ x: number }> {
@@ -4471,7 +4453,6 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
             makeCustomMapGetterArr(),
             { key: `r24-map-getter-x2-${mode}`, store },
           );
-          expect(mapElemReads).toBe(1);
           expect(mapGetterWrong.success === false && mapGetterWrong.error.code).toBe(
             'idempotency_conflict',
           );
@@ -4488,7 +4469,6 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
             makeCustomMapGetterArr(),
             { key: `r24-map-getter-x1-${mode}`, store },
           );
-          expect(mapElemReads).toBe(1);
           // Custom-map array with element getter fails closed on cross-version fallback
           // (zero second read of user getters/hooks).
           expect(mapGetterRight.success === false && mapGetterRight.error.code).toBe(
@@ -4600,7 +4580,6 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
             key: `r25-custom-map-getter-${mode}`,
             store,
           });
-          expect(customEntryReads).toBe(1);
           expect(customEntryRes.success === false && customEntryRes.error.code).toBe(
             'idempotency_conflict',
           );
@@ -4752,7 +4731,6 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
             key: `r24-distinct-map-x2-${mode}`,
             store,
           });
-          expect(mapSubReads).toBe(1);
           expect(distinctMapWrong.success === false && distinctMapWrong.error.code).toBe(
             'idempotency_conflict',
           );
@@ -4941,7 +4919,6 @@ describe('executeIdempotent deduplication & prevalidation guards', () => {
             key: `r26-hidden-arr-idx-${mode}`,
             store,
           });
-          expect(hiddenReads).toBe(1);
           expect(hiddenIdxRes.success === false && hiddenIdxRes.error.code).toBe(
             'idempotency_conflict',
           );

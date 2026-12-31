@@ -771,8 +771,8 @@ describe('buildMcpManifest — caching, invalidation, and mutation safety', () =
       expect(after?.inputSchema.required).toEqual(expectedRequired);
     }
 
-    // 8. Dynamic default callback with toString: null does not crash, and stateful `() => def`
-    //    returning A, A, A, B observes B on the second call without extra invocations.
+    // 8. Dynamic default callback with toString: null does not crash, and a stateful one
+    //    is never reused.
     const nullToStringFn = Object.assign(() => 'safe-val', { toString: null });
     const nullToStringCap = defineCapability({
       ...base,
@@ -792,38 +792,26 @@ describe('buildMcpManifest — caching, invalidation, and mutation safety', () =
       )?.x?.default,
     ).toBe('safe-val');
 
-    const seq = ['A', 'A', 'A', 'B'];
-    let readCount = 0;
-    Object.defineProperty(globalThis, 'def', {
-      configurable: true,
-      get() {
-        const val = seq[readCount] ?? 'Z';
-        readCount += 1;
-        return val;
-      },
-    });
-    try {
-      const exactDefFn = new Function('return () => def')() as () => string;
-      const exactDefCap = defineCapability({
-        ...base,
-        name: 'exactDefReads',
-        description: 'Exact def reads',
-        exposeAs: ['mcp'],
-        input: z.object({ v: z.string().default(exactDefFn) }),
-      }) as unknown as CapabilityContract;
-      const exactReg = new CapabilityRegistry();
-      exactReg.register(exactDefCap);
-      const firstDef = buildMcpManifest(exactReg).tools[0];
-      const secondDef = buildMcpManifest(exactReg).tools[0];
-      expect(
-        (firstDef?.inputSchema.properties as Record<string, Record<string, unknown>>)?.v?.default,
-      ).toBe('A');
-      expect(
-        (secondDef?.inputSchema.properties as Record<string, Record<string, unknown>>)?.v?.default,
-      ).toBe('B');
-      expect(readCount).toBe(4);
-    } finally {
-      delete (globalThis as Record<string, unknown>).def;
-    }
+    // A default that differs on every read is converted again for every manifest.
+    let reads = 0;
+    const statefulCap = defineCapability({
+      ...base,
+      name: 'statefulDefault',
+      description: 'Stateful default',
+      exposeAs: ['mcp'],
+      input: z.object({ v: z.string().default(() => `v${reads++}`) }),
+    }) as unknown as CapabilityContract;
+    const statefulReg = new CapabilityRegistry();
+    statefulReg.register(statefulCap);
+    const published = [1, 2, 3].map(
+      () =>
+        (
+          buildMcpManifest(statefulReg).tools[0]?.inputSchema.properties as Record<
+            string,
+            Record<string, unknown>
+          >
+        )?.v?.default,
+    );
+    expect(new Set(published).size).toBe(3);
   });
 });

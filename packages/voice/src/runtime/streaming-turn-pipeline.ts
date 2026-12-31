@@ -389,7 +389,7 @@ export async function runStreamingTurnPipeline(
     const activePumpPromises = new Set<Promise<void>>();
     let prefetchDone = false;
     let prefetchError: unknown = NO_ERROR;
-    let streamError: unknown = NO_ERROR;
+    let synthesisFailed = false;
     let notifyPublisher: (() => void) | undefined;
     let notifyPrefetcher: (() => void) | undefined;
 
@@ -417,13 +417,11 @@ export async function runStreamingTurnPipeline(
       wakePublisher();
       wakePrefetcher();
     };
-    const handleStreamError = (error: unknown) => {
-      if (pipelineAbort.signal.aborted) return;
-      if (streamError === NO_ERROR) {
-        streamError = error;
-      }
-      resetAudioOutputOnce();
-      cancelAllInFlight();
+    // A failed sentence fails the turn when its turn to play comes: sentences before it are
+    // still heard in full. Only stop preparing sentences that will never be reached.
+    const handleStreamError = () => {
+      synthesisFailed = true;
+      wakePrefetcher();
     };
 
     const onTtsPipelineAbort = () => {
@@ -433,16 +431,20 @@ export async function runStreamingTurnPipeline(
 
     const prefetcher = (async () => {
       try {
-        while (!pipelineAbort.signal.aborted) {
-          while (inFlight.length >= maxConcurrency && !pipelineAbort.signal.aborted) {
+        while (!pipelineAbort.signal.aborted && !synthesisFailed) {
+          while (
+            inFlight.length >= maxConcurrency &&
+            !pipelineAbort.signal.aborted &&
+            !synthesisFailed
+          ) {
             await new Promise<void>((resolve) => {
               notifyPrefetcher = resolve;
             });
           }
-          if (pipelineAbort.signal.aborted) break;
+          if (pipelineAbort.signal.aborted || synthesisFailed) break;
 
           const utterance = await nextUtterance();
-          if (!utterance || pipelineAbort.signal.aborted) break;
+          if (!utterance || pipelineAbort.signal.aborted || synthesisFailed) break;
 
           const cleanedUtterance = stripVoiceAssistantMarkers(utterance);
           if (!cleanedUtterance) continue;
@@ -486,13 +488,8 @@ export async function runStreamingTurnPipeline(
           wakePublisher();
         }
       } catch (error: unknown) {
-        if (!pipelineAbort.signal.aborted) {
-          if (prefetchError === NO_ERROR) {
-            prefetchError = error;
-          }
-          resetAudioOutputOnce();
-        }
-        cancelAllInFlight();
+        // Thrown by the publisher once the sentences before it have been played.
+        if (!pipelineAbort.signal.aborted) prefetchError = error;
       } finally {
         prefetchDone = true;
         wakePublisher();
@@ -597,18 +594,6 @@ export async function runStreamingTurnPipeline(
         inFlight.shift();
         wakePrefetcher();
       }
-      // Internal synthesis or prefetch errors abort pipelineAbort to stop in-flight work
-      // immediately (even when a lookahead sentence fails while an earlier sentence is stalled),
-      // but must still reject the turn unless cancelled externally.
-      if (streamError !== NO_ERROR && !args.abortSignal?.aborted) {
-        throw streamError;
-      }
-      if (prefetchError !== NO_ERROR && !args.abortSignal?.aborted) {
-        throw prefetchError;
-      }
-    } catch (error: unknown) {
-      resetAudioOutputOnce();
-      throw error;
     } finally {
       pipelineAbort.signal.removeEventListener('abort', onTtsPipelineAbort);
       cancelAllInFlight();

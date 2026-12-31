@@ -36,6 +36,7 @@ class OpenAIWhisperSTTProvider implements STTProvider {
   readonly #prompt: string | undefined;
   readonly #maxAudioBytes: number;
   #audioInputSeconds = 0;
+  readonly usageIsCumulative = true;
   #audioBytes = 0;
   #audioChunks: Uint8Array[] = [];
   #client: OpenAIAudioClientLike | undefined;

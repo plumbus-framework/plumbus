@@ -40,6 +40,7 @@ import {
   recordAudit,
   rejectCapabilityCall,
 } from './capability-executor.js';
+import { fastSafeParse } from './fast-validator.js';
 import { shouldUseTransactionalOutbox } from './transactional-outbox.js';
 
 /** Longest idempotency key accepted (characters). */
@@ -210,6 +211,20 @@ if (typeof globalThis.Float16Array === 'function') {
   );
 }
 
+const TYPED_ARRAY_BUILTIN_PROPS = [
+  'BYTES_PER_ELEMENT',
+  'length',
+  'byteLength',
+  'byteOffset',
+  'buffer',
+  'parent',
+  'offset',
+  'constructor',
+  'toJSON',
+  'valueOf',
+  'toString',
+] as const;
+
 /**
  * Inspect `prop` along `obj`'s prototype chain up to `stopProto` without invoking
  * getters. Returns `{ ok: false }` if an accessor descriptor is encountered or the
@@ -240,20 +255,6 @@ function getDataMethod(
   }
   return { ok: false };
 }
-
-const TYPED_ARRAY_BUILTIN_PROPS = [
-  'BYTES_PER_ELEMENT',
-  'length',
-  'byteLength',
-  'byteOffset',
-  'buffer',
-  'parent',
-  'offset',
-  'constructor',
-  'toJSON',
-  'valueOf',
-  'toString',
-] as const;
 
 function hasOwnTypedArrayBuiltinProp(obj: object): boolean {
   for (let i = 0; i < TYPED_ARRAY_BUILTIN_PROPS.length; i++) {
@@ -323,6 +324,68 @@ function hasProxyInProtoChain(obj: object): boolean {
   while (cur !== null) {
     if (nodeTypes.isProxy(cur)) return true;
     cur = Object.getPrototypeOf(cur);
+  }
+  return false;
+}
+
+/** More binary than this is not hashed a second time before the claim. */
+const MAX_EAGER_ALTERNATE_BINARY_BYTES = 16_384;
+const MAX_EAGER_ALTERNATE_NODES = 100_000;
+
+function binaryByteLength(value: object): number | undefined {
+  try {
+    if (nodeTypes.isAnyArrayBuffer(value)) return new Uint8Array(value).byteLength;
+    if (nodeTypes.isDataView(value)) {
+      return Reflect.get(DataView.prototype, 'byteLength', value) as number;
+    }
+    if (nodeTypes.isTypedArray(value)) {
+      return Reflect.get(Object.getPrototypeOf(Uint8Array.prototype), 'byteLength', value);
+    }
+  } catch {
+    return 0; // detached
+  }
+  return undefined;
+}
+
+/**
+ * True when hashing `root` once more would be expensive: it holds a lot of binary data
+ * (version 1 writes binary as JSON) or very many values, counting repeated references each
+ * time. Runs no code of the input, so what a `toJSON()` or getter returns is not counted.
+ */
+function isCostlyToHashAgain(root: unknown): boolean {
+  let bytes = 0;
+  let nodes = 0;
+  const pending: Array<{ value: unknown; ancestors: ReadonlySet<object> }> = [
+    { value: root, ancestors: new Set() },
+  ];
+  for (let next = pending.pop(); next !== undefined; next = pending.pop()) {
+    const { value, ancestors } = next;
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) continue;
+    if (nodeTypes.isProxy(value) || ancestors.has(value)) continue;
+    if (++nodes > MAX_EAGER_ALTERNATE_NODES) return true;
+    const binary = binaryByteLength(value);
+    if (binary !== undefined) {
+      bytes += binary;
+      if (bytes > MAX_EAGER_ALTERNATE_BINARY_BYTES) return true;
+      continue;
+    }
+    const path = new Set(ancestors).add(value);
+    const visit = (child: unknown): void => {
+      if (child !== null && typeof child === 'object') {
+        pending.push({ value: child, ancestors: path });
+      }
+    };
+    if (nodeTypes.isMap(value)) {
+      Map.prototype.forEach.call(value, (item, key) => {
+        visit(key);
+        visit(item);
+      });
+    } else if (nodeTypes.isSet(value)) {
+      Set.prototype.forEach.call(value, visit);
+    }
+    for (const key of Reflect.ownKeys(value)) {
+      visit(Object.getOwnPropertyDescriptor(value, key)?.value);
+    }
   }
   return false;
 }
@@ -938,10 +1001,10 @@ export async function runIdempotent<T>(
 
   // Never retry a failed parse through unkeyed execution. Even a valid execution input
   // cannot authorize a mutation if the transport supplied an invalid hash input.
-  const parsed = capability.input.safeParse(rawInput);
+  const parsed = fastSafeParse(capability.input, rawInput);
   if (!parsed.success) return rejectCapabilityCall(capability, ctx, parsed);
   const distinctHashInput = 'hashInput' in options && !Object.is(options.hashInput, rawInput);
-  const hashed = distinctHashInput ? capability.input.safeParse(options.hashInput) : parsed;
+  const hashed = distinctHashInput ? fastSafeParse(capability.input, options.hashInput) : parsed;
   if (!hashed.success) return rejectCapabilityCall(capability, ctx, hashed);
   const auth = evaluateAccess(capability.access, ctx.auth);
   if (!auth.allowed) return rejectCapabilityCall(capability, ctx, auth);
@@ -1013,17 +1076,16 @@ export async function runIdempotent<T>(
   const hashData = hashSnapshot.ok ? hashSnapshot.value : hashedData;
   let payloadHash: string;
   let executionHash: string;
-  // Inspect non-isolated graphs BEFORE primary hashing so self-replacing getters
-  // (e.g. a getter that replaces itself with a data property on first read) are detected
-  // before `computePayloadHash` invokes them. Cross-version fallback is always deferred
-  // until an actual payload conflict, eliminating eager alternate hashing on fresh/replay calls.
-  const safeAltBeforeHash = !hashSnapshot.ok && isSafeForAlternateHash(hashData);
-  // In v1-primary mode, v1 ignores details that v2 observes (such as symbol keys and
-  // explicit `undefined`), so precompute the fast v2 alternate hash before `await store.claim()`
-  // to prevent mid-claim mutations from matching a different v2 record. In default v2-primary
-  // mode, v2 already distinguishes every field that pure static v1 observes, so deferring v1
-  // to payload-conflict retries avoids all eager legacy work on fresh/replay calls.
-  let eagerV2FallbackHash: string | undefined;
+  // The other version's hash is only needed on a payload conflict. A plain static graph gets it
+  // then, guarded by its primary hash. Any other live input (`toJSON()`, getters, functions...)
+  // may change unnoticed while the claim is awaited, so it is hashed now; so is every live input
+  // in v1-primary mode, where v1 ignores details v2 observes (symbol keys, `undefined`).
+  // A non-static input that is costly to hash twice gets it on the conflict, as in core 0.8.12.
+  // Inspected BEFORE hashing, which can run code that replaces a getter with a data property.
+  const isStaticGraph = !hashSnapshot.ok && isSafeForAlternateHash(hashData);
+  const deferAlternateHash = isStaticGraph && !legacyPrimary;
+  let eagerAlternateHash: string | undefined;
+  let costlyAlternateHash = false;
   try {
     // Always hash the primary version directly from `hashData` (detached when isolated,
     // live otherwise) so primary hashing is byte-for-byte identical to direct hashing
@@ -1031,8 +1093,14 @@ export async function runIdempotent<T>(
     payloadHash = computePayloadHash(hashData);
     executionHash =
       !isolated.ok && distinctHashInput ? computePayloadHash(parsed.data) : payloadHash;
-    if (safeAltBeforeHash && legacyPrimary) {
-      eagerV2FallbackHash = alternateHash(hashData, true);
+    if (!hashSnapshot.ok && !deferAlternateHash) {
+      costlyAlternateHash = !isStaticGraph && isCostlyToHashAgain(hashData);
+    }
+    if (!hashSnapshot.ok && !deferAlternateHash && !costlyAlternateHash) {
+      const candidate = alternateHash(hashData, legacyPrimary);
+      // Hashing can run code of the input that changes it; then the two hashes describe
+      // different payloads and must not be used as one.
+      if (computePayloadHash(hashData) === payloadHash) eagerAlternateHash = candidate;
     }
   } catch (err) {
     return hashErrorFailure(err);
@@ -1154,23 +1222,21 @@ export async function runIdempotent<T>(
       let alternate: string | undefined;
       if (hashSnapshot.ok) {
         alternate = alternateHash(hashSnapshot.value, legacyPrimary);
-      } else if (safeAltBeforeHash) {
-        if (legacyPrimary) {
-          alternate = eagerV2FallbackHash;
-        } else {
-          // Pure static non-isolated graph in v2-primary mode: compute deferred v1 fallback
-          // only on an actual payload conflict, and only if the live input still satisfies
-          // the static guard and matches its pre-claim v2 hash both before and after.
-          try {
-            if (isSafeForAlternateHash(hashData) && computePayloadHash(hashData) === payloadHash) {
-              const candidate = alternateHash(hashData, false);
-              if (computePayloadHash(hashData) === payloadHash) {
-                alternate = candidate;
-              }
-            }
-          } catch {
-            alternate = undefined;
+      } else if (!deferAlternateHash && !costlyAlternateHash) {
+        alternate = eagerAlternateHash;
+      } else {
+        // Accept the live input's other hash only if it still has the claimed hash, before and
+        // after (and, unless it was too costly to hash early, is still a static graph).
+        try {
+          if (
+            (costlyAlternateHash || isSafeForAlternateHash(hashData)) &&
+            computePayloadHash(hashData) === payloadHash
+          ) {
+            const candidate = alternateHash(hashData, legacyPrimary);
+            if (computePayloadHash(hashData) === payloadHash) alternate = candidate;
           }
+        } catch {
+          alternate = undefined;
         }
       }
       if (alternate !== undefined) {

@@ -2,7 +2,7 @@
 
 import { memo } from 'react';
 
-export const ConfirmationDialog = memo(function ConfirmationDialog({
+export function ConfirmationDialog({
   pendingConfirmation,
   onConfirm,
   onReject,
@@ -29,4 +29,7 @@ export const ConfirmationDialog = memo(function ConfirmationDialog({
       </button>
     </div>
   );
-});
+}
+
+/** For `ChatPanel`, whose props only change with its state. */
+export const MemoConfirmationDialog = memo(ConfirmationDialog);

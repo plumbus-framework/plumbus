@@ -54,6 +54,11 @@ const ICU_BLOCK_RE = /\{(\w+),\s*(plural|select),\s*((?:[^{}]|\{[^{}]*\})*)\}/g;
 const BRANCH_RE = /(=-?\d+|\w+)\s*\{([^}]*)\}/g;
 const SIMPLE_PARAM_RE = /\{(\w+)\}/g;
 
+/** A parameter's value, including inherited ones (class getters) but not `Object.prototype`'s. */
+function readParam(params: TranslationParams, name: string): TranslationParams[string] | undefined {
+  return Object.hasOwn(params, name) || !(name in Object.prototype) ? params[name] : undefined;
+}
+
 function compilePluralBranch(text: string): PluralBranch {
   if (text.indexOf('#') === -1) {
     return text;
@@ -115,7 +120,7 @@ function compileSimpleOnly(template: string): CompiledTemplate {
     const p0 = paramNames[0] ?? '';
     const r0 = rawMatches[0] ?? '';
     return (params: TranslationParams) => {
-      const v0 = Object.hasOwn(params, p0) ? params[p0] : undefined;
+      const v0 = readParam(params, p0);
       return l0 + (v0 !== undefined ? String(v0) : r0) + l1;
     };
   }
@@ -129,8 +134,8 @@ function compileSimpleOnly(template: string): CompiledTemplate {
     const r0 = rawMatches[0] ?? '';
     const r1 = rawMatches[1] ?? '';
     return (params: TranslationParams) => {
-      const v0 = Object.hasOwn(params, p0) ? params[p0] : undefined;
-      const v1 = Object.hasOwn(params, p1) ? params[p1] : undefined;
+      const v0 = readParam(params, p0);
+      const v1 = readParam(params, p1);
       return (
         l0 + (v0 !== undefined ? String(v0) : r0) + l1 + (v1 !== undefined ? String(v1) : r1) + l2
       );
@@ -149,9 +154,9 @@ function compileSimpleOnly(template: string): CompiledTemplate {
     const r1 = rawMatches[1] ?? '';
     const r2 = rawMatches[2] ?? '';
     return (params: TranslationParams) => {
-      const v0 = Object.hasOwn(params, p0) ? params[p0] : undefined;
-      const v1 = Object.hasOwn(params, p1) ? params[p1] : undefined;
-      const v2 = Object.hasOwn(params, p2) ? params[p2] : undefined;
+      const v0 = readParam(params, p0);
+      const v1 = readParam(params, p1);
+      const v2 = readParam(params, p2);
       return (
         l0 +
         (v0 !== undefined ? String(v0) : r0) +
@@ -168,7 +173,7 @@ function compileSimpleOnly(template: string): CompiledTemplate {
     let out = literals[0] ?? '';
     for (let i = 0; i < count; i++) {
       const p = paramNames[i] ?? '';
-      const v = Object.hasOwn(params, p) ? params[p] : undefined;
+      const v = readParam(params, p);
       out += (v !== undefined ? String(v) : (rawMatches[i] ?? '')) + (literals[i + 1] ?? '');
     }
     return out;
@@ -257,10 +262,10 @@ function compileTemplate(template: string): CompiledTemplate {
       if (typeof tok === 'string') {
         out += tok;
       } else if (tok.kind === 'param') {
-        const v = Object.hasOwn(params, tok.paramName) ? params[tok.paramName] : undefined;
+        const v = readParam(params, tok.paramName);
         out += v !== undefined ? String(v) : tok.rawMatch;
       } else if (tok.kind === 'plural') {
-        const v = Object.hasOwn(params, tok.paramName) ? params[tok.paramName] : undefined;
+        const v = readParam(params, tok.paramName);
         if (v === undefined) {
           out += tok.rawMatch;
         } else {
@@ -279,7 +284,7 @@ function compileTemplate(template: string): CompiledTemplate {
           }
         }
       } else {
-        const v = Object.hasOwn(params, tok.paramName) ? params[tok.paramName] : undefined;
+        const v = readParam(params, tok.paramName);
         if (v === undefined) {
           out += tok.rawMatch;
         } else {
@@ -343,7 +348,17 @@ function resolveAndCache(
   }
 
   const entry: CompiledEntry = { raw: template, compiled: undefined };
-  localeMap.set(key, entry);
+  // `defineTranslation` freezes its catalogs. One built by hand may still change, so it is read
+  // again every time.
+  const defaultMessages = definition.messages[definition.defaultLocale];
+  if (
+    Object.isFrozen(definition) &&
+    Object.isFrozen(definition.messages) &&
+    (!localeMessages || Object.isFrozen(localeMessages)) &&
+    (!defaultMessages || Object.isFrozen(defaultMessages))
+  ) {
+    localeMap.set(key, entry);
+  }
   return entry;
 }
 

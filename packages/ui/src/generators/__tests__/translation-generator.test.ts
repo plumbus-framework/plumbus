@@ -339,7 +339,7 @@ describe('serverMessages', () => {
   });
 });
 
-describe('splitLocaleBundles lazy provider', () => {
+describe('lazyLocales provider', () => {
   const multiLocaleDefs: TranslationDefinition[] = [
     {
       name: 'common',
@@ -354,8 +354,17 @@ describe('splitLocaleBundles lazy provider', () => {
     },
   ];
 
-  const files = generateTranslationModule(multiLocaleDefs, { splitLocaleBundles: true });
+  const files = generateTranslationModule(multiLocaleDefs, { lazyLocales: true });
   const provider = files.find((f) => f.path === 'i18n/provider.tsx')?.content ?? '';
+
+  it('is opt-in: splitLocaleBundles alone keeps the default provider, which renders any initialLocale', () => {
+    const providerFor = (options: Parameters<typeof generateTranslationModule>[1]) =>
+      generateTranslationModule(multiLocaleDefs, options).find(
+        (f) => f.path === 'i18n/provider.tsx',
+      )?.content;
+    expect(providerFor({ splitLocaleBundles: true })).toBe(providerFor({}));
+    expect(providerFor({ splitLocaleBundles: true })).toContain('from "./messages"');
+  });
 
   it('statically imports only defaultLocale and dynamically imports non-default locales', () => {
     expect(provider).toContain('import { localeMessages as defaultMessages } from "./locales/en"');
@@ -380,7 +389,7 @@ describe('splitLocaleBundles lazy provider', () => {
     expect(aggregator).toContain('from "./locales/he"');
   });
 
-  it('type-checks generated splitLocaleBundles files under strict TypeScript', async () => {
+  it('type-checks generated lazyLocales files under strict TypeScript', async () => {
     const fs = await import('node:fs');
     const os = await import('node:os');
     const path = await import('node:path');
@@ -455,7 +464,7 @@ describe('splitLocaleBundles lazy provider', () => {
     }
   });
 
-  // Helper that executes the generated splitLocaleBundles TranslationProvider with
+  // Helper that executes the generated lazyLocales TranslationProvider with
   // controllable async locale chunk loaders to verify race guards & error recovery.
   async function mountGeneratedSplitProvider(opts: {
     loaders: Record<string, () => Promise<{ localeMessages: unknown }>>;

@@ -43,38 +43,63 @@ const STRIPE_CATALOG_RETRY_MAX_DELAY_MS = 10_000;
 export interface RequestPacer {
   /** Wait until the next paced request slot is available. */
   wait(): Promise<void>;
+  /** Report that a request started after `wait()` has finished. */
+  done?(): void;
 }
 
 /**
  * Create a lightweight request pacer that enforces a minimum interval between
  * consecutive request starts across concurrent workers.
  *
- * Uses a serialized promise chain and monotonic timestamps so that even after
- * event-loop pauses, request starts never burst above `maxRequestsPerSecond`.
+ * A given `maxRequestsPerSecond` is a hard ceiling. The default one only paces requests that
+ * overlap: a request may start whenever none is in flight, so a run is never slower than
+ * sending the requests one after another (429 responses are retried).
  */
-export function createRequestPacer(
-  maxRequestsPerSecond: number = STRIPE_CATALOG_MAX_REQUESTS_PER_SECOND,
-): RequestPacer {
+export function createRequestPacer(maxRequestsPerSecond?: number): RequestPacer {
+  const isHardCeiling = maxRequestsPerSecond !== undefined;
+  return pacerFor(maxRequestsPerSecond ?? STRIPE_CATALOG_MAX_REQUESTS_PER_SECOND, isHardCeiling);
+}
+
+function pacerFor(maxRequestsPerSecond: number, isHardCeiling: boolean): RequestPacer {
   if (!Number.isFinite(maxRequestsPerSecond) || maxRequestsPerSecond <= 0) {
     return { wait: async () => {} };
   }
   const minIntervalMs = 1000 / maxRequestsPerSecond;
-  let tail: Promise<void> = Promise.resolve();
-  let lastDispatchedAt = -Infinity;
+  const waiting: Array<() => void> = [];
+  let inFlight = 0;
+  let lastStartedAt = -Infinity;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  // Starts one request at a time: every later one then overlaps it and waits its interval.
+  const startNext = (): void => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    const next = waiting[0];
+    if (!next) return;
+    const remaining = lastStartedAt + minIntervalMs - performance.now();
+    if ((isHardCeiling || inFlight > 0) && remaining > 0) {
+      timer = setTimeout(startNext, Math.ceil(remaining));
+      return;
+    }
+    waiting.shift();
+    inFlight += 1;
+    lastStartedAt = performance.now();
+    next();
+    startNext();
+  };
 
   return {
     wait(): Promise<void> {
-      const turn = tail.then(async () => {
-        const target = lastDispatchedAt + minIntervalMs;
-        let remaining = target - performance.now();
-        while (remaining > 0) {
-          await delay(Math.ceil(remaining));
-          remaining = target - performance.now();
-        }
-        lastDispatchedAt = performance.now();
+      return new Promise((resolve) => {
+        waiting.push(resolve);
+        startNext();
       });
-      tail = turn.catch(() => {});
-      return turn;
+    },
+    done(): void {
+      inFlight = Math.max(0, inFlight - 1);
+      startNext();
     },
   };
 }
@@ -90,7 +115,10 @@ export interface RateLimitRetryOptions {
 export interface CatalogExecutionOptions {
   /** Shared request pacer; overrides `maxRequestsPerSecond` when provided. */
   pacer?: RequestPacer;
-  /** Maximum Stripe request start rate (req/s). Defaults to 20; `Infinity` disables pacing. */
+  /**
+   * Maximum Stripe request start rate (req/s); `Infinity` disables pacing. Defaults to 20 for
+   * overlapping requests, without holding back one that would run alone.
+   */
   maxRequestsPerSecond?: number;
   /** Maximum retries on Stripe HTTP 429 rate-limit responses. Defaults to 3. */
   maxRateLimitRetries?: number;
@@ -162,7 +190,11 @@ export async function withStripeRateLimitRetry<T>(
   while (true) {
     if (options.pacer) await options.pacer.wait();
     try {
-      return await fn();
+      try {
+        return await fn();
+      } finally {
+        options.pacer?.done?.();
+      }
     } catch (err) {
       if (!isStripeRateLimitError(err) || attempt >= maxRetries) {
         throw err;

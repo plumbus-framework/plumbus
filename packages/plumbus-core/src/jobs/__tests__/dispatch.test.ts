@@ -91,6 +91,24 @@ describe('dispatchQueuedJob', () => {
     expect(input.parse(expected)).toEqual(input.parse(raw));
   });
 
+  it('rejects a transform that generates a new value on each parse before persisting a job', async () => {
+    let sequence = 0;
+    const input = z.object({ orderId: z.string() }).transform((order) => ({
+      ...order,
+      sequence: ++sequence,
+    }));
+    const insert = vi.fn();
+    await expect(
+      persistJobIntent({
+        db: { insert } as never,
+        capability: { ...jobCap, input },
+        input: { orderId: 'order-1' },
+        auth: { roles: [], scopes: [], provider: 'test' },
+      }),
+    ).rejects.toThrow('round trip');
+    expect(insert).not.toHaveBeenCalled();
+  });
+
   it('refuses a lossy round trip even if the transformed values stringify alike', async () => {
     const input = z.object({
       value: z.union([z.date(), z.string()]).transform((v) => new Set([typeof v])),
@@ -244,6 +262,42 @@ describe('publishPendingJobs', () => {
     expect(jobQueue.publishMany.mock.calls[0]?.[0]).toHaveLength(5);
     expect(jobQueue.publish).not.toHaveBeenCalled();
     expect(updateWhere).toHaveBeenCalledTimes(1);
+  });
+
+  it('publishes and finalizes one job at a time on an in-memory queue', async () => {
+    const steps: string[] = [];
+    const db = {
+      execute: vi.fn().mockResolvedValue(
+        ['one', 'two', 'three'].map((id) => ({
+          id,
+          capability_domain: 'orders',
+          capability_name: 'processOrder',
+          input_json: {},
+          auth_snapshot_json: { userId: 'u1' },
+          tenant_id: 't1',
+          correlation_id: id,
+          source: 'http',
+          created_at: new Date('2026-01-01T00:00:00Z'),
+          dispatch_attempts: 0,
+        })),
+      ),
+      update: () => ({
+        set: () => ({
+          where: async () => {
+            steps.push('finalized');
+            return { rowCount: 1 };
+          },
+        }),
+      }),
+    } as never;
+    const queue = createInMemoryQueue();
+    queue.subscribe(async (envelope) => {
+      steps.push(envelope.id);
+    });
+
+    // A batch would start every job at once and use up the database pool.
+    expect(await publishPendingJobs(db, queue)).toBe(3);
+    expect(steps).toEqual(['one', 'finalized', 'two', 'finalized', 'three', 'finalized']);
   });
 
   it('falls back to per-job publish when publishMany fails, isolating poison jobs', async () => {

@@ -345,7 +345,7 @@ describe('platform charges and transfers', () => {
       };
       throw env.ctx.errors.internal('timeout');
     };
-    await expect(charge()).rejects.toThrow();
+    await expect(charge()).rejects.toThrow('timeout');
     repo.updateWhere = update;
     await expect(charge()).rejects.toMatchObject({
       metadata: { reason: 'payments_request_in_progress' },

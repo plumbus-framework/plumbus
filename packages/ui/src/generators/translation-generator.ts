@@ -409,11 +409,11 @@ export function TranslationProvider({
 }
 
 /**
- * Provider for `splitLocaleBundles`: statically imports ONLY `defaultLocale`'s bundle for
+ * Provider for `lazyLocales`: statically imports ONLY `defaultLocale`'s bundle for
  * instant synchronous first paint (no null flash), and dynamically imports non-default
  * locales on demand. Keeps `i18n/messages.ts` out of the client bundle graph.
  */
-function generateSplitLocaleProvider(locales: string[], defaultLocale: string): string {
+function generateLazyLocaleProvider(locales: string[], defaultLocale: string): string {
   const loaders = locales
     .map((locale) =>
       locale === defaultLocale
@@ -802,6 +802,13 @@ export interface TranslationGeneratorOptions {
   /** Emit per-locale bundles under i18n/locales/ (default: single i18n/messages.ts). */
   splitLocaleBundles?: boolean;
   /**
+   * Bundle only `defaultLocale` with the client provider and load another locale's catalog
+   * when it is shown (implies `splitLocaleBundles`). Opt-in: a layout that passes a
+   * non-default `initialLocale` must also pass its catalog as `initialMessages`, or the
+   * first paint is in the default locale.
+   */
+  lazyLocales?: boolean;
+  /**
    * Emit a request config that reads the `plumbus-ui-locale` cookie server-side
    * (after `requestLocale`) so Server Components render the correct locale on first
    * paint. Opt-in because reading the cookie uses a Next.js Dynamic API, which opts
@@ -852,7 +859,7 @@ export function generateTranslationModule(
 
   const files: GeneratedTranslationFile[] = [];
 
-  if (options.splitLocaleBundles || options.serverMessages) {
+  if (options.splitLocaleBundles || options.lazyLocales || options.serverMessages) {
     for (const locale of locales) {
       const localeCatalog = catalog[locale];
       if (localeCatalog === undefined) continue;
@@ -887,8 +894,8 @@ export function generateTranslationModule(
       path: 'i18n/provider.tsx',
       content: options.serverMessages
         ? generateServerMessagesProvider(locales)
-        : options.splitLocaleBundles
-          ? generateSplitLocaleProvider(locales, defaultLocale)
+        : options.lazyLocales
+          ? generateLazyLocaleProvider(locales, defaultLocale)
           : generateProvider(),
     },
     { path: 'i18n/index.ts', content: generateUseTranslation() },

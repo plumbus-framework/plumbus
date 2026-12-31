@@ -543,7 +543,7 @@ export function createMcpServer(
   // `isToolAvailable` keeps. Calls are rechecked on `tools/call` regardless.
   server.setRequestHandler(ListToolsRequestSchema, async (_request, extra) => {
     const authContext = await resolveAuthContext(config, extra as McpExtra);
-    const manifest = await buildManifestFor(config, authContext);
+    const manifest = await buildManifestFor(config, authContext, { shared: true });
     return {
       tools: manifest.tools.map((tool) => ({
         name: tool.name,

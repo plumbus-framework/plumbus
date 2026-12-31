@@ -291,23 +291,32 @@ export async function aggregateForBudget(
   const query: Partial<ChatTurnRow> = {};
   if (args.sessionId) query.sessionId = args.sessionId;
   if (args.userId) query.userId = args.userId;
-  // ALWAYS include an explicit tenantId predicate when requested. Omitting it
-  // when args.tenantId === ctx.auth.tenantId would aggregate ALL tenants' spend
-  // whenever `bypassTenantScope` is active.
-  if (args.tenantId) query.tenantId = args.tenantId;
+  // The tenant is matched on the result, not in the query: a turn stored without a tenantId (as
+  // in a test context) belongs to its session's tenant, and a filter would leave it out of the
+  // budget. A repository scoped to a tenant adds its own condition.
   const queryArg = Object.keys(query).length > 0 ? query : undefined;
 
-  // Primary path: push SUM/COUNT/GROUP BY into SQL (returns <= 3 rows instead of
+  // Primary path: push SUM/COUNT/GROUP BY into SQL (returns <= 3 rows per tenant instead of
   // scanning and hydrating every ChatTurn row in JS).
-  if (typeof turns.aggregate === 'function') {
-    const aggOptions: AggregateOptions = {
-      groupBy: 'role',
-      sum: ['tokensIn', 'tokensOut', 'costUsd'],
-      count: true,
-      ...(args.since ? { dateFilters: { recordedAt: { gte: args.since } } } : {}),
-    };
-    const aggRows = await turns.aggregate(queryArg, aggOptions);
-    const parsedRows = budgetAggregateRowsSchema.safeParse(aggRows);
+  const aggRows =
+    typeof turns.aggregate === 'function'
+      ? await turns.aggregate(queryArg, {
+          groupBy: args.tenantId ? ['role', 'tenantId'] : 'role',
+          sum: ['tokensIn', 'tokensOut', 'costUsd'],
+          count: true,
+          ...(args.since ? { dateFilters: { recordedAt: { gte: args.since } } } : {}),
+        } satisfies AggregateOptions)
+      : undefined;
+  const hasTurnsWithoutTenant =
+    args.tenantId !== undefined &&
+    Array.isArray(aggRows) &&
+    aggRows.some((r) => r != null && 'tenantId' in r && r.tenantId == null);
+  if (typeof turns.aggregate === 'function' && !hasTurnsWithoutTenant) {
+    const parsedRows = budgetAggregateRowsSchema.safeParse(
+      args.tenantId && Array.isArray(aggRows)
+        ? aggRows.filter((r) => r == null || !('tenantId' in r) || r.tenantId === args.tenantId)
+        : aggRows,
+    );
     if (!parsedRows.success) {
       throw ctx.errors.internal('ChatTurn aggregate() returned malformed budget aggregate rows', {
         code: 'chat.budget_invalid_aggregate',
@@ -331,7 +340,7 @@ export async function aggregateForBudget(
     };
   }
 
-  // Fallback path for custom test/mock repositories that do not implement aggregate().
+  // Fallback path for repositories without aggregate(), or with turns that have no tenantId.
   const findOptions: QueryOptions | undefined = args.since
     ? { dateFilters: { recordedAt: { gte: args.since } } }
     : undefined;
@@ -340,12 +349,10 @@ export async function aggregateForBudget(
       ? await turns.findManyFields(queryArg, BUDGET_TURN_FIELDS, findOptions)
       : await turns.findMany(queryArg, findOptions);
   if (args.tenantId) {
-    // Defense-in-depth for custom/mock repositories that may ignore query.tenantId:
-    // enforce explicit tenantId matches on rows that carry tenantId, and fall back
-    // to session-based tenant filtering for rows whose repository omitted tenantId.
+    // Match rows that carry a tenantId on it, and the others on the tenant of their session.
     const requestedTenantId = args.tenantId;
-    const rowsWithTenant = rows.filter((r) => r.tenantId !== undefined);
-    const rowsWithoutTenant = rows.filter((r) => r.tenantId === undefined);
+    const rowsWithTenant = rows.filter((r) => r.tenantId != null);
+    const rowsWithoutTenant = rows.filter((r) => r.tenantId == null);
     const matchedWithTenant = rowsWithTenant.filter((r) => r.tenantId === requestedTenantId);
     if (rowsWithoutTenant.length > 0) {
       const sessionRows =

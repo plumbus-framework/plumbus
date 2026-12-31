@@ -732,35 +732,23 @@ describe('MiniMax TTS wire protocol', () => {
     expect(cancelSpy).toHaveBeenCalledTimes(1);
   });
 
-  it('opts into maxConcurrentSynthesis=2 only for websocket streamingMode and keeps http serial', () => {
-    const registry = createProviderRegistry({
-      tts: { minimax: MINIMAX_TTS_REGISTRATION },
-    });
-    const wsProvider = createTTSProvider({
-      registry,
-      providers: { providers: { minimax: { apiKey: 'minimax-key' } } },
-      voiceSlice: {
-        provider: 'minimax',
-        model: 'speech-2.8-turbo',
-        voiceId: 'voice-1',
-        options: { streamingMode: 'websocket' },
-      },
-    });
-    const httpProvider = createTTSProvider({
-      registry,
-      providers: { providers: { minimax: { apiKey: 'minimax-key' } } },
-      voiceSlice: {
-        provider: 'minimax',
-        model: 'speech-2.8-turbo',
-        voiceId: 'voice-1',
-        options: { streamingMode: 'http' },
-      },
-    });
-
-    expect(wsProvider.maxConcurrentSynthesis).toBe(2);
-    expect(wsProvider.capabilities.maxConcurrentSynthesis).toBe(2);
-    expect(httpProvider.maxConcurrentSynthesis).toBe(1);
-    expect(httpProvider.capabilities.maxConcurrentSynthesis).toBeUndefined();
+  it('prepares the next sentence ahead only with lookahead over a websocket', () => {
+    const concurrency = (options: Record<string, unknown>) => {
+      const provider = createTTSProvider({
+        registry: createProviderRegistry({ tts: { minimax: MINIMAX_TTS_REGISTRATION } }),
+        providers: { providers: { minimax: { apiKey: 'minimax-key' } } },
+        voiceSlice: {
+          provider: 'minimax',
+          model: 'speech-2.8-turbo',
+          voiceId: 'voice-1',
+          options,
+        },
+      });
+      return [provider.maxConcurrentSynthesis, provider.capabilities.maxConcurrentSynthesis];
+    };
+    expect(concurrency({ streamingMode: 'websocket' })).toEqual([1, undefined]);
+    expect(concurrency({ streamingMode: 'websocket', lookahead: true })).toEqual([2, 2]);
+    expect(concurrency({ streamingMode: 'http', lookahead: true })).toEqual([1, undefined]);
   });
 
   it('handles MiniMax eventless audio/is_final WebSocket responses and reuses the pooled socket', async () => {
@@ -1362,7 +1350,7 @@ describe('MiniMax TTS wire protocol', () => {
             minimax: {
               apiKey: 'minimax-key',
               baseUrl: 'https://api.minimax.test',
-              options: { webSocketFactory, responseTimeoutMs: 200 },
+              options: { webSocketFactory },
             },
           },
         },
@@ -1388,7 +1376,8 @@ describe('MiniMax TTS wire protocol', () => {
           chunks2.push(chunk);
         }
       })();
-      await vi.advanceTimersByTimeAsync(200);
+      // Well before the default 30 s response timeout.
+      await vi.advanceTimersByTimeAsync(3_000);
       await run2;
 
       expect(webSocketFactory).toHaveBeenCalledTimes(2);
@@ -1598,11 +1587,11 @@ describe('MiniMax TTS wire protocol', () => {
     const tone = provider.mapDeliveryTone({});
     const iterator = provider.synthesizeStream('blocked-consumer', tone)[Symbol.asyncIterator]();
 
-    // Read chunk 1, then leave consumer blocked while server floods > 1 MiB of frames.
+    // Read chunk 1, then leave consumer blocked while server floods > 32 MiB of frames.
     const first = await iterator.next();
     expect(first.done).toBe(false);
 
-    // 128 KiB hex string per frame -> 10 frames (~1.28 MiB) exceeds the 1 MiB ceiling.
+    // 128 KiB hex string per frame -> 260 frames (~32.5 MiB) exceeds the 32 MiB ceiling.
     const largeHex = 'ab'.repeat(64 * 1024);
     const largeFrame = JSON.stringify({
       event: 'task_continued',
@@ -1611,11 +1600,11 @@ describe('MiniMax TTS wire protocol', () => {
       base_resp: { status_code: 0 },
     });
 
-    for (let i = 0; i < 10; i += 1) {
+    for (let i = 0; i < 260; i += 1) {
       emitMessage(largeFrame);
     }
 
-    // High-water mark triggered pause(), and exceeding 1 MiB closed the socket immediately.
+    // High-water mark triggered pause(), and exceeding 32 MiB closed the socket immediately.
     expect(pauseSpy).toHaveBeenCalledTimes(1);
     expect(closeSpy).toHaveBeenCalledTimes(1);
 
@@ -1627,7 +1616,7 @@ describe('MiniMax TTS wire protocol', () => {
     );
     expect(webSocketFactory).toHaveBeenCalledTimes(1);
 
-    // Also verify pause -> resume cycle when buffered bytes stay under the 1 MiB hard ceiling.
+    // Also verify pause -> resume cycle when buffered bytes stay under the hard ceiling.
     pauseSpy.mockClear();
     resumeSpy.mockClear();
     closeSpy.mockClear();
@@ -1635,10 +1624,8 @@ describe('MiniMax TTS wire protocol', () => {
     const c1 = await iter2.next();
     expect(c1.done).toBe(false);
 
-    // Emit 3 × 128 KiB frames (~384 KiB: above 256 KiB pause mark, below 1 MiB hard ceiling) + final.
-    emitMessage(largeFrame);
-    emitMessage(largeFrame);
-    emitMessage(largeFrame);
+    // 20 × 128 KiB frames (2.5 MiB, above the 256 KiB pause mark) + final: none may be lost.
+    for (let i = 0; i < 20; i += 1) emitMessage(largeFrame);
     emitMessage(
       JSON.stringify({
         event: 'task_continued',
@@ -1656,7 +1643,7 @@ describe('MiniMax TTS wire protocol', () => {
       if (next.done) break;
       remaining.push(next.value);
     }
-    expect(remaining).toHaveLength(4);
+    expect(remaining).toHaveLength(21);
     expect(resumeSpy).toHaveBeenCalledTimes(1);
     await provider.flush?.();
   });

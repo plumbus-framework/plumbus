@@ -21,6 +21,7 @@ import {
   type BatchedAuditWriterOptions,
   createBatchedAuditWriter,
   createDatabaseAuditWriter,
+  databaseErrorCode,
 } from '../audit/index.js';
 import type { AuthAdapter } from '../auth/adapter.js';
 import { createJwtAdapter } from '../auth/adapter.js';
@@ -185,8 +186,8 @@ export interface ServerConfig {
   /**
    * Optional TTL in milliseconds to cache results from `resolveAiOverrides` across
    * sequential AI calls and `withContext()` clones (default: `0`, no cross-call TTL cache).
-   * Concurrent in-flight calls always coalesce onto a single resolver invocation regardless
-   * of TTL, and errors are never cached.
+   * A positive TTL also shares concurrent lookups. Leave it at zero for
+   * caller-specific overrides. Errors are never cached.
    */
   aiOverridesCacheTtlMs?: number;
   /**
@@ -358,10 +359,16 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
 
   const ownedBatchedAuditWriter: BatchedAuditWriter | undefined =
     !serverConfig.auditWriter && serverConfig.audit?.batched
-      ? createBatchedAuditWriter(
-          db,
-          typeof serverConfig.audit.batched === 'object' ? serverConfig.audit.batched : {},
-        )
+      ? createBatchedAuditWriter(db, {
+          // Error text can contain audited values, so only the code is logged.
+          onError: (error, droppedCount) =>
+            logger.error('Audit records were lost', {
+              droppedCount,
+              error:
+                databaseErrorCode(error) ?? (error instanceof Error ? error.name : typeof error),
+            }),
+          ...(typeof serverConfig.audit.batched === 'object' ? serverConfig.audit.batched : {}),
+        })
       : undefined;
   const auditWriter: AuditWriter =
     serverConfig.auditWriter ?? ownedBatchedAuditWriter ?? createDatabaseAuditWriter(db);

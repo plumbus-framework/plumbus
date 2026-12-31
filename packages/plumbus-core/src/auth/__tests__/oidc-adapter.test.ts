@@ -53,11 +53,15 @@ function ecSigningInput(payload: Record<string, unknown>, kid = 'test-ec-key'): 
   return `${header}.${body}`;
 }
 
-function signEcJwt(payload: Record<string, unknown>, kid = 'test-ec-key'): string {
+function signEcJwt(
+  payload: Record<string, unknown>,
+  kid = 'test-ec-key',
+  dsaEncoding: 'ieee-p1363' | 'der' = 'ieee-p1363',
+): string {
   const input = ecSigningInput(payload, kid);
   const signature = sign('SHA256', Buffer.from(input), {
     key: ecPrivateKey,
-    dsaEncoding: 'ieee-p1363',
+    dsaEncoding,
   });
   return `${input}.${signature.toString('base64url')}`;
 }
@@ -130,6 +134,18 @@ describe('createOidcAdapter', () => {
     expect(result?.provider).toBe('oidc');
   });
 
+  it('still accepts ES256 signatures in DER, and rejects a tampered raw one', async () => {
+    const adapter = createOidcAdapter({ issuer: ISSUER, audience: AUDIENCE, fetchFn: mockFetch() });
+    const der = signEcJwt(validPayload(), 'test-ec-key', 'der');
+    expect((await adapter.authenticate(`Bearer ${der}`))?.userId).toBe('user-42');
+
+    const [header, , signature] = signEcJwt(validPayload()).split('.');
+    expect(Buffer.from(signature ?? '', 'base64url')).toHaveLength(64);
+    const forged = Buffer.from(JSON.stringify({ ...validPayload(), sub: 'admin' }));
+    const tampered = `${header}.${forged.toString('base64url')}.${signature}`;
+    expect(await adapter.authenticate(`Bearer ${tampered}`)).toBeNull();
+  });
+
   it('validates ES256-signed tokens', async () => {
     const adapter = createOidcAdapter({ issuer: ISSUER, audience: AUDIENCE, fetchFn: mockFetch() });
 
@@ -154,13 +170,6 @@ describe('createOidcAdapter', () => {
     expect(result).not.toBeNull();
     expect(result?.userId).toBe('user-42');
     expect(result?.provider).toBe('oidc');
-  });
-
-  it('rejects DER signatures for ES256', async () => {
-    const adapter = createOidcAdapter({ issuer: ISSUER, audience: AUDIENCE, fetchFn: mockFetch() });
-    const input = ecSigningInput(validPayload());
-    const der = sign('SHA256', Buffer.from(input), ecPrivateKey);
-    expect(await adapter.authenticate(`Bearer ${input}.${der.toString('base64url')}`)).toBeNull();
   });
 
   it('rejects expired tokens', async () => {

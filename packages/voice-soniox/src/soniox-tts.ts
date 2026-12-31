@@ -30,6 +30,7 @@ type SonioxTtsClientFactory = (apiKey: string) => SonioxTtsClientLike;
 class SonioxTTSProvider implements TTSProvider {
   readonly capabilities = SONIOX_TTS_DESCRIPTOR;
   #characters = 0;
+  readonly usageIsCumulative = true;
   #client: SonioxTtsClientLike | undefined;
 
   constructor(

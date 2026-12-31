@@ -753,15 +753,12 @@ describe('session service', () => {
 
     expect(agg).toEqual({ turns: 2, tokens: 175, costUsd: 0.05, userMessages: 1 });
     expect(aggregateSpy).toHaveBeenCalledTimes(1);
-    expect(aggregateSpy).toHaveBeenCalledWith(
-      { tenantId: 'tenant-1' },
-      {
-        groupBy: 'role',
-        sum: ['tokensIn', 'tokensOut', 'costUsd'],
-        count: true,
-        dateFilters: { recordedAt: { gte: since } },
-      },
-    );
+    expect(aggregateSpy).toHaveBeenCalledWith(undefined, {
+      groupBy: ['role', 'tenantId'],
+      sum: ['tokensIn', 'tokensOut', 'costUsd'],
+      count: true,
+      dateFilters: { recordedAt: { gte: since } },
+    });
     expect(findManySpy).not.toHaveBeenCalled();
     expect(findManyFieldsSpy).not.toHaveBeenCalled();
     expect(sessionsFindManySpy).not.toHaveBeenCalled();
@@ -910,7 +907,7 @@ describe('session service', () => {
     expect(resFields).toEqual({ turns: 2, tokens: 90, costUsd: 0.05, userMessages: 1 });
     expect(findManyFields).toHaveBeenCalledTimes(1);
     expect(findManyFields).toHaveBeenCalledWith(
-      { sessionId: 's1', tenantId: 't1' },
+      { sessionId: 's1' },
       expect.arrayContaining(['tenantId']),
       { dateFilters: { recordedAt: { gte: since } } },
     );
@@ -929,7 +926,7 @@ describe('session service', () => {
     expect(resBare).toEqual({ turns: 2, tokens: 90, costUsd: 0.05, userMessages: 1 });
     expect(findMany).toHaveBeenCalledTimes(1);
     expect(findMany).toHaveBeenCalledWith(
-      { sessionId: 's1', tenantId: 't1' },
+      { sessionId: 's1' },
       { dateFilters: { recordedAt: { gte: since } } },
     );
 
@@ -1057,6 +1054,33 @@ describe('session service', () => {
       costUsd: 0.375,
       userMessages: 2,
     });
+  });
+
+  it('aggregateForBudget counts turns stored without a tenantId for the tenant of their session', async () => {
+    const recordedAt = new Date();
+    const session = (id: string, tenantId: string) => ({ id, tenantId, userId: 'u1' });
+    const turn = (id: string, sessionId: string, costUsd: number, tenantId?: string) => ({
+      id,
+      sessionId,
+      role: 'user',
+      tokensIn: 10,
+      tokensOut: 0,
+      costUsd,
+      recordedAt,
+      ...(tenantId ? { tenantId } : {}),
+    });
+    const ctx = createTestContext({
+      auth: { userId: 'u1', tenantId: 't1', roles: ['user'], scopes: [], provider: 'test' },
+      data: {
+        ChatSession: [session('s1', 't1'), session('s2', 't2')],
+        ChatTurn: [turn('a', 's1', 2), turn('b', 's1', 3, 't1'), turn('c', 's2', 50)],
+      } as never,
+    });
+    const expected = { turns: 2, tokens: 20, costUsd: 5, userMessages: 2 };
+    await expect(aggregateForBudget(ctx, { sessionId: 's1', tenantId: 't1' })).resolves.toEqual(
+      expected,
+    );
+    await expect(aggregateForBudget(ctx, { tenantId: 't1' })).resolves.toEqual(expected);
   });
 
   it('aggregateForBudget rejects malformed roles on positive-count rows so user-message budgets cannot be bypassed', async () => {

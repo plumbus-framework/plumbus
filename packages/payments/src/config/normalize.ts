@@ -144,6 +144,7 @@ export function normalizePaymentsConfig(input: PaymentsConfig): NormalizedPaymen
           allowPromotionCodes: input.billing.allowPromotionCodes ?? false,
           automaticTax: input.billing.automaticTax ?? false,
           prorate: input.billing.prorate ?? true,
+          entitlementCacheMs: input.billing.entitlementCacheMs ?? 0,
         }
       : null,
     urls: {

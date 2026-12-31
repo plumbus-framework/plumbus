@@ -299,4 +299,52 @@ describe('migrateUiLegacyStructure', () => {
     expect(result.deletedPaths.length).toBeGreaterThanOrEqual(1);
     expect(result.rewrittenImports.length).toBeGreaterThanOrEqual(1);
   });
+
+  it('short-circuits on clean modern UI dirs without walking nested source files', () => {
+    const dir = makeTmpDir();
+    fs.mkdirSync(path.join(dir, 'lib', 'client'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'components'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'lib', 'client.ts'), 'export const client = {};\n');
+    const compPath = path.join(dir, 'components', 'Card.tsx');
+    fs.writeFileSync(compPath, 'export function Card() { return <div />; }\n');
+    const past = new Date('2020-01-01T00:00:00Z');
+    fs.utimesSync(compPath, past, past);
+
+    const result = migrateUiLegacyStructure(dir);
+    expect(result).toEqual({ movedFiles: [], rewrittenImports: [], deletedPaths: [] });
+    expect(fs.statSync(compPath).mtimeMs).toBe(past.getTime());
+  });
+
+  it('still migrates partial legacy state when modern lib/client.ts coexists with legacy artifacts', () => {
+    const dir = makeTmpDir();
+    fs.mkdirSync(path.join(dir, 'lib'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'generated'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'components'), { recursive: true });
+
+    fs.writeFileSync(path.join(dir, 'lib', 'client.ts'), 'export const client = {};\n');
+    fs.writeFileSync(path.join(dir, 'generated', 'hooks.ts'), 'export const hooks = {};\n');
+    fs.writeFileSync(
+      path.join(dir, 'components', 'Widget.tsx'),
+      `import { useThing } from "../generated/hooks";\n`,
+    );
+
+    const result = migrateUiLegacyStructure(dir);
+    expect(result.movedFiles).toContain('generated/hooks.ts → hooks/hooks.ts');
+    expect(result.deletedPaths).toContain('generated/');
+    expect(result.rewrittenImports).toContain('Widget.tsx');
+    expect(fs.readFileSync(path.join(dir, 'components', 'Widget.tsx'), 'utf-8')).toContain(
+      '../hooks/hooks',
+    );
+  });
+
+  it('cleans up an empty legacy generated/ dir even when modern layout exists', () => {
+    const dir = makeTmpDir();
+    fs.mkdirSync(path.join(dir, 'lib'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'generated'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'lib', 'client.ts'), 'export const client = {};\n');
+
+    const result = migrateUiLegacyStructure(dir);
+    expect(result.deletedPaths).toContain('generated/');
+    expect(fs.existsSync(path.join(dir, 'generated'))).toBe(false);
+  });
 });

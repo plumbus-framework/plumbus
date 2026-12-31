@@ -295,7 +295,7 @@ export interface StructuredLoggerConfig {
   /** Minimum log level to emit (default: "info") */
   minLevel?: 'debug' | 'info' | 'warn' | 'error';
   /** Metadata keys to redact (values replaced with `***MASKED***`, including nested keys) */
-  maskKeys?: readonly string[] | ReadonlySet<string>;
+  maskKeys?: string[];
 }
 
 function resolveMaskKeySet(
@@ -335,7 +335,11 @@ export function withLogMasking(
 const LOG_LEVEL_ORDER = { debug: 0, info: 1, warn: 2, error: 3 };
 
 /** Create a structured JSON logger conforming to LoggerService */
-export function createStructuredLogger(config?: StructuredLoggerConfig): LoggerService {
+export function createStructuredLogger(
+  config?: Omit<StructuredLoggerConfig, 'maskKeys'> & {
+    maskKeys?: readonly string[] | ReadonlySet<string>;
+  },
+): LoggerService {
   const baseFields = {
     component: config?.component,
     correlationId: config?.correlationId,

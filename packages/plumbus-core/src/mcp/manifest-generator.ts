@@ -6,14 +6,11 @@ import {
   CAPABILITY_REGISTRY_VALUES,
   CapabilityRegistry,
 } from '../execution/capability-registry.js';
-import {
-  convertMcpInputSchemaUncached,
-  convertMcpOutputSchemaUncached,
-} from '../schema/mcp-json-schema.js';
+import { zodToMcpInputSchema, zodToMcpOutputSchema } from '../schema/mcp-json-schema.js';
 import {
   areStaticZodSchemaGuardsValid,
-  canCacheZodSchemas,
   cloneJsonValue,
+  guardsForReuse,
   isFrozenDataObject,
   type StaticZodSchemaGuards,
 } from '../schema/static-schema-cache.js';
@@ -173,10 +170,10 @@ function buildMcpToolDefinitionUncached(
   const canonicalName = getCanonicalCapabilityName(cap);
   const name = getMcpToolName(cap);
   const title = cap.mcp?.title;
-  const inputSchema = convertMcpInputSchemaUncached(cap.input);
+  const inputSchema = zodToMcpInputSchema(cap.input);
   // A job can answer with its task instead of its output, which a published schema would refuse.
   const outputSchema =
-    withOutputSchema && cap.kind !== 'job' ? convertMcpOutputSchemaUncached(cap.output) : undefined;
+    withOutputSchema && cap.kind !== 'job' ? zodToMcpOutputSchema(cap.output) : undefined;
   const tool: McpToolDefinition = {
     name,
     ...(name !== canonicalName && { canonicalName }),
@@ -210,12 +207,11 @@ export function buildMcpToolDefinition(
       cache.delete(cap);
     }
     const schemas = withOutputSchema && cap.kind !== 'job' ? [cap.input, cap.output] : [cap.input];
-    const guards = canCacheZodSchemas(schemas);
-    if (guards !== null) {
-      const tool = buildMcpToolDefinitionUncached(cap, withOutputSchema);
-      cache.set(cap, { tool, guards });
-      return cloneMcpToolDefinition(tool);
-    }
+    const guards = guardsForReuse(schemas);
+    const tool = buildMcpToolDefinitionUncached(cap, withOutputSchema);
+    if (guards === null) return tool;
+    cache.set(cap, { tool, guards });
+    return cloneMcpToolDefinition(tool);
   }
   return buildMcpToolDefinitionUncached(cap, withOutputSchema);
 }

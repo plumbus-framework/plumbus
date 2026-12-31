@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { zodToJsonSchema } from 'zod-to-json-schema';
-import { ProviderJsonSchemaError, zodToProviderJsonSchema } from '../zod-to-provider-schema.js';
+import {
+  ProviderJsonSchemaError,
+  zodToProviderJsonSchema as publicZodToProviderJsonSchema,
+  sharedProviderJsonSchema as zodToProviderJsonSchema,
+} from '../zod-to-provider-schema.js';
 
 describe('zodToProviderJsonSchema', () => {
   it('converts Zod objects into provider-safe JSON Schema', () => {
@@ -101,6 +105,16 @@ describe('zodToProviderJsonSchema', () => {
     expect(keptProps.count?.minimum).toBe(1);
     expect(keptProps.count?.maximum).toBe(10);
     expect(keptProps.tags?.maxItems).toBe(5);
+  });
+
+  it('gives callers of the public function a result they may change', () => {
+    const schema = z.object({ title: z.string() });
+    const first = publicZodToProviderJsonSchema(schema);
+    first.schema.title = 'changed';
+    (first.schema.required as string[]).push('extra');
+    const second = publicZodToProviderJsonSchema(schema);
+    expect(second.schema).not.toHaveProperty('title');
+    expect(second.schema.required).toEqual(['title']);
   });
 
   it('deep-freezes cached results so caller mutations cannot corrupt the cache', () => {

@@ -66,6 +66,11 @@ function mockDb(rows: any[]) {
   } as any;
 }
 
+/** The in-memory queue as a durable, batching one: runs the batch path with in-process subscribers. */
+function createBatchingQueue() {
+  return { ...createInMemoryQueue(), durable: true };
+}
+
 describe('OutboxDispatcher', () => {
   it('polls pending rows and publishes to queue', async () => {
     const rows = [makeRow('e1'), makeRow('e2')];
@@ -447,7 +452,7 @@ describe('OutboxDispatcher', () => {
 
       const dispatcher = createOutboxDispatcher({
         db,
-        queue: createInMemoryQueue(),
+        queue: createBatchingQueue(),
         claimTimeoutMs: 40_000, // throttle interval = 10_000ms
       });
 
@@ -513,21 +518,7 @@ describe('OutboxDispatcher', () => {
   });
 
   it('does NOT run immediate drain loops on non-durable in-memory queues', async () => {
-    const allRows = Array.from({ length: 25 }, (_, i) => makeRow(`mem-${i}`));
-    let cursor = 0;
-    const db = {
-      execute: vi.fn().mockImplementation(async () => {
-        const batch = allRows.slice(cursor, cursor + 10);
-        cursor += batch.length;
-        return batch;
-      }),
-      update: vi.fn().mockReturnValue({
-        set: vi.fn().mockReturnValue({
-          where: vi.fn().mockResolvedValue({ rowCount: 10 }),
-        }),
-      }),
-    } as any;
-
+    const db = mockDb(Array.from({ length: 10 }, (_, i) => makeRow(`mem-${i}`)));
     const queue = createInMemoryQueue();
     const published: string[] = [];
     queue.subscribe(async (e) => {
@@ -547,9 +538,58 @@ describe('OutboxDispatcher', () => {
     dispatcher.stop();
     await queue.close();
 
-    // Only the initial tick ran (10 rows); remaining 15 wait for the next pollIntervalMs tick.
-    expect(db.execute).toHaveBeenCalledTimes(1);
+    // Only the initial tick ran, although the batch was full.
     expect(published).toHaveLength(10);
+  });
+
+  it.each([
+    { name: 'an in-memory queue', custom: false },
+    { name: 'a custom queue without publishMany', custom: true },
+  ])('claims, publishes and finalizes one event at a time on $name', async ({ custom }) => {
+    const steps: string[] = [];
+    const rows = ['one', 'two', 'three'].map((id) => makeRow(id));
+    const db = mockDb(rows);
+    const set = db.update().set;
+    db.update = () => ({
+      set: (values: { status: string }) => {
+        steps.push(values.status);
+        return set(values);
+      },
+    });
+    const record = async (event: { id: string }) => {
+      steps.push(event.id);
+    };
+    const memory = createInMemoryQueue();
+    memory.subscribe(record);
+    const queue = custom
+      ? { publish: record, subscribe: () => () => {}, close: async () => {} }
+      : memory;
+
+    expect(await createOutboxDispatcher({ db, queue }).poll()).toBe(3);
+    // The first `pending` is the recovery of expired claims.
+    expect(steps).toEqual([
+      'pending',
+      ...['one', 'two', 'three'].flatMap((id) => ['processing', id, 'dispatched']),
+    ]);
+  });
+
+  it('leaves the remaining events pending when an in-memory dispatcher is stopped', async () => {
+    const db = mockDb(['one', 'two', 'three'].map((id) => makeRow(id)));
+    const published: string[] = [];
+    const queue = createInMemoryQueue();
+    const dispatcher = createOutboxDispatcher({ db, queue, pollIntervalMs: 60_000 });
+    queue.subscribe(async (event) => {
+      published.push(event.id);
+      dispatcher.stop();
+    });
+    dispatcher.start();
+    await Promise.all(dispatcher.inFlight());
+    expect(published).toEqual(['one']);
+    expect(db._updates.map((u: { status: string }) => u.status)).toEqual([
+      'pending',
+      'processing',
+      'dispatched',
+    ]);
   });
 
   it('prevents duplicate claims across two concurrent dispatchers sharing a DB', async () => {
@@ -693,6 +733,7 @@ describe('OutboxDispatcher', () => {
       });
       let rejectSlowPublish!: (err: Error) => void;
       const d1Queue = {
+        publishMany: vi.fn(),
         publish: vi.fn(() => {
           publishStarted();
           return new Promise<void>((_resolve, reject) => {
@@ -703,6 +744,7 @@ describe('OutboxDispatcher', () => {
         close: vi.fn(),
       };
       const d2Queue = {
+        publishMany: vi.fn(),
         publish: vi.fn().mockResolvedValue(undefined),
         subscribe: vi.fn().mockReturnValue(() => {}),
         close: vi.fn(),
@@ -778,6 +820,7 @@ describe('OutboxDispatcher', () => {
 
     const queue = {
       publish: vi.fn().mockRejectedValue(new Error('broker down')),
+      publishMany: vi.fn(),
       subscribe: vi.fn().mockReturnValue(() => {}),
       close: vi.fn(),
     };
@@ -1057,7 +1100,7 @@ describe('OutboxDispatcher', () => {
 
     const dispatcher = createOutboxDispatcher({
       db,
-      queue: createInMemoryQueue(),
+      queue: createBatchingQueue(),
       metrics,
     });
 
@@ -1482,10 +1525,10 @@ describe('OutboxDispatcher', () => {
     return { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
   }
 
-  it('does not dead-letter an unattempted final-retry event when an in-memory subscriber throws synchronously', async () => {
+  it('does not dead-letter an unattempted final-retry event when a subscriber throws synchronously', async () => {
     const rows = ['sync-1', 'sync-2', 'sync-3'].map((id) => ({ ...makeRow(id), retryCount: '4' }));
     const { db, byStatus, releaseValues, deadLetterInserts } = trackingDb(rows);
-    const queue = createInMemoryQueue();
+    const queue = createBatchingQueue();
     const attempted: string[] = [];
     queue.subscribe((envelope) => {
       attempted.push(envelope.id);
@@ -1514,7 +1557,7 @@ describe('OutboxDispatcher', () => {
       retryCount: '4',
     }));
     const { db, byStatus, releaseValues, deadLetterInserts } = trackingDb(rows);
-    const queue = createInMemoryQueue();
+    const queue = createBatchingQueue();
     const attempted: string[] = [];
     queue.subscribe((envelope) => {
       attempted.push(envelope.id);
@@ -1544,7 +1587,7 @@ describe('OutboxDispatcher', () => {
       retryCount: '4',
     }));
     const { db, byStatus, deadLetterInserts } = trackingDb(rows);
-    const queue = createInMemoryQueue();
+    const queue = createBatchingQueue();
     const attempted: string[] = [];
     queue.subscribe((envelope) => {
       attempted.push(envelope.id);
@@ -1572,7 +1615,7 @@ describe('OutboxDispatcher', () => {
       retryCount: '4',
     }));
     const { db, byStatus, deadLetterInserts } = trackingDb(rows);
-    const queue = createInMemoryQueue();
+    const queue = createBatchingQueue();
     const attempted: string[] = [];
     queue.subscribe((envelope) => {
       attempted.push(envelope.id);
@@ -1657,10 +1700,10 @@ describe('OutboxDispatcher', () => {
     }
   });
 
-  it('does not deliver earlier events twice when an in-memory subscriber throws an ordinary error synchronously', async () => {
+  it('does not deliver earlier events twice when a subscriber throws an ordinary error synchronously', async () => {
     const rows = ['ord-1', 'ord-2', 'ord-3'].map((id) => ({ ...makeRow(id), retryCount: '4' }));
     const { db, byStatus } = trackingDb(rows);
-    const queue = createInMemoryQueue();
+    const queue = createBatchingQueue();
     const attempted: string[] = [];
     queue.subscribe((envelope) => {
       attempted.push(envelope.id);
@@ -1677,10 +1720,10 @@ describe('OutboxDispatcher', () => {
     expect(byStatus).toEqual({ dispatched: ['ord-1', 'ord-3'], dead_lettered: ['ord-2'] });
   });
 
-  it('delivers each event once when an in-memory subscriber rejects asynchronously', async () => {
+  it('delivers each event once when a subscriber rejects asynchronously', async () => {
     const rows = ['async-1', 'async-2', 'async-3'].map((id) => makeRow(id));
     const { db, byStatus } = trackingDb(rows);
-    const queue = createInMemoryQueue();
+    const queue = createBatchingQueue();
     const attempted: string[] = [];
     queue.subscribe(async (envelope) => {
       attempted.push(envelope.id);

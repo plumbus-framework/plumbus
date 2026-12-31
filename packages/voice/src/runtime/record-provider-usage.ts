@@ -15,7 +15,10 @@ export type DirectUtteranceCostOperation =
   | 'voice.hearing_repair'
   | 'voice.replay';
 
-type UsageProvider = Pick<STTProvider | TTSProvider, 'usage' | 'capabilities'>;
+type UsageProvider = Pick<
+  STTProvider | TTSProvider,
+  'usage' | 'usageIsCumulative' | 'capabilities'
+>;
 
 // Released add-ons predate usageMode. Their usage() is a non-destructive lifetime
 // snapshot. Preserve the existing incremental contract for other adapters.
@@ -33,16 +36,19 @@ const cumulativeProviders = new Set([
 // directly. A session's providers and their cursors can be collected together.
 const usageCursors = new WeakMap<UsageProvider, Map<string, number>>();
 
-export function takeProviderUsage(
+function hasCumulativeUsage(provider: UsageProvider, id: string): boolean {
+  const mode = provider.capabilities.usageMode;
+  if (mode !== undefined) return mode === 'cumulative';
+  return provider.usageIsCumulative ?? cumulativeProviders.has(id);
+}
+
+function takeProviderUsage(
   provider: UsageProvider,
   records = provider.usage?.() ?? [],
 ): VoiceUsageRecord[] {
-  const mode = provider.capabilities.usageMode;
-  if (mode === 'incremental') return records;
-
   const deltas: VoiceUsageRecord[] = [];
   for (const record of records) {
-    if (mode !== 'cumulative' && !cumulativeProviders.has(record.provider)) {
+    if (!hasCumulativeUsage(provider, record.provider)) {
       deltas.push(record);
       continue;
     }
@@ -56,7 +62,7 @@ export function takeProviderUsage(
     cursor.set(key, record.quantity);
     // A lower snapshot starts a fresh counter after e.g. a reconnect.
     const quantity = record.quantity < previous ? record.quantity : record.quantity - previous;
-    if (quantity > 0) deltas.push({ ...record, quantity });
+    if (quantity > 0) deltas.push({ ...record, quantity: Math.round(quantity * 1e6) / 1e6 });
   }
   return deltas;
 }
@@ -76,7 +82,11 @@ export async function recordProviderUsage(
     tts?: VoiceTtsConfig;
   },
 ): Promise<void> {
-  if (!billable) return;
+  if (!billable) {
+    // Exclude non-billable usage from the next delta without draining incremental providers.
+    if (hasCumulativeUsage(provider, provider.capabilities.id)) takeProviderUsage(provider);
+    return;
+  }
 
   const usageRecords = args.records ?? takeProviderUsage(provider);
   const knownModels = provider.capabilities.knownModels;

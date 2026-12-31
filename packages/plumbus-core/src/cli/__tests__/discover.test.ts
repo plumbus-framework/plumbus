@@ -146,4 +146,29 @@ describe('discoverResources', () => {
     const result = await discoverResources(root);
     expect(result.entities.map((e) => e.name)).toEqual(names);
   });
+
+  it('discovers schema modules concurrently in deterministic sorted order and reports failures', async () => {
+    const root = makeTmpDir();
+    const dir = path.join(root, 'app', 'schemas');
+    fs.mkdirSync(dir, { recursive: true });
+    for (const idx of ['03', '01', '02']) {
+      fs.writeFileSync(
+        path.join(dir, `s${idx}.js`),
+        `import { pgTable, text } from 'drizzle-orm/pg-core';
+export const table${idx} = pgTable('t_${idx}', { id: text('id').primaryKey() });`,
+      );
+    }
+    fs.writeFileSync(path.join(dir, 'z-broken.js'), 'throw new Error("broken schema");');
+
+    const failures: string[] = [];
+    const result = await discoverResources(root, {
+      onLoadError: (failure) => failures.push(`${failure.kind}:${failure.file}`),
+    });
+    expect(Object.keys(result.schemas)).toEqual(['s01.table01', 's02.table02', 's03.table03']);
+    expect(failures).toEqual(['schema:z-broken.js']);
+
+    await expect(discoverResources(root, { strict: ['schemas'] })).rejects.toThrow(
+      'Unable to load schema module: z-broken.js',
+    );
+  });
 });

@@ -54,6 +54,7 @@ class DeepdubTTSProvider implements TTSProvider {
   // Deepdub bills by minutes of generated audio, so usage is metered in
   // output bytes and converted to seconds at the stream's sample rate.
   #audioBytes = 0;
+  readonly usageIsCumulative = true;
   #client: DeepdubSdkClient | undefined;
   #connectPromise: Promise<DeepdubSdkClient> | undefined;
   #lastUsedAt = 0;

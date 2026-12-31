@@ -27,11 +27,7 @@ import type {
 import { deepFreeze } from '../types/deep-freeze.js';
 import type { AIReasoningConfig, PromptDefinition, ReasoningEffort } from '../types/prompt.js';
 import type { AICostRecord, AICostRecordInput, CostTracker } from './cost-tracker.js';
-import {
-  type AIExplainabilityTracker,
-  createReadOnceView,
-  snapshotValue,
-} from './explainability.js';
+import { type AIExplainabilityTracker, snapshotInput } from './explainability.js';
 import { firstModel } from './model-name.js';
 import { estimateModelCost as calculateModelCost, findModelRate } from './model-pricing.js';
 import type { PromptRegistry } from './prompt-registry.js';
@@ -190,6 +186,13 @@ function freezeJsonSchema<T>(value: T, seen = new Set<object>()): T {
     }
   }
   return Object.freeze(value);
+}
+
+/** A provider adapter gets its own copy, which it may change without touching the cache. */
+function schemaForRequest(
+  schema: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  return schema && structuredClone(schema);
 }
 
 interface ProviderSchemaGuards {
@@ -906,8 +909,7 @@ export function createAIService(config: AIServiceConfig): AIService {
   }
 
   function prepareGeneration(params: AIGenerateWithUsageConfig, streaming = false) {
-    const inputView = explainability ? createReadOnceView(params.input) : params.input;
-    const { inputForAI, securityResult } = applyPromptSecurity(inputView);
+    const { inputForAI, securityResult } = applyPromptSecurity(params.input);
     checkBudget();
 
     const promptDef = promptRegistry?.has(params.prompt)
@@ -929,7 +931,7 @@ export function createAIService(config: AIServiceConfig): AIService {
       singleTextField !== undefined || promptDef?.output instanceof z.ZodString;
     const explainabilityInput =
       explainability && (!streaming || (streamTextMode && securityResult?.warnings.length))
-        ? snapshotValue(inputForAI, undefined, 0, inputView)
+        ? snapshotInput(inputForAI)
         : inputForAI;
     const useMultiTurn = Boolean(params.messages && params.messages.length > 0);
     const mergedSystem = useMultiTurn
@@ -987,6 +989,8 @@ export function createAIService(config: AIServiceConfig): AIService {
     if (skipStructuredOutput) {
       request.responseSchema = undefined;
       request.structuredOutputTransport = undefined;
+    } else {
+      request.responseSchema = schemaForRequest(request.responseSchema);
     }
     if (toolsEnabled) {
       request.tools = params.tools;
@@ -1191,7 +1195,7 @@ export function createAIService(config: AIServiceConfig): AIService {
     const { operation, schema } = options;
     const explainabilityInput =
       explainability && operation === 'classify'
-        ? snapshotValue({ labels: options.labels, ...inputForAI })
+        ? snapshotInput({ labels: options.labels, ...inputForAI })
         : inputForAI;
     const activeProvider = resolveProvider(options.provider, operation, params.costContext);
     const request: ProviderRequest = {
@@ -1200,9 +1204,11 @@ export function createAIService(config: AIServiceConfig): AIService {
       model: firstModel(options.model, config.defaultModel),
       responseFormat: 'json',
       responseSchema: config.enableStrictStructuredOutputs
-        ? operation === 'classify'
-          ? classifyOutputJsonSchema
-          : getCachedProviderJsonSchema(schema, operation)
+        ? schemaForRequest(
+            operation === 'classify'
+              ? classifyOutputJsonSchema
+              : getCachedProviderJsonSchema(schema, operation),
+          )
         : undefined,
       signal: params.signal,
     };
@@ -1276,11 +1282,8 @@ export function createAIService(config: AIServiceConfig): AIService {
     let decisionName: string | undefined;
     const result = await runtime.runDecision<Q>(params, guardedDecisions(operation, costContext), {
       secure(input) {
-        const inputView = explainability ? createReadOnceView(input) : input;
-        const checked = applyPromptSecurity(inputView);
-        securedInput = explainability
-          ? snapshotValue(checked.inputForAI, undefined, 0, inputView)
-          : checked.inputForAI;
+        const checked = applyPromptSecurity(input);
+        securedInput = explainability ? snapshotInput(checked.inputForAI) : checked.inputForAI;
         warnings = checked.securityResult?.warnings.map((warning) => warning.message);
         return checked.inputForAI;
       },
@@ -1358,7 +1361,9 @@ export function createAIService(config: AIServiceConfig): AIService {
       } = prepareGeneration(params, true);
       const streamSecurityWarnings = securityResult?.warnings.map((w) => w.message);
       request.responseFormat = streamTextMode ? 'text' : 'json';
-      if (streamTextMode) request.responseSchema = undefined;
+      request.responseSchema = streamTextMode
+        ? undefined
+        : schemaForRequest(request.responseSchema);
 
       // The text-mode brevity hint is the right default for Q&A-style prompts
       // (it stops the model from accidentally wrapping a one-line answer in

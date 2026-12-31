@@ -1,6 +1,6 @@
 {
   "name": "@plumbus/storage",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Private, write-once object storage for Plumbus apps: S3-compatible and in-memory providers with SHA-256 references.",
   "type": "module",
   "main": "./dist/index.js",

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Regenerated capability clients unwrap the response envelope once. Remove extra `.data` access used to work around the old behavior. Queued jobs can return an acceptance receipt.
+- Session logout rejects failed requests and shares a single request between callers. The server must confirm logout with `loggedOut: true` or HTTP 204.
+- Generated Next.js environment files omit `AUTH_SECRET` for both transports. Keep signing keys on the backend.
+
+## 0.9.3 — 2026-12-30
+
 ### Added
 
 - **Opt-in browser TTL query cache (`queryCacheTtlMs`).**
@@ -9,14 +15,13 @@
 
 ### Changed
 
-- The generated Next.js environment file omits `AUTH_SECRET` for both browser transports. Keep signing keys on the backend.
-
-- **Lazy split-locale provider loading (`splitLocaleBundles: true`).** `generateTranslationModule({ splitLocaleBundles: true })` now imports only `defaultLocale` synchronously in `TranslationProvider` and dynamically imports non-default locale chunks on demand, keeping the last working catalog and saved preference if a chunk fails to load. **Migration note for SSR:** existing apps using `--split-locale-bundles` that pass `initialLocale` from a Server Component root layout should also pass `initialMessages={messages[locale]}` to `<TranslationProvider>` so non-default locales render localized text on SSR first paint (otherwise SSR renders `defaultLocale` until the client chunk loads).
+- **Opt-in lazy locale loading (`lazyLocales: true`).** `generateTranslationModule({ lazyLocales: true })` imports only `defaultLocale` synchronously in `TranslationProvider` and dynamically imports other locales when shown, keeping the last working catalog and saved preference if a chunk fails to load. It implies `splitLocaleBundles`. A Server Component layout that passes a non-default `initialLocale` must also pass `initialMessages={messages[locale]}`, or the first paint is in `defaultLocale`. `splitLocaleBundles` alone generates the same provider as before.
 - **Unified Next.js `AuthProvider` delegation.** Generated `components/AuthProvider.tsx` now delegates to `AuthProvider` from `@/lib/auth` (with `useAuthContext()` backed by `useAuth()`), eliminating the duplicate auth context and extra session fetch. Existing apps with overwrite-protected `components/AuthProvider.tsx` adopt the unified provider via `--force` or a manual update.
 - **Omit `Content-Type` on `GET`/`HEAD` requests.** Generated client fetch helpers only attach `Content-Type: application/json` to body-bearing methods (such as `POST`), avoiding unnecessary cross-origin CORS preflights on session-transport and unauthenticated `GET`s (bearer `Authorization` headers still trigger cross-origin preflights).
 
 ### Fixed
 
+- **`dedupeQueries` no longer shares requests on the server.** Generated clients share concurrent identical GETs only in the browser; during server rendering each caller sends its own, so one user's response cannot reach another.
 - **Same-token bearer `refreshSession()` coalescing and generation guards.** Concurrent bearer `refreshSession()` calls for the same stored token now coalesce into a single in-flight request, while monotonic generation counters and token-identity checks across bearer (`login`, `logout`, `setStoredToken`, `clearStoredToken`, `refreshSession`) and session (`loadSession`, `login`, `logout`, CSRF updates) transports prevent delayed responses from restoring logged-out credentials, stale CSRF tokens, or previous-user React auth state.
 
 ## 0.9.2 — 2026-12-11

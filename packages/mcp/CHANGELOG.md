@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Servers with a job queue omit `tasks.cancel`. Cancelling a task running elsewhere returns `task.cancel_unsupported`.
+- Before enabling tenantless tasks, migrate existing `mcp_task.tenant_id` columns to allow null values.
+
+## 0.7.6 — 2026-12-30
+
 ### Performance & Reliability
 
 - **Composite indexes on `McpTask` entities.** `mcpTaskEntity` now defines `['userId', 'status']` and `mcpTaskEntityWithSessionBinding` defines `['userId', 'status']` and `['userId', 'sessionBinding']`. Existing deployments continue working without migrating, and running `plumbus migrate generate` + `plumbus migrate apply` activates the new indexes (on large tables, consider `CREATE INDEX CONCURRENTLY` because plain `CREATE INDEX` blocks concurrent writes while building).

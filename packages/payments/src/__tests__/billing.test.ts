@@ -73,6 +73,9 @@ function billingEnv(overrides: Partial<PaymentsConfig> = {}) {
   return paymentContext(payments, ctx, fake);
 }
 
+/** With the opt-in entitlement cache on. */
+const cachedBillingEnv = () => billingEnv({ billing: { ...plans, entitlementCacheMs: 5_000 } });
+
 /** Sync the catalog and subscribe the tenant to a plan through checkout. */
 async function subscribed(env: ReturnType<typeof billingEnv>, plan = 'starter', quantity?: number) {
   await env.payments.syncCatalog();
@@ -1028,6 +1031,7 @@ describe('usage and purchases', () => {
       const hook = env.payments.billing.aiUsageBridge({
         meter: 'aiTokens',
         value: 'tokens',
+        missingCustomerCacheTtlMs: 30_000,
         customerRevalidateMs: 0,
       });
       let lookups = 0;
@@ -1057,6 +1061,7 @@ describe('usage and purchases', () => {
         const off = env.payments.billing.aiUsageBridge({
           meter: 'aiTokens',
           value: 'tokens',
+          missingCustomerCacheTtlMs: 30_000,
           customerCacheTtlMs: 0,
         });
         let offLookups = 0;
@@ -1079,6 +1084,7 @@ describe('usage and purchases', () => {
       const hook = env.payments.billing.aiUsageBridge({
         meter: 'aiTokens',
         value: 'tokens',
+        missingCustomerCacheTtlMs: 30_000,
         customerRevalidateMs: 60_000,
       });
       let lookups = 0;
@@ -1115,9 +1121,34 @@ describe('usage and purchases', () => {
       });
     });
 
-    it('patches a negative cache entry when another process upgrades the tenant at the next change check', async () => {
+    it('meters the first call after another process creates the customer, by default', async () => {
       const env = billingEnv();
       const hook = env.payments.billing.aiUsageBridge({ meter: 'aiTokens', value: 'tokens' });
+      let customerId: string | undefined;
+      const db = {
+        async execute(query: unknown) {
+          if (sqlTextOf(query).includes('updated_at >')) return [];
+          return customerId ? [{ provider_customer_id: customerId }] : [];
+        },
+      };
+      await hook(makeRecord('free-1'), undefined, db);
+      expect(env.fake.usage).toHaveLength(0);
+      customerId = 'cus_other_process';
+      await hook(makeRecord('paid-1'), undefined, db);
+      expect(env.fake.usage).toHaveLength(1);
+      expect(env.fake.usage[0]).toMatchObject({
+        customerId: 'cus_other_process',
+        identifier: 'plumbus-ai:paid-1',
+      });
+    });
+
+    it('patches a negative cache entry when another process upgrades the tenant at the next change check', async () => {
+      const env = billingEnv();
+      const hook = env.payments.billing.aiUsageBridge({
+        meter: 'aiTokens',
+        value: 'tokens',
+        missingCustomerCacheTtlMs: 30_000,
+      });
       const table = new Map<string, string>();
       const changed: Array<{
         tenant_id: string;
@@ -1231,6 +1262,7 @@ describe('usage and purchases', () => {
       const hook = env.payments.billing.aiUsageBridge({
         meter: 'aiTokens',
         value: 'tokens',
+        missingCustomerCacheTtlMs: 30_000,
         customerRevalidateMs: 0,
       });
       let freeLookups = 0;
@@ -1340,6 +1372,7 @@ describe('usage and purchases', () => {
       const hook = env.payments.billing.aiUsageBridge({
         meter: 'aiTokens',
         value: 'tokens',
+        missingCustomerCacheTtlMs: 30_000,
         customerCacheMaxEntries: maxEntries,
         customerCacheTtlMs: 60_000,
         customerRevalidateMs: 0,
@@ -1528,6 +1561,7 @@ describe('usage and purchases', () => {
       const hook = env.payments.billing.aiUsageBridge({
         meter: 'aiTokens',
         value: 'tokens',
+        missingCustomerCacheTtlMs: Number.POSITIVE_INFINITY,
         customerCacheTtlMs: Number.POSITIVE_INFINITY,
         customerRevalidateMs: 0,
       });
@@ -3862,6 +3896,7 @@ describe('usage and purchases', () => {
           const hookOff = envOff.payments.billing.aiUsageBridge({
             meter: 'aiTokens',
             value: 'tokens',
+            missingCustomerCacheTtlMs: 30_000,
             customerRevalidateMs: 0,
             ...offOpt,
           });
@@ -3913,6 +3948,7 @@ describe('usage and purchases', () => {
         const hookOrder = envOrder.payments.billing.aiUsageBridge({
           meter: 'aiTokens',
           value: 'tokens',
+          missingCustomerCacheTtlMs: 30_000,
           customerRevalidateMs: 0,
         });
         let releaseResub!: (rows: unknown[]) => void;
@@ -3974,6 +4010,7 @@ describe('usage and purchases', () => {
         const hookCcRej = envCcRej.payments.billing.aiUsageBridge({
           meter: 'aiTokens',
           value: 'tokens',
+          missingCustomerCacheTtlMs: 30_000,
           customerRevalidateMs: 1,
         });
         let now = 700_000_000;
@@ -4041,6 +4078,7 @@ describe('usage and purchases', () => {
         const hookOvStale = envOvStale.payments.billing.aiUsageBridge({
           meter: 'aiTokens',
           value: 'tokens',
+          missingCustomerCacheTtlMs: 30_000,
           customerRevalidateMs: 1,
         });
         let now = 750_000_000;
@@ -4098,6 +4136,7 @@ describe('usage and purchases', () => {
         const hookCoal = envCoal.payments.billing.aiUsageBridge({
           meter: 'aiTokens',
           value: 'tokens',
+          missingCustomerCacheTtlMs: 30_000,
           customerRevalidateMs: 0,
         });
         let releaseFirst!: (rows: unknown[]) => void;
@@ -4172,6 +4211,7 @@ describe('usage and purchases', () => {
         const hookAbc = envAbc.payments.billing.aiUsageBridge({
           meter: 'aiTokens',
           value: 'tokens',
+          missingCustomerCacheTtlMs: 30_000,
           customerRevalidateMs: 1,
         });
         let now = 800_000_000;
@@ -4246,6 +4286,7 @@ describe('usage and purchases', () => {
         const hookRejFloor = envRejFloor.payments.billing.aiUsageBridge({
           meter: 'aiTokens',
           value: 'tokens',
+          missingCustomerCacheTtlMs: 30_000,
           customerRevalidateMs: 1,
         });
         let now = 820_000_000;
@@ -4343,6 +4384,7 @@ describe('usage and purchases', () => {
         const hookRepOv = envRepOv.payments.billing.aiUsageBridge({
           meter: 'aiTokens',
           value: 'tokens',
+          missingCustomerCacheTtlMs: 30_000,
           customerRevalidateMs: 1,
         });
         let now = 840_000_000;
@@ -4402,6 +4444,7 @@ describe('usage and purchases', () => {
         const hookOvReplace = envOvReplace.payments.billing.aiUsageBridge({
           meter: 'aiTokens',
           value: 'tokens',
+          missingCustomerCacheTtlMs: 30_000,
           customerRevalidateMs: 1,
         });
         let now = 860_000_000;
@@ -4478,6 +4521,7 @@ describe('usage and purchases', () => {
         const hookOvDelay = envOvDelay.payments.billing.aiUsageBridge({
           meter: 'aiTokens',
           value: 'tokens',
+          missingCustomerCacheTtlMs: 30_000,
           customerRevalidateMs: 1,
         });
         let now = 880_000_000;
@@ -4606,6 +4650,7 @@ describe('usage and purchases', () => {
         const hookRejFence = envRejFence.payments.billing.aiUsageBridge({
           meter: 'aiTokens',
           value: 'tokens',
+          missingCustomerCacheTtlMs: 30_000,
         });
         let releaseColdA!: (rows: unknown[]) => void;
         let coldAStarted!: () => void;
@@ -4672,6 +4717,7 @@ describe('usage and purchases', () => {
           const hookOvNewer = envOvNewer.payments.billing.aiUsageBridge({
             meter: 'aiTokens',
             value: 'tokens',
+            missingCustomerCacheTtlMs: 30_000,
             customerRevalidateMs: 5,
           });
           const unrelatedOverflow = Array.from({ length: 501 }, (_, idx) => ({
@@ -4789,6 +4835,7 @@ describe('usage and purchases', () => {
         const hookWhFence = envWhFence.payments.billing.aiUsageBridge({
           meter: 'aiTokens',
           value: 'tokens',
+          missingCustomerCacheTtlMs: 30_000,
         });
         let releaseColdA!: (rows: unknown[]) => void;
         let coldAStarted!: () => void;
@@ -4884,6 +4931,7 @@ describe('usage and purchases', () => {
         const hookIdLen = envIdLen.payments.billing.aiUsageBridge({
           meter: 'aiTokens',
           value: 'tokens',
+          missingCustomerCacheTtlMs: 30_000,
         });
         let releaseColdA!: (rows: unknown[]) => void;
         let coldAStarted!: () => void;
@@ -4932,6 +4980,7 @@ describe('usage and purchases', () => {
         const hookParRej = envParRej.payments.billing.aiUsageBridge({
           meter: 'aiTokens',
           value: 'tokens',
+          missingCustomerCacheTtlMs: 30_000,
         });
         let queries = 0;
         const dbParRej = {
@@ -4993,6 +5042,7 @@ describe('usage and purchases', () => {
         const hookRej = envHookRej.payments.billing.aiUsageBridge({
           meter: 'aiTokens',
           value: 'tokens',
+          missingCustomerCacheTtlMs: 30_000,
         });
         let releaseOldResub!: (rows: unknown[]) => void;
         let oldResubStarted!: () => void;
@@ -5088,6 +5138,7 @@ describe('usage and purchases', () => {
           const hookOvSync = envOvSync.payments.billing.aiUsageBridge({
             meter: 'aiTokens',
             value: 'tokens',
+            missingCustomerCacheTtlMs: 30_000,
             customerRevalidateMs: 5,
           });
           const unrelatedOverflow = Array.from({ length: 501 }, (_, idx) => ({
@@ -5193,6 +5244,7 @@ describe('usage and purchases', () => {
         const hookNullRej = envNullRej.payments.billing.aiUsageBridge({
           meter: 'aiTokens',
           value: 'tokens',
+          missingCustomerCacheTtlMs: 30_000,
           customerRevalidateMs: 0,
         });
         let releaseResubA!: (rows: unknown[]) => void;
@@ -5279,6 +5331,7 @@ describe('usage and purchases', () => {
         const hookSim = envSim.payments.billing.aiUsageBridge({
           meter: 'aiTokens',
           value: 'tokens',
+          missingCustomerCacheTtlMs: 30_000,
           customerRevalidateMs: 0,
         });
         let s2q = 0;
@@ -5355,6 +5408,7 @@ describe('usage and purchases', () => {
           const hookSup = envSup.payments.billing.aiUsageBridge({
             meter: 'aiTokens',
             value: 'tokens',
+            missingCustomerCacheTtlMs: 30_000,
             customerRevalidateMs: 5,
           });
           let relCC!: (rows: unknown[]) => void;
@@ -5499,6 +5553,7 @@ describe('usage and purchases', () => {
         const hookPrune = envPrune.payments.billing.aiUsageBridge({
           meter: 'aiTokens',
           value: 'tokens',
+          missingCustomerCacheTtlMs: 30_000,
           customerCacheMaxEntries: maxEntries,
           customerRevalidateMs: 0,
         });
@@ -5571,6 +5626,7 @@ describe('usage and purchases', () => {
         const hookRejSelf = envRejSelf.payments.billing.aiUsageBridge({
           meter: 'aiTokens',
           value: 'tokens',
+          missingCustomerCacheTtlMs: 30_000,
           customerRevalidateMs: 0,
         });
         let releaseFirst!: (rows: unknown[]) => void;
@@ -5626,6 +5682,7 @@ describe('usage and purchases', () => {
         const hookChurn = envChurn.payments.billing.aiUsageBridge({
           meter: 'aiTokens',
           value: 'tokens',
+          missingCustomerCacheTtlMs: 30_000,
           customerCacheMaxEntries: 1,
           customerRevalidateMs: 0,
         });
@@ -5674,6 +5731,7 @@ describe('usage and purchases', () => {
         const hookDrop = envDrop.payments.billing.aiUsageBridge({
           meter: 'aiTokens',
           value: 'tokens',
+          missingCustomerCacheTtlMs: 30_000,
           customerRevalidateMs: 1,
         });
         let now = 600_000_000;
@@ -5723,8 +5781,18 @@ describe('usage and purchases', () => {
     });
   });
 
-  it('memoizes owner entitlements per ExecutionContext across repeated and distinct feature checks', async () => {
+  it('sees a feature another process grants in the same context at once, by default', async () => {
     const env = billingEnv();
+    await subscribed(env, 'team', 1);
+    expect(await env.payments.billing.hasFeature(env.ctx, 'sso')).toBe(false);
+    const [granted] = await env.data.PaymentEntitlement.findMany({});
+    const { id: _id, createdAt: _createdAt, updatedAt: _updatedAt, ...rest } = granted;
+    await env.data.PaymentEntitlement.create({ ...rest, feature: 'sso' });
+    expect(await env.payments.billing.hasFeature(env.ctx, 'sso')).toBe(true);
+  });
+
+  it('memoizes owner entitlements per ExecutionContext across repeated and distinct feature checks', async () => {
+    const env = cachedBillingEnv();
     await subscribed(env, 'team', 1);
     const customerSpy = vi.spyOn(env.data.PaymentBillingCustomer, 'findMany');
     const entitlementSpy = vi.spyOn(env.data.PaymentEntitlement, 'findMany');
@@ -5747,7 +5815,7 @@ describe('usage and purchases', () => {
 
   describe('hasFeature per-context memoization and isolation', () => {
     it('coalesces concurrent Promise.all hasFeature checks into one DB load', async () => {
-      const env = billingEnv();
+      const env = cachedBillingEnv();
       await subscribed(env, 'team', 1);
       const customerSpy = vi.spyOn(env.data.PaymentBillingCustomer, 'findMany');
       const entitlementSpy = vi.spyOn(env.data.PaymentEntitlement, 'findMany');
@@ -5764,7 +5832,7 @@ describe('usage and purchases', () => {
 
     it('memoizes seller-owned billing lookups including merchant account resolution', async () => {
       const env = await onboardedSeller({
-        billing: { ...plans, customer: 'seller' },
+        billing: { ...plans, entitlementCacheMs: 5_000, customer: 'seller' },
         appId: 'myapp',
       });
       await env.payments.syncCatalog();
@@ -5797,7 +5865,7 @@ describe('usage and purchases', () => {
     });
 
     it('isolates cached entries across distinct contexts, tenants, users, and explicit owners', async () => {
-      const env = billingEnv();
+      const env = cachedBillingEnv();
       await subscribed(env, 'team', 1);
 
       // Warm cache on env.ctx (tenant-a)
@@ -5836,7 +5904,7 @@ describe('usage and purchases', () => {
     });
 
     it('invalidates cached entitlements after applyEntitlements() via webhook or same ctx', async () => {
-      const env = billingEnv();
+      const env = cachedBillingEnv();
       const { sub } = await subscribed(env, 'starter');
 
       // Warm cache on env.ctx
@@ -5882,7 +5950,7 @@ describe('usage and purchases', () => {
     });
 
     it('does not cache stale values when applyEntitlements() runs while a read is in-flight', async () => {
-      const env = billingEnv();
+      const env = cachedBillingEnv();
       const { sub } = await subscribed(env, 'starter');
       const customer = (await env.data.PaymentBillingCustomer.findMany({}))[0];
 
@@ -5918,7 +5986,7 @@ describe('usage and purchases', () => {
     });
 
     it('does not poison the cache when a DB lookup fails transiently', async () => {
-      const env = billingEnv();
+      const env = cachedBillingEnv();
       await subscribed(env, 'team', 1);
 
       const spy = vi
@@ -5934,7 +6002,7 @@ describe('usage and purchases', () => {
     });
 
     it('returns a fresh copy from features() so caller mutations cannot corrupt the cache', async () => {
-      const env = billingEnv();
+      const env = cachedBillingEnv();
       await subscribed(env, 'team', 1);
 
       const first = await env.payments.billing.features(env.ctx);
@@ -5944,7 +6012,7 @@ describe('usage and purchases', () => {
     });
 
     it('paginates beyond core 100-row findMany clamp in hasFeature(), features(), and getPlanSubscription', async () => {
-      const env = billingEnv();
+      const env = cachedBillingEnv();
       await subscribed(env, 'starter');
       const [customer] = await env.data.PaymentBillingCustomer.findMany({});
 
@@ -6002,7 +6070,7 @@ describe('usage and purchases', () => {
       const fake = createFakePaymentProvider();
       const payments = createPayments({
         provider: fake,
-        billing: plans,
+        billing: { ...plans, entitlementCacheMs: 5_000 },
         access: { billing: { roles: ['admin'] } },
         urls,
         appId: 'myapp',
@@ -6054,7 +6122,7 @@ describe('usage and purchases', () => {
     });
 
     it('invalidates concurrent readers on post-commit even when they read between in-tx write and commit', async () => {
-      const env = billingEnv();
+      const env = cachedBillingEnv();
       await subscribed(env, 'team', 1);
       const [customer] = await env.data.PaymentBillingCustomer.findMany({});
       const [ledger] = await env.data.PaymentProviderEvent.findMany({});
@@ -6161,7 +6229,7 @@ describe('usage and purchases', () => {
     });
 
     it('invalidates cached uncommitted reads when an entitlement transaction rolls back', async () => {
-      const env = billingEnv();
+      const env = cachedBillingEnv();
       await subscribed(env, 'starter'); // only 'projects', no 'ai'
       const [customer] = await env.data.PaymentBillingCustomer.findMany({});
       const [ledger] = await env.data.PaymentProviderEvent.findMany({});
@@ -6251,7 +6319,7 @@ describe('usage and purchases', () => {
 
     it('snapshots owner identity before awaiting resolveLivemode() so mid-await auth mutation cannot cross-contaminate cache', async () => {
       const env = billingEnv({
-        billing: { ...plans, customer: 'user' },
+        billing: { ...plans, entitlementCacheMs: 5_000, customer: 'user' },
         access: {},
       });
       await env.payments.syncCatalog();
@@ -6339,7 +6407,7 @@ describe('usage and purchases', () => {
     });
 
     it('reads and caches from one data source when ctx.data is swapped mid-read', async () => {
-      const env = billingEnv();
+      const env = cachedBillingEnv();
       await subscribed(env, 'starter'); // data source A grants 'projects', not 'ai'
       const dataA = env.data;
       const [customer] = await dataA.PaymentBillingCustomer.findMany({});
@@ -6391,7 +6459,7 @@ describe('usage and purchases', () => {
 
     /** A tenant without 'ai', and a transaction view of its data with an uncommitted 'ai' grant. */
     async function uncommittedGrant() {
-      const env = billingEnv();
+      const env = cachedBillingEnv();
       await subscribed(env, 'starter');
       const uncommitted: any[] = [];
       const base = env.data.PaymentEntitlement;
@@ -6488,7 +6556,7 @@ describe('usage and purchases', () => {
 
   describe('getPlanSubscription parallelization', () => {
     it('surfaces the subscription error without unhandled rejections when both entities are missing', async () => {
-      const env = billingEnv();
+      const env = cachedBillingEnv();
       await subscribed(env, 'team', 1);
       const { PaymentSubscription: _s, PaymentEntitlement: _e, ...data } = env.data;
       const ctx = { ...withAuth(env.ctx, { ...env.ctx.auth }), data } as any;
@@ -6512,7 +6580,7 @@ describe('usage and purchases', () => {
     });
 
     it('fetches subscription and entitlements concurrently and returns exact shape', async () => {
-      const env = billingEnv();
+      const env = cachedBillingEnv();
       await subscribed(env, 'team', 2);
 
       let inFlight = 0;
@@ -6573,7 +6641,7 @@ describe('usage and purchases', () => {
     });
 
     it('skips invoice lookup when customer exists without any subscription', async () => {
-      const env = billingEnv();
+      const env = cachedBillingEnv();
       await env.payments.billing.purchase(env.ctx, {
         description: 'One-off credits',
         currency: 'usd',
@@ -6587,7 +6655,7 @@ describe('usage and purchases', () => {
     });
 
     it('propagates errors cleanly without querying invoices when subscription lookup fails', async () => {
-      const env = billingEnv();
+      const env = cachedBillingEnv();
       await subscribed(env, 'team', 1);
 
       vi.spyOn(env.data.PaymentSubscription, 'findMany').mockRejectedValueOnce(
@@ -6605,7 +6673,7 @@ describe('usage and purchases', () => {
     });
 
     it('propagates errors cleanly without querying invoices when entitlement lookup fails', async () => {
-      const env = billingEnv();
+      const env = cachedBillingEnv();
       await subscribed(env, 'team', 1);
 
       vi.spyOn(env.data.PaymentEntitlement, 'findMany').mockRejectedValueOnce(
@@ -6623,7 +6691,7 @@ describe('usage and purchases', () => {
     });
 
     it('drains both parallel lookups and preserves deterministic subscription-first error precedence on simultaneous failure', async () => {
-      const env = billingEnv();
+      const env = cachedBillingEnv();
       await subscribed(env, 'team', 1);
 
       let rejectSubscription!: (err: Error) => void;
@@ -6667,7 +6735,7 @@ describe('usage and purchases', () => {
   });
 
   it('sells one-off purchases billed to the caller’s billing customer', async () => {
-    const env = billingEnv();
+    const env = cachedBillingEnv();
     const { charge } = await env.payments.billing.purchase(env.ctx, {
       description: '1,000 credits',
       currency: 'usd',
@@ -6721,7 +6789,7 @@ describe('billing without plans', () => {
     expect(() =>
       createPayments({
         provider: fake,
-        billing: { ...plans, customer: 'user' },
+        billing: { ...plans, entitlementCacheMs: 5_000, customer: 'user' },
         access: {},
         urls: checkoutUrls,
       }),
@@ -6790,7 +6858,7 @@ describe('billing without plans', () => {
 describe('billing customers', () => {
   it('bills each seller for their own subscription', async () => {
     const env = await onboardedSeller({
-      billing: { ...plans, customer: 'seller' },
+      billing: { ...plans, entitlementCacheMs: 5_000, customer: 'seller' },
       appId: 'myapp',
     });
     await env.payments.syncCatalog();
@@ -6805,7 +6873,10 @@ describe('billing customers', () => {
   });
 
   it('replaces a provider customer the provider lost before opening a plan checkout', async () => {
-    const env = billingEnv({ billing: { ...plans, customer: 'user' }, access: {} });
+    const env = billingEnv({
+      billing: { ...plans, entitlementCacheMs: 5_000, customer: 'user' },
+      access: {},
+    });
     await env.payments.syncCatalog();
     await env.run('subscribeToPlan', { plan: 'starter', price: 'monthly', requestId: 'first' });
     const [saved] = await env.data.PaymentBillingCustomer.findMany({});
@@ -6823,7 +6894,10 @@ describe('billing customers', () => {
   });
 
   it('bills each signed-in user, who may manage their own plan', async () => {
-    const env = billingEnv({ billing: { ...plans, customer: 'user' }, access: {} });
+    const env = billingEnv({
+      billing: { ...plans, entitlementCacheMs: 5_000, customer: 'user' },
+      access: {},
+    });
     await env.payments.syncCatalog();
     await env.run('subscribeToPlan', { plan: 'starter', price: 'monthly' });
     const customer = (await env.data.PaymentBillingCustomer.findMany({}))[0];

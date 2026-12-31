@@ -87,6 +87,7 @@ interface UiGenerateOptions {
   multiTenant?: boolean;
   includeJsDoc?: boolean;
   splitLocaleBundles?: boolean;
+  lazyLocales?: boolean;
   serverLocaleCookie?: boolean;
   serverMessages?: boolean;
   splitClient?: boolean;
@@ -104,7 +105,7 @@ interface UiNextjsOptions extends UiGenerateOptions {
 }
 
 export interface UiGeneratorModule {
-  /** Marker exported by `@plumbus/ui` versions that support `queryCacheTtlMs`. */
+  /** Marker exported by `@plumbus/ui` versions that support `queryCacheTtlMs` and `lazyLocales`. */
   supportsQueryCacheTtl?: boolean;
   generateClientModule(
     capabilities: CapabilityContract[],
@@ -129,6 +130,7 @@ export interface UiGeneratorModule {
     definitions: TranslationDefinition[],
     options?: {
       splitLocaleBundles?: boolean;
+      lazyLocales?: boolean;
       serverLocaleCookie?: boolean;
       serverMessages?: boolean;
     },
@@ -287,6 +289,9 @@ export function generateUiModuleFiles(
       '--query-cache-ttl needs a newer @plumbus/ui version with queryCacheTtlMs support',
     );
   }
+  if (options.lazyLocales && generators.supportsQueryCacheTtl !== true) {
+    throw new Error('--lazy-locales needs a newer @plumbus/ui version');
+  }
   if (options.splitClient) {
     if (!generators.generateSplitClientFiles || !generators.generateSplitHooksFiles) {
       throw new Error('--split-client needs @plumbus/ui 0.9.1 or later');
@@ -325,6 +330,7 @@ export function generateUiModuleFiles(
     const i18nFiles = generators.generateTranslationModule(translations, {
       splitLocaleBundles: options.splitLocaleBundles,
       serverLocaleCookie: options.serverLocaleCookie,
+      ...(options.lazyLocales ? { lazyLocales: true } : {}),
       ...(options.serverMessages ? { serverMessages: true } : {}),
     });
     for (const file of i18nFiles) {
@@ -479,6 +485,10 @@ export function registerUiCommand(program: Command): void {
     .option(
       '--server-locale-cookie',
       'Resolve locale from the plumbus-ui-locale cookie in the request config (dynamic rendering; not compatible with output: export)',
+    )
+    .option(
+      '--lazy-locales',
+      'Bundle only the default locale with the client and load others when shown; pass initialMessages with a non-default initialLocale (implies --split-locale-bundles)',
     )
     .option(
       '--server-messages',
