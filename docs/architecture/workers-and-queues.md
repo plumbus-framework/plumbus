@@ -4,6 +4,8 @@ Plumbus runs background work — event dispatch, flow execution, scheduled flows
 
 ## Runtime Modes
 
+Each startup creates fresh capability, entity, event, flow and prompt registries. The API and workers use the same AI provider configuration rules. In a split deployment, supply both processes with the same provider settings and prompt overrides. In-memory usage counters remain process-local.
+
 | Mode | How to run | Queues | Use case |
 |------|------------|--------|----------|
 | **In-memory colocated** (default dev) | `plumbus dev` | In-memory, API + workers in one process | Local development, single-instance tests |

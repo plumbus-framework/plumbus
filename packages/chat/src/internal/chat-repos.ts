@@ -38,12 +38,21 @@ export type ChatTurnRepo = {
     fields: readonly K[],
     options?: QueryOptions,
   ): Promise<Pick<ChatTurnRow, K>[]>;
-  count(
+  count?(
     query?: Partial<ChatTurnRow>,
     options?: Pick<QueryOptions, 'dateFilters' | 'search' | 'textSearch' | 'in' | 'notEq'>,
   ): Promise<number>;
   aggregate?(query?: Partial<ChatTurnRow>, options?: AggregateOptions): Promise<AggregateRow[]>;
 };
+
+export async function countSessionTurns(
+  turns: Pick<ChatTurnRepo, 'count' | 'findMany'>,
+  sessionId: string,
+): Promise<number> {
+  return typeof turns.count === 'function'
+    ? turns.count({ sessionId })
+    : (await turns.findMany({ sessionId })).length;
+}
 
 type PendingTimestamp = 'expiresAt' | 'claimedAt' | 'executionStartedAt' | 'completedAt';
 type StoredPendingAction = Omit<ChatPendingActionV2, PendingTimestamp> & {

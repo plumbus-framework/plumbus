@@ -93,6 +93,6 @@ function resolveUsageQuantity(unit: VoicePricingUnit, mediaUsage: VoiceMediaUsag
   }
 }
 
-function roundUsd(value: number): number {
+export function roundUsd(value: number): number {
   return Math.round(value * 1_000_000) / 1_000_000;
 }

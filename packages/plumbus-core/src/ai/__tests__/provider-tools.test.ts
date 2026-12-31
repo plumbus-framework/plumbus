@@ -1,6 +1,28 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createAnthropicAdapter, createOpenAIAdapter, normalizeFinishReason } from '../provider.js';
 import { AIInvalidRequestError } from '../refusal.js';
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+function reasoningOutput() {
+  const reasoningItem = {
+    id: 'rs_1',
+    type: 'reasoning',
+    encrypted_content: 'encrypted-reasoning',
+    summary: [],
+  };
+  const functionCall = {
+    id: 'fc_1',
+    type: 'function_call',
+    status: 'completed',
+    call_id: 'call_1',
+    name: 'do_thing',
+    arguments: '{"x":1}',
+  };
+  return { reasoningItem, functionCall };
+}
 
 const sampleTool = {
   name: 'do_thing',
@@ -91,8 +113,6 @@ describe('provider tool calling', () => {
       const body = JSON.parse(mockFetch.mock.calls[0][1].body);
       expect(body.tools[0].function.name).toBe('do_thing');
       expect(body.tool_choice.function.name).toBe('do_thing');
-
-      vi.unstubAllGlobals();
     });
 
     it.each([
@@ -107,37 +127,33 @@ describe('provider tool calling', () => {
             : mockOpenAIResponsesResponse({ output: [] }),
         );
       vi.stubGlobal('fetch', mockFetch);
-      try {
-        const schema = {
-          type: 'object',
-          properties: { content: { type: 'string' } },
-          required: ['content'],
-          additionalProperties: false,
-        };
-        const adapter = createOpenAIAdapter({
-          apiKey: 'sk-test',
-          model: transport === 'chat' ? 'gpt-4o' : 'gpt-5.6-terra',
+      const schema = {
+        type: 'object',
+        properties: { content: { type: 'string' } },
+        required: ['content'],
+        additionalProperties: false,
+      };
+      const adapter = createOpenAIAdapter({
+        apiKey: 'sk-test',
+        model: transport === 'chat' ? 'gpt-4o' : 'gpt-5.6-terra',
+      });
+      await adapter.complete({
+        prompt: 'Return JSON',
+        tools: [sampleTool],
+        responseFormat: 'json',
+        responseSchema: schema,
+      });
+      const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+      expect(body.tools).toHaveLength(1);
+      if (transport === 'chat')
+        expect(body.response_format).toEqual({
+          type: 'json_schema',
+          json_schema: { name: 'response', strict: true, schema },
         });
-        await adapter.complete({
-          prompt: 'Return JSON',
-          tools: [sampleTool],
-          responseFormat: 'json',
-          responseSchema: schema,
+      else
+        expect(body.text).toEqual({
+          format: { type: 'json_schema', name: 'response', strict: true, schema },
         });
-        const body = JSON.parse(mockFetch.mock.calls[0][1].body);
-        expect(body.tools).toHaveLength(1);
-        if (transport === 'chat')
-          expect(body.response_format).toEqual({
-            type: 'json_schema',
-            json_schema: { name: 'response', strict: true, schema },
-          });
-        else
-          expect(body.text).toEqual({
-            format: { type: 'json_schema', name: 'response', strict: true, schema },
-          });
-      } finally {
-        vi.unstubAllGlobals();
-      }
     });
 
     it('sets parallel_tool_calls false when toolExecution disables it', async () => {
@@ -153,8 +169,6 @@ describe('provider tool calling', () => {
 
       const body = JSON.parse(mockFetch.mock.calls[0][1].body);
       expect(body.parallel_tool_calls).toBe(false);
-
-      vi.unstubAllGlobals();
     });
 
     it('maps disabled provider-neutral reasoning on tool requests', async () => {
@@ -171,25 +185,10 @@ describe('provider tool calling', () => {
       const body = JSON.parse(mockFetch.mock.calls[0][1].body);
       expect(mockFetch.mock.calls[0]?.[0]).toBe('https://api.openai.com/v1/chat/completions');
       expect(body.reasoning_effort).toBe('none');
-
-      vi.unstubAllGlobals();
     });
 
     it('uses Responses API for active reasoning with tools', async () => {
-      const reasoningItem = {
-        id: 'rs_1',
-        type: 'reasoning',
-        encrypted_content: 'encrypted-reasoning',
-        summary: [],
-      };
-      const functionCall = {
-        id: 'fc_1',
-        type: 'function_call',
-        status: 'completed',
-        call_id: 'call_1',
-        name: 'do_thing',
-        arguments: '{"x":1}',
-      };
+      const { reasoningItem, functionCall } = reasoningOutput();
       const mockFetch = vi
         .fn()
         .mockResolvedValue(mockOpenAIResponsesResponse({ output: [reasoningItem, functionCall] }));
@@ -232,8 +231,6 @@ describe('provider tool calling', () => {
         content: [reasoningItem, functionCall],
       });
       expect(result.usage.cachedInputTokens).toBe(3);
-
-      vi.unstubAllGlobals();
     });
 
     it('uses Responses API for GPT-5.6 default reasoning with tools', async () => {
@@ -247,8 +244,6 @@ describe('provider tool calling', () => {
       const body = JSON.parse(mockFetch.mock.calls[0]?.[1].body);
       expect(body.reasoning).toBeUndefined();
       expect(body.tools[0].name).toBe('do_thing');
-
-      vi.unstubAllGlobals();
     });
 
     it('uses Responses API and omits sampling parameters for GPT-6 default reasoning with tools', async () => {
@@ -269,8 +264,6 @@ describe('provider tool calling', () => {
       expect(body.temperature).toBeUndefined();
       expect(body.reasoning).toBeUndefined();
       expect(body.tools[0].name).toBe('do_thing');
-
-      vi.unstubAllGlobals();
     });
 
     it.each([
@@ -301,8 +294,6 @@ describe('provider tool calling', () => {
         reasoning: { effort: 'medium' },
         tools: [{ type: 'function', ...sampleTool }],
       });
-
-      vi.unstubAllGlobals();
     });
 
     it('keeps the system prompt in top-level instructions before GPT-6.2', async () => {
@@ -315,8 +306,6 @@ describe('provider tool calling', () => {
       const body = JSON.parse(mockFetch.mock.calls[0]?.[1].body);
       expect(body.instructions).toBe('Be brief');
       expect(body.input).toEqual([{ role: 'user', content: 'Run tool' }]);
-
-      vi.unstubAllGlobals();
     });
 
     it('sends GPT-6.1 Sol tool calls through Responses and reports cache writes', async () => {
@@ -371,25 +360,10 @@ describe('provider tool calling', () => {
         cachedInputTokens: 200,
         cacheWriteTokens: 300,
       });
-
-      vi.unstubAllGlobals();
     });
 
     it('replays encrypted Responses reasoning state with function outputs', async () => {
-      const reasoningItem = {
-        id: 'rs_1',
-        type: 'reasoning',
-        encrypted_content: 'encrypted-reasoning',
-        summary: [],
-      };
-      const functionCall = {
-        id: 'fc_1',
-        type: 'function_call',
-        status: 'completed',
-        call_id: 'call_1',
-        name: 'do_thing',
-        arguments: '{"x":1}',
-      };
+      const { reasoningItem, functionCall } = reasoningOutput();
       const mockFetch = vi.fn().mockResolvedValue(
         mockOpenAIResponsesResponse({
           output: [
@@ -442,8 +416,6 @@ describe('provider tool calling', () => {
       ]);
       expect(result.content).toBe('Done');
       expect(result.finishReason).toBe('stop');
-
-      vi.unstubAllGlobals();
     });
 
     it('surfaces a failed Responses result as a structured provider error', async () => {
@@ -459,23 +431,19 @@ describe('provider tool calling', () => {
       });
       vi.stubGlobal('fetch', mockFetch);
 
-      try {
-        const adapter = createOpenAIAdapter({ apiKey: 'sk-test', model: 'gpt-5.6-sol' });
-        await expect(
-          adapter.complete({
-            prompt: 'Run tool',
-            tools: [sampleTool],
-            reasoning: { mode: 'effort', effort: 'high' },
-          }),
-        ).rejects.toMatchObject({
-          name: 'ProviderAPIError',
-          providerName: 'openai',
-          retryable: false,
-          attempts: 1,
-        });
-      } finally {
-        vi.unstubAllGlobals();
-      }
+      const adapter = createOpenAIAdapter({ apiKey: 'sk-test', model: 'gpt-5.6-sol' });
+      await expect(
+        adapter.complete({
+          prompt: 'Run tool',
+          tools: [sampleTool],
+          reasoning: { mode: 'effort', effort: 'high' },
+        }),
+      ).rejects.toMatchObject({
+        name: 'ProviderAPIError',
+        providerName: 'openai',
+        retryable: false,
+        attempts: 1,
+      });
     });
 
     it('parses tool_calls into a parsed AIToolCall with finishReason tool_calls', async () => {
@@ -504,8 +472,6 @@ describe('provider tool calling', () => {
       if (result.toolCalls?.[0]?.argumentsStatus === 'parsed') {
         expect((result.toolCalls[0].arguments as { x: number }).x).toBe(1);
       }
-
-      vi.unstubAllGlobals();
     });
 
     it('surfaces unparseable arguments as argumentsStatus invalid', async () => {
@@ -533,8 +499,6 @@ describe('provider tool calling', () => {
       if (result.toolCalls?.[0]?.argumentsStatus === 'invalid') {
         expect(result.toolCalls[0].rawArguments).toBeTruthy();
       }
-
-      vi.unstubAllGlobals();
     });
 
     it('serializes assistant toolCalls and tool ChatMessages onto the wire', async () => {
@@ -570,8 +534,6 @@ describe('provider tool calling', () => {
       expect(assistantMsg.tool_calls[0].function.name).toBe('do_thing');
       expect(toolMsg.tool_call_id).toBe('call_1');
       expect(toolMsg.content).toBe('{"ok":true}');
-
-      vi.unstubAllGlobals();
     });
   });
 
@@ -593,8 +555,6 @@ describe('provider tool calling', () => {
       expect(body.tools[0].input_schema).toBeDefined();
       expect(body.tool_choice.type).toBe('tool');
       expect(body.tool_choice.name).toBe('do_thing');
-
-      vi.unstubAllGlobals();
     });
 
     it('parses tool_use blocks into parsed AIToolCall with finishReason tool_use', async () => {
@@ -617,8 +577,6 @@ describe('provider tool calling', () => {
       if (result.toolCalls?.[0]?.argumentsStatus === 'parsed') {
         expect(result.toolCalls[0].arguments).toEqual({ x: 42 });
       }
-
-      vi.unstubAllGlobals();
     });
 
     it('builds a tool_result user message from a tool ChatMessage', async () => {
@@ -644,8 +602,6 @@ describe('provider tool calling', () => {
         tool_use_id: 'tu_1',
         content: 'done',
       });
-
-      vi.unstubAllGlobals();
     });
   });
 

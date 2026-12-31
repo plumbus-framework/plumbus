@@ -1,9 +1,14 @@
 import { type CapabilityContract, createErrorService, isApiExposed } from '@plumbus/core';
 import { apiVersionFromManifest } from '../manifest/api-version.js';
+import {
+  indexManifestEntries,
+  resolveExposure,
+  type ApiManifest,
+  type ApiManifestEntry,
+  type SecurityScheme,
+} from '../manifest/index.js';
 import { extractPathParamNames } from '../manifest/path-params.js';
-import { resolveExposure } from '../manifest/resolve.js';
 import { requiredApiScopes } from '../manifest/scopes.js';
-import type { ApiManifest, ApiManifestEntry, SecurityScheme } from '../manifest/types.js';
 import {
   buildGetQueryParameters,
   buildPathParameters,
@@ -11,20 +16,6 @@ import {
 } from './schema-params.js';
 import type { OpenApiDocument } from './types.js';
 import { zodToOpenApiSchema } from './zod-to-openapi-schema.js';
-
-function methodToOpenApi(method: string): string {
-  return method.toLowerCase();
-}
-
-function indexManifestEntries(manifest: ApiManifest): Map<string, ApiManifestEntry> {
-  const byCapability = new Map<string, ApiManifestEntry>();
-  for (const entry of manifest.expose) {
-    if (!byCapability.has(entry.capability)) {
-      byCapability.set(entry.capability, entry);
-    }
-  }
-  return byCapability;
-}
 
 function errorResponseRef(): Record<string, unknown> {
   return {
@@ -162,17 +153,17 @@ export function generateOpenApi(
   const paths: Record<string, Record<string, unknown>> = {};
   const apiVersion = apiVersionFromManifest(manifest);
   const registeredMethodPaths = new Set<string>();
-  const manifestEntries = indexManifestEntries(manifest);
 
+  const entries = indexManifestEntries(manifest);
   for (const cap of caps) {
     if (!isApiExposed(cap)) {
       continue;
     }
 
-    const entry = manifestEntries.get(`${cap.domain}.${cap.name}`);
+    const entry = entries.get(`${cap.domain}.${cap.name}`);
     const resolved = resolveExposure(cap, entry);
     const routePath = resolved.path;
-    const oaMethod = methodToOpenApi(resolved.method);
+    const oaMethod = resolved.method.toLowerCase();
     const methodPathKey = `${oaMethod}:${routePath}`;
 
     if (registeredMethodPaths.has(methodPathKey)) {

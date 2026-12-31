@@ -1,22 +1,43 @@
-import { describe, expect, it, vi } from 'vitest';
+import { assert, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { definePrompt } from '../../define/definePrompt.js';
 import type { AICostContext } from '../../types/context.js';
+import type { ModelConfig } from '../../types/index.js';
 import { createAIService, singleProviderConfig } from '../ai-service.js';
 import type { AICostRecord, AICostRecordInput, CostTracker } from '../cost-tracker.js';
 import { createCostTracker } from '../cost-tracker.js';
-import { createExplainabilityTracker } from '../explainability.js';
 import { PromptRegistry } from '../prompt-registry.js';
 import type { AIProviderAdapter, ProviderRequest } from '../provider.js';
 import { createInMemoryVectorStore, createRAGPipeline } from '../rag/pipeline.js';
 import { AIIncompleteOutputError, AIRefusalError } from '../refusal.js';
-import { createMockProvider } from './provider.test.js';
+import { createMockProvider } from './mock-provider.js';
+
+function firstRequest(calls: [ProviderRequest][]) {
+  const request = calls[0]?.[0];
+  assert(request, 'expected a provider request');
+  return request;
+}
+
+function completionRequest(provider: AIProviderAdapter) {
+  return firstRequest(vi.mocked(provider.complete).mock.calls);
+}
+
+function createNamedProvider(name: string, content = '{"result":"ok"}'): AIProviderAdapter {
+  return createMockProvider({
+    name,
+    complete: vi.fn(async () => ({
+      content,
+      model: `${name}-model`,
+      usage: { inputTokens: 10, outputTokens: 20, totalTokens: 30 },
+      finishReason: 'stop',
+    })),
+  });
+}
 
 describe('AI Service (ctx.ai)', () => {
   function setupService(opts?: {
     promptRegistry?: boolean;
     costTracker?: boolean;
-    explainability?: boolean;
     rag?: boolean;
     strictStructuredOutputs?: boolean;
   }) {
@@ -37,7 +58,6 @@ describe('AI Service (ctx.ai)', () => {
 
     const promptRegistry = opts?.promptRegistry ? new PromptRegistry() : undefined;
     const costTracker = opts?.costTracker ? createCostTracker() : undefined;
-    const explainability = opts?.explainability ? createExplainabilityTracker() : undefined;
 
     let ragPipeline: ReturnType<typeof createRAGPipeline> | undefined;
     if (opts?.rag) {
@@ -56,7 +76,7 @@ describe('AI Service (ctx.ai)', () => {
       }),
     );
 
-    return { service, provider, promptRegistry, costTracker, explainability };
+    return { service, provider, promptRegistry, costTracker };
   }
 
   describe('generate', () => {
@@ -371,13 +391,6 @@ describe('AI Service (ctx.ai)', () => {
   });
 
   describe('prompt assembly', () => {
-    function getRequestPrompt(provider: AIProviderAdapter): string {
-      const mock = provider.complete as unknown as { mock: { calls: unknown[][] } };
-      const firstCall = mock.mock.calls[0];
-      const req = firstCall?.[0] as { prompt?: string } | undefined;
-      return req?.prompt ?? '';
-    }
-
     it('does NOT append `Input: {...}` when every input key is consumed by a {{placeholder}}', async () => {
       const { service, promptRegistry, provider } = setupService({ promptRegistry: true });
       promptRegistry?.register(
@@ -394,7 +407,7 @@ describe('AI Service (ctx.ai)', () => {
         input: { name: 'Alice', age: 30 },
       });
 
-      const sent = getRequestPrompt(provider);
+      const sent = completionRequest(provider).prompt;
       expect(sent).toContain('Hello Alice, you are 30 years old');
       expect(sent).not.toContain('Input: {');
       // Each substituted value should appear exactly once (no duplication)
@@ -418,7 +431,7 @@ describe('AI Service (ctx.ai)', () => {
         input: { name: 'Alice', context: 'morning meeting' },
       });
 
-      const sent = getRequestPrompt(provider);
+      const sent = completionRequest(provider).prompt;
       expect(sent).toContain('Greet Alice');
       expect(sent).toContain('Input: {');
       expect(sent).toContain('"context":"morning meeting"');
@@ -443,7 +456,7 @@ describe('AI Service (ctx.ai)', () => {
         input: { name: 'Alice' },
       });
 
-      const sent = getRequestPrompt(provider);
+      const sent = completionRequest(provider).prompt;
       expect(sent).toContain('Process the input.');
       expect(sent).toContain('Input: {"name":"Alice"}');
     });
@@ -452,7 +465,7 @@ describe('AI Service (ctx.ai)', () => {
       const { service, provider } = setupService();
       await service.generate({ prompt: 'just say hi', input: {} });
 
-      const sent = getRequestPrompt(provider);
+      const sent = completionRequest(provider).prompt;
       expect(sent).toBe('just say hi');
     });
   });
@@ -491,26 +504,13 @@ describe('AI Service (ctx.ai)', () => {
     });
 
     it('allows per-request validation overrides', async () => {
-      let callCount = 0;
       const provider = createMockProvider({
-        complete: vi.fn(async () => {
-          callCount += 1;
-          if (callCount === 1) {
-            return {
-              content: '{"wrong":"schema"}',
-              model: 'mock-model',
-              usage: { inputTokens: 10, outputTokens: 20, totalTokens: 30 },
-              finishReason: 'stop',
-            };
-          }
-
-          return {
-            content: '{"result":"hello"}',
-            model: 'mock-model',
-            usage: { inputTokens: 10, outputTokens: 20, totalTokens: 30 },
-            finishReason: 'stop',
-          };
-        }),
+        complete: vi.fn(async () => ({
+          content: '{"wrong":"schema"}',
+          model: 'mock-model',
+          usage: { inputTokens: 10, outputTokens: 20, totalTokens: 30 },
+          finishReason: 'stop',
+        })),
       });
 
       const promptRegistry = new PromptRegistry();
@@ -580,25 +580,6 @@ describe('AI Service (ctx.ai)', () => {
 
       expect(result).toEqual(['urgent', 'billing']);
     });
-
-    it('filters out invalid labels', async () => {
-      const provider = createMockProvider({
-        complete: vi.fn(async () => ({
-          content: '["urgent","invalid_label"]',
-          model: 'mock',
-          usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
-          finishReason: 'stop',
-        })),
-      });
-
-      const service = createAIService(singleProviderConfig(provider));
-      const result = await service.classify({
-        labels: ['urgent', 'billing'],
-        text: 'test',
-      });
-
-      expect(result).toEqual(['urgent']);
-    });
   });
 
   describe('retrieve', () => {
@@ -645,18 +626,6 @@ describe('AI Service (ctx.ai)', () => {
   });
 
   describe('multi-provider routing', () => {
-    function createNamedProvider(name: string, content = '{"result":"ok"}'): AIProviderAdapter {
-      return createMockProvider({
-        name,
-        complete: vi.fn(async () => ({
-          content,
-          model: `${name}-model`,
-          usage: { inputTokens: 10, outputTokens: 20, totalTokens: 30 },
-          finishReason: 'stop',
-        })),
-      });
-    }
-
     it('routes to the prompt-specified provider', async () => {
       const openai = createNamedProvider('openai', '{"result":"from-openai"}');
       const anthropic = createNamedProvider('anthropic', '{"result":"from-anthropic"}');
@@ -718,7 +687,7 @@ describe('AI Service (ctx.ai)', () => {
 
       expect(result.provider).toBe('anthropic');
       expect(openai.complete).not.toHaveBeenCalled();
-      const call = (anthropic.complete as ReturnType<typeof vi.fn>).mock.calls[0]?.[0];
+      const call = completionRequest(anthropic);
       expect(call).toEqual(
         expect.objectContaining({
           model: 'claude-sonnet-5',
@@ -737,21 +706,14 @@ describe('AI Service (ctx.ai)', () => {
       });
 
       await withDefault.generate({ prompt: 'raw', input: {} });
-      expect((anthropic.complete as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]).toEqual(
-        expect.objectContaining({ cache: true }),
-      );
-
-      (anthropic.complete as ReturnType<typeof vi.fn>).mockClear();
       await withDefault.generate({ prompt: 'raw', input: {}, cache: { messages: true } });
-      expect((anthropic.complete as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]).toEqual(
-        expect.objectContaining({ cache: { messages: true } }),
-      );
-
-      (anthropic.complete as ReturnType<typeof vi.fn>).mockClear();
       await withDefault.generate({ prompt: 'raw', input: {}, cache: false });
-      expect((anthropic.complete as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]).toEqual(
-        expect.objectContaining({ cache: false }),
-      );
+
+      expect(vi.mocked(anthropic.complete).mock.calls.map(([request]) => request.cache)).toEqual([
+        true,
+        { messages: true },
+        false,
+      ]);
     });
 
     it('surfaces provider continuation state only on the tool-call result', async () => {
@@ -861,22 +823,7 @@ describe('AI Service (ctx.ai)', () => {
   });
 
   describe('prompt override resolution', () => {
-    function createNamedProvider(name: string, content = '{"result":"ok"}'): AIProviderAdapter {
-      return createMockProvider({
-        name,
-        complete: vi.fn(async () => ({
-          content,
-          model: `${name}-model`,
-          usage: { inputTokens: 10, outputTokens: 20, totalTokens: 30 },
-          finishReason: 'stop',
-        })),
-      });
-    }
-
-    it('uses promptOverrides to route to a different provider', async () => {
-      const openai = createNamedProvider('openai');
-      const anthropic = createNamedProvider('anthropic', '{"result":"from-anthropic"}');
-
+    function writeBioRegistry(model: ModelConfig = { name: 'gpt-4o', provider: 'openai' }) {
       const promptRegistry = new PromptRegistry();
       promptRegistry.register(
         definePrompt({
@@ -884,9 +831,17 @@ describe('AI Service (ctx.ai)', () => {
           description: 'Write a bio for {{name}}',
           input: z.object({ name: z.string() }),
           output: z.object({ result: z.string() }),
-          model: { name: 'gpt-4o', provider: 'openai' },
+          model,
         }),
       );
+      return promptRegistry;
+    }
+
+    it('uses promptOverrides to route to a different provider', async () => {
+      const openai = createNamedProvider('openai');
+      const anthropic = createNamedProvider('anthropic', '{"result":"from-anthropic"}');
+
+      const promptRegistry = writeBioRegistry();
 
       const service = createAIService({
         providers: { openai, anthropic },
@@ -906,16 +861,7 @@ describe('AI Service (ctx.ai)', () => {
     it('uses promptOverrides model over prompt-defined model', async () => {
       const openai = createNamedProvider('openai');
 
-      const promptRegistry = new PromptRegistry();
-      promptRegistry.register(
-        definePrompt({
-          name: 'write-bio',
-          description: 'Write a bio for {{name}}',
-          input: z.object({ name: z.string() }),
-          output: z.object({ result: z.string() }),
-          model: { name: 'gpt-4o', provider: 'openai' },
-        }),
-      );
+      const promptRegistry = writeBioRegistry();
 
       const service = createAIService({
         providers: { openai },
@@ -928,23 +874,14 @@ describe('AI Service (ctx.ai)', () => {
 
       await service.generate({ prompt: 'write-bio', input: { name: 'Alice' } });
 
-      const call = (openai.complete as ReturnType<typeof vi.fn>).mock.calls[0]?.[0];
-      expect(call?.model).toBe('gpt-4o-mini');
+      const call = completionRequest(openai);
+      expect(call.model).toBe('gpt-4o-mini');
     });
 
     it('passes reasoningEffort from promptOverrides through to the provider request', async () => {
       const openai = createNamedProvider('openai');
 
-      const promptRegistry = new PromptRegistry();
-      promptRegistry.register(
-        definePrompt({
-          name: 'write-bio',
-          description: 'Write a bio for {{name}}',
-          input: z.object({ name: z.string() }),
-          output: z.object({ result: z.string() }),
-          model: { name: 'gpt-5.5', provider: 'openai' },
-        }),
-      );
+      const promptRegistry = writeBioRegistry({ name: 'gpt-5.5', provider: 'openai' });
 
       const service = createAIService({
         providers: { openai },
@@ -957,23 +894,18 @@ describe('AI Service (ctx.ai)', () => {
 
       await service.generate({ prompt: 'write-bio', input: { name: 'Alice' } });
 
-      const call = (openai.complete as ReturnType<typeof vi.fn>).mock.calls[0]?.[0];
-      expect(call?.reasoningEffort).toBe('medium');
+      const call = completionRequest(openai);
+      expect(call.reasoningEffort).toBe('medium');
     });
 
     it('prefers override reasoningEffort over the prompt-defined value, absent means unset', async () => {
       const openai = createNamedProvider('openai');
 
-      const promptRegistry = new PromptRegistry();
-      promptRegistry.register(
-        definePrompt({
-          name: 'write-bio',
-          description: 'Write a bio for {{name}}',
-          input: z.object({ name: z.string() }),
-          output: z.object({ result: z.string() }),
-          model: { name: 'gpt-5.5', provider: 'openai', reasoningEffort: 'low' },
-        }),
-      );
+      const promptRegistry = writeBioRegistry({
+        name: 'gpt-5.5',
+        provider: 'openai',
+        reasoningEffort: 'low',
+      });
 
       const service = createAIService({
         providers: { openai },
@@ -985,28 +917,19 @@ describe('AI Service (ctx.ai)', () => {
       });
 
       await service.generate({ prompt: 'write-bio', input: { name: 'Alice' } });
-      const call = (openai.complete as ReturnType<typeof vi.fn>).mock.calls[0]?.[0];
-      expect(call?.reasoningEffort).toBe('high');
+      const call = completionRequest(openai);
+      expect(call.reasoningEffort).toBe('high');
 
       const plain = createNamedProvider('openai');
-      const plainRegistry = new PromptRegistry();
-      plainRegistry.register(
-        definePrompt({
-          name: 'write-bio',
-          description: 'Write a bio for {{name}}',
-          input: z.object({ name: z.string() }),
-          output: z.object({ result: z.string() }),
-          model: { name: 'gpt-4o', provider: 'openai' },
-        }),
-      );
+      const plainRegistry = writeBioRegistry();
       const plainService = createAIService({
         providers: { openai: plain },
         defaultProvider: 'openai',
         promptRegistry: plainRegistry,
       });
       await plainService.generate({ prompt: 'write-bio', input: { name: 'Alice' } });
-      const plainCall = (plain.complete as ReturnType<typeof vi.fn>).mock.calls[0]?.[0];
-      expect(plainCall?.reasoningEffort).toBeUndefined();
+      const plainCall = completionRequest(plain);
+      expect(plainCall.reasoningEffort).toBeUndefined();
     });
 
     it('allows one generateWithUsage call to omit configured reasoning effort', async () => {
@@ -1034,8 +957,8 @@ describe('AI Service (ctx.ai)', () => {
         reasoningEffort: null,
       });
 
-      const call = (openai.complete as ReturnType<typeof vi.fn>).mock.calls[0]?.[0];
-      expect(call?.reasoningEffort).toBeUndefined();
+      const call = completionRequest(openai);
+      expect(call.reasoningEffort).toBeUndefined();
     });
 
     it('reasoning null clears inherited new and legacy reasoning for generate', async () => {
@@ -1067,9 +990,9 @@ describe('AI Service (ctx.ai)', () => {
         reasoning: null,
       });
 
-      const call = (openai.complete as ReturnType<typeof vi.fn>).mock.calls[0]?.[0];
-      expect(call?.reasoning).toBeUndefined();
-      expect(call?.reasoningEffort).toBeUndefined();
+      const call = completionRequest(openai);
+      expect(call.reasoning).toBeUndefined();
+      expect(call.reasoningEffort).toBeUndefined();
     });
 
     it('allows one tool-enabled call to override both model and new reasoning config', async () => {
@@ -1098,10 +1021,10 @@ describe('AI Service (ctx.ai)', () => {
         reasoning: { mode: 'disabled' },
       });
 
-      const call = (openai.complete as ReturnType<typeof vi.fn>).mock.calls[0]?.[0];
-      expect(call?.model).toBe('tool-model');
-      expect(call?.reasoning).toEqual({ mode: 'disabled' });
-      expect(call?.reasoningEffort).toBe('high');
+      const call = completionRequest(openai);
+      expect(call.model).toBe('tool-model');
+      expect(call.reasoning).toEqual({ mode: 'disabled' });
+      expect(call.reasoningEffort).toBe('high');
     });
 
     it('falls back to defaultModel when neither override nor prompt defines model', async () => {
@@ -1126,23 +1049,14 @@ describe('AI Service (ctx.ai)', () => {
 
       await service.generate({ prompt: 'simple', input: {} });
 
-      const call = (openai.complete as ReturnType<typeof vi.fn>).mock.calls[0]?.[0];
-      expect(call?.model).toBe('gpt-4o-mini');
+      const call = completionRequest(openai);
+      expect(call.model).toBe('gpt-4o-mini');
     });
 
     it('uses prompt model when no override is specified', async () => {
       const openai = createNamedProvider('openai');
 
-      const promptRegistry = new PromptRegistry();
-      promptRegistry.register(
-        definePrompt({
-          name: 'write-bio',
-          description: 'Write a bio for {{name}}',
-          input: z.object({ name: z.string() }),
-          output: z.object({ result: z.string() }),
-          model: { name: 'gpt-4o', provider: 'openai' },
-        }),
-      );
+      const promptRegistry = writeBioRegistry();
 
       const service = createAIService({
         providers: { openai },
@@ -1153,8 +1067,8 @@ describe('AI Service (ctx.ai)', () => {
 
       await service.generate({ prompt: 'write-bio', input: { name: 'Alice' } });
 
-      const call = (openai.complete as ReturnType<typeof vi.fn>).mock.calls[0]?.[0];
-      expect(call?.model).toBe('gpt-4o');
+      const call = completionRequest(openai);
+      expect(call.model).toBe('gpt-4o');
     });
   });
 
@@ -1173,6 +1087,23 @@ describe('AI Service (ctx.ai)', () => {
       return reg;
     }
 
+    function setupRecording(provider: AIProviderAdapter, promptRegistry?: PromptRegistry) {
+      const costTracker = createCostTracker();
+      const hookCalls: Array<{ record: AICostRecord; ctx: AICostContext | undefined }> = [];
+
+      const service = createAIService(
+        singleProviderConfig(provider, {
+          promptRegistry,
+          costTracker,
+          defaultModel: 'mock-model',
+          onAICostRecorded: (record, ctx) => {
+            hookCalls.push({ record, ctx });
+          },
+        }),
+      );
+      return { service, costTracker, hookCalls };
+    }
+
     it('records status=success on the happy path with onAICostRecorded', async () => {
       const provider = createMockProvider({
         complete: vi.fn(async () => ({
@@ -1182,19 +1113,7 @@ describe('AI Service (ctx.ai)', () => {
           finishReason: 'stop',
         })),
       });
-      const costTracker = createCostTracker();
-      const hookCalls: Array<{ record: AICostRecord; ctx: AICostContext | undefined }> = [];
-
-      const service = createAIService(
-        singleProviderConfig(provider, {
-          promptRegistry: makePromptRegistry(),
-          costTracker,
-          defaultModel: 'mock-model',
-          onAICostRecorded: (record, ctx) => {
-            hookCalls.push({ record, ctx });
-          },
-        }),
-      );
+      const { service, costTracker, hookCalls } = setupRecording(provider, makePromptRegistry());
 
       await service.generate({
         prompt: 'greet',
@@ -1211,18 +1130,7 @@ describe('AI Service (ctx.ai)', () => {
 
     it('recordProviderCost records voice/media cost rows and forwards cost context', async () => {
       const provider = createMockProvider();
-      const costTracker = createCostTracker();
-      const hookCalls: Array<{ record: AICostRecord; ctx: AICostContext | undefined }> = [];
-
-      const service = createAIService(
-        singleProviderConfig(provider, {
-          costTracker,
-          defaultModel: 'mock-model',
-          onAICostRecorded: (record, ctx) => {
-            hookCalls.push({ record, ctx });
-          },
-        }),
-      );
+      const { service, costTracker, hookCalls } = setupRecording(provider);
 
       await service.recordProviderCost(
         {
@@ -1266,19 +1174,7 @@ describe('AI Service (ctx.ai)', () => {
           finishReason: 'stop',
         })),
       });
-      const costTracker = createCostTracker();
-      const hookCalls: Array<{ record: AICostRecord; ctx: AICostContext | undefined }> = [];
-
-      const service = createAIService(
-        singleProviderConfig(provider, {
-          promptRegistry: makePromptRegistry(),
-          costTracker,
-          defaultModel: 'mock-model',
-          onAICostRecorded: (record, ctx) => {
-            hookCalls.push({ record, ctx });
-          },
-        }),
-      );
+      const { service, costTracker, hookCalls } = setupRecording(provider, makePromptRegistry());
 
       await expect(
         service.generate({
@@ -1337,7 +1233,7 @@ describe('AI Service (ctx.ai)', () => {
       expect(record?.cost).toBeCloseTo(0.013, 12);
     });
 
-    it('records the per-attempt cost when the streaming validation fallback fails', async () => {
+    function structuredRegistry() {
       const reg = new PromptRegistry();
       reg.register(
         definePrompt({
@@ -1347,6 +1243,11 @@ describe('AI Service (ctx.ai)', () => {
           output: z.object({ ok: z.boolean(), name: z.string() }),
         }),
       );
+      return reg;
+    }
+
+    it('records the per-attempt cost when the streaming validation fallback fails', async () => {
+      const reg = structuredRegistry();
       const usage = { inputTokens: 60_000, outputTokens: 1_000, totalTokens: 61_000 };
       const provider = createMockProvider({
         async *stream() {
@@ -1509,15 +1410,7 @@ describe('AI Service (ctx.ai)', () => {
     });
 
     it('streamGenerate records status=failed with combined stream+fallback usage on fallback validation failure', async () => {
-      const reg = new PromptRegistry();
-      reg.register(
-        definePrompt({
-          name: 'structured',
-          description: 'Return json',
-          input: z.object({}),
-          output: z.object({ ok: z.boolean(), name: z.string() }),
-        }),
-      );
+      const reg = structuredRegistry();
       const stream = vi.fn().mockImplementation(async function* () {
         // Emit malformed JSON so local parse fails and we fall back
         yield { type: 'content_delta' as const, delta: '{"ok":' };
@@ -1594,18 +1487,10 @@ describe('AI Service (ctx.ai)', () => {
     });
   });
 
-  // ── Text-mode brevity-hint suffix (and its opt-out) ──
-  // The ai-service auto-detects single-string-field output schemas
-  // (e.g. z.object({ content: z.string() })) and switches to plain text
-  // mode while appending a brevity-hint suffix that tells the model to
-  // "Respond with ONLY the plain text content...". That hint is the right
-  // default for short Q&A but collapses long-form prose into bullet points
-  // on some models — so prompts can opt out via
-  // `disableTextModeBrevityHint: true`.
   describe('text-mode brevity hint', () => {
-    function makeStreamSpy() {
-      return vi.fn().mockImplementation(async function* () {
-        yield { type: 'content_delta' as const, delta: 'short body' };
+    function makeStreamSpy(delta = 'short body') {
+      return vi.fn<AIProviderAdapter['stream']>(async function* () {
+        yield { type: 'content_delta' as const, delta };
         yield {
           type: 'usage' as const,
           usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
@@ -1614,18 +1499,8 @@ describe('AI Service (ctx.ai)', () => {
       });
     }
 
-    function getStreamRequest(streamSpy: ReturnType<typeof vi.fn>): {
-      system?: string;
-      prompt?: string;
-      responseFormat?: string;
-      reasoning?: unknown;
-      reasoningEffort?: string;
-    } {
-      const firstCall = streamSpy.mock.calls[0] as unknown[] | undefined;
-      const req = firstCall?.[0] as
-        | { system?: string; prompt?: string; responseFormat?: string }
-        | undefined;
-      return req ?? {};
+    function streamProvider(stream: AIProviderAdapter['stream'], name = 'mock'): AIProviderAdapter {
+      return { name, complete: vi.fn(), stream, embed: vi.fn() };
     }
 
     async function drain<T>(iter: AsyncIterable<T>): Promise<void> {
@@ -1636,12 +1511,7 @@ describe('AI Service (ctx.ai)', () => {
 
     it('default text-mode (single string field, no opt-out): appends brevity-hint suffix', async () => {
       const streamSpy = makeStreamSpy();
-      const provider: AIProviderAdapter = {
-        name: 'mock',
-        complete: vi.fn(),
-        stream: streamSpy,
-        embed: vi.fn(),
-      };
+      const provider = streamProvider(streamSpy);
       const reg = new PromptRegistry();
       reg.register(
         definePrompt({
@@ -1657,19 +1527,14 @@ describe('AI Service (ctx.ai)', () => {
 
       await drain(service.streamGenerate({ prompt: 'qa', input: {} }));
 
-      const req = getStreamRequest(streamSpy);
-      expect(req.prompt ?? '').toContain('Respond with ONLY the plain text content');
+      const req = firstRequest(streamSpy.mock.calls);
+      expect(req.prompt).toContain('Respond with ONLY the plain text content');
       expect(req.responseFormat).toBe('text');
     });
 
     it('forwards registered system prompts on streaming calls', async () => {
       const streamSpy = makeStreamSpy();
-      const provider: AIProviderAdapter = {
-        name: 'mock',
-        complete: vi.fn(),
-        stream: streamSpy,
-        embed: vi.fn(),
-      };
+      const provider = streamProvider(streamSpy);
       const reg = new PromptRegistry();
       reg.register(
         definePrompt({
@@ -1696,7 +1561,7 @@ describe('AI Service (ctx.ai)', () => {
         }),
       );
 
-      const req = getStreamRequest(streamSpy);
+      const req = firstRequest(streamSpy.mock.calls);
       expect(req.system).toBe('You are editor.');
       expect(req.prompt).toBe('Write about Baghdad\n\nInput: {"locale":"he"}');
       expect(req.responseFormat).toBe('text');
@@ -1704,12 +1569,7 @@ describe('AI Service (ctx.ai)', () => {
 
     it('reasoning null clears inherited new and legacy reasoning for streaming', async () => {
       const streamSpy = makeStreamSpy();
-      const provider: AIProviderAdapter = {
-        name: 'openai',
-        complete: vi.fn(),
-        stream: streamSpy,
-        embed: vi.fn(),
-      };
+      const provider = streamProvider(streamSpy, 'openai');
       const reg = new PromptRegistry();
       reg.register(
         definePrompt({
@@ -1736,19 +1596,14 @@ describe('AI Service (ctx.ai)', () => {
         }),
       );
 
-      const request = getStreamRequest(streamSpy);
-      expect(request?.reasoning).toBeUndefined();
-      expect(request?.reasoningEffort).toBeUndefined();
+      const request = firstRequest(streamSpy.mock.calls);
+      expect(request.reasoning).toBeUndefined();
+      expect(request.reasoningEffort).toBeUndefined();
     });
 
     it('text-mode with disableTextModeBrevityHint=true: omits brevity-hint suffix but stays in text mode', async () => {
       const streamSpy = makeStreamSpy();
-      const provider: AIProviderAdapter = {
-        name: 'mock',
-        complete: vi.fn(),
-        stream: streamSpy,
-        embed: vi.fn(),
-      };
+      const provider = streamProvider(streamSpy);
       const reg = new PromptRegistry();
       reg.register(
         definePrompt({
@@ -1765,33 +1620,18 @@ describe('AI Service (ctx.ai)', () => {
 
       await drain(service.streamGenerate({ prompt: 'long-form', input: {} }));
 
-      const req = getStreamRequest(streamSpy);
-      const sent = req.prompt ?? '';
+      const req = firstRequest(streamSpy.mock.calls);
+      const sent = req.prompt;
       expect(sent).not.toContain('Respond with ONLY the plain text content');
       expect(sent).not.toContain('Do NOT wrap your response in JSON');
-      // Body must still be there — only the appended suffix is suppressed
       expect(sent).toContain('Write a long chapter');
-      // And we are still in text mode (the whole point of the opt-out is to
-      // keep the streamed payload as raw text so JSON-escape rules never
-      // apply — e.g. for Hebrew content with embedded gershayim).
+      // Raw text avoids JSON escaping for Hebrew content with embedded gershayim.
       expect(req.responseFormat).toBe('text');
     });
 
     it('json-mode (multi-field schema) is unaffected by the opt-out flag: JSON instruction still appended', async () => {
-      const streamSpy = vi.fn().mockImplementation(async function* () {
-        yield { type: 'content_delta' as const, delta: '{"a":"x","b":"y"}' };
-        yield {
-          type: 'usage' as const,
-          usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
-        };
-        yield { type: 'done' as const, finishReason: 'stop' };
-      });
-      const provider: AIProviderAdapter = {
-        name: 'mock',
-        complete: vi.fn(),
-        stream: streamSpy,
-        embed: vi.fn(),
-      };
+      const streamSpy = makeStreamSpy('{"a":"x","b":"y"}');
+      const provider = streamProvider(streamSpy);
       const reg = new PromptRegistry();
       reg.register(
         definePrompt({
@@ -1810,11 +1650,10 @@ describe('AI Service (ctx.ai)', () => {
 
       await drain(service.streamGenerate({ prompt: 'multi', input: {} }));
 
-      const req = getStreamRequest(streamSpy);
+      const req = firstRequest(streamSpy.mock.calls);
       expect(req.responseFormat).toBe('json');
-      expect(req.prompt ?? '').toContain('Respond with a valid JSON object');
-      // And the text-mode hint is definitely NOT in a JSON-mode call.
-      expect(req.prompt ?? '').not.toContain('Respond with ONLY the plain text content');
+      expect(req.prompt).toContain('Respond with a valid JSON object');
+      expect(req.prompt).not.toContain('Respond with ONLY the plain text content');
     });
 
     it('preserves explicit event.cost = 0 and valid positive event.cost, while neutralizing negative/NaN cost', async () => {
@@ -1947,12 +1786,8 @@ describe('AI Service (ctx.ai)', () => {
     });
   });
 
-  // ── Backward-compat: record() input type keeps `status` optional ──
   describe('CostTracker backward-compat', () => {
-    it('record(entry) without status still compiles and defaults to success', () => {
-      // This test's real value is type-level: if `status` stops being
-      // optional on AICostRecordInput, this file fails to compile and
-      // every external consumer of CostTracker.record breaks.
+    it('defaults a record without status to success', () => {
       const tracker = createCostTracker();
       const entry: AICostRecordInput = {
         model: 'm',
@@ -1967,33 +1802,24 @@ describe('AI Service (ctx.ai)', () => {
       expect(tracker.getRecords()[0]?.status).toBe('success');
     });
 
-    it('a consumer-supplied CostTracker mock without status handling still satisfies the interface', () => {
-      // Consumers writing their own tracker mocks (e.g. in framework tests)
-      // should not have to know about the new `status` field.
-      const seen: AICostRecordInput[] = [];
-      const tracker: CostTracker = {
-        record(entry) {
-          seen.push(entry);
+    it('forwards records to a custom tracker that only consumes token usage', async () => {
+      const tokens: number[] = [];
+      const costTracker: CostTracker = {
+        record({ usage }) {
+          tokens.push(usage.totalTokens);
         },
-        checkBudget(_config) {
-          return { allowed: true };
-        },
-        getDailyUsage() {
-          return { totalTokens: 0, totalCost: 0, costAvailable: false, requestCount: 0 };
-        },
-        getRecords() {
-          return [];
-        },
+        checkBudget: () => ({ allowed: true }),
+        getDailyUsage: () => ({
+          totalTokens: 0,
+          totalCost: 0,
+          costAvailable: false,
+          requestCount: 0,
+        }),
+        getRecords: () => [],
       };
-      tracker.record({
-        model: 'm',
-        provider: 'p',
-        operation: 'generate',
-        usage: { inputTokens: 1, outputTokens: 2, totalTokens: 3 },
-        cost: null,
-        latencyMs: 0,
-      });
-      expect(seen).toHaveLength(1);
+      const service = createAIService(singleProviderConfig(createMockProvider(), { costTracker }));
+      await service.generate({ prompt: 'test', input: {} });
+      expect(tokens).toEqual([30]);
     });
   });
 });

@@ -55,6 +55,7 @@ import {
   notifyUsageBridgeCaches,
   type PaymentsRuntime,
   requiredCapabilities,
+  transferPayload,
 } from './runtime.js';
 
 export interface ApplyResult {
@@ -71,6 +72,16 @@ interface ApplyScope {
   result: ApplyResult;
 }
 
+function applyScope(ctx: ExecutionContext, runtime: PaymentsRuntime, observedAt: Date): ApplyScope {
+  return {
+    ctx,
+    runtime,
+    provider: runtime.provider.id,
+    observedAt,
+    result: { applied: 0, skipped: 0, events: 0 },
+  };
+}
+
 type Change<K extends SerializedStateChange['kind']> = Extract<SerializedStateChange, { kind: K }>;
 
 const CHARGE_RANK: Record<ChargeStatus, number> = {
@@ -84,7 +95,7 @@ const CHARGE_RANK: Record<ChargeStatus, number> = {
   canceled: 3,
 };
 
-const ACTIVE_SUBSCRIPTION: ReadonlySet<SubscriptionStatus> = new Set([
+export const ACTIVE_SUBSCRIPTION: ReadonlySet<SubscriptionStatus> = new Set([
   'trialing',
   'active',
   'past_due',
@@ -162,13 +173,7 @@ export async function applyStateChanges(
   observedAt: Date,
   changes: SerializedStateChange[],
 ): Promise<ApplyResult> {
-  const scope: ApplyScope = {
-    ctx,
-    runtime,
-    provider: runtime.provider.id,
-    observedAt,
-    result: { applied: 0, skipped: 0, events: 0 },
-  };
+  const scope = applyScope(ctx, runtime, observedAt);
   for (const change of changes) {
     switch (change.kind) {
       case 'merchant':
@@ -890,13 +895,7 @@ export async function recordSubscription(
     return { written: false, row, events: 0 };
   }
   const after = { ...row, ...updates } as PaymentSubscriptionRow;
-  const scope: ApplyScope = {
-    ctx,
-    runtime,
-    provider: runtime.provider.id,
-    observedAt,
-    result: { applied: 0, skipped: 0, events: 0 },
-  };
+  const scope = applyScope(ctx, runtime, observedAt);
   await emitSubscriptionTransition(scope, row, after);
   return { written: true, row: after, events: scope.result.events };
 }
@@ -948,13 +947,7 @@ export async function expireSubscriptionCheckout(
     return { written: false, row, events: 0 };
   }
   const after = { ...row, ...updates };
-  const scope: ApplyScope = {
-    ctx,
-    runtime,
-    provider: runtime.provider.id,
-    observedAt,
-    result: { applied: 0, skipped: 0, events: 0 },
-  };
+  const scope = applyScope(ctx, runtime, observedAt);
   await emitSubscriptionTransition(scope, row, after);
   return { written: true, row: after, events: scope.result.events };
 }
@@ -1090,17 +1083,11 @@ async function applyTransfer(scope: ApplyScope, change: Change<'transfer'>): Pro
   if (!written) throw writeConflict('A transfer');
   scope.result.applied += 1;
   if (transfer.amountReversed > previous) {
-    await emit(scope, PaymentEventName.TransferReversed, {
-      merchantAccountId: merchant.id,
-      ownerType: merchant.ownerType,
-      ownerId: merchant.ownerId,
-      transferId: row.id,
-      chargeId: row.chargeId ?? null,
-      amount: row.amount,
-      amountReversed: transfer.amountReversed,
-      currency: row.currency,
-      transferGroup: row.transferGroup ?? null,
-    });
+    await emit(
+      scope,
+      PaymentEventName.TransferReversed,
+      transferPayload({ ...row, amountReversed: transfer.amountReversed }, merchant),
+    );
   }
 }
 

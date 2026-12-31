@@ -5,6 +5,7 @@
 import type { CapabilityContract } from '@plumbus/core';
 
 import type { AuthTransport } from './auth-generator.js';
+import { toKebabCase, toPascalCase } from './names.js';
 
 export interface NextjsTemplateConfig {
   /** Application name */
@@ -15,19 +16,6 @@ export interface NextjsTemplateConfig {
   authTransport?: AuthTransport;
   /** Base URL for API calls */
   apiBaseUrl?: string;
-}
-
-// ── Helpers ──
-
-function toPascalCase(str: string): string {
-  return str.replace(/(^|[-_ ])(\w)/g, (_, _sep: string, c: string) => c.toUpperCase());
-}
-
-function toKebabCase(str: string): string {
-  return str
-    .replace(/([a-z])([A-Z])/g, '$1-$2')
-    .replace(/[\s_]+/g, '-')
-    .toLowerCase();
 }
 
 // ── File Generators ──
@@ -283,9 +271,7 @@ export function generateEnvLocal(config: NextjsTemplateConfig): GeneratedFile {
     config.authTransport === 'session'
       ? `# Session auth uses HttpOnly cookies — no client-side secret required
 `
-      : `# Bearer auth (local JWT verification in Next.js middleware)
-AUTH_SECRET=change-me-in-production
-`;
+      : '';
   return {
     path: '.env.local',
     content: `# Plumbus API

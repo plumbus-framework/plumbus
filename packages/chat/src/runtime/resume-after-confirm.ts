@@ -1,11 +1,7 @@
 import type { AuthContext, ChatMessage, ExecutionContext } from '@plumbus/core';
 import { executeCapability } from '@plumbus/core/sdk';
 import { chatActionConfirmedEvent, chatTurnCompletedEvent } from '../events/chat-events.js';
-import {
-  CLIENT_CONFIRMATION_UNSUPPORTED,
-  isToolProposal,
-  type ChatPendingActionV2,
-} from '../session/pending-action-v2.js';
+import { isToolProposal, type ChatPendingActionV2 } from '../session/pending-action-v2.js';
 import type { ChatSessionStore } from '../session/session-store.js';
 import type { ChatDefinition } from '../types/chat.js';
 import type { ChatSourceRef } from '../types/context.js';
@@ -218,16 +214,7 @@ export async function resumeAfterConfirm(
       return;
     }
 
-    // 2. Stamp execution start immediately before invoking the pipeline.
-    await store.markExecutionStarted({
-      actionId: pending.id,
-      attemptId,
-      executionStartedAt: nowIso(ctx),
-    });
-
-    // 3. Resolve + execute via core (D4). Access policy is enforced by executeCapability.
-    const cap = ctx.__runtime?.resolveCapability?.(pending.capabilityName);
-    if (!cap) {
+    const failExecution = async (error?: { code: string }) => {
       await store.completePending({
         actionId: pending.id,
         attemptId,
@@ -241,8 +228,12 @@ export async function resumeAfterConfirm(
         toolCallId,
         name: toolName,
         kind,
-        code: 'chat.tool_unknown_capability',
-        message: 'Configured capability could not be resolved',
+        ...(error
+          ? clientToolFailure(ctx, error, 'confirm_tool')
+          : {
+              code: 'chat.tool_unknown_capability',
+              message: 'Configured capability could not be resolved',
+            }),
       });
       emit({
         type: 'confirmation.resolved',
@@ -258,6 +249,19 @@ export async function resumeAfterConfirm(
         resume: { status: 'not_requested' },
       });
       emit({ type: 'turn.failed', code: 'chat.tool_failed', message: 'Confirmed action failed' });
+    };
+
+    // 2. Stamp execution start immediately before invoking the pipeline.
+    await store.markExecutionStarted({
+      actionId: pending.id,
+      attemptId,
+      executionStartedAt: nowIso(ctx),
+    });
+
+    // 3. Resolve + execute via core (D4). Access policy is enforced by executeCapability.
+    const cap = ctx.__runtime?.resolveCapability?.(pending.capabilityName);
+    if (!cap) {
+      await failExecution();
       return;
     }
 
@@ -269,35 +273,7 @@ export async function resumeAfterConfirm(
     );
 
     if (!result.success) {
-      await store.completePending({
-        actionId: pending.id,
-        attemptId,
-        lease,
-        expectedRevision,
-        terminalStatus: 'failed',
-        completedAt: nowIso(ctx),
-      });
-      emit({
-        type: 'tool.failed',
-        toolCallId,
-        name: toolName,
-        kind,
-        ...clientToolFailure(ctx, result.error, 'confirm_tool'),
-      });
-      emit({
-        type: 'confirmation.resolved',
-        actionId: pending.id,
-        decision: 'confirm',
-        pendingStatus: 'failed',
-        executionStatus: 'failed',
-      });
-      onResult({
-        decisionRecorded: true,
-        pendingStatus: 'failed',
-        execution: { status: 'failed' },
-        resume: { status: 'not_requested' },
-      });
-      emit({ type: 'turn.failed', code: 'chat.tool_failed', message: 'Confirmed action failed' });
+      await failExecution(result.error);
       return;
     }
 
@@ -345,7 +321,7 @@ export async function resumeAfterConfirm(
 
       // An action may predate this policy or a switch to client-owned content.
       const clientContent = chat.persistence?.messageContent === 'client';
-      if (outcome.kind === 'failed' || (clientContent && outcome.kind === 'paused')) {
+      if (outcome.kind === 'failed') {
         try {
           await store.completePending({
             actionId: pending.id,
@@ -377,51 +353,7 @@ export async function resumeAfterConfirm(
           execution: { status: 'succeeded' },
           resume: { status: 'failed' },
         });
-        emit(
-          outcome.kind === 'failed'
-            ? outcome.failure
-            : { type: 'turn.failed', ...CLIENT_CONFIRMATION_UNSUPPORTED },
-        );
-        return;
-      }
-
-      if (outcome.kind === 'paused') {
-        // Nested confirm: finalize original + append continuation turn + insert new pending.
-        await store.commitResumeProposal({
-          lease,
-          expectedRevision,
-          finalizeActionId: pending.id,
-          attemptId,
-          completedAt: nowIso(ctx),
-          continuationTurn: outcome.assistantTurn,
-          newPending: outcome.newPending,
-        });
-        await ctx.events.emit(chatActionConfirmedEvent.name, {
-          actionId: pending.id,
-          capabilityName: pending.capabilityName,
-        });
-        emit({
-          type: 'confirmation.resolved',
-          actionId: pending.id,
-          decision: 'confirm',
-          pendingStatus: 'confirmed',
-          executionStatus: 'succeeded',
-        });
-        emit({
-          type: 'confirmation_required',
-          actionId: outcome.confirmation.actionId,
-          capabilityName: outcome.confirmation.capabilityName,
-          confirmationMessage: outcome.confirmation.confirmationMessage,
-          expiresAt: outcome.confirmation.expiresAt,
-          inputSchemaHash: outcome.confirmation.inputSchemaHash,
-          projection: outcome.confirmation.projection,
-        });
-        onResult({
-          decisionRecorded: true,
-          pendingStatus: 'confirmed',
-          execution: { status: 'succeeded' },
-          resume: { status: 'completed' },
-        });
+        emit(outcome.failure);
         return;
       }
 

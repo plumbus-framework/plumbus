@@ -322,22 +322,13 @@ function effectiveRate(id: string, rate: ModelRate, now: number): ModelRate {
  * Returns null for unknown/unsupported models (Ollama, custom).
  */
 export function findModelRate(model: string): ModelRate | null {
-  const canonical = model === 'gpt-5.6' ? 'gpt-5.6-sol' : model;
-  if (Object.hasOwn(MODEL_PRICING, canonical)) {
-    const rate = MODEL_PRICING[canonical];
-    return rate ? effectiveRate(canonical, rate, Date.now()) : null;
-  }
-
-  // Strip trailing date suffix (e.g. "-20250514")
-  const withoutDate = model.replace(/-\d{8}$/, '');
-  if (withoutDate !== model) {
-    const canonicalWithoutDate = withoutDate === 'gpt-5.6' ? 'gpt-5.6-sol' : withoutDate;
-    if (Object.hasOwn(MODEL_PRICING, canonicalWithoutDate)) {
-      const rate = MODEL_PRICING[canonicalWithoutDate];
-      return rate ? effectiveRate(canonicalWithoutDate, rate, Date.now()) : null;
+  for (const candidate of [model, model.replace(/-\d{8}$/, '')]) {
+    const canonical = candidate === 'gpt-5.6' ? 'gpt-5.6-sol' : candidate;
+    if (Object.hasOwn(MODEL_PRICING, canonical)) {
+      const rate = MODEL_PRICING[canonical];
+      return rate ? effectiveRate(canonical, rate, Date.now()) : null;
     }
   }
-
   return null;
 }
 

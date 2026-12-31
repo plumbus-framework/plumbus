@@ -1,6 +1,7 @@
 import type { ExecutionContext, TranslationDefinition } from '@plumbus/core';
 import { createTranslationResolver } from '@plumbus/core';
 import type { KnowledgeProvider } from '../types/provider.js';
+import { unsupportedTiers } from './unsupported-tiers.js';
 import { KnowledgeError, KnowledgeErrorCode } from '../internal/knowledge-error.js';
 import { estimateTokens } from '../ranker/pack-blocks.js';
 
@@ -147,12 +148,7 @@ export function translationCatalog(opts: {
 
       return packPrecomputedUnbounded(plan.namespaces, opts, ctx, locale, useLive, staticResolver);
     },
-    async getTools() {
-      throw new KnowledgeError(KnowledgeErrorCode.tierNotSupported, 'tier 2 getTools');
-    },
-    async search() {
-      throw new KnowledgeError(KnowledgeErrorCode.tierNotSupported, 'tier 3 search');
-    },
+    ...unsupportedTiers,
   };
 }
 

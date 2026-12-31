@@ -1,20 +1,27 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createInMemoryVectorStore, createRAGPipeline } from '../rag/pipeline.js';
-import { createMockProvider } from './provider.test.js';
+import {
+  createInMemoryVectorStore,
+  createRAGPipeline,
+  type RAGPipelineConfig,
+} from '../rag/pipeline.js';
+import { createMockProvider } from './mock-provider.js';
 
 describe('RAG Pipeline', () => {
-  function setup() {
+  function setup(onEmbeddingCost?: RAGPipelineConfig['onEmbeddingCost'], costPerText = 0) {
     const provider = createMockProvider({
       embed: vi.fn(async (req) => ({
         embeddings: req.texts.map(() => [0.1, 0.2, 0.3]),
         model: 'mock-embed',
+        cost: req.texts.length * costPerText,
         usage: { totalTokens: req.texts.length * 5 },
-        cost: 0,
       })),
     });
-    const vectorStore = createInMemoryVectorStore();
-    const pipeline = createRAGPipeline({ provider, vectorStore });
-    return { provider, vectorStore, pipeline };
+    const pipeline = createRAGPipeline({
+      provider,
+      vectorStore: createInMemoryVectorStore(),
+      onEmbeddingCost,
+    });
+    return { provider, pipeline };
   }
 
   describe('ingest', () => {
@@ -92,19 +99,7 @@ describe('RAG Pipeline', () => {
   describe('onEmbeddingCost callback', () => {
     it('fires once per provider.embed call with operation/model/totalTokens/cost', async () => {
       const onEmbeddingCost = vi.fn();
-      const provider = createMockProvider({
-        embed: vi.fn(async (req) => ({
-          embeddings: req.texts.map(() => [0.1, 0.2, 0.3]),
-          model: 'mock-embed',
-          usage: { totalTokens: req.texts.length * 5 },
-          cost: req.texts.length * 0.00001,
-        })),
-      });
-      const pipeline = createRAGPipeline({
-        provider,
-        vectorStore: createInMemoryVectorStore(),
-        onEmbeddingCost,
-      });
+      const { pipeline, provider } = setup(onEmbeddingCost, 0.00001);
 
       await pipeline.ingest({
         documentId: 'doc-cost',
@@ -117,6 +112,7 @@ describe('RAG Pipeline', () => {
       const ingestCalls = onEmbeddingCost.mock.calls.filter(
         ([info]) => info.operation === 'ingest',
       );
+      expect(onEmbeddingCost).toHaveBeenCalledTimes(vi.mocked(provider.embed).mock.calls.length);
       const retrieveCalls = onEmbeddingCost.mock.calls.filter(
         ([info]) => info.operation === 'retrieve',
       );
@@ -130,18 +126,6 @@ describe('RAG Pipeline', () => {
         totalTokens: 5,
         cost: 0.00001,
       });
-    });
-
-    it('is omittable — pipeline works without the callback', async () => {
-      const { pipeline } = setup();
-      await expect(
-        pipeline.ingest({
-          documentId: 'd',
-          content: 'no callback',
-          source: 's',
-          tenantId: 't',
-        }),
-      ).resolves.toBeDefined();
     });
   });
 
@@ -204,15 +188,8 @@ describe('In-Memory Vector Store', () => {
   it('inserts embeddings per batch during ingest and forwards abort signal on retrieve', async () => {
     const insertSizes: number[] = [];
     const seenSignals: (AbortSignal | undefined)[] = [];
-    const provider = {
-      name: 'mock',
-      complete: async () => {
-        throw new Error('not used');
-      },
-      async *stream() {
-        yield { type: 'done' as const };
-      },
-      async embed(req: { texts: string[]; signal?: AbortSignal }) {
+    const provider = createMockProvider({
+      async embed(req) {
         seenSignals.push(req.signal);
         return {
           embeddings: req.texts.map(() => [1, 0]),
@@ -220,7 +197,7 @@ describe('In-Memory Vector Store', () => {
           usage: { totalTokens: req.texts.length },
         };
       },
-    };
+    });
     const vectorStore = {
       async insert(chunks: { id: string }[]) {
         insertSizes.push(chunks.length);

@@ -170,11 +170,8 @@ function normalizeSchemaNode(value: unknown, path: string, state: NormalizationS
     return value;
   }
 
-  const schema: Record<string, unknown> = {};
-  for (const [key, child] of Object.entries(value)) {
-    if (key === '$schema') continue;
-    schema[key] = child;
-  }
+  const schema = { ...value };
+  delete schema.$schema;
 
   if ('default' in schema) {
     state.hasDefault = true;

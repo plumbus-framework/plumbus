@@ -1,6 +1,5 @@
 // ── Define Functions Module ──
-// The five define*() functions that create frozen contract objects for each
-// Plumbus primitive: capabilities, entities, events, flows, and prompts.
+// The define*() functions create frozen contract objects for Plumbus primitives.
 // These are the primary SDK surface for application developers.
 
 export { defineCapability } from './defineCapability.js';

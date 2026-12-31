@@ -1,3 +1,4 @@
+import { defaultClaimMapping, extractBearerToken, mapJwtClaims } from './jwt-claims.js';
 import { createPublicKey, hash, type KeyObject, verify } from 'node:crypto';
 import { z } from 'zod';
 import type { LoggerService } from '../types/context.js';
@@ -76,13 +77,6 @@ interface VerifiedJwt {
   auth: AuthContext;
   expMs: number | undefined;
 }
-
-const defaultClaimMapping: JwtClaimMapping = {
-  userId: 'sub',
-  roles: 'roles',
-  scopes: 'scope',
-  tenantId: 'tenant_id',
-};
 
 const SUPPORTED_ALGORITHMS = new Set(['RS256', 'ES256']);
 const P256_RAW_SIGNATURE_BYTES = 64;
@@ -271,8 +265,6 @@ export function createOidcAdapter(config: OidcAdapterConfig): AuthAdapter {
   return {
     verifiesAudience: config.audience,
     async authenticate(authorizationHeader: string | undefined): Promise<AuthContext | null> {
-      if (!authorizationHeader) return null;
-
       const token = extractBearerToken(authorizationHeader);
       if (!token) return null;
 
@@ -330,7 +322,6 @@ export function createOidcAdapter(config: OidcAdapterConfig): AuthAdapter {
       }
 
       const verified = verifyAndMap(
-        token,
         headerStr,
         payloadStr,
         signatureStr,
@@ -362,7 +353,6 @@ function getPublicKeyForJwk(jwk: JsonWebKey): KeyObject {
 }
 
 function verifyAndMap(
-  _token: string,
   headerStr: string,
   payloadStr: string,
   signatureStr: string,
@@ -438,37 +428,7 @@ function verifyAndMap(
 
   if (expMs === undefined) temporal.onMissingExpAccepted();
 
-  // Map claims to AuthContext
-  const rawRoles = payload[mapping.roles];
-  const rawScopes = payload[mapping.scopes];
-
-  return {
-    auth: {
-      userId: String(payload[mapping.userId] ?? ''),
-      roles: Array.isArray(rawRoles)
-        ? rawRoles.map(String)
-        : typeof rawRoles === 'string'
-          ? rawRoles.split(',').map((s: string) => s.trim())
-          : [],
-      scopes: Array.isArray(rawScopes)
-        ? rawScopes.map(String)
-        : typeof rawScopes === 'string'
-          ? rawScopes.split(' ').filter(Boolean)
-          : [],
-      tenantId: payload[mapping.tenantId] ? String(payload[mapping.tenantId]) : undefined,
-      provider: 'oidc',
-      sessionId: payload.sid ? String(payload.sid) : undefined,
-      authenticatedAt: payload.iat ? new Date((payload.iat as number) * 1000) : undefined,
-    },
-    expMs,
-  };
-}
-
-function extractBearerToken(header: string): string | null {
-  if (header.startsWith('Bearer ')) {
-    return header.slice(7);
-  }
-  return null;
+  return { auth: mapJwtClaims(payload, mapping, 'oidc'), expMs };
 }
 
 // Node.js crypto accepts JWK as this shape

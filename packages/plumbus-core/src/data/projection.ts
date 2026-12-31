@@ -19,3 +19,9 @@ export function resolveSelectedFields(
   }
   return fields;
 }
+
+/** Normalize a string | string[] | undefined column spec to a string[]. */
+export function asColumnList(value?: string | string[]): string[] {
+  if (value == null) return [];
+  return Array.isArray(value) ? value : [value];
+}

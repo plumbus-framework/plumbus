@@ -1,6 +1,7 @@
 import { registerApiRoutes } from '@plumbus/api';
 import {
   type AuthContext,
+  type CapabilityContract,
   CapabilityRegistry,
   createInMemoryIdempotencyStore,
   defineCapability,
@@ -267,6 +268,17 @@ describe('MCP idempotent tools', () => {
     expect(payload(res).code).toBe('validation');
   });
 
+  function serverConfig(cap: CapabilityContract<any, any>): McpServerConfig {
+    const registry = new CapabilityRegistry();
+    registry.register(cap);
+    return {
+      registry,
+      db: {} as McpServerConfig['db'],
+      authAdapter: { authenticate: async () => null },
+      createDependencies: (auth: AuthContext) => ({ auth, data: {} as never }),
+    };
+  }
+
   it('refuses to start when an idempotent tool already has an idempotencyKey field', () => {
     const colliding = defineCapability({
       name: 'collide',
@@ -281,14 +293,7 @@ describe('MCP idempotent tools', () => {
       effects,
       handler: async () => ({ ok: true }),
     });
-    const registry = new CapabilityRegistry();
-    registry.register(colliding);
-    const config = {
-      registry,
-      db: {} as McpServerConfig['db'],
-      authAdapter: { authenticate: async () => null },
-      createDependencies: (auth: AuthContext) => ({ auth, data: {} as never }),
-    } satisfies McpServerConfig;
+    const config = serverConfig(colliding);
     expect(() => createMcpServer(config)).toThrow(IdempotencyConfigError);
     expect(() => createMcpServer(config)).toThrow(/idempotencyKey/);
   });
@@ -297,14 +302,7 @@ describe('MCP idempotent tools', () => {
     vi.stubEnv('PLUMBUS_ENV', '');
     vi.stubEnv('NODE_ENV', 'production');
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const registry = new CapabilityRegistry();
-    registry.register(chargeCapability([]));
-    const base = {
-      registry,
-      db: {} as McpServerConfig['db'],
-      authAdapter: { authenticate: async () => null },
-      createDependencies: (auth: AuthContext) => ({ auth, data: {} as never }),
-    } satisfies McpServerConfig;
+    const base = serverConfig(chargeCapability([]));
     const durable: IdempotencyStore = {
       claim: async () => ({ status: 'new' }),
       complete: async () => {},
@@ -362,10 +360,7 @@ describe('MCP idempotent tools', () => {
     expect(claim).not.toHaveBeenCalled();
   });
 
-  it('a key used over HTTP first replays the stored result over MCP (shared store)', async () => {
-    const sideEffects: string[] = [];
-    const store = createInMemoryIdempotencyStore();
-    const cap = chargeCapability(sideEffects);
+  async function startApi(cap: CapabilityContract<any, any>, store: IdempotencyStore) {
     const auth: AuthContext = { ...admin, scopes: [], provider: 'jwt' };
     const routeConfig: RouteGeneratorConfig = {
       db: {} as RouteGeneratorConfig['db'],
@@ -384,6 +379,14 @@ describe('MCP idempotent tools', () => {
     const app = Fastify();
     registerApiRoutes(app, routeConfig, [cap], { idempotencyStore: store });
     await app.ready();
+    return app;
+  }
+
+  it('a key used over HTTP first replays the stored result over MCP (shared store)', async () => {
+    const sideEffects: string[] = [];
+    const store = createInMemoryIdempotencyStore();
+    const cap = chargeCapability(sideEffects);
+    const app = await startApi(cap, store);
     const http = await app.inject({
       method: 'POST',
       url: '/api/v1/charges',
@@ -422,24 +425,7 @@ describe('MCP idempotent tools', () => {
         return { chargeId: `ch_${seen.length}`, amount: args.amount };
       },
     });
-    const auth: AuthContext = { ...admin, scopes: [], provider: 'jwt' };
-    const routeConfig: RouteGeneratorConfig = {
-      db: {} as RouteGeneratorConfig['db'],
-      authAdapter: { authenticate: async (header) => (header ? auth : null) },
-      createDependencies: (a) => ({
-        auth: a,
-        data: {} as never,
-        events: mockEvents(),
-        flows: mockFlows(),
-        ai: mockAI(),
-        audit: mockAudit(),
-        logger: mockLogger(),
-        config: {},
-      }),
-    };
-    const app = Fastify();
-    registerApiRoutes(app, routeConfig, [cap], { idempotencyStore: store });
-    await app.ready();
+    const app = await startApi(cap, store);
     const post = (headers: Record<string, string>) =>
       app.inject({
         method: 'POST',

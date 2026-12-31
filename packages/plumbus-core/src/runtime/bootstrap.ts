@@ -1,39 +1,23 @@
-import type { DecisionRuntimeConfig } from '@plumbus/ai-decision/types';
 // ── Shared Runtime Bootstrap ──
 // Deduplicated wiring for plumbus dev, start, and worker commands.
 
-import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
-import type { AIServiceConfig } from '../ai/ai-service.js';
-import { createAIService, singleProviderConfig } from '../ai/ai-service.js';
-import type { AICostRecord } from '../ai/cost-tracker.js';
-import { createCostTracker } from '../ai/cost-tracker.js';
-import type { PromptRegistry } from '../ai/prompt-registry.js';
-import { createProviderAdapter } from '../ai/provider.js';
-import { buildAISecurityConfig } from '../ai/security.js';
 import type { DiscoveredResources, DiscoverResourcesOptions } from '../cli/discover.js';
-
 export type { DiscoverResourcesOptions, StrictDiscoveryDirectory } from '../cli/discover.js';
-
-import type { AISpendLimiter } from '../ai/spend/types.js';
-import type { EntityRegistry } from '../data/registry.js';
-import { getCanonicalCapabilityName } from '../execution/canonical-name.js';
+import type { McpServerIdentityConfig } from '../types/config.js';
+import type { IdempotencyStoreExtension } from './idempotency-store-extension.js';
+import type { AISpendLimiterExtension } from './spend-limiter-extension.js';
+import { CapabilityKind } from '../types/enums.js';
 import { executeCapability } from '../execution/capability-executor.js';
+import type { CapabilityRegistry } from '../execution/capability-registry.js';
+import { getCanonicalCapabilityName } from '../execution/canonical-name.js';
 import {
   buildDependencyViolationMessage,
   type DependencyViolationMetadata,
 } from '../execution/capability-invocation.js';
-import type { CapabilityRegistry } from '../execution/capability-registry.js';
 import { evaluateFlowCondition } from '../flows/evaluate-condition.js';
 import type { StepExecutorDeps } from '../flows/step-executor.js';
 import type { ServerConfig } from '../server/bootstrap.js';
-import { sharedProviderBudget, wrapAIServiceWithDynamicOverrides } from '../server/bootstrap.js';
-import type { McpServerIdentityConfig, PlumbusConfig } from '../types/config.js';
-import type { AICostContext, AIService } from '../types/context.js';
-import type { EntityDefinition } from '../types/entity.js';
-import { CapabilityKind } from '../types/enums.js';
 import type { WorkerPoolConfig } from '../worker/bootstrap.js';
-import type { IdempotencyStoreExtension } from './idempotency-store-extension.js';
-import type { AISpendLimiterExtension } from './spend-limiter-extension.js';
 
 /** Runtime process role — controls which subsystems start in this process. */
 export const RuntimeRole = {
@@ -47,7 +31,6 @@ export type RuntimeRole = (typeof RuntimeRole)[keyof typeof RuntimeRole];
 export type RuntimeCommand = 'dev' | 'start' | 'worker';
 
 export { STRICT_DISCOVERY_ENV } from './strict-discovery.js';
-
 import { STRICT_DISCOVERY_DIRECTORIES, STRICT_DISCOVERY_ENV } from './strict-discovery.js';
 
 /**
@@ -147,122 +130,10 @@ export function buildStepDeps(capabilities: CapabilityRegistry): StepExecutorDep
   };
 }
 
-export interface BuildWorkerAiServiceOptions {
-  config: PlumbusConfig;
-  db: PostgresJsDatabase;
-  promptRegistry?: PromptRegistry;
-  decisions?: DecisionRuntimeConfig;
-  entities?: EntityRegistry;
-  /** Classification-only metadata; does not register data repositories. */
-  securityEntities?: EntityDefinition[];
-  onAICostRecorded?: ServerConfig['onAICostRecorded'];
-  resolveAiOverrides?: ServerConfig['resolveAiOverrides'];
-  aiOverridesCacheTtlMs?: ServerConfig['aiOverridesCacheTtlMs'];
-  enableStrictStructuredOutputs?: ServerConfig['enableStrictStructuredOutputs'];
-  /** Hard AI spending limits; the same limiter the API server uses. */
-  spendLimiter?: AISpendLimiter;
-}
-
-/** Build AI service for worker/flow execution (deduplicated from dev/start). */
-export function buildWorkerAiService(options: BuildWorkerAiServiceOptions): AIService | undefined {
-  const {
-    config,
-    db,
-    promptRegistry,
-    decisions,
-    entities,
-    securityEntities,
-    onAICostRecorded,
-    resolveAiOverrides,
-    aiOverridesCacheTtlMs,
-    enableStrictStructuredOutputs,
-    spendLimiter,
-  } = options;
-
-  const classifiedEntities = [...(entities?.getAllEntities() ?? []), ...(securityEntities ?? [])];
-
-  const workerOnAICostRecorded = onAICostRecorded
-    ? (record: AICostRecord, costContext: AICostContext | undefined) =>
-        onAICostRecorded(record, costContext, db)
-    : undefined;
-
-  if (config.aiProviders) {
-    const providerAdapters: Record<string, ReturnType<typeof createProviderAdapter>> = {};
-    for (const [name, provCfg] of Object.entries(config.aiProviders.providers)) {
-      providerAdapters[name] = createProviderAdapter(name, provCfg);
-    }
-    const costTracker = createCostTracker({
-      ...sharedProviderBudget(config.aiProviders),
-      ...decisions?.budget,
-    });
-    const workerAiServiceConfig: AIServiceConfig = {
-      providers: providerAdapters,
-      decisions,
-      defaultProvider: config.aiProviders.defaultProvider,
-      defaultModel: config.aiProviders.defaultModel,
-      promptOverrides: config.aiProviders.promptOverrides,
-      costTracker,
-      spendLimiter,
-      promptRegistry,
-      onAICostRecorded: workerOnAICostRecorded,
-      enableStrictStructuredOutputs,
-      cache: config.aiProviders.cache,
-      security: buildAISecurityConfig(
-        classifiedEntities,
-        config.aiProviders.security ?? (decisions ? {} : undefined),
-      ),
-    };
-    let aiService = createAIService(workerAiServiceConfig);
-    if (resolveAiOverrides) {
-      aiService = wrapAIServiceWithDynamicOverrides(
-        aiService,
-        workerAiServiceConfig,
-        resolveAiOverrides,
-        db,
-        aiOverridesCacheTtlMs !== undefined ? { cacheTtlMs: aiOverridesCacheTtlMs } : undefined,
-      );
-    }
-    return aiService;
-  }
-
-  if (config.ai) {
-    const adapter = createProviderAdapter(config.ai.provider, config.ai);
-    const costTracker = createCostTracker({
-      maxTokensPerRequest: config.ai.maxTokensPerRequest,
-      dailyCostLimit: config.ai.dailyCostLimit,
-      ...decisions?.budget,
-    });
-    return createAIService(
-      singleProviderConfig(adapter, {
-        decisions,
-        security: buildAISecurityConfig(
-          classifiedEntities,
-          config.ai.security ?? (decisions ? {} : undefined),
-        ),
-        costTracker,
-        spendLimiter,
-        promptRegistry,
-        onAICostRecorded: workerOnAICostRecorded,
-        enableStrictStructuredOutputs,
-        cache: config.ai.cache,
-      }),
-    );
-  }
-
-  if (decisions) {
-    return createAIService({
-      providers: {},
-      defaultProvider: '',
-      decisions,
-      costTracker: createCostTracker(decisions.budget),
-      spendLimiter,
-      onAICostRecorded: workerOnAICostRecorded,
-      security: buildAISecurityConfig(classifiedEntities, {}),
-    });
-  }
-
-  return undefined;
-}
+export {
+  buildRuntimeAiService as buildWorkerAiService,
+  type BuildWorkerAiServiceOptions,
+} from './ai-service.js';
 
 export type ServerExtensions = Pick<
   ServerConfig,

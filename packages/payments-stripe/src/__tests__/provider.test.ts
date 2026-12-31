@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import { STRIPE_API_VERSION, stripeProvider } from '../provider.js';
-import { createStripeHttpStub } from '../testing/index.js';
+import type { CreateChargeInput } from '@plumbus/payments';
 import {
+  charge,
+  direct,
+  setupStripe,
   activeV2Account,
   checkoutSession,
   dispute,
@@ -12,47 +15,22 @@ import {
   v2Account,
 } from './fixtures.js';
 
-const direct = {
-  flow: 'direct' as const,
-  sellerAccountId: 'acct_seller',
-  onBehalfOf: false,
-  transferGroup: null,
-};
-
-/** A createCharge input for one line item on the seller's account. */
-function chargeInput(overrides: Record<string, unknown> = {}) {
-  return {
-    ...direct,
-    reference: 'charge-local-1',
-    currency: 'usd',
+function chargeInput(overrides: Partial<CreateChargeInput> = {}) {
+  return charge({
     items: [{ name: 'Private lesson', unitAmount: 5000, quantity: 1 }],
     description: 'Private lesson',
     platformFeeAmount: 250,
-    ui: 'hosted' as const,
     successUrl: 'https://app.test/paid/charge-local-1',
     cancelUrl: 'https://app.test/cancel/charge-local-1',
     returnUrl: 'https://app.test/returned/charge-local-1',
     expiresAt: new Date(),
-    capture: 'automatic' as const,
-    saveMethod: false,
-    options: {},
     metadata: { plumbus_charge_id: 'charge-local-1' },
     idempotencyKey: 'plumbus-charge:charge-local-1',
     ...overrides,
-  };
+  });
 }
 
-function setup(key = 'sk_test_123') {
-  const stub = createStripeHttpStub();
-  const provider = stripeProvider({
-    secretKey: key,
-    webhookSecrets: ['whsec_a', 'whsec_b'],
-    publishableKey: 'pk_test_1',
-    maxNetworkRetries: 0,
-    httpClient: stub.httpClient,
-  });
-  return { stub, provider };
-}
+const setup = (key = 'sk_test_123') => setupStripe(key, ['whsec_a', 'whsec_b'], 'pk_test_1');
 
 describe('stripeProvider — sellers (Accounts v2)', () => {
   it('creates a v2 merchant account with the chosen dashboard and responsibilities', async () => {
@@ -80,7 +58,6 @@ describe('stripeProvider — sellers (Accounts v2)', () => {
       contact_email: 'seller@example.com',
       display_name: 'Ada Studio',
       identity: { country: 'us' },
-      configuration: { merchant: { capabilities: { card_payments: { requested: true } } } },
       defaults: {
         responsibilities: { fees_collector: 'application', losses_collector: 'application' },
       },
@@ -536,23 +513,19 @@ describe('stripeProvider — errors', () => {
         },
       },
     }));
-    const failure = provider
-      .createCharge(
+    await expect(
+      provider.createCharge(
         chargeInput({ items: [{ name: 'x', unitAmount: 10, quantity: 1 }], platformFeeAmount: 0 }),
-      )
-      .catch((err: unknown) => err);
-    const err = (await failure) as {
-      code: string;
-      message: string;
-      metadata: Record<string, unknown>;
-    };
-    expect(err.code).toBe('validation');
-    expect(err.message).toContain('at least $0.50');
-    expect(err.metadata).toMatchObject({
-      reason: 'stripe_error',
-      stripeType: 'StripeInvalidRequestError',
-      stripeCode: 'amount_too_small',
-      statusCode: 400,
+      ),
+    ).rejects.toMatchObject({
+      code: 'validation',
+      message: expect.stringContaining('at least $0.50'),
+      metadata: {
+        reason: 'stripe_error',
+        stripeType: 'StripeInvalidRequestError',
+        stripeCode: 'amount_too_small',
+        statusCode: 400,
+      },
     });
   });
 
@@ -568,18 +541,16 @@ describe('stripeProvider — errors', () => {
         status: 400,
         body: { error: { type: 'invalid_request_error', code: 'resource_missing', ...error } },
       }));
-      const err = (await provider
-        .createCharge(
+      await expect(
+        provider.createCharge(
           chargeInput({
             items: [{ name: 'x', unitAmount: 4900, quantity: 1 }],
             platformFeeAmount: 0,
             clientId: 'cus_gone',
           }),
-        )
-        .catch((e: unknown) => e)) as { metadata: Record<string, unknown> };
-      expect(err.metadata).toMatchObject({
-        reason: 'payments_provider_customer_missing',
-        stripeCode: 'resource_missing',
+        ),
+      ).rejects.toMatchObject({
+        metadata: { reason: 'payments_provider_customer_missing', stripeCode: 'resource_missing' },
       });
     }
   });
@@ -597,15 +568,14 @@ describe('stripeProvider — errors', () => {
         },
       },
     }));
-    const err = (await provider
-      .createCharge(
+    await expect(
+      provider.createCharge(
         chargeInput({
           items: [{ name: 'x', unitAmount: 4900, quantity: 1 }],
           platformFeeAmount: 0,
         }),
-      )
-      .catch((e: unknown) => e)) as { metadata: Record<string, unknown> };
-    expect(err.metadata.reason).toBe('stripe_error');
+      ),
+    ).rejects.toMatchObject({ metadata: { reason: 'stripe_error' } });
   });
 
   it('marks Stripe outages as retryable internal errors', async () => {
@@ -614,12 +584,10 @@ describe('stripeProvider — errors', () => {
       status: 500,
       body: { error: { type: 'api_error', message: 'Something went wrong' } },
     }));
-    const err = (await provider.retrieveMerchantAccount('acct_x').catch((e: unknown) => e)) as {
-      code: string;
-      metadata: Record<string, unknown>;
-    };
-    expect(err.code).toBe('internal');
-    expect(err.metadata.retryable).toBe(true);
+    await expect(provider.retrieveMerchantAccount('acct_x')).rejects.toMatchObject({
+      code: 'internal',
+      metadata: { retryable: true },
+    });
   });
 });
 

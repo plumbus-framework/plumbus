@@ -7,6 +7,7 @@ import {
   createSession,
   getOrCreateSession,
 } from '../service.js';
+import { seedBudgetSession } from './session-fixtures.js';
 import { chatTurnEntity } from '../turn-entity.js';
 
 describe('session service', () => {
@@ -154,31 +155,13 @@ describe('session service', () => {
 
   it('aggregateForBudget sums', async () => {
     const ctx = createTestContext();
-    const session = await createSession(ctx, {
-      chatName: 'help',
-      userId: 'u1',
-      audience: 'user',
-      locale: 'en',
+    const session = await seedBudgetSession(ctx, {
+      role: 'assistant',
+      content: 'a',
+      tokensIn: 10,
+      tokensOut: 20,
+      costUsd: 0.5,
     });
-    await appendTurn(
-      ctx,
-      {
-        sessionId: session.id,
-        ordinal: 0,
-        role: 'assistant',
-        content: 'a',
-        inScope: true,
-        sources: [],
-        tokensIn: 10,
-        tokensOut: 20,
-        costUsd: 0.5,
-        model: 'm',
-        latencyMs: 1,
-        recordedAt: new Date(),
-        userId: 'u1',
-      },
-      { persistContent: true },
-    );
     const agg = await aggregateForBudget(ctx, { sessionId: session.id });
     expect(agg.turns).toBe(1);
     expect(agg.tokens).toBe(30);

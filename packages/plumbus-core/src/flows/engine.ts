@@ -13,6 +13,7 @@ import {
 } from '../errors/index.js';
 import type { EventQueue } from '../events/queue.js';
 import { createStructuredLogger } from '../observability/metrics.js';
+import { getRowsAffected } from '../runtime/rows-affected.js';
 import type { AuditService } from '../types/audit.js';
 import type {
   AIService,
@@ -23,7 +24,8 @@ import type {
   LoggerService,
 } from '../types/context.js';
 import { BackoffStrategy } from '../types/enums.js';
-import type { FlowDefinition, FlowStep, ParallelStep } from '../types/flow.js';
+import { collectBranchNames, mergeExecutionState } from './step-state.js';
+import type { FlowDefinition, FlowStep } from '../types/flow.js';
 import type { AuthContext } from '../types/security.js';
 import { databaseTime } from './database-clock.js';
 import { deadLetterFlow } from './dead-letter.js';
@@ -47,25 +49,6 @@ import { buildHistoryEntry, executeStep, type StepExecutorDeps } from './step-ex
 const DEFAULT_LEASE_DURATION_MS = 300_000;
 /** Default claim batch size */
 const DEFAULT_CLAIM_BATCH_SIZE = 50;
-
-/**
- * Read the affected-row count from a Drizzle UPDATE/INSERT/DELETE result in a
- * driver-agnostic way. postgres-js exposes this as `.count` (the array-like
- * `Result` has `length === 0` when no RETURNING clause is used), while
- * node-postgres exposes it as `.rowCount`. Returning `length` is only a
- * correct fallback for queries that include `.returning(...)`.
- *
- * Historical bug: reading only `rowCount ?? length` silently returned 0 for
- * every postgres-js UPDATE without RETURNING, which caused `extendLease` to
- * always report "lease lost" even when the row was successfully updated.
- */
-function getRowsAffected(result: unknown): number {
-  const r = result as { rowCount?: unknown; count?: unknown; length?: unknown } | null | undefined;
-  if (typeof r?.rowCount === 'number') return r.rowCount;
-  if (typeof r?.count === 'number') return r.count;
-  if (typeof r?.length === 'number') return r.length;
-  return 0;
-}
 
 export interface FlowEngineConfig {
   db: PostgresJsDatabase;
@@ -143,35 +126,14 @@ export interface FlowExecutionOwner {
   tenantId: string | null;
 }
 
-interface FlowExecutionRow {
-  id: string;
-  flowName: string;
-  domain: string;
-  status: string;
-  input: unknown;
-  state: unknown;
-  currentStep: string | null;
-  stepHistory: unknown;
-  retryCount: number;
-  lastError: string | null;
-  waitingForEvent: string | null;
-  wakeAt: Date | null;
-  actor: string;
-  tenantId: string | null;
-  authSnapshotJson: unknown;
-  correlationId: string | null;
-  triggerEventId: string | null;
-  scheduleTickId?: string | null;
-  createdAt: Date;
-  updatedAt: Date;
-  completedAt: Date | null;
-  leaseOwner: string | null;
-  leaseToken: string | null;
-  waitKind: string | null;
-  leaseExpiresAt: Date | null;
-}
+type FlowExecutionRow = typeof flowExecutionsTable.$inferSelect;
 
-/** Type-safe partial update payload for flow executions. */
+// Keep the existing claim API separate from full Drizzle reads. Raw claims only
+// alias selected columns and predate the replay and scheduling fields.
+type ClaimedExecution = Omit<FlowExecutionRow, 'replayOf' | 'scheduleId' | 'scheduleTickId'> & {
+  scheduleTickId?: string | null;
+};
+
 /** Legacy/corrupt snapshots never inherit the worker's privileges. */
 function resolveFlowStepAuth(row: FlowExecutionRow): AuthContext | null {
   const result = flowAuthSchema.safeParse(row.authSnapshotJson);
@@ -454,11 +416,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
 
     await maybeEnqueueFlowStep(executionId, opts?.correlationId);
 
-    return {
-      id: executionId,
-      flowName,
-      status: FlowStatus.Created,
-    };
+    return execution;
   }
 
   /**
@@ -466,7 +424,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
    * Uses FOR UPDATE SKIP LOCKED so concurrent workers each get different rows.
    * Also reclaims rows whose lease has expired (crash recovery).
    */
-  async function claimNext(batchSize?: number): Promise<FlowExecutionRow[]> {
+  async function claimNext(batchSize?: number): Promise<ClaimedExecution[]> {
     if (claimsSuspended || claimsPaused) return [];
     const gen = claimGeneration;
     const limit = batchSize ?? claimBatchSize;
@@ -493,7 +451,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
       RETURNING *, lease_token AS "leaseToken", flow_name AS "flowName", current_step AS "currentStep", lease_owner AS "leaseOwner"
     `);
 
-    const rows = result as unknown as FlowExecutionRow[];
+    const rows = result as unknown as ClaimedExecution[];
     if (claimsSuspended || claimsPaused || gen !== claimGeneration) {
       // Shutdown began while the claim was in flight: do not run these rows. Nothing ran
       // under their leases, so hand them back for another worker to claim at once.
@@ -551,7 +509,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
       }
       return [];
     }
-    const promoted: FlowExecutionRow[] = [];
+    const promoted: ClaimedExecution[] = [];
     for (const row of rows) {
       if (row.leaseToken) {
         if (pendingClaims.get(row.id) === row.leaseToken) {
@@ -575,7 +533,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
    * Claim a specific execution by ID (used by flow step queue consumer).
    * Returns the row when claimed, undefined when not runnable or already leased.
    */
-  async function claimExecution(executionId: string): Promise<FlowExecutionRow | undefined> {
+  async function claimExecution(executionId: string): Promise<ClaimedExecution | undefined> {
     if (claimsSuspended || claimsPaused) return undefined;
     const gen = claimGeneration;
     const leaseDurationInterval = `${leaseDurationMs} milliseconds`;
@@ -596,7 +554,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
       RETURNING *, lease_token AS "leaseToken", flow_name AS "flowName", current_step AS "currentStep", lease_owner AS "leaseOwner"
     `);
 
-    const rows = result as unknown as FlowExecutionRow[];
+    const rows = result as unknown as ClaimedExecution[];
     const row = rows[0];
     if (claimsSuspended || claimsPaused || gen !== claimGeneration) {
       if (row) await releaseUnstartedClaim(row.id, row.leaseToken ?? undefined);
@@ -761,6 +719,15 @@ export function createFlowEngine(config: FlowEngineConfig) {
     return rows[0]?.scheduledFor;
   }
 
+  async function findExecution(executionId: string): Promise<FlowExecutionRow | undefined> {
+    const [row] = await db
+      .select()
+      .from(flowExecutionsTable)
+      .where(eq(flowExecutionsTable.id, executionId))
+      .limit(1);
+    return row;
+  }
+
   async function runClaimedStep(
     executionId: string,
     ctx: ExecutionContext,
@@ -787,13 +754,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
       hasCachedScheduledFor = cached.hasScheduledFor === true;
       usedCachedRow = true;
     } else {
-      const rows = await db
-        .select()
-        .from(flowExecutionsTable)
-        .where(eq(flowExecutionsTable.id, executionId))
-        .limit(1);
-
-      row = rows[0] as FlowExecutionRow | undefined;
+      row = await findExecution(executionId);
     }
 
     if (!row) {
@@ -838,28 +799,6 @@ export function createFlowEngine(config: FlowEngineConfig) {
     if (!flow) {
       releaseClaim(executionId, token);
       throw new Error(`Flow "${row.flowName}" is not registered`);
-    }
-
-    // Do not auto-run event waits, and do not run delayed waits until due.
-    if (row.status === FlowStatus.Waiting && row.waitingForEvent) {
-      releaseClaim(executionId, token);
-      return { id: row.id, flowName: row.flowName, status: FlowStatus.Waiting };
-    }
-    if (row.status === FlowStatus.Waiting && row.wakeAt && row.wakeAt.getTime() > Date.now()) {
-      releaseClaim(executionId, token);
-      return { id: row.id, flowName: row.flowName, status: FlowStatus.Waiting };
-    }
-
-    // Transition to running (only if not already claimed via claimNext)
-    if (row.status === FlowStatus.Created || row.status === FlowStatus.Waiting) {
-      assertTransition(row.status as FlowStatus, FlowStatus.Running);
-      await guardedUpdate(executionId, {
-        status: FlowStatus.Running,
-        waitingForEvent: null,
-        wakeAt: null,
-        leaseOwner: workerId,
-        leaseExpiresAt: new Date(Date.now() + leaseDurationMs),
-      });
     }
 
     // Find current step
@@ -1242,7 +1181,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
 
       // Wait step — pause the flow
       if (result.waitEvent) {
-        const ok = await guardedUpdate(executionId, {
+        await guardedUpdate(executionId, {
           status: FlowStatus.Waiting,
           ...stateUpdate,
           stepHistory: stepHistoryUpdate,
@@ -1255,16 +1194,6 @@ export function createFlowEngine(config: FlowEngineConfig) {
           leaseToken: null,
           leaseExpiresAt: null,
         });
-        if (!ok) {
-          throw new LeaseLostError(
-            `Lease lost committing wait for flow execution "${executionId}"`,
-            {
-              executionId,
-              workerId,
-              step: currentStepName,
-            },
-          );
-        }
         return { id: executionId, flowName: row.flowName, status: FlowStatus.Waiting };
       }
 
@@ -1469,13 +1398,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
     expectedWaitToken: string | null | undefined,
     expectedTenant?: FlowEventResumeScope,
   ): Promise<void> {
-    const rows = await db
-      .select()
-      .from(flowExecutionsTable)
-      .where(eq(flowExecutionsTable.id, executionId))
-      .limit(1);
-
-    const row = rows[0] as FlowExecutionRow | undefined;
+    const row = await findExecution(executionId);
     if (!row) throw new Error(`Flow execution "${executionId}" not found`);
 
     if (expectedWaitToken !== undefined && row.leaseToken !== expectedWaitToken)
@@ -1812,13 +1735,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
    * Cancel a running or waiting flow.
    */
   async function cancel(executionId: string): Promise<void> {
-    const rows = await db
-      .select()
-      .from(flowExecutionsTable)
-      .where(eq(flowExecutionsTable.id, executionId))
-      .limit(1);
-
-    const row = rows[0] as FlowExecutionRow | undefined;
+    const row = await findExecution(executionId);
     if (!row) throw new Error(`Flow execution "${executionId}" not found`);
 
     if (isTerminal(row.status as FlowStatus)) {
@@ -1872,13 +1789,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
    * Get the current status of a flow execution.
    */
   async function status(executionId: string): Promise<FlowExecution> {
-    const rows = await db
-      .select()
-      .from(flowExecutionsTable)
-      .where(eq(flowExecutionsTable.id, executionId))
-      .limit(1);
-
-    const row = rows[0] as FlowExecutionRow | undefined;
+    const row = await findExecution(executionId);
     if (!row) throw new Error(`Flow execution "${executionId}" not found`);
 
     return { id: row.id, flowName: row.flowName, status: row.status };
@@ -1894,8 +1805,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
       .from(flowExecutionsTable)
       .where(eq(flowExecutionsTable.id, executionId))
       .limit(1);
-    const row = rows[0] as FlowExecutionOwner | undefined;
-    return row ? { actor: row.actor, tenantId: row.tenantId ?? null } : undefined;
+    return rows[0];
   }
 
   // ── Internal helpers ──
@@ -1956,7 +1866,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
     flowName: string,
     extraUpdates?: Partial<FlowExecutionUpdate>,
   ): Promise<void> {
-    const ok = await guardedUpdate(executionId, {
+    await guardedUpdate(executionId, {
       ...extraUpdates,
       status: FlowStatus.Completed,
       currentStep: null,
@@ -1965,7 +1875,6 @@ export function createFlowEngine(config: FlowEngineConfig) {
       leaseToken: null,
       leaseExpiresAt: null,
     });
-    if (!ok) return; // Lease lost — another worker owns this execution
     if (audit) {
       await audit.record(`flow.completed.${flowName}`, { executionId, flowName });
     }
@@ -1978,7 +1887,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
     row?: FlowExecutionRow,
     extraUpdates?: Partial<FlowExecutionUpdate>,
   ): Promise<void> {
-    const ok = await guardedUpdate(executionId, {
+    await guardedUpdate(executionId, {
       ...extraUpdates,
       status: FlowStatus.Failed,
       lastError: error ?? 'Unknown error',
@@ -1987,7 +1896,6 @@ export function createFlowEngine(config: FlowEngineConfig) {
       leaseToken: null,
       leaseExpiresAt: null,
     });
-    if (!ok) return; // Lease lost — another worker owns this execution
     if (audit) {
       await audit.record(`flow.failed.${flowName}`, {
         executionId,
@@ -2033,12 +1941,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
     }
     return claimScope.run({ id: executionId, token: leaseToken }, async () => {
       try {
-        const rows = await db
-          .select()
-          .from(flowExecutionsTable)
-          .where(eq(flowExecutionsTable.id, executionId))
-          .limit(1);
-        const row = rows[0] as FlowExecutionRow | undefined;
+        const row = await findExecution(executionId);
         if (!row) {
           releaseClaim(executionId, leaseToken);
           return false;
@@ -2092,7 +1995,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
     return true;
   }
 
-  async function guardedUpdate(id: string, updates: FlowExecutionUpdate): Promise<boolean> {
+  async function guardedUpdate(id: string, updates: FlowExecutionUpdate): Promise<void> {
     const ok = await tryGuardedUpdate(id, updates);
     if (!ok) {
       const claim = claimScope.getStore();
@@ -2102,7 +2005,6 @@ export function createFlowEngine(config: FlowEngineConfig) {
         workerId,
       });
     }
-    return true;
   }
 
   return {
@@ -2165,28 +2067,6 @@ function wrapAiWithDefaultSignal(ai: AIService, defaultSignal: AbortSignal): AIS
     classify: (params) => ai.classify(withSignal(params)),
     retrieve: (params) => ai.retrieve(withSignal(params)),
   };
-}
-
-function mergeExecutionState(currentState: unknown, stepData: unknown): unknown {
-  if (stepData === undefined) {
-    return currentState;
-  }
-
-  if (
-    currentState &&
-    typeof currentState === 'object' &&
-    !Array.isArray(currentState) &&
-    stepData &&
-    typeof stepData === 'object' &&
-    !Array.isArray(stepData)
-  ) {
-    return {
-      ...(currentState as Record<string, unknown>),
-      ...(stepData as Record<string, unknown>),
-    };
-  }
-
-  return stepData;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -2393,6 +2273,8 @@ function toCacheableFlowExecutionRow(raw: unknown): FlowExecutionRow | null {
   const rawAuthSnapshot = 'authSnapshotJson' in raw ? raw.authSnapshotJson : raw.auth_snapshot_json;
   const rawCorrelationId = 'correlationId' in raw ? raw.correlationId : raw.correlation_id;
   const rawTriggerEventId = 'triggerEventId' in raw ? raw.triggerEventId : raw.trigger_event_id;
+  const rawReplayOf = 'replayOf' in raw ? raw.replayOf : raw.replay_of;
+  const rawScheduleId = 'scheduleId' in raw ? raw.scheduleId : raw.schedule_id;
   const rawScheduleTickId = 'scheduleTickId' in raw ? raw.scheduleTickId : raw.schedule_tick_id;
   const rawCreatedAt = 'createdAt' in raw ? raw.createdAt : raw.created_at;
   const rawUpdatedAt = 'updatedAt' in raw ? raw.updatedAt : raw.updated_at;
@@ -2420,6 +2302,8 @@ function toCacheableFlowExecutionRow(raw: unknown): FlowExecutionRow | null {
     authSnapshotJson: rawAuthSnapshot,
     correlationId: typeof rawCorrelationId === 'string' ? rawCorrelationId : null,
     triggerEventId: typeof rawTriggerEventId === 'string' ? rawTriggerEventId : null,
+    replayOf: typeof rawReplayOf === 'string' ? rawReplayOf : null,
+    scheduleId: typeof rawScheduleId === 'string' ? rawScheduleId : null,
     scheduleTickId: typeof rawScheduleTickId === 'string' ? rawScheduleTickId : null,
     createdAt: toNullableDate(rawCreatedAt) ?? new Date(),
     updatedAt: toNullableDate(rawUpdatedAt) ?? new Date(),
@@ -2477,20 +2361,6 @@ function getFlowStepIndex(flow: FlowDefinition): FlowStepIndex {
 }
 
 /**
- * Collect all step names that are branches of parallel steps.
- * These should be skipped during linear step advancement.
- */
-function collectBranchNames(steps: FlowStep[]): Set<string> {
-  const branches = new Set<string>();
-  for (const step of steps) {
-    if (step.type === 'parallel' && 'branches' in step) {
-      for (const b of (step as ParallelStep).branches) branches.add(b);
-    }
-  }
-  return branches;
-}
-
-/**
  * Compute a retry delay in milliseconds given the retry policy.
  */
 export function computeRetryDelay(retryCount: number, backoff: string, baseDelayMs = 1000): number {
@@ -2498,4 +2368,20 @@ export function computeRetryDelay(retryCount: number, backoff: string, baseDelay
     return baseDelayMs * 2 ** (retryCount - 1);
   }
   return baseDelayMs; // fixed
+}
+
+/** Request handlers can start or inspect flows, but only workers may execute steps. */
+export function createRequestFlowEngine(
+  db: FlowEngineConfig['db'],
+  registry: FlowRegistry,
+  error = 'Flow execution is worker-owned',
+) {
+  return createFlowEngine({
+    db,
+    registry,
+    stepDeps: {
+      executeCapability: async () => ({ success: false, error }),
+      evaluateCondition: () => false,
+    },
+  });
 }

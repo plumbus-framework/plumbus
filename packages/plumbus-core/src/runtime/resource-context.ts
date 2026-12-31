@@ -1,24 +1,20 @@
 // Shared governed resource context for MCP and scoped voice workers.
 
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
-import { PromptRegistry } from '../ai/prompt-registry.js';
 import type { RouteGeneratorConfig } from '../api/route-generator.js';
 import { closeDatabaseConnection, resolveDatabaseConnection } from '../data/connection.js';
 import type { EntityDefinition } from '../types/entity.js';
 import { collectMaskedFieldsFromEntities } from '../data/mask-fields.js';
 import { resolveEncryptionKey } from '../data/field-encryption.js';
-import { EntityRegistry } from '../data/registry.js';
-import { EventRegistry } from '../events/registry.js';
-import { CapabilityRegistry } from '../execution/capability-registry.js';
+import type { CapabilityRegistry } from '../execution/capability-registry.js';
 import { buildCapabilityRuntimeDeps } from '../execution/capability-invocation.js';
 import { wireContextDependencies } from '../execution/context-deps.js';
 import {
   createInvocationEmitScope,
   resolveInvocationCausationId,
 } from '../execution/invocation-emit-scope.js';
-import { createFlowEngine } from '../flows/engine.js';
+import { createRequestFlowEngine } from '../flows/engine.js';
 import { createFlowService } from '../flows/flow-service.js';
-import { FlowRegistry } from '../flows/registry.js';
 import { createTranslationService, TranslationRegistry } from '../translations/index.js';
 import { createStructuredLogger } from '../observability/metrics.js';
 import type { PlumbusConfig } from '../types/config.js';
@@ -29,6 +25,7 @@ import { resolveRuntimeQueues } from '../runtime/queue-factory.js';
 import type { EventQueue } from '../events/queue.js';
 
 import type { DiscoveredResources } from '../cli/discover.js';
+import { createRuntimeRegistries } from './registries.js';
 import type { ServerExtensions } from './bootstrap.js';
 import { resolveIdempotencyStoreExtension } from './idempotency-store-extension.js';
 import { resolveAISpendLimiterExtension } from './spend-limiter-extension.js';
@@ -58,22 +55,8 @@ export async function buildResourceContext(options: {
   securityEntities?: EntityDefinition[];
 }): Promise<ResourceContext> {
   const { config, resources, extensions, authAdapter, component, stderrOnly } = options;
-  const capabilities = new CapabilityRegistry();
-  capabilities.registerAll(resources.capabilities);
-
-  const promptRegistry = new PromptRegistry();
-  for (const prompt of resources.prompts) {
-    promptRegistry.register(prompt);
-  }
-
-  const entities = new EntityRegistry();
-  entities.registerAll(resources.entities);
-
-  const events = new EventRegistry();
-  events.registerAll(resources.events);
-
-  const flows = new FlowRegistry();
-  flows.registerAll(resources.flows);
+  const { capabilities, entities, events, flows, promptRegistry } =
+    createRuntimeRegistries(resources);
 
   const dbConnection = await resolveDatabaseConnection(config.database, {});
   const db = dbConnection.db;
@@ -111,23 +94,7 @@ export async function buildResourceContext(options: {
       spendLimiter: resolveAISpendLimiterExtension(extensions.aiSpendLimiter, db),
     });
 
-    const requestFlowEngine = options.enableFlows
-      ? createFlowEngine({
-          db,
-          registry: flows,
-          stepDeps: {
-            async executeCapability() {
-              return {
-                success: false,
-                error: 'Flow execution is worker-owned',
-              };
-            },
-            evaluateCondition() {
-              return false;
-            },
-          },
-        })
-      : undefined;
+    const requestFlowEngine = options.enableFlows ? createRequestFlowEngine(db, flows) : undefined;
 
     const idempotencyStore = resolveIdempotencyStoreExtension(extensions.idempotencyStore, db);
     const routeConfig: RouteGeneratorConfig = {

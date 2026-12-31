@@ -10,13 +10,9 @@ import {
   type DatabaseConnection,
 } from '../../data/connection.js';
 import { deadLetterTable, outboxTable } from '../../events/outbox.js';
-import { PromptRegistry } from '../../ai/prompt-registry.js';
 import { loadAppConfig, validateConfig } from '../../config/index.js';
-import { EntityRegistry } from '../../data/registry.js';
+import { createRuntimeRegistries } from '../../runtime/registries.js';
 import { ConsumerRegistry } from '../../events/consumer-registry.js';
-import { EventRegistry } from '../../events/registry.js';
-import { CapabilityRegistry } from '../../execution/capability-registry.js';
-import { FlowRegistry } from '../../flows/registry.js';
 import {
   discoverRuntimeResources,
   needsWorkerPool,
@@ -60,19 +56,9 @@ export async function startWorkerProcess(
     info('No background work detected — worker will still drain outbox if events exist');
   }
 
-  const capabilities = new CapabilityRegistry();
-  capabilities.registerAll(resources.capabilities);
-  const entities = new EntityRegistry();
-  entities.registerAll(resources.entities);
-  const events = new EventRegistry();
-  events.registerAll(resources.events);
-  const flows = new FlowRegistry();
-  flows.registerAll(resources.flows);
+  const { capabilities, entities, events, flows, promptRegistry } =
+    createRuntimeRegistries(resources);
   const consumers = new ConsumerRegistry();
-  const promptRegistry = new PromptRegistry();
-  for (const prompt of resources.prompts) {
-    promptRegistry.register(prompt);
-  }
 
   const dbConnection = await resolveDatabaseConnection(config.database, options);
   const db = dbConnection.db;
@@ -108,7 +94,6 @@ export async function startWorkerProcess(
     host: healthHost,
     db,
     queues,
-    workerPool,
     metrics,
   });
   const healthAddress = await health.start();
@@ -137,12 +122,9 @@ export function registerWorkerCommand(program: Command): void {
     .description('Start the worker pool (default)')
     .option('--health-port <port>', 'Health/metrics HTTP port', '3001')
     .option('-H, --host <host>', 'Health server host', '0.0.0.0')
-    .action(async (opts: WorkerStartOptions & { healthPort?: string }) => {
+    .action(async (opts: WorkerStartOptions) => {
       try {
-        await startWorkerProcess({
-          healthPort: opts.healthPort,
-          host: opts.host,
-        });
+        await startWorkerProcess(opts);
       } catch (err) {
         logError(`Failed to start worker: ${err instanceof Error ? err.message : String(err)}`);
         process.exit(1);
@@ -157,7 +139,6 @@ export function registerWorkerCommand(program: Command): void {
       const config = await loadAppConfig();
       const resources = await discoverRuntimeResources();
       const role = resolveRuntimeRole('worker');
-      const queues = await resolveRuntimeQueues(config, { preferInMemory: true });
       const configuredDurable = shouldUseRedisBackend(config);
 
       let dbProbes: {
@@ -222,7 +203,6 @@ export function registerWorkerCommand(program: Command): void {
         events: resources.events.length,
         probes: dbProbes,
       };
-      await queues.close();
       if (opts.json) {
         console.log(JSON.stringify(summary, null, 2));
         return;

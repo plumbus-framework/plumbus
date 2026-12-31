@@ -37,16 +37,15 @@ import {
   sumDecimals,
 } from '../fields/index.js';
 import type { AuditService } from '../types/audit.js';
-import {
-  type AggregateOptions,
-  type AggregateRow,
-  type AggregateValue,
-  type ConditionalUpdateResult,
-  type QueryOptions,
-  type Repository,
-  TextSearchMode,
+import type {
+  AggregateOptions,
+  AggregateRow,
+  AggregateValue,
+  ConditionalUpdateResult,
+  QueryOptions,
+  Repository,
 } from '../types/context.js';
-import type { EntityDefinition, SearchVectorDefinition } from '../types/entity.js';
+import type { EntityDefinition } from '../types/entity.js';
 import type { AuthContext } from '../types/security.js';
 import {
   decryptFieldValue,
@@ -55,12 +54,12 @@ import {
   isEncryptedValue,
 } from './field-encryption.js';
 import { AUDIT_MASK_TOKEN, getMaskedFields, maskSensitiveValues } from './mask-fields.js';
-import { resolveSelectedFields } from './projection.js';
+import { asColumnList, resolveSelectedFields } from './projection.js';
 import {
   buildSearchVectorExpression,
   getTsQueryFunction,
   normalizeSearchVectorColumns,
-  TEXT_SEARCH_MAX_QUERY_LENGTH,
+  validateTextSearch,
 } from './search-vector.js';
 
 export interface RepositoryOptions {
@@ -84,8 +83,6 @@ export interface RepositoryOptions {
   /** Optional precomputed exact decimal field map (from EntityRegistry) */
   exactDecimals?: ReadonlyMap<string, DecimalSize>;
 }
-
-const VALID_TEXT_SEARCH_MODES = new Set<string>(Object.values(TextSearchMode));
 
 interface CachedTableColumns {
   columns: Record<string, any>;
@@ -254,51 +251,23 @@ export function createRepository<
     });
   }
 
-  function collectQueryFieldNames(query?: Partial<T>, options?: QueryOptions): string[] {
-    const names: string[] = [];
-    if (query) {
-      for (const key of Object.keys(query)) {
-        names.push(key);
-      }
-    }
-    if (options?.in) {
-      for (const key of Object.keys(options.in)) {
-        names.push(key);
-      }
-    }
-    if (options?.notEq) {
-      for (const key of Object.keys(options.notEq)) {
-        names.push(key);
-      }
-    }
-    if (options?.search?.columns) {
-      for (const col of options.search.columns) {
-        names.push(col);
-      }
-    }
-    if (options?.dateFilters) {
-      for (const key of Object.keys(options.dateFilters)) {
-        names.push(key);
-      }
-    }
-    if (options?.orderBy) {
-      const specs =
-        typeof options.orderBy === 'string' ? [{ column: options.orderBy }] : options.orderBy;
-      for (const spec of specs) {
-        names.push(spec.column);
-      }
-    }
-    return names;
-  }
-
   function assertQueryableFields(
     query?: Partial<T>,
     options?: QueryOptions,
     operation = 'findMany',
   ): void {
     if (!encryptionKey || encryptedFields.length === 0) return;
-    for (const fieldName of collectQueryFieldNames(query, options)) {
-      assertQueryableField(fieldName, operation);
+    for (const filter of [query, options?.in, options?.notEq]) {
+      if (!filter) continue;
+      for (const field of Object.keys(filter)) assertQueryableField(field, operation);
+    }
+    for (const field of options?.search?.columns ?? []) assertQueryableField(field, operation);
+    for (const field of Object.keys(options?.dateFilters ?? {}))
+      assertQueryableField(field, operation);
+    if (options?.orderBy) {
+      const specs =
+        typeof options.orderBy === 'string' ? [{ column: options.orderBy }] : options.orderBy;
+      for (const spec of specs) assertQueryableField(spec.column, operation);
     }
   }
 
@@ -413,10 +382,6 @@ export function createRepository<
   }
 
   interface ResolvedTextSearch {
-    vectorName: string;
-    def: SearchVectorDefinition;
-    query: string;
-    mode: TextSearchMode;
     exprSql: SQL;
     tsQuerySql: SQL;
   }
@@ -428,51 +393,7 @@ export function createRepository<
     const ts = options?.textSearch;
     if (!ts) return null;
 
-    const vectors = entity.searchVectors;
-    if (!vectors || !Object.hasOwn(vectors, ts.vector)) {
-      throw new DataValidationError(
-        `Unknown search vector "${ts.vector}" on entity "${entity.name}"`,
-        { entity: entity.name, field: 'textSearch', vector: ts.vector, operation },
-      );
-    }
-    const def = vectors[ts.vector] as SearchVectorDefinition;
-
-    const mode = ts.mode ?? TextSearchMode.websearch;
-    if (!VALID_TEXT_SEARCH_MODES.has(mode)) {
-      throw new DataValidationError(`Invalid textSearch mode "${String(mode)}"`, {
-        entity: entity.name,
-        field: 'textSearch',
-        mode,
-        operation,
-      });
-    }
-
-    if (typeof ts.query !== 'string') {
-      throw new DataValidationError('textSearch.query must be a string', {
-        entity: entity.name,
-        field: 'textSearch',
-        operation,
-      });
-    }
-    if (ts.query.includes('\u0000')) {
-      throw new DataValidationError('textSearch.query must not contain NUL bytes', {
-        entity: entity.name,
-        field: 'textSearch',
-        operation,
-      });
-    }
-    if (ts.query.length > TEXT_SEARCH_MAX_QUERY_LENGTH) {
-      throw new DataValidationError(
-        `textSearch.query exceeds maximum length of ${TEXT_SEARCH_MAX_QUERY_LENGTH} characters`,
-        {
-          entity: entity.name,
-          field: 'textSearch',
-          length: ts.query.length,
-          maxLength: TEXT_SEARCH_MAX_QUERY_LENGTH,
-          operation,
-        },
-      );
-    }
+    const { def, mode } = validateTextSearch(ts, entity.name, entity.searchVectors, operation);
 
     for (const col of normalizeSearchVectorColumns(def)) {
       assertQueryableField(col.field, operation);
@@ -486,14 +407,7 @@ export function createRepository<
     const tsQueryFn = getTsQueryFunction(mode);
     const tsQuerySql = sql`${sql.raw(tsQueryFn)}(${sql.raw(`'${def.config}'::regconfig`)}, ${ts.query})`;
 
-    return {
-      vectorName: ts.vector,
-      def,
-      query: ts.query,
-      mode,
-      exprSql,
-      tsQuerySql,
-    };
+    return { exprSql, tsQuerySql };
   }
 
   function buildConditions(
@@ -1003,12 +917,6 @@ export function createRepository<
       });
     },
   };
-}
-
-/** Normalize a string | string[] | undefined column spec to a string[]. */
-function asColumnList(value?: string | string[]): string[] {
-  if (value == null) return [];
-  return Array.isArray(value) ? value : [value];
 }
 
 // ── Bulk Insert Helpers (jsonb_to_recordset) ──
@@ -1555,5 +1463,3 @@ function mapBulkReturnedRows(
   }
   return rows;
 }
-
-export { getMaskedFields } from './mask-fields.js';

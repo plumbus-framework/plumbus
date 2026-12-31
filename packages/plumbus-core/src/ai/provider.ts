@@ -339,14 +339,7 @@ export interface EmbeddingResponse {
   embeddings: number[][];
   model: string;
   usage: { totalTokens: number };
-  /**
-   * USD cost computed from the pricing catalog using `usage.totalTokens` against
-   * the model's input rate (embeddings are input-only). `0` for unknown models
-   * — same convention as completion-side cost. Optional so that external
-   * `AIProviderAdapter` implementations written before this field existed still
-   * satisfy the interface; consumers reading `cost` should treat `undefined` as
-   * "unknown" (typically by coalescing to `0`).
-   */
+  /** Input-only USD cost. Omitted when pricing is unknown, zero for a free embedding. */
   cost?: number;
 }
 
@@ -458,18 +451,7 @@ export function joinAndFilterModels(args: {
   filter: ListModelsFilter | undefined;
   isOfficial: boolean;
 }): ProviderModel[] {
-  const catalog = new Map<string, { kind: Kind; inputPerMTok: number; outputPerMTok: number }>(
-    allKnownModels()
-      .filter(([, rate]) => rate.kind != null)
-      .map(([id, rate]) => [
-        id,
-        {
-          kind: rate.kind as Kind,
-          inputPerMTok: rate.inputPerMTok,
-          outputPerMTok: rate.outputPerMTok,
-        },
-      ]),
-  );
+  const catalog = new Map(allKnownModels().filter(([, rate]) => rate.kind != null));
 
   const joined: ProviderModel[] = args.entries.map((e) => {
     const cat = catalog.get(e.id);
@@ -538,10 +520,6 @@ const maxProviderAttempts = 3;
 const baseRetryDelayMs = 750;
 const maxRetryDelayMs = 5_000;
 
-function isRetryableStatusCode(statusCode: number): boolean {
-  return retryableStatusCodes.has(statusCode);
-}
-
 function parseRetryAfterMs(retryAfterHeader: string | null): number | undefined {
   if (!retryAfterHeader) return undefined;
 
@@ -578,14 +556,6 @@ function buildOpenAIResponseFormat(request: ProviderRequest): Record<string, unk
 
 const OPENAI_STRUCTURED_OUTPUT_TOOL_NAME = 'return_structured_response';
 
-function shouldUseOpenAIStructuredTool(args: { request: ProviderRequest }): boolean {
-  return (
-    args.request.structuredOutputTransport === 'tool' &&
-    args.request.responseFormat === 'json' &&
-    !!args.request.responseSchema
-  );
-}
-
 function buildOpenAIStructuredOutputTool(schema: Record<string, unknown>): Record<string, unknown> {
   return {
     type: 'function',
@@ -616,23 +586,20 @@ function extractOpenAIMessageContent(message: {
   return message.content ?? '';
 }
 
-function buildEmptyOpenAIStructuredContentError(args: {
-  data: unknown;
-  choice: {
-    message: {
-      content: string | null;
-      refusal?: string | null;
-      tool_calls?: Array<{
-        type?: string;
-        function?: { name?: string; arguments?: string };
-      }>;
-    };
-    finish_reason: string;
+function buildEmptyOpenAIStructuredContentError(choice: {
+  message: {
+    content: string | null;
+    refusal?: string | null;
+    tool_calls?: Array<{
+      type?: string;
+      function?: { name?: string; arguments?: string };
+    }>;
   };
+  finish_reason: string;
 }): Error {
-  const messageKeys = Object.keys(args.choice.message).join(',');
+  const messageKeys = Object.keys(choice.message).join(',');
   const toolCallSummary =
-    args.choice.message.tool_calls
+    choice.message.tool_calls
       ?.map((toolCall) => {
         const name = toolCall.function?.name ?? 'unknown';
         const argumentLength = toolCall.function?.arguments?.length ?? 0;
@@ -642,8 +609,8 @@ function buildEmptyOpenAIStructuredContentError(args: {
 
   return new Error(
     `OpenAI-compatible provider returned empty JSON response content ` +
-      `finish_reason=${args.choice.finish_reason} messageKeys=${messageKeys || 'none'} ` +
-      `hasRefusal=${args.choice.message.refusal ? 'true' : 'false'} ` +
+      `finish_reason=${choice.finish_reason} messageKeys=${messageKeys || 'none'} ` +
+      `hasRefusal=${choice.message.refusal ? 'true' : 'false'} ` +
       `toolCalls=${toolCallSummary}`,
   );
 }
@@ -709,7 +676,7 @@ function shouldOmitOpenAITemperature(model: string, request: ProviderRequest): b
   const normalizedModel = model.trim().toLowerCase();
   if (/^gpt-5\.(?:[5-9]|\d{2,})(?:$|[-.])/.test(normalizedModel)) return true;
   if (!isGpt6Family(model)) return false;
-  return normalizeProviderRequestReasoning(request)?.mode !== 'disabled';
+  return request.reasoning?.mode !== 'disabled';
 }
 
 function applyOpenAITokenLimit(
@@ -732,12 +699,6 @@ function applyOpenAITemperature(
 ): void {
   if (shouldOmitOpenAITemperature(model, request)) return;
   body.temperature = request.temperature ?? 0.7;
-}
-
-function normalizeProviderRequestReasoning(
-  request: ProviderRequest,
-): AIReasoningConfig | undefined {
-  return request.reasoning;
 }
 
 function unsupportedReasoning(provider: string, reasoning: AIReasoningConfig): never {
@@ -767,20 +728,12 @@ function assertOpenAIReasoningSupported(model: string, reasoning: AIReasoningCon
   }
 }
 
-/** Translate provider-neutral reasoning onto OpenAI's top-level `reasoning_effort`. */
-function applyOpenAIReasoning(
-  body: Record<string, unknown>,
-  request: ProviderRequest,
-  model: string,
-): void {
-  const reasoning = normalizeProviderRequestReasoning(request);
-  if (!reasoning) {
-    if (request.reasoningEffort) body.reasoning_effort = request.reasoningEffort;
-    return;
-  }
+function openAIReasoningEffort(request: ProviderRequest, model: string) {
+  const reasoning = request.reasoning;
+  if (!reasoning) return request.reasoningEffort;
   if (reasoning.mode === 'budget') unsupportedReasoning('openai', reasoning);
   assertOpenAIReasoningSupported(model, reasoning);
-  body.reasoning_effort = reasoning.mode === 'disabled' ? 'none' : reasoning.effort;
+  return reasoning.mode === 'disabled' ? 'none' : reasoning.effort;
 }
 
 /**
@@ -827,7 +780,7 @@ function fixedSamplingClaudeModel(
 
 /** Translate provider-neutral reasoning onto Anthropic Messages API fields. */
 function applyAnthropicReasoning(body: Record<string, unknown>, request: ProviderRequest): void {
-  const reasoning = normalizeProviderRequestReasoning(request);
+  const reasoning = request.reasoning;
   const fixedSampling = fixedSamplingClaudeModel(body.model);
   // These models accept only the API default, so any temperature (Plumbus's 0.7
   // default or a prompt's own) is left out, as for OpenAI gpt-5.5+.
@@ -907,17 +860,14 @@ function anthropicUsageToTokenUsage(usage: {
   cache_creation_input_tokens?: number;
   cache_read_input_tokens?: number;
 }): TokenUsage {
+  const inputTokens =
+    usage.input_tokens +
+    (usage.cache_read_input_tokens ?? 0) +
+    (usage.cache_creation_input_tokens ?? 0);
   return {
-    inputTokens:
-      usage.input_tokens +
-      (usage.cache_read_input_tokens ?? 0) +
-      (usage.cache_creation_input_tokens ?? 0),
+    inputTokens,
     outputTokens: usage.output_tokens,
-    totalTokens:
-      usage.input_tokens +
-      (usage.cache_read_input_tokens ?? 0) +
-      (usage.cache_creation_input_tokens ?? 0) +
-      usage.output_tokens,
+    totalTokens: inputTokens + usage.output_tokens,
     cachedInputTokens: usage.cache_read_input_tokens ?? 0,
     cacheWriteTokens: usage.cache_creation_input_tokens ?? 0,
     ...completeness(usage.input_tokens, usage.output_tokens),
@@ -966,7 +916,7 @@ async function executeRequestWithRetry(args: {
     }
 
     const body = await response.text();
-    const retryable = isRetryableStatusCode(response.status);
+    const retryable = retryableStatusCodes.has(response.status);
     if (!retryable || attempt === maxProviderAttempts) {
       throw new ProviderAPIError({
         providerName: args.providerName,
@@ -1202,7 +1152,7 @@ function shouldUseOpenAIResponses(request: ProviderRequest, model: string): bool
   if (hasOpenAIResponsesContinuation(request)) return true;
   if (!request.tools || request.tools.length === 0) return false;
 
-  const reasoning = normalizeProviderRequestReasoning(request);
+  const reasoning = request.reasoning;
   if (reasoning?.mode === 'disabled') return false;
   if (reasoning?.mode === 'effort' || request.reasoningEffort !== undefined) return true;
   return reasoning === undefined && (isGpt56Family(model) || isGpt6Family(model));
@@ -1256,21 +1206,6 @@ function buildOpenAIResponsesToolChoice(toolChoice: AIToolChoice | undefined): u
   if (toolChoice === undefined) return undefined;
   if (toolChoice === 'auto' || toolChoice === 'none') return toolChoice;
   return { type: 'function', name: toolChoice.function.name };
-}
-
-function applyOpenAIResponsesReasoning(
-  body: Record<string, unknown>,
-  request: ProviderRequest,
-  model: string,
-): void {
-  const reasoning = normalizeProviderRequestReasoning(request);
-  if (!reasoning) {
-    if (request.reasoningEffort) body.reasoning = { effort: request.reasoningEffort };
-    return;
-  }
-  if (reasoning.mode === 'budget') unsupportedReasoning('openai', reasoning);
-  assertOpenAIReasoningSupported(model, reasoning);
-  body.reasoning = { effort: reasoning.mode === 'disabled' ? 'none' : reasoning.effort };
 }
 
 function openAIResponsesUsageToTokenUsage(
@@ -1343,7 +1278,8 @@ async function completeOpenAIResponses(args: {
   };
   if (request.system && !systemAsInput) body.instructions = request.system;
   applyOpenAITemperature(body, model, request);
-  applyOpenAIResponsesReasoning(body, request, model);
+  const effort = openAIReasoningEffort(request, model);
+  if (effort) body.reasoning = { effort };
   if (request.maxTokens) body.max_output_tokens = request.maxTokens;
   if (request.responseFormat === 'json') {
     body.text = {
@@ -1510,6 +1446,28 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
   const baseUrl = config.baseUrl ?? 'https://api.openai.com/v1';
   const defaultTimeout = config.requestTimeout ?? 120_000;
 
+  function sendChatCompletion(
+    request: ProviderRequest,
+    body: Record<string, unknown>,
+  ): Promise<Response> {
+    return executeRequestWithRetry({
+      providerName: 'openai',
+      errorLabel: 'OpenAI API',
+      signal: request.signal,
+      onRetry: request.onRetry,
+      send: () =>
+        fetch(`${baseUrl}/chat/completions`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${config.apiKey}`,
+          },
+          body: JSON.stringify(body),
+          signal: combineRequestSignals(request.signal, request.timeout ?? defaultTimeout),
+        }),
+    });
+  }
+
   return {
     name: 'openai',
     reportsRetries: true,
@@ -1545,7 +1503,8 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
         messages,
       };
       applyOpenAITemperature(body, model, request);
-      applyOpenAIReasoning(body, request, model);
+      const effort = openAIReasoningEffort(request, model);
+      if (effort) body.reasoning_effort = effort;
       applyOpenAITokenLimit(body, model, request.maxTokens);
       if (request.tools && request.tools.length > 0) {
         assertNoStructuredOutputToolConflict(request);
@@ -1562,9 +1521,10 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
           body.parallel_tool_calls = false;
         }
       } else {
-        const structuredToolSchema = shouldUseOpenAIStructuredTool({ request })
-          ? request.responseSchema
-          : undefined;
+        const structuredToolSchema =
+          request.structuredOutputTransport === 'tool' && request.responseFormat === 'json'
+            ? request.responseSchema
+            : undefined;
         if (structuredToolSchema) {
           body.tools = [buildOpenAIStructuredOutputTool(structuredToolSchema)];
           body.tool_choice = {
@@ -1582,22 +1542,7 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
         body.seed = request.seed;
       }
 
-      const resp = await executeRequestWithRetry({
-        providerName: 'openai',
-        errorLabel: 'OpenAI API',
-        signal: request.signal,
-        onRetry: request.onRetry,
-        send: () =>
-          fetch(`${baseUrl}/chat/completions`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${config.apiKey}`,
-            },
-            body: JSON.stringify(body),
-            signal: combineRequestSignals(request.signal, request.timeout ?? defaultTimeout),
-          }),
-      });
+      const resp = await sendChatCompletion(request, body);
 
       const data = (await resp.json()) as {
         choices: Array<{
@@ -1660,7 +1605,7 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
         });
       }
       if (request.responseFormat === 'json' && content.trim().length === 0) {
-        throw buildEmptyOpenAIStructuredContentError({ data, choice });
+        throw buildEmptyOpenAIStructuredContentError(choice);
       }
       return {
         content,
@@ -1693,7 +1638,8 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
         stream_options: { include_usage: true },
       };
       applyOpenAITemperature(body, model, request);
-      applyOpenAIReasoning(body, request, model);
+      const effort = openAIReasoningEffort(request, model);
+      if (effort) body.reasoning_effort = effort;
       applyOpenAITokenLimit(body, model, request.maxTokens);
       const responseFormat = buildOpenAIResponseFormat(request);
       if (responseFormat) {
@@ -1705,22 +1651,7 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
 
       let resp: Response;
       try {
-        resp = await executeRequestWithRetry({
-          providerName: 'openai',
-          errorLabel: 'OpenAI API',
-          signal: request.signal,
-          onRetry: request.onRetry,
-          send: () =>
-            fetch(`${baseUrl}/chat/completions`, {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${config.apiKey}`,
-              },
-              body: JSON.stringify(body),
-              signal: combineRequestSignals(request.signal, request.timeout ?? defaultTimeout),
-            }),
-        });
+        resp = await sendChatCompletion(request, body);
       } catch (error) {
         yield {
           type: 'error',
@@ -1832,6 +1763,50 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
   const baseUrl = config.baseUrl ?? 'https://api.anthropic.com/v1';
   const defaultTimeout = config.requestTimeout ?? 120_000;
 
+  function buildMessageBody(request: ProviderRequest): Record<string, unknown> {
+    const messages = toAnthropicMessages(request);
+    const body: Record<string, unknown> = {
+      model: request.model?.trim() || defaultModel,
+      messages,
+      max_tokens: request.maxTokens ?? 4096,
+      temperature: request.temperature ?? 0.7,
+    };
+    if (request.system) body.system = request.system;
+    if (request.responseFormat === 'json' && request.responseSchema) {
+      body.output_config = {
+        format: {
+          type: 'json_schema',
+          schema: request.responseSchema,
+        },
+      };
+    }
+    applyAnthropicReasoning(body, request);
+    return body;
+  }
+
+  function sendMessages(
+    request: ProviderRequest,
+    body: Record<string, unknown>,
+  ): Promise<Response> {
+    return executeRequestWithRetry({
+      providerName: 'anthropic',
+      errorLabel: 'Anthropic API',
+      signal: request.signal,
+      onRetry: request.onRetry,
+      send: () =>
+        fetch(`${baseUrl}/messages`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-api-key': config.apiKey,
+            'anthropic-version': '2023-06-01',
+          },
+          body: JSON.stringify(body),
+          signal: combineRequestSignals(request.signal, request.timeout ?? defaultTimeout),
+        }),
+    });
+  }
+
   return {
     name: 'anthropic',
     reportsRetries: true,
@@ -1849,23 +1824,7 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
     },
 
     async complete(request: ProviderRequest): Promise<ProviderResponse> {
-      const messages = toAnthropicMessages(request);
-      const body: Record<string, unknown> = {
-        model: request.model?.trim() || defaultModel,
-        messages,
-        max_tokens: request.maxTokens ?? 4096,
-        temperature: request.temperature ?? 0.7,
-      };
-      if (request.system) body.system = request.system;
-      if (request.responseFormat === 'json' && request.responseSchema) {
-        body.output_config = {
-          format: {
-            type: 'json_schema',
-            schema: request.responseSchema,
-          },
-        };
-      }
-      applyAnthropicReasoning(body, request);
+      const body = buildMessageBody(request);
       if (request.tools && request.tools.length > 0) {
         assertNoStructuredOutputToolConflict(request);
         validateCallerTools(request.tools);
@@ -1883,23 +1842,7 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
       const promptCache = resolvePromptCache(request.cache);
       if (promptCache) applyAnthropicPromptCache(body, promptCache);
 
-      const resp = await executeRequestWithRetry({
-        providerName: 'anthropic',
-        errorLabel: 'Anthropic API',
-        signal: request.signal,
-        onRetry: request.onRetry,
-        send: () =>
-          fetch(`${baseUrl}/messages`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'x-api-key': config.apiKey,
-              'anthropic-version': '2023-06-01',
-            },
-            body: JSON.stringify(body),
-            signal: combineRequestSignals(request.signal, request.timeout ?? defaultTimeout),
-          }),
-      });
+      const resp = await sendMessages(request, body);
 
       const data = (await resp.json()) as {
         content: Array<{
@@ -1976,46 +1919,14 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
     },
 
     async *stream(request: ProviderRequest): AsyncIterable<ProviderStreamEvent> {
-      const messages = toAnthropicMessages(request);
-      const body: Record<string, unknown> = {
-        model: request.model?.trim() || defaultModel,
-        messages,
-        max_tokens: request.maxTokens ?? 4096,
-        temperature: request.temperature ?? 0.7,
-        stream: true,
-      };
-      if (request.system) body.system = request.system;
-      if (request.responseFormat === 'json' && request.responseSchema) {
-        body.output_config = {
-          format: {
-            type: 'json_schema',
-            schema: request.responseSchema,
-          },
-        };
-      }
-      applyAnthropicReasoning(body, request);
+      const body = buildMessageBody(request);
+      body.stream = true;
       const promptCache = resolvePromptCache(request.cache);
       if (promptCache) applyAnthropicPromptCache(body, promptCache);
 
       let resp: Response;
       try {
-        resp = await executeRequestWithRetry({
-          providerName: 'anthropic',
-          errorLabel: 'Anthropic API',
-          signal: request.signal,
-          onRetry: request.onRetry,
-          send: () =>
-            fetch(`${baseUrl}/messages`, {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'x-api-key': config.apiKey,
-                'anthropic-version': '2023-06-01',
-              },
-              body: JSON.stringify(body),
-              signal: combineRequestSignals(request.signal, request.timeout ?? defaultTimeout),
-            }),
-        });
+        resp = await sendMessages(request, body);
       } catch (error) {
         yield {
           type: 'error',
@@ -2046,8 +1957,6 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
     },
 
     async embed(): Promise<EmbeddingResponse> {
-      // Anthropic doesn't have a public embedding API
-      // Users should pair with an embedding-capable provider for RAG
       throw new Error(
         'Anthropic does not provide an embedding API. Use an OpenAI-compatible provider for embeddings.',
       );

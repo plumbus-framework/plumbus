@@ -3,18 +3,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { PaymentEventName } from '../events/index.js';
-import { deliverTestWebhook } from '../testing/index.js';
-import { onboardedSeller } from './helpers.js';
-
-async function seller() {
-  const env = await onboardedSeller({ platformFee: { percent: 10 } });
-  const data = env.ctx.data as any;
-  const deliver = (type: Parameters<typeof env.fake.event>[0], id: string) =>
-    deliverTestWebhook(env.payments, env.ctx, env.fake.event(type, id));
-  const lastInput = (method: string) =>
-    [...env.fake.calls].reverse().find((c) => c.method === method)?.input as any;
-  return { ...env, data, deliver, lastInput };
-}
+import { seller } from './helpers.js';
 
 /** A client with a card saved through the setup page. */
 async function clientWithCard(env: Awaited<ReturnType<typeof seller>>) {
@@ -25,25 +14,18 @@ async function clientWithCard(env: Awaited<ReturnType<typeof seller>>) {
   if (!session) throw new Error('no setup session');
   env.fake.completeSetup(session.id, { brand: 'mastercard', last4: '4444' });
   await env.deliver('setup', session.id);
-  return { clientId: saved.clientId as string, session };
+  return { clientId: saved.clientId as string, saved };
 }
 
 describe('saving a payment method', () => {
   it('sends the client to a setup page and records the card when it is saved', async () => {
     const env = await seller();
-    const saved = await env.run<any>('saveClientPaymentMethod', {
-      client: { reference: 'student-1', email: 'parent@example.com' },
-    });
+    const { saved } = await clientWithCard(env);
     expect(saved.url).toMatch(/^https:\/\/setup\.fake\.test\//);
     expect(env.lastInput('createSetupSession')).toMatchObject({
       sellerAccountId: env.accountId,
       successUrl: `https://app.test/saved/${saved.clientId}`,
     });
-
-    const session = [...env.fake.setupSessions.values()][0];
-    if (!session) throw new Error('no session');
-    env.fake.completeSetup(session.id, { brand: 'mastercard', last4: '4444' });
-    await env.deliver('setup', session.id);
 
     const { paymentMethods } = await env.run<any>('listClientPaymentMethods', {
       clientId: saved.clientId,

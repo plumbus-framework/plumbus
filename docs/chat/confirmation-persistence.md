@@ -4,6 +4,8 @@ Pending chat actions are lease-committed with a session `revision` compare-and-s
 
 The server stores `resumePayload.proposalKind` in the existing JSON field. An `action` records a decision only. A `tool` confirmed over HTTP runs through `executeCapability` with access checks and resumes the answer. Removing a tool from the active list before confirmation returns `409 chat.binding_changed`. Older v1 payloads need no migration. Only provider-native proposals used a positive `counters.toolRoundsUsed` value, so zero rounds means decision-only.
 
+Send the proposal's `inputSchemaHash` with the HTTP decision. `schemaHash` is a legacy event alias. A successful tool confirmation requests one answer with tools disabled, so that continuation cannot propose another action.
+
 Both paths store normalized capability input. The result must survive JSON serialization and a second parse through the same Zod schema unchanged. Stable defaults and coercions work. A date coerced from an ISO string is stored as ISO text and parsed back into a date on confirmation. Optional object fields set to `undefined` are omitted. Values such as `NaN` that lose information on serialization are rejected. A transform that converts units again on every parse or changes the field to an incompatible type produces `chat.tool_arguments_invalid` before a proposal is saved. At confirmation the live validator must still produce the reviewed value before the action is accepted or the tool handler runs. Clients cannot supply replacement input or select the proposal kind.
 
 When Chat cannot prepare a provider-native tool proposal, it emits `tool.failed`

@@ -1,13 +1,9 @@
+import type { CognitoIntegrationOptions } from './cognito.js';
+
 const LANG_PATTERN = /^[a-zA-Z]{2,8}(-[a-zA-Z0-9]{1,8})*$/;
 
 export function buildHostedLoginParams(
-  hostedLogin:
-    | {
-        allowedIdentityProviders?: readonly string[];
-        defaultIdentityProvider?: string;
-        allowLangHint?: boolean;
-      }
-    | undefined,
+  hostedLogin: CognitoIntegrationOptions['hostedLogin'],
   input: Readonly<Record<string, string>>,
 ): { ok: true; params: Readonly<Record<string, string>> } | { ok: false; reason: string } {
   const params: Record<string, string> = {};

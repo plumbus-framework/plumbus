@@ -30,7 +30,7 @@ describe('createCharge', () => {
           : env.ctx.errors.internal('Unknown outcome'),
       );
     if (definite)
-      vi.spyOn((env.ctx.data as any).PaymentCharge, 'delete').mockRejectedValueOnce(
+      vi.spyOn(env.data.PaymentCharge, 'delete').mockRejectedValueOnce(
         new Error('storage unavailable'),
       );
     const input = {
@@ -42,7 +42,7 @@ describe('createCharge', () => {
     await expect(env.run('createCharge', input)).rejects.toThrow(
       definite ? 'Rejected charge' : 'Unknown outcome',
     );
-    const [pending] = await (env.ctx.data as any).PaymentCharge.findMany();
+    const [pending] = await env.data.PaymentCharge.findMany();
     const now = new Date(pending.expiresAt.getTime() + 60_000);
     const later = { ...env.ctx, time: { now: () => now } };
     const retry = env.run('createCharge', input, later);
@@ -289,16 +289,13 @@ describe('refundCharge', () => {
 
   it('returns the same refund for a repeated requestId', async () => {
     const env = await paidCharge();
-    const first = await env.run<any>('refundCharge', {
+    const input = {
       chargeId: env.charge.id,
       amount: 100,
       requestId: 'r-1',
-    });
-    const again = await env.run<any>('refundCharge', {
-      chargeId: env.charge.id,
-      amount: 100,
-      requestId: 'r-1',
-    });
+    };
+    const first = await env.run<any>('refundCharge', input);
+    const again = await env.run<any>('refundCharge', input);
     expect(again).toEqual({ refund: first.refund, created: false });
     expect(env.fake.refunds.size).toBe(1);
   });

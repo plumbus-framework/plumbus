@@ -2,6 +2,17 @@ import { describe, expect, it } from 'vitest';
 import { mapCoreError } from '../envelope.js';
 
 describe('mapCoreError', () => {
+  it.each([
+    ['validation', 'validation_failed', 400],
+    ['notFound', 'not_found', 404],
+    ['forbidden', 'forbidden', 403],
+    ['conflict', 'conflict', 409],
+  ] as const)('maps %s to %s', (code, expected, status) => {
+    const mapped = mapCoreError({ code, message: 'bad' }, 'req_1', 'v1');
+    expect(mapped.status).toBe(status);
+    expect(mapped.body.error.code).toBe(expected);
+  });
+
   it('uses generic message for internal errors', () => {
     const { body } = mapCoreError(
       { code: 'internal', message: 'database connection leaked secret' },

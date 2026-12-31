@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import Fastify from 'fastify';
-import { createTestContext } from '@plumbus/core/testing';
+import { depsFromAuth } from './http-fixtures.js';
 import { defineVoice } from '../../define/defineVoice.js';
 import {
   fakeSttRegistration,
@@ -18,31 +18,6 @@ function decodeJwtPayload(token: string): Record<string, unknown> {
   const normalized = payloadSegment.replace(/-/g, '+').replace(/_/g, '/');
   const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '=');
   return JSON.parse(Buffer.from(padded, 'base64').toString('utf8')) as Record<string, unknown>;
-}
-
-function depsFromAuth(auth: {
-  userId?: string;
-  roles: string[];
-  scopes: string[];
-  provider: string;
-  tenantId?: string;
-}) {
-  const ctx = createTestContext({ auth });
-  return {
-    auth: ctx.auth,
-    data: ctx.data,
-    events: ctx.events,
-    flows: ctx.flows,
-    ai: ctx.ai,
-    audit: ctx.audit,
-    logger: ctx.logger,
-    time: ctx.time,
-    config: {
-      voiceSessionTokenSecret: 'voice-session-secret-for-tests-1234567890',
-    },
-    security: ctx.security,
-    translations: ctx.translations,
-  };
 }
 
 describe('room token route', () => {
@@ -78,7 +53,7 @@ describe('room token route', () => {
             provider: 'jwt',
           }),
         },
-        createDependencies: (auth) => depsFromAuth(auth),
+        createDependencies: depsFromAuth,
       },
       [voice],
       {

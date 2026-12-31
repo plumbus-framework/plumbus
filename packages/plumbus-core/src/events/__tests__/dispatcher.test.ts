@@ -12,11 +12,6 @@ import {
   type RedisClient,
 } from '../queue.js';
 
-/**
- * Tests the dispatcher polling logic with mocked DB.
- * We simulate outbox rows and verify queue.publish & status updates.
- */
-
 function makeRow(id: string, eventType = 'order.created') {
   return {
     id,
@@ -51,15 +46,6 @@ function mockDb(rows: any[]) {
         };
       }
       return Promise.resolve();
-    }),
-    returning: vi.fn().mockImplementation(() => {
-      updates.push(values);
-      return {
-        where: vi.fn().mockImplementation(() => {
-          updates.push(values);
-          return Promise.resolve(rows.map((r) => ({ id: r.id })));
-        }),
-      };
     }),
   }));
 

@@ -6,17 +6,14 @@
 //   node examples/auth-partner-api-session-smoke/smoke.mjs
 //
 // Exit 0 on success. Not part of the pnpm workspace / CI test graph.
+import { deepStrictEqual } from 'node:assert/strict';
 import {
   Fastify,
   createAuthRuntime,
   createMemoryLoginTransactionStore,
   createMemorySessionStore,
-  createTestAuth,
   defineCapability,
-  mockAI,
   mockAudit,
-  mockEvents,
-  mockFlows,
   mockLogger,
   registerApiRoutes,
   startFakeOidcProvider,
@@ -83,13 +80,13 @@ async function main() {
       if (!header?.startsWith('Bearer machine-')) {
         return null;
       }
-      return createTestAuth({
+      return {
         userId: 'machine-user',
         roles: ['admin'],
         scopes: ['refunds:read'],
         tenantId: 'tenant-machine',
         provider: 'jwt',
-      });
+      };
     },
   };
 
@@ -198,9 +195,6 @@ async function main() {
       createDependencies: (auth) => ({
         auth,
         data: {},
-        events: mockEvents(),
-        flows: mockFlows(),
-        ai: mockAI(),
         audit: mockAudit(),
         logger: mockLogger(),
         config: {},
@@ -234,44 +228,23 @@ async function main() {
   console.log('');
 
   try {
-    try {
-      const { cookie } = await loginAs(app, 'user-a');
-      const res = await app.inject({
-        method: 'GET',
-        url: '/api/v1/refunds/r1',
-        headers: { cookie },
-      });
-      assert(res.statusCode === 200, `expected 200, got ${res.statusCode}`);
-      assert(
-        JSON.stringify(res.json().data) ===
-          JSON.stringify({
-            refundId: 'r1',
-            userId: 'user-a',
-            tenantId: 'tenant-for-user-a',
-          }),
-        `unexpected body: ${JSON.stringify(res.json().data)}`,
-      );
-      record('cookie session → partner route (tenantId)', 'PASS', 'user-a');
-    } catch (err) {
-      record('cookie session → partner route (tenantId)', 'FAIL', err.message);
-    }
-
-    try {
-      const { cookie } = await loginAs(app, 'user-b');
-      const res = await app.inject({
-        method: 'GET',
-        url: '/api/v1/refunds/r2',
-        headers: { cookie },
-      });
-      assert(res.statusCode === 200, `expected 200, got ${res.statusCode}`);
-      assert(res.json().data.userId === 'user-b', `expected user-b, got ${res.json().data.userId}`);
-      assert(
-        res.json().data.tenantId === 'tenant-for-user-b',
-        `expected tenant-for-user-b, got ${res.json().data.tenantId}`,
-      );
-      record('fake_sub selects different principal', 'PASS', 'user-b');
-    } catch (err) {
-      record('fake_sub selects different principal', 'FAIL', err.message);
+    for (const [label, userId, refundId, tenantId] of [
+      ['cookie session → partner route (tenantId)', 'user-a', 'r1', 'tenant-for-user-a'],
+      ['fake_sub selects different principal', 'user-b', 'r2', 'tenant-for-user-b'],
+    ]) {
+      try {
+        const { cookie } = await loginAs(app, userId);
+        const res = await app.inject({
+          method: 'GET',
+          url: `/api/v1/refunds/${refundId}`,
+          headers: { cookie },
+        });
+        assert(res.statusCode === 200, `expected 200, got ${res.statusCode}`);
+        deepStrictEqual(res.json().data, { refundId, userId, tenantId });
+        record(label, 'PASS', userId);
+      } catch (err) {
+        record(label, 'FAIL', err.message);
+      }
     }
 
     try {

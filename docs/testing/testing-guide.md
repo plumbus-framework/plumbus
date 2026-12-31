@@ -10,11 +10,12 @@ From core 0.8.4, `chromium`, `firefox` and `webkit` from `@plumbus/core/testing`
 
 ## Framework repository resource limits
 
+Keep shared fixtures in helper modules. Importing a `*.test.ts` file registers its tests in every importing suite. Create fresh mocks and state per test, and keep expected results independent of the implementation. Put checks of TypeScript inference and rejected input types in a compiled fixture. Vitest can run a test without checking its types.
+
 When developing this repository, `pnpm test` runs at most two package tasks at a
 time and defaults each Vitest pool to two workers. Laya uses a
 single worker and serial files because its tests launch Python fixtures and load
 framework modules. This limits multiplied package/file parallelism on desktops.
-All tests still run; only scheduling changes.
 
 `pnpm test --concurrency=1` runs one package task at a time. Explicit Vitest worker
 settings (`VITEST_MAX_WORKERS` or forwarded `--maxWorkers`) are preserved, as are
@@ -154,6 +155,8 @@ await ctx.capabilities.invoke("billing.getInvoice", { invoiceId: "inv_1" });
 ## Testing Flows
 
 ### simulateFlow
+
+The simulator and worker use the same state merge and parallel branch rules. An undefined step result preserves state, two object records merge, and an array or scalar replaces the previous value. Generated tests check that executed steps belong to the flow and completed successfully. Assert the expected branch for your input when testing a conditional flow.
 
 Simulate a flow execution step by step. The simulator validates step names and parallel branches before executing effects. For the [order flow](../core-concepts/flows.md#defining-a-flow), key `conditionResults` by the expression and check the complete history to catch accidental fallthrough. Unspecified conditions default to true.
 
@@ -583,7 +586,7 @@ Custom execution-context fixtures must inject an audit service when exercising a
 
 Framework stabilization integration tests start disposable PostgreSQL and Redis instances, using separate connections for race tests. Install `redis-server` and PostgreSQL binaries; `PLUMBUS_TEST_POSTGRES_BIN` overrides `/usr/lib/postgresql/16/bin`. Fixtures use a private temporary Unix socket for PostgreSQL and stop processes they start. Tests exercise real SQL guards, tick transactions, queue scripts, replay, and job publication recovery.
 
-The PR test and publish workflows pin `ubuntu-24.04` and install `redis-server` and `postgresql-16` explicitly before running the suite. Keep the runner image aligned with the PostgreSQL package and fixture paths: `ubuntu-latest` can move to a release that no longer provides PostgreSQL 16 (as happened with Ubuntu 26.04). For local Ubuntu 24.04 development, install the same prerequisites once:
+The PR and publish workflows pin `ubuntu-24.04` and run [the same dependency installer](../../scripts/install-test-deps.sh) before testing. The publish workflow runs a shared command in each package directory so each package has its own result. Keep the runner image aligned with the PostgreSQL package and fixture paths: `ubuntu-latest` can move to a release that no longer provides PostgreSQL 16 (as happened with Ubuntu 26.04). For local Ubuntu 24.04 development, install the same prerequisites once:
 
 ```bash
 sudo apt-get update

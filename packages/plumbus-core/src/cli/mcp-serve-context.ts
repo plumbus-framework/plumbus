@@ -1,6 +1,5 @@
 // MCP authentication is validated before importing app resources or opening connections.
-import { z } from 'zod';
-import { type AuthAdapter, createJwtAdapter } from '../auth/index.js';
+import { type AuthAdapter, createJwtAdapter, isValidJwtSecret } from '../auth/index.js';
 import { loadAppConfig } from '../config/index.js';
 import { createErrorService } from '../errors/index.js';
 import { discoverRuntimeResources } from '../runtime/bootstrap.js';
@@ -26,10 +25,6 @@ async function resolveMcpServeAuthAdapter(
     });
   }
   const secret = config.auth.secret;
-  const isDevelopmentPlaceholder = [
-    'development-secret',
-    'development-secret-placeholder-32chars-min',
-  ].includes(secret?.trim() ?? '');
   if (config.environment === 'development' && !secret) {
     reportWarning(
       'MCP authentication is not configured — development requests will be anonymous and only `access.public: true` capabilities will be callable. Configure mcp.agents or AUTH_SECRET for authenticated access. See docs/mcp/agent-authentication.md.',
@@ -37,11 +32,7 @@ async function resolveMcpServeAuthAdapter(
     return { authenticate: async () => null };
   }
 
-  const validatedSecret = z
-    .string()
-    .refine((value) => value.trim().length >= 32 && !isDevelopmentPlaceholder)
-    .safeParse(secret);
-  if (!validatedSecret.success) {
+  if (!isValidJwtSecret(secret)) {
     throw createErrorService().validation(
       'MCP serve requires mcp.agents or an explicit AUTH_SECRET of at least 32 non-padding characters; development placeholder secrets are not accepted. Anonymous access is available only in development.',
     );
@@ -51,7 +42,7 @@ async function resolveMcpServeAuthAdapter(
     'mcp.agents is not configured — MCP Bearer tokens will be verified using auth.secret (AUTH_SECRET). See docs/mcp/agent-authentication.md.',
   );
   return createJwtAdapter({
-    secret: validatedSecret.data,
+    secret,
     issuer: config.auth.issuer,
     audience: config.auth.audience,
   });

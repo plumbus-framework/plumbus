@@ -1,28 +1,41 @@
 import { Readable } from 'node:stream';
 import { BedrockRuntimeClient } from '@aws-sdk/client-bedrock-runtime';
 import { describe, expect, it, vi } from 'vitest';
-import { createBedrockAdapter } from '../bedrock-adapter.js';
-import type { BedrockPricingStore } from '../pricing.js';
+import {
+  createBedrockAdapter,
+  type BedrockAdapterConfig,
+  type BedrockPricingStore,
+} from '../index.js';
 
-function mockPricing(inputPerMTok = 1.1, outputPerMTok = 5.5): BedrockPricingStore {
+function mockPricing(): BedrockPricingStore {
+  const rate = { inputPerMTok: 1.1, outputPerMTok: 5.5, kind: 'text' as const };
   return {
     warm: vi.fn().mockResolvedValue(undefined),
-    getRate: vi.fn().mockReturnValue({ inputPerMTok, outputPerMTok, kind: 'text' as const }),
-    listRates: vi.fn().mockReturnValue([
-      {
-        id: 'anthropic.claude-haiku-4-5',
-        rate: { inputPerMTok, outputPerMTok, kind: 'text' as const },
-      },
-    ]),
-    calculateCost: vi.fn().mockImplementation((_model, usage) => {
-      return Number(
-        (
-          (usage.inputTokens * inputPerMTok + usage.outputTokens * outputPerMTok) /
-          1_000_000
-        ).toFixed(6),
-      );
-    }),
+    getRate: vi.fn().mockReturnValue(rate),
+    listRates: vi.fn().mockReturnValue([{ id: 'anthropic.claude-haiku-4-5', rate }]),
+    calculateCost: vi.fn().mockReturnValue(0.123),
   };
+}
+
+function mockAdapter(
+  send: ReturnType<typeof vi.fn>,
+  overrides: Partial<BedrockAdapterConfig> = {},
+) {
+  return createBedrockAdapter({
+    region: 'us-east-1',
+    runtimeClient: { send } as never,
+    warmPricingOnCreate: false,
+    ...overrides,
+    pricingStore: overrides.pricingStore ?? mockPricing(),
+  });
+}
+
+function mockConverseSend(text = 'ok') {
+  return vi.fn().mockResolvedValue({
+    output: { message: { role: 'assistant', content: [{ text }] } },
+    stopReason: 'end_turn',
+    usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+  });
 }
 
 describe('createBedrockAdapter', () => {
@@ -56,18 +69,18 @@ describe('createBedrockAdapter', () => {
       usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
     });
     const pricing = mockPricing();
-    const adapter = createBedrockAdapter({
-      region: 'us-east-1',
-      pricingStore: pricing,
-      runtimeClient: { send } as never,
-      warmPricingOnCreate: false,
-    });
+    const adapter = mockAdapter(send, { pricingStore: pricing });
 
     const result = await adapter.complete({ prompt: 'hi', model: 'anthropic.claude-haiku-4-5' });
     expect(result.content).toBe('hello');
     expect(result.finishReason).toBe('stop');
     expect(result.usage.totalTokens).toBe(15);
-    expect(result.cost).toBe(pricing.calculateCost('anthropic.claude-haiku-4-5', result.usage));
+    expect(pricing.calculateCost).toHaveBeenCalledWith('anthropic.claude-haiku-4-5', {
+      inputTokens: 10,
+      outputTokens: 5,
+      totalTokens: 15,
+    });
+    expect(result.cost).toBe(0.123);
     expect(send).toHaveBeenCalled();
   });
 
@@ -90,19 +103,19 @@ describe('createBedrockAdapter', () => {
       stopReason: 'tool_use',
       usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
     });
-    const adapter = createBedrockAdapter({
-      region: 'us-east-1',
-      pricingStore: mockPricing(),
-      runtimeClient: { send } as never,
-      warmPricingOnCreate: false,
-    });
+    const adapter = mockAdapter(send);
 
     const result = await adapter.complete({
       prompt: 'hi',
       tools: [{ name: 'lookup', description: 'd', parameters: { type: 'object' } }],
     });
     expect(result.finishReason).toBe('tool_calls');
-    expect(result.toolCalls?.[0]?.name).toBe('lookup');
+    expect(result.toolCalls?.[0]).toEqual({
+      id: 't1',
+      name: 'lookup',
+      argumentsStatus: 'parsed',
+      arguments: { q: 'x' },
+    });
   });
 
   it('embed uses InvokeModel and sets cost', async () => {
@@ -110,18 +123,20 @@ describe('createBedrockAdapter', () => {
       JSON.stringify({ embedding: [0.1, 0.2], inputTextTokenCount: 4 }),
     );
     const send = vi.fn().mockResolvedValue({ body });
-    const pricing = mockPricing(0.02, 0);
-    const adapter = createBedrockAdapter({
-      region: 'us-east-1',
-      pricingStore: pricing,
-      runtimeClient: { send } as never,
-      warmPricingOnCreate: false,
-    });
+    const pricing = mockPricing();
+    const adapter = mockAdapter(send, { pricingStore: pricing });
 
     const result = await adapter.embed({ texts: ['a'] });
     expect(result.embeddings).toEqual([[0.1, 0.2]]);
     expect(result.usage.totalTokens).toBe(4);
-    expect(result.cost).toBeDefined();
+    expect(JSON.parse(new TextDecoder().decode(commandInput(send).body as Uint8Array))).toEqual({
+      inputText: 'a',
+    });
+    expect(pricing.calculateCost).toHaveBeenCalledWith('amazon.titan-embed-text-v2:0', {
+      inputTokens: 4,
+      outputTokens: 0,
+    });
+    expect(result.cost).toBe(0.123);
   });
 
   it('stream yields deltas and done with cost', async () => {
@@ -132,12 +147,7 @@ describe('createBedrockAdapter', () => {
       yield { messageStop: { stopReason: 'end_turn' } };
     }
     const send = vi.fn().mockResolvedValue({ stream: events() });
-    const adapter = createBedrockAdapter({
-      region: 'us-east-1',
-      pricingStore: mockPricing(),
-      runtimeClient: { send } as never,
-      warmPricingOnCreate: false,
-    });
+    const adapter = mockAdapter(send);
 
     const collected: string[] = [];
     let doneCost: number | undefined;
@@ -146,16 +156,11 @@ describe('createBedrockAdapter', () => {
       if (ev.type === 'done') doneCost = ev.cost;
     }
     expect(collected.join('')).toBe('Hello');
-    expect(doneCost).toBeTypeOf('number');
+    expect(doneCost).toBe(0.123);
   });
 
   it('listModels returns rates from pricing store', async () => {
-    const adapter = createBedrockAdapter({
-      region: 'us-east-1',
-      pricingStore: mockPricing(),
-      runtimeClient: { send: vi.fn() } as never,
-      warmPricingOnCreate: false,
-    });
+    const adapter = mockAdapter(vi.fn());
     const models = await adapter.listModels?.({ kind: 'text' });
     expect(models?.[0]?.id).toBe('anthropic.claude-haiku-4-5');
     expect(models?.[0]?.inputPerMTok).toBe(1.1);
@@ -200,17 +205,8 @@ function commandInput(send: ReturnType<typeof vi.fn>, callIndex = 0): Record<str
 
 describe('createBedrockAdapter adversarial / edge cases', () => {
   it('1. toolChoice none omits toolConfig on complete (Bedrock has no true none)', async () => {
-    const send = vi.fn().mockResolvedValue({
-      output: { message: { role: 'assistant', content: [{ text: 'ok' }] } },
-      stopReason: 'end_turn',
-      usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
-    });
-    const adapter = createBedrockAdapter({
-      region: 'us-east-1',
-      pricingStore: mockPricing(),
-      runtimeClient: { send } as never,
-      warmPricingOnCreate: false,
-    });
+    const send = mockConverseSend();
+    const adapter = mockAdapter(send);
 
     await adapter.complete({
       prompt: 'hi',
@@ -226,12 +222,7 @@ describe('createBedrockAdapter adversarial / edge cases', () => {
       yield { messageStop: { stopReason: 'end_turn' } };
     }
     const send = vi.fn().mockResolvedValue({ stream: events() });
-    const adapter = createBedrockAdapter({
-      region: 'us-east-1',
-      pricingStore: mockPricing(),
-      runtimeClient: { send } as never,
-      warmPricingOnCreate: false,
-    });
+    const adapter = mockAdapter(send);
 
     for await (const _ of adapter.stream({
       prompt: 'hi',
@@ -249,12 +240,7 @@ describe('createBedrockAdapter adversarial / edge cases', () => {
       yield { messageStop: { stopReason: 'end_turn' } };
     }
     const send = vi.fn().mockResolvedValue({ stream: events() });
-    const adapter = createBedrockAdapter({
-      region: 'us-east-1',
-      pricingStore: mockPricing(),
-      runtimeClient: { send } as never,
-      warmPricingOnCreate: false,
-    });
+    const adapter = mockAdapter(send);
 
     for await (const _ of adapter.stream({
       prompt: 'hi',
@@ -292,12 +278,7 @@ describe('createBedrockAdapter adversarial / edge cases', () => {
       yield { messageStop: { stopReason: 'tool_use' } };
     }
     const send = vi.fn().mockResolvedValue({ stream: events() });
-    const adapter = createBedrockAdapter({
-      region: 'us-east-1',
-      pricingStore: mockPricing(),
-      runtimeClient: { send } as never,
-      warmPricingOnCreate: false,
-    });
+    const adapter = mockAdapter(send);
 
     let done:
       | { toolCalls?: Array<{ name: string; arguments?: Record<string, unknown> }> }
@@ -315,12 +296,7 @@ describe('createBedrockAdapter adversarial / edge cases', () => {
       stopReason: 'end_turn',
       usage: { inputTokens: 3, outputTokens: 1, totalTokens: 4 },
     });
-    const adapter = createBedrockAdapter({
-      region: 'us-east-1',
-      pricingStore: mockPricing(),
-      runtimeClient: { send } as never,
-      warmPricingOnCreate: false,
-    });
+    const adapter = mockAdapter(send);
 
     await adapter.complete({
       prompt: '',
@@ -356,12 +332,7 @@ describe('createBedrockAdapter adversarial / edge cases', () => {
     const err = new Error('not authorized to perform: bedrock:Converse');
     err.name = 'AccessDeniedException';
     const send = vi.fn().mockRejectedValue(err);
-    const adapter = createBedrockAdapter({
-      region: 'us-east-1',
-      pricingStore: mockPricing(),
-      runtimeClient: { send } as never,
-      warmPricingOnCreate: false,
-    });
+    const adapter = mockAdapter(send);
 
     await expect(adapter.complete({ prompt: 'hi' })).rejects.toThrow(
       /Bedrock request failed \(AccessDeniedException\)/,
@@ -374,12 +345,7 @@ describe('createBedrockAdapter adversarial / edge cases', () => {
       stopReason: 'end_turn',
       usage: { inputTokens: 1, outputTokens: 0, totalTokens: 1 },
     });
-    const adapter = createBedrockAdapter({
-      region: 'us-east-1',
-      pricingStore: mockPricing(),
-      runtimeClient: { send } as never,
-      warmPricingOnCreate: false,
-    });
+    const adapter = mockAdapter(send);
 
     const result = await adapter.complete({ prompt: 'hi' });
     expect(result.content).toBe('');
@@ -388,7 +354,7 @@ describe('createBedrockAdapter adversarial / edge cases', () => {
   });
 
   it('8. Converse cache token fields map onto usage for cost', async () => {
-    const pricing = mockPricing(1, 1);
+    const pricing = mockPricing();
     pricing.calculateCost = vi.fn().mockReturnValue(0.001);
     const send = vi.fn().mockResolvedValue({
       output: { message: { role: 'assistant', content: [{ text: 'x' }] } },
@@ -401,12 +367,7 @@ describe('createBedrockAdapter adversarial / edge cases', () => {
         cacheWriteInputTokens: 20,
       },
     });
-    const adapter = createBedrockAdapter({
-      region: 'us-east-1',
-      pricingStore: pricing,
-      runtimeClient: { send } as never,
-      warmPricingOnCreate: false,
-    });
+    const adapter = mockAdapter(send, { pricingStore: pricing });
 
     const result = await adapter.complete({ prompt: 'hi' });
     expect(result.usage.cachedInputTokens).toBe(40);
@@ -442,17 +403,8 @@ describe('createBedrockAdapter adversarial / edge cases', () => {
   });
 
   it('10. named toolChoice forces a specific Bedrock tool', async () => {
-    const send = vi.fn().mockResolvedValue({
-      output: { message: { role: 'assistant', content: [{ text: 'ok' }] } },
-      stopReason: 'end_turn',
-      usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
-    });
-    const adapter = createBedrockAdapter({
-      region: 'us-east-1',
-      pricingStore: mockPricing(),
-      runtimeClient: { send } as never,
-      warmPricingOnCreate: false,
-    });
+    const send = mockConverseSend();
+    const adapter = mockAdapter(send);
 
     await adapter.complete({
       prompt: 'hi',
@@ -470,17 +422,8 @@ describe('createBedrockAdapter adversarial / edge cases', () => {
   });
 
   it('11. system prompt is sent as Converse system blocks', async () => {
-    const send = vi.fn().mockResolvedValue({
-      output: { message: { role: 'assistant', content: [{ text: 'ok' }] } },
-      stopReason: 'end_turn',
-      usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
-    });
-    const adapter = createBedrockAdapter({
-      region: 'us-east-1',
-      pricingStore: mockPricing(),
-      runtimeClient: { send } as never,
-      warmPricingOnCreate: false,
-    });
+    const send = mockConverseSend();
+    const adapter = mockAdapter(send);
 
     await adapter.complete({ prompt: 'hi', system: 'Be terse.' });
     const system = commandInput(send).system as Array<{ text?: string }>;
@@ -488,17 +431,8 @@ describe('createBedrockAdapter adversarial / edge cases', () => {
   });
 
   it('11b. cache:true adds cachePoint after system and tools for Claude', async () => {
-    const send = vi.fn().mockResolvedValue({
-      output: { message: { role: 'assistant', content: [{ text: 'ok' }] } },
-      stopReason: 'end_turn',
-      usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
-    });
-    const adapter = createBedrockAdapter({
-      region: 'us-east-1',
-      pricingStore: mockPricing(),
-      runtimeClient: { send } as never,
-      warmPricingOnCreate: false,
-    });
+    const send = mockConverseSend();
+    const adapter = mockAdapter(send);
 
     await adapter.complete({
       prompt: 'hi',
@@ -521,17 +455,8 @@ describe('createBedrockAdapter adversarial / edge cases', () => {
   });
 
   it('11c. cache.messages adds cachePoint on the last message', async () => {
-    const send = vi.fn().mockResolvedValue({
-      output: { message: { role: 'assistant', content: [{ text: 'ok' }] } },
-      stopReason: 'end_turn',
-      usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
-    });
-    const adapter = createBedrockAdapter({
-      region: 'us-east-1',
-      pricingStore: mockPricing(),
-      runtimeClient: { send } as never,
-      warmPricingOnCreate: false,
-    });
+    const send = mockConverseSend();
+    const adapter = mockAdapter(send);
 
     await adapter.complete({
       prompt: '',
@@ -558,17 +483,8 @@ describe('createBedrockAdapter adversarial / edge cases', () => {
     // Explicit caching is Preview-only for Claude 3.5 Sonnet v2.
     'anthropic.claude-3-5-sonnet-20241022-v2:0',
   ])('11d. cache marks are skipped for %s', async (model) => {
-    const send = vi.fn().mockResolvedValue({
-      output: { message: { role: 'assistant', content: [{ text: 'ok' }] } },
-      stopReason: 'end_turn',
-      usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
-    });
-    const adapter = createBedrockAdapter({
-      region: 'us-east-1',
-      pricingStore: mockPricing(),
-      runtimeClient: { send } as never,
-      warmPricingOnCreate: false,
-    });
+    const send = mockConverseSend();
+    const adapter = mockAdapter(send);
 
     await adapter.complete({
       prompt: 'hi',
@@ -590,17 +506,14 @@ describe('createBedrockAdapter adversarial / edge cases', () => {
       yield { metadata: { usage: { inputTokens: 5, outputTokens: 3, cacheReadInputTokens: 40 } } };
     }
     const send = vi.fn().mockResolvedValue({ stream: events() });
-    const adapter = createBedrockAdapter({
-      region: 'us-east-1',
-      pricingStore: mockPricing(),
-      runtimeClient: { send } as never,
-      warmPricingOnCreate: false,
-    });
+    const adapter = mockAdapter(send);
 
     const streamed: Array<{ type: string }> = [];
     for await (const event of adapter.stream({
       prompt: 'hi',
       system: 'Cached',
+      maxTokens: 32,
+      temperature: 0,
       model: 'anthropic.claude-sonnet-4-5-20250929-v1:0',
       cache: true,
     })) {
@@ -611,6 +524,7 @@ describe('createBedrockAdapter adversarial / edge cases', () => {
       text?: string;
       cachePoint?: { type?: string };
     }>;
+    expect(commandInput(send).inferenceConfig).toEqual({ maxTokens: 32, temperature: 0 });
     expect(system).toEqual([{ text: 'Cached' }, { cachePoint: { type: 'default' } }]);
     expect(streamed.at(-1)).toMatchObject({ type: 'done', usage: { cachedInputTokens: 40 } });
   });
@@ -621,12 +535,7 @@ describe('createBedrockAdapter adversarial / edge cases', () => {
       stopReason: 'end_turn',
       usage: { inputTokens: 3, outputTokens: 1, totalTokens: 4 },
     });
-    const adapter = createBedrockAdapter({
-      region: 'us-east-1',
-      pricingStore: mockPricing(),
-      runtimeClient: { send } as never,
-      warmPricingOnCreate: false,
-    });
+    const adapter = mockAdapter(send);
 
     // runToolLoop emits one `tool` message per call; Converse requires them in a
     // single user turn (and alternating roles).
@@ -669,17 +578,8 @@ describe('createBedrockAdapter adversarial / edge cases', () => {
   });
 
   it('14. omits toolChoice when auto so models without toolChoice support still work', async () => {
-    const send = vi.fn().mockResolvedValue({
-      output: { message: { role: 'assistant', content: [{ text: 'ok' }] } },
-      stopReason: 'end_turn',
-      usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
-    });
-    const adapter = createBedrockAdapter({
-      region: 'us-east-1',
-      pricingStore: mockPricing(),
-      runtimeClient: { send } as never,
-      warmPricingOnCreate: false,
-    });
+    const send = mockConverseSend();
+    const adapter = mockAdapter(send);
 
     await adapter.complete({
       prompt: 'hi',
@@ -701,12 +601,7 @@ describe('createBedrockAdapter adversarial / edge cases', () => {
       yield { throttlingException: { message: 'Too many requests' } };
     }
     const send = vi.fn().mockResolvedValue({ stream: events() });
-    const adapter = createBedrockAdapter({
-      region: 'us-east-1',
-      pricingStore: mockPricing(),
-      runtimeClient: { send } as never,
-      warmPricingOnCreate: false,
-    });
+    const adapter = mockAdapter(send);
 
     const seen: string[] = [];
     let errorMessage: string | undefined;
@@ -726,12 +621,7 @@ describe('createBedrockAdapter adversarial / edge cases', () => {
       stopReason: 'end_turn',
       usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
     });
-    const adapter = createBedrockAdapter({
-      region: 'us-east-1',
-      pricingStore: pricing,
-      runtimeClient: { send } as never,
-      warmPricingOnCreate: false,
-    });
+    const adapter = mockAdapter(send, { pricingStore: pricing });
 
     const result = await adapter.complete({ prompt: 'hi' });
     // `cost: 0` would beat core's `providerCost ?? calculateModelCost(...)` fallback.
@@ -750,12 +640,7 @@ describe('createBedrockAdapter adversarial / edge cases', () => {
         cacheWriteInputTokens: 20,
       },
     });
-    const adapter = createBedrockAdapter({
-      region: 'us-east-1',
-      pricingStore: mockPricing(),
-      runtimeClient: { send } as never,
-      warmPricingOnCreate: false,
-    });
+    const adapter = mockAdapter(send);
 
     const result = await adapter.complete({ prompt: 'hi' });
     expect(result.usage.totalTokens).toBe(170);
@@ -773,12 +658,7 @@ describe('createBedrockAdapter adversarial / edge cases', () => {
         stopReason: bedrockReason,
         usage: { inputTokens: 1, outputTokens: 0, totalTokens: 1 },
       });
-      const adapter = createBedrockAdapter({
-        region: 'us-east-1',
-        pricingStore: mockPricing(),
-        runtimeClient: { send } as never,
-        warmPricingOnCreate: false,
-      });
+      const adapter = mockAdapter(send);
       const result = await adapter.complete({ prompt: 'hi' });
       expect(result.finishReason).toBe(expected);
     }
@@ -788,12 +668,7 @@ describe('createBedrockAdapter adversarial / edge cases', () => {
     const send = vi.fn().mockResolvedValue({
       body: new TextEncoder().encode(JSON.stringify({ embeddings: [[0.5, 0.6]] })),
     });
-    const adapter = createBedrockAdapter({
-      region: 'us-east-1',
-      pricingStore: mockPricing(0.1, 0),
-      runtimeClient: { send } as never,
-      warmPricingOnCreate: false,
-    });
+    const adapter = mockAdapter(send);
 
     const result = await adapter.embed({ texts: ['hello'], model: 'cohere.embed-english-v3' });
     expect(result.embeddings).toEqual([[0.5, 0.6]]);
@@ -815,12 +690,7 @@ describe('createBedrockAdapter adversarial / edge cases', () => {
         ),
       };
     });
-    const adapter = createBedrockAdapter({
-      region: 'us-east-1',
-      pricingStore: mockPricing(0.1, 0),
-      runtimeClient: { send } as never,
-      warmPricingOnCreate: false,
-    });
+    const adapter = mockAdapter(send);
 
     const texts = Array.from({ length: 100 }, (_, i) => `t-${i}`);
     const result = await adapter.embed({ texts, model: 'cohere.embed-english-v3' });
@@ -845,13 +715,7 @@ describe('createBedrockAdapter adversarial / edge cases', () => {
         ),
       };
     });
-    const adapter = createBedrockAdapter({
-      region: 'us-east-1',
-      pricingStore: mockPricing(0.02, 0),
-      runtimeClient: { send } as never,
-      warmPricingOnCreate: false,
-      embedConcurrency: 5,
-    });
+    const adapter = mockAdapter(send, { embedConcurrency: 5 });
 
     const result = await adapter.embed({ texts: order });
     expect(result.embeddings).toEqual([[0], [1], [2], [3], [4]]);
@@ -861,31 +725,14 @@ describe('createBedrockAdapter adversarial / edge cases', () => {
 
   it('21. sends outputConfig only when structuredOutputs is native', async () => {
     const responseSchema = { type: 'object', properties: { a: { type: 'string' } } };
-    const reply = {
-      output: { message: { role: 'assistant', content: [{ text: '{}' }] } },
-      stopReason: 'end_turn',
-      usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
-    };
-
-    const offSend = vi.fn().mockResolvedValue(reply);
-    const offAdapter = createBedrockAdapter({
-      region: 'us-east-1',
-      pricingStore: mockPricing(),
-      runtimeClient: { send: offSend } as never,
-      warmPricingOnCreate: false,
-    });
+    const offSend = mockConverseSend('{}');
+    const offAdapter = mockAdapter(offSend);
     await offAdapter.complete({ prompt: 'hi', responseFormat: 'json', responseSchema });
     // Default must stay on core's validate-and-repair path.
     expect(commandInput(offSend).outputConfig).toBeUndefined();
 
-    const nativeSend = vi.fn().mockResolvedValue(reply);
-    const nativeAdapter = createBedrockAdapter({
-      region: 'us-east-1',
-      pricingStore: mockPricing(),
-      runtimeClient: { send: nativeSend } as never,
-      warmPricingOnCreate: false,
-      structuredOutputs: 'native',
-    });
+    const nativeSend = mockConverseSend('{}');
+    const nativeAdapter = mockAdapter(nativeSend, { structuredOutputs: 'native' });
     await nativeAdapter.complete({ prompt: 'hi', responseFormat: 'json', responseSchema });
 
     const outputConfig = commandInput(nativeSend).outputConfig as {
@@ -898,19 +745,36 @@ describe('createBedrockAdapter adversarial / edge cases', () => {
     expect(JSON.parse(schema ?? '{}')).toEqual(responseSchema);
   });
 
+  it('propagates caller cancellation to both SDK commands', async () => {
+    const send = mockConverseSend().mockResolvedValueOnce({ stream: [] });
+    const adapter = mockAdapter(send);
+    const controller = new AbortController();
+    const request = { prompt: 'hi', signal: controller.signal };
+    for await (const event of adapter.stream(request)) expect(event.type).toBe('done');
+    await adapter.complete(request);
+    expect(send).toHaveBeenCalledTimes(2);
+    controller.abort('cancelled');
+    for (const [, options] of send.mock.calls) expect(options.abortSignal.reason).toBe('cancelled');
+  });
+
+  it('maps native schema serialization failures before sending either command', async () => {
+    const send = vi.fn();
+    const adapter = mockAdapter(send, { structuredOutputs: 'native' });
+    const responseSchema: Record<string, unknown> = {};
+    responseSchema.self = responseSchema;
+    const request = { prompt: 'hi', responseSchema };
+    await expect(adapter.complete(request)).rejects.toThrow(TypeError);
+    const events = [];
+    for await (const event of adapter.stream(request)) events.push(event);
+    expect(events).toEqual([
+      expect.objectContaining({ type: 'error', cause: expect.any(TypeError) }),
+    ]);
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it('22. native structured outputs defer to the tool transport when core picks it', async () => {
-    const send = vi.fn().mockResolvedValue({
-      output: { message: { role: 'assistant', content: [{ text: '{}' }] } },
-      stopReason: 'end_turn',
-      usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
-    });
-    const adapter = createBedrockAdapter({
-      region: 'us-east-1',
-      pricingStore: mockPricing(),
-      runtimeClient: { send } as never,
-      warmPricingOnCreate: false,
-      structuredOutputs: 'native',
-    });
+    const send = mockConverseSend('{}');
+    const adapter = mockAdapter(send, { structuredOutputs: 'native' });
 
     await adapter.complete({
       prompt: 'hi',
@@ -940,12 +804,7 @@ describe('createBedrockAdapter adversarial / edge cases', () => {
       yield { messageStop: { stopReason: 'tool_use' } };
     }
     const send = vi.fn().mockResolvedValue({ stream: events() });
-    const adapter = createBedrockAdapter({
-      region: 'us-east-1',
-      pricingStore: mockPricing(),
-      runtimeClient: { send } as never,
-      warmPricingOnCreate: false,
-    });
+    const adapter = mockAdapter(send);
 
     let done: { toolCalls?: Array<{ argumentsStatus: string; rawArguments?: string }> } | undefined;
     for await (const ev of adapter.stream({ prompt: 'x' })) {

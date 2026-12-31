@@ -1,12 +1,11 @@
-import type { CapabilityContract } from '@plumbus/core';
 import { capabilityClientFnName, generateClientModule } from '@plumbus/ui';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
-import { z } from 'zod';
+import { describe, it } from 'vitest';
+import { makeCap } from '../../__tests__/capability.js';
 import { generateBrowserExtensionScaffold } from '../scaffold.js';
 
 const STUB_TYPES = `declare module 'wxt' {
@@ -81,18 +80,6 @@ declare const browser: {
 };
 `;
 
-function makeCap(): CapabilityContract {
-  return {
-    name: 'listItems',
-    kind: 'query',
-    domain: 'items',
-    input: z.object({}),
-    output: z.object({ items: z.array(z.string()) }),
-    effects: { data: [], events: [], external: [], ai: false },
-    handler: async () => ({ items: [] }),
-  } as CapabilityContract;
-}
-
 function writeTree(root: string, files: Array<{ path: string; content: string }>): void {
   for (const file of files) {
     const full = join(root, file.path);
@@ -101,25 +88,14 @@ function writeTree(root: string, files: Array<{ path: string; content: string }>
   }
 }
 
-function runTsc(dir: string): string {
+function runTsc(dir: string): void {
   const packageRoot = join(dirname(fileURLToPath(import.meta.url)), '../../..');
   const tscBin = join(packageRoot, '../../node_modules/typescript/bin/tsc');
-  try {
-    execFileSync(process.execPath, [tscBin, '-p', dir], {
-      cwd: dir,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    return '';
-  } catch (err) {
-    const e = err as { stderr?: string; stdout?: string };
-    return [e.stdout, e.stderr].filter(Boolean).join('\n') || String(err);
-  }
+  execFileSync(process.execPath, [tscBin, '-p', dir], { cwd: dir, stdio: 'inherit' });
 }
 
 describe('generated scaffold compiles', { timeout: 30_000 }, () => {
   it('type-checks the cached bearer client in an app without DOM types', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'plumbus-ext-cache-'));
     const capabilities = [makeCap()];
     const flows = [{ name: 'sync', domain: 'items' }];
     const apiBaseUrl = 'https://api.example.com';
@@ -128,6 +104,7 @@ describe('generated scaffold compiles', { timeout: 30_000 }, () => {
       capabilities,
       flows,
     });
+    const dir = mkdtempSync(join(tmpdir(), 'plumbus-ext-cache-'));
     try {
       writeTree(dir, [
         ...shell.filter((file) => file.path === 'src/client/auth.ts'),
@@ -154,7 +131,7 @@ describe('generated scaffold compiles', { timeout: 30_000 }, () => {
           }),
         },
       ]);
-      expect(runTsc(dir)).toBe('');
+      runTsc(dir);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -223,7 +200,7 @@ export async function save(): Promise<null> {
           }),
         },
       ]);
-      expect(runTsc(dir), 'generated scaffold should type-check').toBe('');
+      runTsc(dir);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

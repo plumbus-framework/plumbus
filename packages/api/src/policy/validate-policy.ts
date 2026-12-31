@@ -1,7 +1,7 @@
 import { isApiExposed, type CapabilityContract } from '@plumbus/core';
 import { extractPathParamNames } from '../manifest/path-params.js';
-import { resolveExposure } from '../manifest/resolve.js';
-import type { ApiManifest } from '../manifest/types.js';
+import { indexCapabilities, resolveExposure, type ApiManifest } from '../manifest/index.js';
+import type { ApiPolicy } from './types.js';
 import type { ApiPolicyFinding } from './finding.js';
 
 function getInputFieldNames(cap: CapabilityContract): string[] {
@@ -13,7 +13,16 @@ function getInputFieldNames(cap: CapabilityContract): string[] {
   return [];
 }
 
-const DEFAULT_FORBIDDEN = ['orgId', 'tenantId'];
+export function forbiddenTenantKeys(tenant: NonNullable<ApiPolicy['tenantRouting']>): Set<string> {
+  const params = tenant.forbiddenParams;
+  return new Set([
+    'orgId',
+    'tenantId',
+    ...(params?.path ?? []),
+    ...(params?.query ?? []),
+    ...(params?.body ?? []),
+  ]);
+}
 
 export function validatePolicy(
   manifest: ApiManifest,
@@ -21,7 +30,12 @@ export function validatePolicy(
 ): ApiPolicyFinding[] {
   const findings: ApiPolicyFinding[] = [];
   const policy = manifest.policy;
-  const capMap = new Map(caps.map((c) => [`${c.domain}.${c.name}`, c]));
+  const capMap = indexCapabilities(caps);
+  const tenant = policy?.tenantRouting;
+  const forbidden =
+    tenant?.mode === 'auth-context' && tenant.forbidExplicitTenantInput
+      ? forbiddenTenantKeys(tenant)
+      : undefined;
 
   for (const entry of manifest.expose) {
     const cap = capMap.get(entry.capability);
@@ -71,17 +85,9 @@ export function validatePolicy(
       }
     }
 
-    const tenant = policy.tenantRouting;
-    if (tenant?.mode === 'auth-context' && tenant.forbidExplicitTenantInput) {
-      const forbidden = [
-        ...DEFAULT_FORBIDDEN,
-        ...(tenant.forbiddenParams?.path ?? []),
-        ...(tenant.forbiddenParams?.query ?? []),
-        ...(tenant.forbiddenParams?.body ?? []),
-      ];
-
+    if (forbidden) {
       for (const param of extractPathParamNames(resolved.path)) {
-        if (forbidden.includes(param)) {
+        if (forbidden.has(param)) {
           findings.push({
             code: 'policy.tenant-input-forbidden',
             message: `Tenant/org parameter "${param}" must not appear in path when tenantRouting.mode is auth-context`,
@@ -92,7 +98,7 @@ export function validatePolicy(
       }
 
       for (const field of getInputFieldNames(cap)) {
-        if (forbidden.includes(field)) {
+        if (forbidden.has(field)) {
           findings.push({
             code: 'policy.tenant-input-forbidden',
             message: `Tenant/org field "${field}" must not appear in input when tenantRouting.mode is auth-context`,

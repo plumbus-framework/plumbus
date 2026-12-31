@@ -1,5 +1,11 @@
-import type { AuthContext, ConditionalUpdateResult, ExecutionContext } from '@plumbus/core';
-import { chatPendingActionRepo, type ChatPendingActionRepo } from '../internal/chat-repos.js';
+import type { AuthContext, ExecutionContext } from '@plumbus/core';
+import {
+  chatPendingActionRepo,
+  countSessionTurns,
+  type ChatPendingActionRepo,
+  type ChatSessionRepo,
+  type ChatTurnRepo,
+} from '../internal/chat-repos.js';
 import { runWithConcurrency } from '../internal/concurrency.js';
 import type { ChatPendingActionV2 } from '../session/pending-action-v2.js';
 import type { ChatSourceRef } from '../types/context.js';
@@ -198,19 +204,8 @@ export function assertChatStorageSupported(ctx: ExecutionContext): void {
 
 // ── ctx-backed store (drizzle prod + createTestContext in-memory) ──
 
-type SessionRepo = {
-  findById(id: string): Promise<ChatSessionRow | null>;
-  updateWhere(
-    id: string,
-    predicate: Partial<ChatSessionRow>,
-    updates: Partial<ChatSessionRow>,
-  ): Promise<ConditionalUpdateResult<ChatSessionRow>>;
-};
-type TurnRepo = {
-  create(data: Omit<ChatTurnRow, 'id'> & { id?: string }): Promise<ChatTurnRow>;
-  findMany(query?: Partial<ChatTurnRow>): Promise<ChatTurnRow[]>;
-  count?(query?: Partial<ChatTurnRow>): Promise<number>;
-};
+type SessionRepo = Pick<ChatSessionRepo, 'findById' | 'updateWhere'>;
+type TurnRepo = Pick<ChatTurnRepo, 'create' | 'findMany' | 'count'>;
 
 interface Repos {
   sessions: SessionRepo;
@@ -252,15 +247,32 @@ export function createChatConversationStore(ctx: ExecutionContext): ChatConversa
     return new Date(row.leaseExpiresAt).getTime() > now;
   }
 
+  async function advanceRevision(
+    sessions: SessionRepo,
+    lease: SessionMutationLease,
+    expectedRevision: number,
+  ) {
+    const revision = expectedRevision + 1;
+    const bump = await sessions.updateWhere(
+      lease.sessionId,
+      { revision: expectedRevision, leaseToken: lease.leaseToken },
+      { revision, lastTurnAt: new Date() },
+    );
+    if (!bump.matched) {
+      throw ctx.errors.conflict('Session mutation lost', {
+        code: 'chat.session_busy',
+        sessionId: lease.sessionId,
+      });
+    }
+    return { committedRevision: revision, tenantId: bump.row?.tenantId };
+  }
+
   async function assignOrdinals(
     turns: TurnRepo,
     sessionId: string,
     count: number,
   ): Promise<number[]> {
-    const base =
-      typeof turns.count === 'function'
-        ? await turns.count({ sessionId })
-        : (await turns.findMany({ sessionId })).length;
+    const base = await countSessionTurns(turns, sessionId);
     return Array.from({ length: count }, (_, i) => base + i);
   }
 
@@ -326,25 +338,16 @@ export function createChatConversationStore(ctx: ExecutionContext): ChatConversa
     async commitTurn({ lease, expectedRevision, turns }) {
       return runAtomic(ctx, async (data) => {
         const r = repos(data);
-        const committedRevision = expectedRevision + 1;
-        const bump = await r.sessions.updateWhere(
-          lease.sessionId,
-          { revision: expectedRevision, leaseToken: lease.leaseToken },
-          { revision: committedRevision, lastTurnAt: new Date() },
+        const { committedRevision, tenantId } = await advanceRevision(
+          r.sessions,
+          lease,
+          expectedRevision,
         );
-        if (!bump.matched) {
-          throw ctx.errors.conflict('Session mutation lost', {
-            code: 'chat.session_busy',
-            sessionId: lease.sessionId,
-          });
-        }
         const ordinals = await assignOrdinals(r.turns, lease.sessionId, turns.length);
         for (let i = 0; i < turns.length; i++) {
           const t = turns[i];
           if (!t) continue;
-          await r.turns.create(
-            turnRow(lease.sessionId, ordinals[i] ?? 0, t, ctx, bump.row?.tenantId),
-          );
+          await r.turns.create(turnRow(lease.sessionId, ordinals[i] ?? 0, t, ctx, tenantId));
         }
         return { committedRevision, ordinals };
       });
@@ -354,24 +357,15 @@ export function createChatConversationStore(ctx: ExecutionContext): ChatConversa
     async commitProposal({ lease, expectedRevision, userTurn, assistantTurn, pending }) {
       return runAtomic(ctx, async (data) => {
         const r = repos(data);
-        const committedRevision = expectedRevision + 1;
-        const bump = await r.sessions.updateWhere(
-          lease.sessionId,
-          { revision: expectedRevision, leaseToken: lease.leaseToken },
-          { revision: committedRevision, lastTurnAt: new Date() },
+        const { committedRevision, tenantId } = await advanceRevision(
+          r.sessions,
+          lease,
+          expectedRevision,
         );
-        if (!bump.matched) {
-          throw ctx.errors.conflict('Session mutation lost', {
-            code: 'chat.session_busy',
-            sessionId: lease.sessionId,
-          });
-        }
         const ordinals = await assignOrdinals(r.turns, lease.sessionId, 2);
+        await r.turns.create(turnRow(lease.sessionId, ordinals[0] ?? 0, userTurn, ctx, tenantId));
         await r.turns.create(
-          turnRow(lease.sessionId, ordinals[0] ?? 0, userTurn, ctx, bump.row?.tenantId),
-        );
-        await r.turns.create(
-          turnRow(lease.sessionId, ordinals[1] ?? 1, assistantTurn, ctx, bump.row?.tenantId),
+          turnRow(lease.sessionId, ordinals[1] ?? 1, assistantTurn, ctx, tenantId),
         );
         await r.pending.create(pending);
         return { committedRevision, ordinals, actionId: pending.id };
@@ -452,26 +446,17 @@ export function createChatConversationStore(ctx: ExecutionContext): ChatConversa
             actionId,
           });
         }
-        let committedRevision = expectedRevision;
         if (terminalStatus === 'confirmed' && resumeTurn) {
-          committedRevision = expectedRevision + 1;
-          const bump = await r.sessions.updateWhere(
-            lease.sessionId,
-            { revision: expectedRevision, leaseToken: lease.leaseToken },
-            { revision: committedRevision, lastTurnAt: new Date() },
+          const { committedRevision, tenantId } = await advanceRevision(
+            r.sessions,
+            lease,
+            expectedRevision,
           );
-          if (!bump.matched) {
-            throw ctx.errors.conflict('Session mutation lost', {
-              code: 'chat.session_busy',
-              sessionId: lease.sessionId,
-            });
-          }
           const [ordinal] = await assignOrdinals(r.turns, lease.sessionId, 1);
-          await r.turns.create(
-            turnRow(lease.sessionId, ordinal ?? 0, resumeTurn, ctx, bump.row?.tenantId),
-          );
+          await r.turns.create(turnRow(lease.sessionId, ordinal ?? 0, resumeTurn, ctx, tenantId));
+          return { committedRevision };
         }
-        return { committedRevision };
+        return { committedRevision: expectedRevision };
       });
     },
 
@@ -607,21 +592,14 @@ export function createChatConversationStore(ctx: ExecutionContext): ChatConversa
             actionId: finalizeActionId,
           });
         }
-        const committedRevision = expectedRevision + 1;
-        const bump = await r.sessions.updateWhere(
-          lease.sessionId,
-          { revision: expectedRevision, leaseToken: lease.leaseToken },
-          { revision: committedRevision, lastTurnAt: new Date() },
+        const { committedRevision, tenantId } = await advanceRevision(
+          r.sessions,
+          lease,
+          expectedRevision,
         );
-        if (!bump.matched) {
-          throw ctx.errors.conflict('Session mutation lost', {
-            code: 'chat.session_busy',
-            sessionId: lease.sessionId,
-          });
-        }
         const [ordinal] = await assignOrdinals(r.turns, lease.sessionId, 1);
         await r.turns.create(
-          turnRow(lease.sessionId, ordinal ?? 0, continuationTurn, ctx, bump.row?.tenantId),
+          turnRow(lease.sessionId, ordinal ?? 0, continuationTurn, ctx, tenantId),
         );
         await r.pending.create(newPending);
         return { committedRevision, ordinals: [ordinal ?? 0], actionId: newPending.id };

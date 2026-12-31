@@ -1,6 +1,5 @@
 import type { ApiManifest } from '../manifest/types.js';
-
-const DEFAULT_FORBIDDEN = ['orgId', 'tenantId'];
+import { forbiddenTenantKeys } from '../policy/index.js';
 
 export function collectExplicitTenantViolations(
   manifest: ApiManifest,
@@ -12,26 +11,12 @@ export function collectExplicitTenantViolations(
     return [];
   }
 
-  const forbidden = new Set([
-    ...DEFAULT_FORBIDDEN,
-    ...(tenant.forbiddenParams?.path ?? []),
-    ...(tenant.forbiddenParams?.query ?? []),
-    ...(tenant.forbiddenParams?.body ?? []),
-  ]);
-
-  const violations: string[] = [];
-  for (const key of Object.keys(pathParams)) {
+  const forbidden = forbiddenTenantKeys(tenant);
+  const violations = new Set<string>();
+  for (const key of [...Object.keys(pathParams), ...Object.keys(bodyOrQuery ?? {})]) {
     if (forbidden.has(key)) {
-      violations.push(key);
+      violations.add(key);
     }
   }
-
-  const fields = (bodyOrQuery ?? {}) as Record<string, unknown>;
-  for (const key of Object.keys(fields)) {
-    if (forbidden.has(key)) {
-      violations.push(key);
-    }
-  }
-
-  return [...new Set(violations)];
+  return [...violations];
 }

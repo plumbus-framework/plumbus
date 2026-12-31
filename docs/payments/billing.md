@@ -34,6 +34,8 @@ With `@plumbus/payments-stripe`, `catalog sync` and `catalog check` run with bou
 | `'user'` | Each user (`auth.userId`) | Default: the user, for themselves |
 | `'seller'` | Each connected seller (your sellers pay you, e.g. for premium tools) | Default: `access.sellers` |
 
+An explicit billing owner selects an owner type and ID within the authenticated tenant. A `tenantId` supplied on the owner cannot change that tenant.
+
 A billing customer is created at the provider the first time it subscribes or buys (`PaymentBillingCustomer`), with the tenant in its metadata so webhooks find it. One is kept per test and live mode. If the provider no longer has the saved customer (the app moved to another provider account in the same mode, or a test account was reset), the next purchase or plan checkout makes a new one for the same row and tries once more; the provider reports this with `reason: 'payments_provider_customer_missing'`.
 
 ## The subscription lifecycle

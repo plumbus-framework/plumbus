@@ -1,3 +1,4 @@
+import { resolveVoiceRequestCredential } from '../security/browser-guard.js';
 import { evaluateAccess } from '@plumbus/core/sdk';
 import type { RouteGeneratorConfig } from '@plumbus/core';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
@@ -68,7 +69,7 @@ async function authenticateAdmin(
       body: { error: string } | { error: { code: string; message: string } };
     }
 > {
-  const token = resolveAuthToken(req, cookieNames);
+  const { token } = resolveVoiceRequestCredential(req, cookieNames);
   const auth = await routeConfig.authAdapter.authenticate(token);
   if (!auth) {
     return { ok: false, status: 401, body: { error: 'Unauthorized' } };
@@ -86,24 +87,4 @@ async function authenticateAdmin(
   }
 
   return { ok: true };
-}
-
-function resolveAuthToken(req: FastifyRequest, cookieNames: string[]): string | undefined {
-  const headerToken = req.headers.authorization;
-  if (headerToken) return headerToken;
-
-  const cookieHeader = req.headers.cookie;
-  if (!cookieHeader) return undefined;
-
-  for (const cookieName of cookieNames) {
-    for (const part of cookieHeader.split(';')) {
-      const eq = part.indexOf('=');
-      if (eq < 0) continue;
-      const key = part.slice(0, eq).trim();
-      if (key !== cookieName) continue;
-      return `Bearer ${decodeURIComponent(part.slice(eq + 1).trim())}`;
-    }
-  }
-
-  return undefined;
 }

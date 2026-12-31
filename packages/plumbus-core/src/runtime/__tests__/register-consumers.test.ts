@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { assert, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { EntityRegistry } from '../../data/registry.js';
 import { defineCapability } from '../../define/index.js';
@@ -26,20 +26,23 @@ const jobCap = defineCapability({
   handler: async () => ({ done: true }),
 });
 
-function mockDb(jobRow: Record<string, unknown>) {
+function mockDb(row: Record<string, unknown> | null, rowCount: number | null = 1) {
   const stub = {
     select: vi.fn().mockReturnValue({
       from: vi.fn().mockReturnValue({
         where: vi.fn().mockReturnValue({
-          limit: vi.fn().mockResolvedValue([jobRow]),
+          limit: vi.fn().mockResolvedValue(row ? [row] : []),
         }),
       }),
     }),
-    update: vi.fn().mockReturnValue({
-      set: vi.fn().mockReturnValue({
-        where: vi.fn().mockResolvedValue({ rowCount: 1 }),
-      }),
-    }),
+    update:
+      rowCount === null
+        ? vi.fn()
+        : vi.fn().mockReturnValue({
+            set: vi.fn().mockReturnValue({
+              where: vi.fn().mockResolvedValue({ rowCount }),
+            }),
+          }),
     insert: vi.fn().mockReturnValue({
       values: vi.fn().mockReturnValue({ onConflictDoNothing: vi.fn(async () => {}) }),
     }),
@@ -64,23 +67,7 @@ const eventHandlerCap = defineCapability({
 });
 
 function mockOutboxDb(outboxRow: Record<string, unknown> | null) {
-  const stub = {
-    select: vi.fn().mockReturnValue({
-      from: vi.fn().mockReturnValue({
-        where: vi.fn().mockReturnValue({
-          limit: vi.fn().mockResolvedValue(outboxRow ? [outboxRow] : []),
-        }),
-      }),
-    }),
-    insert: vi.fn().mockReturnValue({
-      values: vi.fn().mockReturnValue({ onConflictDoNothing: vi.fn(async () => {}) }),
-    }),
-    update: vi.fn(),
-    delete: vi.fn(),
-    execute: vi.fn(),
-    transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn(stub)),
-  };
-  return stub as never;
+  return mockDb(outboxRow, null);
 }
 
 describe('event handler consumer IDs', () => {
@@ -198,26 +185,34 @@ it.each([
   expect(charge).toHaveBeenCalledTimes(1);
 });
 
+function registerEventHandler(
+  cap: Parameters<CapabilityRegistry['register']>[0],
+  onCapabilityError?: RegisterCapabilityConsumersOptions['onCapabilityError'],
+  row: Record<string, unknown> | null = { tenantId: 'tenant-db', eventType: 'order.placed' },
+) {
+  const capabilities = new CapabilityRegistry();
+  capabilities.register(cap);
+  const consumers = new ConsumerRegistry();
+  const db = mockOutboxDb(row);
+  registerCapabilityConsumers({
+    capabilities,
+    consumers,
+    events: new EventRegistry(),
+    entities: new EntityRegistry(),
+    db,
+    config: { environment: 'test' } as never,
+    onCapabilityError,
+  });
+  const consumer = consumers.getById('onOrderPlaced');
+  assert.isDefined(consumer);
+  return { handler: consumer.handler, db };
+}
+
 describe('registerCapabilityConsumers eventHandler tenant binding', () => {
   it('rejects delivery when outbox row is missing (fail closed)', async () => {
-    const capabilities = new CapabilityRegistry();
-    capabilities.register(eventHandlerCap);
-    const consumers = new ConsumerRegistry();
-    const entities = new EntityRegistry();
-    const events = new EventRegistry();
-
-    registerCapabilityConsumers({
-      capabilities,
-      consumers,
-      events,
-      entities,
-      db: mockOutboxDb(null),
-      config: { environment: 'test' } as never,
-    });
-
-    const consumer = consumers.getById('onOrderPlaced');
+    const { handler } = registerEventHandler(eventHandlerCap, undefined, null);
     await expect(
-      consumer?.handler({
+      handler({
         id: 'forged-1',
         eventType: 'order.placed',
         version: '1',
@@ -231,24 +226,9 @@ describe('registerCapabilityConsumers eventHandler tenant binding', () => {
   });
 
   it('allows trusted ops replay without outbox row when tenant is present', async () => {
-    const capabilities = new CapabilityRegistry();
-    capabilities.register(eventHandlerCap);
-    const consumers = new ConsumerRegistry();
-    const entities = new EntityRegistry();
-    const events = new EventRegistry();
-
-    registerCapabilityConsumers({
-      capabilities,
-      consumers,
-      events,
-      entities,
-      db: mockOutboxDb(null),
-      config: { environment: 'test' } as never,
-    });
-
-    const consumer = consumers.getById('onOrderPlaced');
+    const { handler } = registerEventHandler(eventHandlerCap, undefined, null);
     await expect(
-      consumer?.handler({
+      handler({
         id: 'dlq-retry-1',
         eventType: 'order.placed',
         version: '1',
@@ -262,46 +242,47 @@ describe('registerCapabilityConsumers eventHandler tenant binding', () => {
   });
 
   it('uses outbox tenant when row exists', async () => {
-    const capabilities = new CapabilityRegistry();
-    capabilities.register(eventHandlerCap);
-    const consumers = new ConsumerRegistry();
-    const entities = new EntityRegistry();
-    const events = new EventRegistry();
-
-    registerCapabilityConsumers({
-      capabilities,
-      consumers,
-      events,
-      entities,
-      db: mockOutboxDb({ tenantId: 'tenant-db', eventType: 'order.placed' }),
-      config: { environment: 'test' } as never,
-    });
-
-    const consumer = consumers.getById('onOrderPlaced');
-    await consumer?.handler({
+    const run = vi.fn(eventHandlerCap.handler);
+    const { handler } = registerEventHandler({ ...eventHandlerCap, handler: run });
+    await handler({
       id: 'evt-1',
       eventType: 'order.placed',
       version: '1',
       occurredAt: new Date(),
       actor: 'system',
-      tenantId: 'tenant-db',
       correlationId: 'c1',
       payload: { orderId: 'o1' },
     });
+    expect(run.mock.calls[0]?.[0].auth.tenantId).toBe('tenant-db');
   });
 });
 
 describe('registerCapabilityConsumers job security', () => {
-  it('uses auth snapshot from DB and ignores queue payload auth', async () => {
+  function registerJob(
+    row: Record<string, unknown>,
+    rowCount = 1,
+    queue?: { visibilityTimeoutSec: number },
+  ) {
     const capabilities = new CapabilityRegistry();
-    capabilities.register(jobCap);
+    const run = vi.fn(jobCap.handler);
+    capabilities.register({ ...jobCap, handler: run });
     const consumers = new ConsumerRegistry();
-    const entities = new EntityRegistry();
-    entities.registerAll([]);
-    const events = new EventRegistry();
-    events.registerAll([]);
+    const db = mockDb(row, rowCount);
+    registerCapabilityConsumers({
+      capabilities,
+      consumers,
+      events: new EventRegistry(),
+      entities: new EntityRegistry(),
+      db,
+      config: { environment: 'test', queue } as never,
+    });
+    const consumer = consumers.getById('job:ops:syncData');
+    assert.isDefined(consumer);
+    return { consumer, db, run };
+  }
 
-    const db = mockDb({
+  it('uses auth snapshot from DB and ignores queue payload auth', async () => {
+    const { consumer, db, run } = registerJob({
       id: '00000000-0000-4000-8000-000000000001',
       capabilityDomain: 'ops',
       capabilityName: 'syncData',
@@ -317,19 +298,7 @@ describe('registerCapabilityConsumers job security', () => {
       tenantId: 'tenant-a',
     });
 
-    registerCapabilityConsumers({
-      capabilities,
-      consumers,
-      events,
-      entities,
-      db,
-      config: { environment: 'test' } as never,
-    });
-
-    const consumer = consumers.getById('job:ops:syncData');
-    expect(consumer).toBeDefined();
-
-    await consumer?.handler({
+    await consumer.handler({
       id: 'env-1',
       eventType: 'job.ops.syncData',
       version: '1',
@@ -353,47 +322,34 @@ describe('registerCapabilityConsumers job security', () => {
     });
 
     expect(db.update).toHaveBeenCalled();
+    expect(run.mock.calls[0]?.[0].auth).toMatchObject({
+      userId: 'real-user',
+      tenantId: 'tenant-a',
+      provider: 'db',
+    });
   });
 
   it('throws when markRunning loses claim so the worker retries delivery', async () => {
-    const capabilities = new CapabilityRegistry();
-    capabilities.register(jobCap);
-    const consumers = new ConsumerRegistry();
-    const entities = new EntityRegistry();
-    const events = new EventRegistry();
-
-    const db = mockDb({
-      id: '00000000-0000-4000-8000-000000000002',
-      capabilityDomain: 'ops',
-      capabilityName: 'syncData',
-      status: JobExecutionStatus.Running,
-      startedAt: new Date(),
-      inputJson: { id: 'x' },
-      authSnapshotJson: {
-        userId: 'u',
-        roles: [],
-        scopes: [],
-        provider: 'test',
+    const { consumer } = registerJob(
+      {
+        id: '00000000-0000-4000-8000-000000000002',
+        capabilityDomain: 'ops',
+        capabilityName: 'syncData',
+        status: JobExecutionStatus.Running,
+        startedAt: new Date(),
+        inputJson: { id: 'x' },
+        authSnapshotJson: {
+          userId: 'u',
+          roles: [],
+          scopes: [],
+          provider: 'test',
+        },
       },
-    });
-    db.update = vi.fn().mockReturnValue({
-      set: vi.fn().mockReturnValue({
-        where: vi.fn().mockResolvedValue({ rowCount: 0 }),
-      }),
-    });
-
-    registerCapabilityConsumers({
-      capabilities,
-      consumers,
-      events,
-      entities,
-      db,
-      config: { environment: 'test', queue: { visibilityTimeoutSec: 30 } } as never,
-    });
-
-    const consumer = consumers.getById('job:ops:syncData');
+      0,
+      { visibilityTimeoutSec: 30 },
+    );
     await expect(
-      consumer?.handler({
+      consumer.handler({
         id: 'env-2',
         eventType: 'job.ops.syncData',
         version: '1',
@@ -411,42 +367,24 @@ describe('registerCapabilityConsumers job security', () => {
   });
 
   it('acks duplicate delivery when job is already terminal', async () => {
-    const capabilities = new CapabilityRegistry();
-    capabilities.register(jobCap);
-    const consumers = new ConsumerRegistry();
-    const entities = new EntityRegistry();
-    const events = new EventRegistry();
-
-    const db = mockDb({
-      id: '00000000-0000-4000-8000-000000000003',
-      capabilityDomain: 'ops',
-      capabilityName: 'syncData',
-      status: JobExecutionStatus.Completed,
-      inputJson: { id: 'x' },
-      authSnapshotJson: {
-        userId: 'u',
-        roles: [],
-        scopes: [],
-        provider: 'test',
+    const { consumer, db, run } = registerJob(
+      {
+        id: '00000000-0000-4000-8000-000000000003',
+        capabilityDomain: 'ops',
+        capabilityName: 'syncData',
+        status: JobExecutionStatus.Completed,
+        inputJson: { id: 'x' },
+        authSnapshotJson: {
+          userId: 'u',
+          roles: [],
+          scopes: [],
+          provider: 'test',
+        },
       },
-    });
-    db.update = vi.fn().mockReturnValue({
-      set: vi.fn().mockReturnValue({
-        where: vi.fn().mockResolvedValue({ rowCount: 0 }),
-      }),
-    });
-
-    registerCapabilityConsumers({
-      capabilities,
-      consumers,
-      events,
-      entities,
-      db,
-      config: { environment: 'test', queue: { visibilityTimeoutSec: 30 } } as never,
-    });
-
-    const consumer = consumers.getById('job:ops:syncData');
-    await consumer?.handler({
+      0,
+      { visibilityTimeoutSec: 30 },
+    );
+    await consumer.handler({
       id: 'env-3',
       eventType: 'job.ops.syncData',
       version: '1',
@@ -462,6 +400,7 @@ describe('registerCapabilityConsumers job security', () => {
     });
 
     expect(db.update).toHaveBeenCalledTimes(1);
+    expect(run).not.toHaveBeenCalled();
   });
 
   it('claims and executes a queued job in 1 DB RTT via RETURNING without calling select', async () => {
@@ -695,29 +634,14 @@ describe('registerCapabilityConsumers job security', () => {
 
 describe('registerCapabilityConsumers onCapabilityError', () => {
   const failingEventHandlerCap = defineCapability({
-    name: 'onOrderPlaced',
-    domain: 'orders',
-    kind: 'eventHandler',
-    description: 'Handle order placed',
-    trigger: { event: 'order.placed' },
-    input: z.object({ orderId: z.string() }),
-    output: z.object({ ok: z.boolean() }),
-    access: { public: true },
-    effects: { data: [], events: [], external: [] },
+    ...eventHandlerCap,
     handler: async (ctx) => {
       throw ctx.errors.conflict('Already handled', { key: 'k1' });
     },
   });
 
   const failingJobCap = defineCapability({
-    name: 'syncData',
-    domain: 'ops',
-    kind: 'job',
-    description: 'Sync data',
-    input: z.object({ id: z.string() }),
-    output: z.object({ done: z.boolean() }),
-    access: { public: true },
-    effects: { data: [], events: [], external: [] },
+    ...jobCap,
     handler: async (ctx) => {
       throw ctx.errors.conflict('Already synced');
     },
@@ -734,31 +658,11 @@ describe('registerCapabilityConsumers onCapabilityError', () => {
     payload,
   });
 
-  function registerEventHandler(
-    cap: Parameters<CapabilityRegistry['register']>[0],
-    onCapabilityError: NonNullable<RegisterCapabilityConsumersOptions['onCapabilityError']>,
-  ) {
-    const capabilities = new CapabilityRegistry();
-    capabilities.register(cap);
-    const consumers = new ConsumerRegistry();
-    const db = mockOutboxDb({ tenantId: 'tenant-db', eventType: 'order.placed' });
-    registerCapabilityConsumers({
-      capabilities,
-      consumers,
-      events: new EventRegistry(),
-      entities: new EntityRegistry(),
-      db,
-      config: { environment: 'test' } as never,
-      onCapabilityError,
-    });
-    return { handler: consumers.getById('onOrderPlaced')?.handler, db };
-  }
-
   it('fires with source event when an event handler fails, then throws for retry', async () => {
     const onCapabilityError = vi.fn();
     const { handler, db } = registerEventHandler(failingEventHandlerCap, onCapabilityError);
 
-    await expect(handler?.(delivery({ orderId: 'o1' }))).rejects.toThrow('Already handled');
+    await expect(handler(delivery({ orderId: 'o1' }))).rejects.toThrow('Already handled');
 
     expect(onCapabilityError).toHaveBeenCalledTimes(1);
     expect(onCapabilityError).toHaveBeenCalledWith({
@@ -788,7 +692,7 @@ describe('registerCapabilityConsumers onCapabilityError', () => {
       },
       vi.fn(),
     );
-    await handler?.(delivery({ orderId: 'o1' }));
+    await handler(delivery({ orderId: 'o1' }));
     expect(received).toEqual(['order:o1']);
     expect(transform).toHaveBeenCalledTimes(1);
   });
@@ -797,8 +701,8 @@ describe('registerCapabilityConsumers onCapabilityError', () => {
     const onCapabilityError = vi.fn();
     const { handler } = registerEventHandler(eventHandlerCap, onCapabilityError);
 
-    await handler?.(delivery({ orderId: 'o1' }));
-    await expect(handler?.(delivery({}))).rejects.toThrow('Event payload validation failed');
+    await handler(delivery({ orderId: 'o1' }));
+    await expect(handler(delivery({}))).rejects.toThrow('Event payload validation failed');
 
     expect(onCapabilityError).not.toHaveBeenCalled();
   });
@@ -815,7 +719,7 @@ describe('registerCapabilityConsumers onCapabilityError', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const { handler } = registerEventHandler(failingEventHandlerCap, hook);
 
-    await expect(handler?.(delivery({ orderId: 'o1' }))).rejects.toThrow('Already handled');
+    await expect(handler(delivery({ orderId: 'o1' }))).rejects.toThrow('Already handled');
 
     await vi.waitFor(() =>
       expect(warn).toHaveBeenCalledWith('[plumbus] Hook "onCapabilityError" failed: hook down'),
@@ -932,13 +836,14 @@ describe('registerCapabilityConsumers — abandonment at worker shutdown', () =>
     };
   }
 
-  function trackingDb(row: Record<string, unknown>) {
+  function trackingDb(row: Record<string, unknown>, resultCount = 1) {
     const sets: Record<string, unknown>[] = [];
     const db = mockDb(row) as any;
     db.update = vi.fn().mockReturnValue({
       set: vi.fn().mockImplementation((values: Record<string, unknown>) => {
         sets.push(values);
-        return { where: vi.fn().mockResolvedValue({ rowCount: 1 }) };
+        const rowCount = values.status === JobExecutionStatus.Running ? 1 : resultCount;
+        return { where: vi.fn().mockResolvedValue({ rowCount }) };
       }),
     });
     return { db, sets };
@@ -1054,22 +959,8 @@ describe('registerCapabilityConsumers — abandonment at worker shutdown', () =>
     expect(sets[1]).toMatchObject({ startedAt: null });
   });
 
-  function fencedOutDb(row: Record<string, unknown>) {
-    // The claim applies; the result write matches no row (another delivery reclaimed the job).
-    const sets: Record<string, unknown>[] = [];
-    const db = mockDb(row) as any;
-    db.update = vi.fn().mockReturnValue({
-      set: vi.fn().mockImplementation((values: Record<string, unknown>) => {
-        sets.push(values);
-        const rowCount = values.status === JobExecutionStatus.Running ? 1 : 0;
-        return { where: vi.fn().mockResolvedValue({ rowCount }) };
-      }),
-    });
-    return { db, sets };
-  }
-
   it('a stale holder whose result is fenced out fires no completion hook and is acknowledged', async () => {
-    const { db } = fencedOutDb(jobRow('00000000-0000-4000-8000-000000000008'));
+    const { db } = trackingDb(jobRow('00000000-0000-4000-8000-000000000008'), 0);
     const { consumer, onMcpJobComplete, onCapabilityError } = register(
       async () => ({ done: true }),
       db,
@@ -1084,38 +975,10 @@ describe('registerCapabilityConsumers — abandonment at worker shutdown', () =>
   });
 
   it('a stale holder whose failure is fenced out fires no completion hook and is not retried', async () => {
-    const { db } = fencedOutDb(jobRow('00000000-0000-4000-8000-000000000009'));
-    const capabilities = new CapabilityRegistry();
-    capabilities.register(
-      defineCapability({
-        name: 'slowJob',
-        domain: 'ops',
-        kind: 'job',
-        description: 'Slow job',
-        input: z.object({ id: z.string() }),
-        output: z.object({ done: z.boolean() }),
-        access: { public: true },
-        effects: { data: [], events: [], external: [] },
-        handler: async (ctx) => {
-          throw ctx.errors.conflict('boom');
-        },
-      }),
-    );
-    const consumers = new ConsumerRegistry();
-    const onMcpJobComplete = vi.fn(async () => {});
-    const onCapabilityError = vi.fn();
-    registerCapabilityConsumers({
-      capabilities,
-      consumers,
-      events: new EventRegistry(),
-      entities: new EntityRegistry(),
-      db: db as never,
-      config: { environment: 'test', queue: { visibilityTimeoutSec: 30 } } as never,
-      onMcpJobComplete,
-      onCapabilityError,
-    });
-    const consumer = consumers.getById('job:ops:slowJob');
-    if (!consumer) throw new Error('job consumer not registered');
+    const { db } = trackingDb(jobRow('00000000-0000-4000-8000-000000000009'), 0);
+    const { consumer, onMcpJobComplete, onCapabilityError } = register(async (ctx) => {
+      throw ctx.errors.conflict('boom');
+    }, db);
     await expect(
       consumer.handler(jobEnvelope('00000000-0000-4000-8000-000000000009') as never, {
         signal: new AbortController().signal,

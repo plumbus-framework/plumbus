@@ -1,15 +1,13 @@
-import { assertPathSegment, resolveGeneratedPath } from '../scaffold-validation.js';
 // ── plumbus mcp ──
 // Expose MCP-exposed capabilities over stdio or HTTP.
 
 import type { Command } from 'commander';
-import { CapabilityRegistry } from '../../execution/capability-registry.js';
-import { buildMcpManifest, isMcpExposed, renderSkillFile } from '../../mcp/index.js';
+import { isMcpExposed } from '../../mcp/index.js';
+import { collectMcpTools, writeMcpArtifacts } from '../mcp-artifacts.js';
 import { buildMcpServeContext } from '../mcp-serve-context.js';
 import { discoverResources } from '../discover.js';
-import * as path from 'node:path';
 import { z } from 'zod';
-import { info, resolvePath, success, toKebabCase, warn, writeFile } from '../utils.js';
+import { info, resolvePath, success, warn } from '../utils.js';
 
 export interface McpServeOptions {
   stdio?: boolean;
@@ -222,7 +220,7 @@ export function registerMcpCommand(program: Command): void {
 
       // HTTP-only settings: never validated (or able to break startup) for stdio.
       let hardening: McpHttpHardeningOptions = {};
-      if (useHttp && !useStdio) {
+      if (!useStdio) {
         const resolved = resolveMcpHttpHardening(opts);
         if (!resolved.ok) {
           console.error(resolved.message);
@@ -269,47 +267,45 @@ export function registerMcpCommand(program: Command): void {
         return;
       }
 
-      if (useHttp) {
-        const port = parseInt(opts.port ?? '3001', 10);
-        const host = opts.host ?? '0.0.0.0';
-        const support = checkMcpHttpHardeningSupport(
-          runtime as { MCP_REQUEST_GUARD_VERSION?: unknown },
-          hardening,
-        );
-        if (!support.ok) {
-          console.error(support.message);
-          await shutdown();
-          process.exit(1);
-        }
-        // `config` is accepted by every 0.7.x.
-        const { close } = await runtime.startHttpServer({
-          config: mcpConfig,
-          port,
-          host,
-          ...hardening,
-        });
-        if (!support.value.guarded) {
-          warn(
-            'The installed @plumbus/mcp has no Host/Origin guard (DNS-rebinding protection). ' +
-              'Upgrade it: pnpm add @plumbus/mcp@latest',
-          );
-        } else if (!hardening.allowedHosts) {
-          info(
-            'Host check: without --allowed-host, browser pages that address this server by an ' +
-              'unknown name over loopback are refused (DNS rebinding); other clients are served ' +
-              'on any Host. Set --allowed-host (or PLUMBUS_MCP_ALLOWED_HOSTS) to restrict names.',
-          );
-        }
-        success(`MCP HTTP server listening on http://${host}:${port}/mcp`);
-        info(`Discovery: http://${host}:${port}/mcp/discovery`);
-        const stop = async (): Promise<void> => {
-          await close();
-          await shutdown();
-        };
-        process.on('SIGINT', () => {
-          void stop().then(() => process.exit(0));
-        });
+      const port = parseInt(opts.port ?? '3001', 10);
+      const host = opts.host ?? '0.0.0.0';
+      const support = checkMcpHttpHardeningSupport(
+        runtime as { MCP_REQUEST_GUARD_VERSION?: unknown },
+        hardening,
+      );
+      if (!support.ok) {
+        console.error(support.message);
+        await shutdown();
+        process.exit(1);
       }
+      // `config` is accepted by every 0.7.x.
+      const { close } = await runtime.startHttpServer({
+        config: mcpConfig,
+        port,
+        host,
+        ...hardening,
+      });
+      if (!support.value.guarded) {
+        warn(
+          'The installed @plumbus/mcp has no Host/Origin guard (DNS-rebinding protection). ' +
+            'Upgrade it: pnpm add @plumbus/mcp@latest',
+        );
+      } else if (!hardening.allowedHosts) {
+        info(
+          'Host check: without --allowed-host, browser pages that address this server by an ' +
+            'unknown name over loopback are refused (DNS rebinding); other clients are served ' +
+            'on any Host. Set --allowed-host (or PLUMBUS_MCP_ALLOWED_HOSTS) to restrict names.',
+        );
+      }
+      success(`MCP HTTP server listening on http://${host}:${port}/mcp`);
+      info(`Discovery: http://${host}:${port}/mcp/discovery`);
+      const stop = async (): Promise<void> => {
+        await close();
+        await shutdown();
+      };
+      process.on('SIGINT', () => {
+        void stop().then(() => process.exit(0));
+      });
     });
 
   mcp
@@ -318,26 +314,7 @@ export function registerMcpCommand(program: Command): void {
     .action(async () => {
       const outputDir = resolvePath('.plumbus', 'generated');
       const resources = await discoverResources();
-      const registry = new CapabilityRegistry();
-      for (const cap of resources.capabilities) {
-        if (isMcpExposed(cap)) {
-          registry.register(cap);
-        }
-      }
-      const manifest = buildMcpManifest(registry);
-      writeFile(path.join(outputDir, 'mcp-manifest.json'), JSON.stringify(manifest, null, 2));
-      const generated: string[] = ['mcp-manifest.json'];
-      for (const cap of resources.capabilities.filter(isMcpExposed)) {
-        assertPathSegment(cap.domain);
-        assertPathSegment(cap.name);
-        const skillDir = path.join(outputDir, 'skills', cap.domain);
-        const skillPath = resolveGeneratedPath(
-          outputDir,
-          path.relative(outputDir, path.join(skillDir, `${toKebabCase(cap.name)}.md`)),
-        );
-        writeFile(skillPath, renderSkillFile(cap));
-        generated.push(path.join('skills', cap.domain, `${toKebabCase(cap.name)}.md`));
-      }
+      const generated = writeMcpArtifacts(outputDir, resources.capabilities);
       success(`Generated ${generated.length} MCP artifact(s) under .plumbus/generated/`);
     });
 
@@ -346,13 +323,7 @@ export function registerMcpCommand(program: Command): void {
     .description('List MCP-exposed tools from the current app contracts')
     .action(async () => {
       const resources = await discoverResources();
-      const registry = new CapabilityRegistry();
-      for (const cap of resources.capabilities) {
-        if (isMcpExposed(cap)) {
-          registry.register(cap);
-        }
-      }
-      const manifest = buildMcpManifest(registry);
+      const { manifest } = collectMcpTools(resources.capabilities);
       if (manifest.tools.length === 0) {
         warn('No MCP-exposed capabilities found');
         return;

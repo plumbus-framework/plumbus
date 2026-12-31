@@ -1,4 +1,3 @@
-import type { AuthContext } from '@plumbus/core';
 import type { ChatPendingActionV2 } from '../session/pending-action-v2.js';
 import type {
   AcquireSessionMutationResult,
@@ -137,7 +136,7 @@ export function createInMemoryChatConversationStore(seed: {
       const row = pending.get(actionId);
       if (!row) return { outcome: 'not_found' };
       const s = sessions.get(row.sessionId);
-      if (!s || s.userId !== (owner as AuthContext).userId || s.chatName !== chatName) {
+      if (!s || s.userId !== owner.userId || s.chatName !== chatName) {
         return { outcome: 'not_found' };
       }
       if (row.inputSchemaHash !== inputSchemaHash || row.toolBindingHash !== toolBindingHash) {

@@ -5,7 +5,8 @@ import type { Command } from 'commander';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
-  detectMonorepoLayout,
+  detectLegacyArtifacts,
+  resolveFrontendDir,
   info,
   migrateUiLegacyStructure,
   resolvePath,
@@ -15,39 +16,6 @@ import {
 
 export interface UpgradeOptions {
   dryRun?: boolean;
-}
-
-/** Resolve the frontend directory for migration */
-function resolveFrontendDir(): string | undefined {
-  const layout = detectMonorepoLayout();
-  if (layout.isMonorepo && layout.frontendDir && fs.existsSync(layout.frontendDir)) {
-    return layout.frontendDir;
-  }
-  // Single-project: check for Next.js markers in CWD
-  const cwd = process.cwd();
-  if (
-    fs.existsSync(path.join(cwd, 'next.config.ts')) ||
-    fs.existsSync(path.join(cwd, 'next.config.js')) ||
-    fs.existsSync(path.join(cwd, 'next.config.mjs'))
-  ) {
-    return cwd;
-  }
-  return undefined;
-}
-
-/** Check for stale legacy artifacts without modifying them */
-function detectLegacyArtifacts(frontendDir: string): string[] {
-  const stale: string[] = [];
-  if (fs.existsSync(path.join(frontendDir, 'generated'))) {
-    stale.push('generated/');
-  }
-  if (fs.existsSync(path.join(frontendDir, 'middleware.ts'))) {
-    stale.push('middleware.ts');
-  }
-  if (fs.existsSync(path.join(frontendDir, 'app', 'api', 'plumbus', '[...path]', 'route.ts'))) {
-    stale.push('app/api/plumbus/[...path]/route.ts');
-  }
-  return stale;
 }
 
 /** Report version information for @plumbus/ui and its bundled deps */

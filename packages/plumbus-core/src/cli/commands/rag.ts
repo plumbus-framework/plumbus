@@ -23,11 +23,6 @@ export interface RagIngestOptions {
   json?: boolean;
 }
 
-/** Read file content for ingestion */
-export function readDocumentContent(filePath: string): string {
-  return fs.readFileSync(filePath, 'utf-8');
-}
-
 /** Validate that a path exists and is a file */
 export function validateFilePath(filePath: string): boolean {
   return fs.existsSync(filePath) && fs.statSync(filePath).isFile();
@@ -125,7 +120,7 @@ export function registerRagCommand(program: Command): void {
         if (!validateFilePath(resolved))
           throw new DataValidationError(`File not found: ${resolved}`);
         const provider = await loadIngestProvider();
-        const content = readDocumentContent(resolved);
+        const content = fs.readFileSync(resolved, 'utf-8');
         if (!content.trim()) throw new DataValidationError('Cannot ingest an empty document');
         const source = opts.source ?? docPath;
         const vectorStore = await loadIngestStore();

@@ -1,4 +1,5 @@
 import type { VoiceEvent } from '@plumbus/voice/provider-kit';
+import { agentAudioTrackName } from '../audio-track.js';
 
 const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 
@@ -8,32 +9,13 @@ export const CLIENT_AGENT_AUDIO_FORMAT = {
   format: 'pcm16' as const,
 };
 
-export const DEFAULT_AGENT_AUDIO_TRACK_NAME = 'agent-voice';
-
-const VOICE_EVENT_TYPES = new Set<VoiceEvent['type']>([
-  'session.hello',
-  'session.ready',
-  'stt.partial',
-  'stt.final',
-  'agent.state',
-  'agent.tone',
-  'assistant.delta',
-  'tts.speak',
-  'turn.started',
-  'turn.completed',
-  'turn.interrupted',
-  'turn.failed',
-  'error',
-]);
+export { DEFAULT_AGENT_AUDIO_TRACK_NAME } from '../audio-track.js';
 
 export function resolveAgentAudioTrackName(metadata: {
   agentAudioTrackName?: string;
   audioTrackName?: string;
 }): string {
-  const configured = metadata.agentAudioTrackName ?? metadata.audioTrackName;
-  return typeof configured === 'string' && configured.length > 0
-    ? configured
-    : DEFAULT_AGENT_AUDIO_TRACK_NAME;
+  return agentAudioTrackName(metadata.agentAudioTrackName ?? metadata.audioTrackName);
 }
 
 const textDecoder = new TextDecoder();
@@ -53,11 +35,6 @@ export function parseLiveKitVoiceDataPayload(payload: Uint8Array): unknown {
 export function coerceVoiceEvent(value: unknown): VoiceEvent | Record<string, unknown> {
   if (typeof value !== 'object' || value === null) {
     return { type: 'error', code: 'voice.invalid_message', message: 'Expected JSON object' };
-  }
-
-  const type = (value as { type?: unknown }).type;
-  if (typeof type === 'string' && VOICE_EVENT_TYPES.has(type as VoiceEvent['type'])) {
-    return value as VoiceEvent;
   }
 
   return value as Record<string, unknown>;

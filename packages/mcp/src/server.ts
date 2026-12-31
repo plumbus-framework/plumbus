@@ -46,7 +46,6 @@ import {
 } from './server-identity.js';
 import {
   abandonSessionBindings,
-  configureTaskSessionBindingsForTests,
   dropTaskBinding,
   getTaskSessionBindingStats,
   isTaskVisibleToSession,
@@ -80,23 +79,10 @@ const PACKAGE_VERSION: string = (() => {
   }
 })();
 
-/**
- * Maps active taskId → its AbortController for cooperative cancellation.
- *
- * Known limitation: module-scope shared across every `createMcpServer(...)`
- * instance in the process. Acceptable for the single-process / pinned-LB
- * topology that is currently the only supported deployment. Multi-instance
- * servers must add a per-`Server` registry (passed via closure or attached
- * to the Server object) — tracked as a follow-up; do NOT change in this plan.
- */
+// Stateless requests create fresh servers. Cancellation must reach the process holding the controller.
 const taskAbortRegistry = new Map<string, AbortController>();
 
 export { MAX_LIVE_TASKS_PER_SESSION } from './tasks/session-binding.js';
-
-/** @internal Test hook: lower the per-session task cap (`undefined` restores the default). */
-export function setMcpMaxLiveTasksPerSessionForTests(value: number | undefined): void {
-  configureTaskSessionBindingsForTests({ maxPerSession: value });
-}
 
 /**
  * Durable session binding written on the task row when
@@ -232,7 +218,7 @@ function countToolInputElements(value: unknown, max: number): number {
 /** Default in-memory store per config object, so every HTTP session of one server shares it. */
 const defaultIdempotencyStores = new WeakMap<McpServerConfig, IdempotencyStore>();
 
-function resolveIdempotencyStore(config: McpServerConfig): IdempotencyStore {
+export function resolveIdempotencyStore(config: McpServerConfig): IdempotencyStore {
   if (config.idempotencyStore) return config.idempotencyStore;
   let store = defaultIdempotencyStores.get(config);
   if (!store) {
@@ -240,19 +226,6 @@ function resolveIdempotencyStore(config: McpServerConfig): IdempotencyStore {
     defaultIdempotencyStores.set(config, store);
   }
   return store;
-}
-
-/**
- * Pin the default idempotency store on `config`: returns `config` unchanged when it already
- * has a store, else a copy carrying the one in-memory store resolved for `config` (the same
- * store on every call with the same object). Transports that derive per-request configs
- * (stateless HTTP spreads a new config per request) call this at each derivation, so every
- * request shares one store (a retried key replays instead of running twice) while fields of
- * the caller's config object are still read live.
- */
-export function withResolvedIdempotencyStore(config: McpServerConfig): McpServerConfig {
-  if (config.idempotencyStore) return config;
-  return { ...config, idempotencyStore: resolveIdempotencyStore(config) };
 }
 
 let inMemoryIdempotencyProductionWarned = false;
@@ -722,23 +695,11 @@ export function createMcpServer(
           };
         } catch (err) {
           ctx.logger.error('MCP job dispatch failed', { error: err });
-          await markStatus(taskCtx, taskId, 'failed', {
-            errorJson: {
-              code: 'dispatch_failed',
-              message: 'An internal error occurred',
-            },
-          }).catch(() => {});
+          const errorJson = { code: 'dispatch_failed', message: 'An internal error occurred' };
+          await markStatus(taskCtx, taskId, 'failed', { errorJson }).catch(() => {});
           markTaskTerminal(taskId);
           return {
-            content: [
-              {
-                type: 'text',
-                text: JSON.stringify({
-                  code: 'dispatch_failed',
-                  message: 'An internal error occurred',
-                }),
-              },
-            ],
+            content: [{ type: 'text', text: JSON.stringify(errorJson) }],
             isError: true,
           };
         }

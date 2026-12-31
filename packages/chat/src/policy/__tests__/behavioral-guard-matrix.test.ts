@@ -7,6 +7,7 @@ import * as sessionService from '../../session/service.js';
 import type { GuardState } from '../../types/policy.js';
 import type { ChatSessionRow } from '../../types/session.js';
 import { behavioralPostGuard, behavioralPreGuard } from '../behavioral-guard.js';
+import { guardTurn } from './guard-turn.js';
 
 afterEach(() => {
   vi.useRealTimers();
@@ -14,28 +15,111 @@ afterEach(() => {
 });
 
 describe('C8 behavioral cooldown matrix', () => {
-  it('budget trigger records cooldown after post-guard', async () => {
-    const updateSpy = vi.spyOn(sessionService, 'updateSessionBehavioralState').mockResolvedValue();
+  function stubSession(id: string, behavioralState: ChatSessionRow['behavioralState'] = {}) {
     vi.spyOn(sessionService, 'loadSession').mockResolvedValue({
-      id: 'sess-1',
-      behavioralState: {},
+      id,
+      behavioralState,
     } as ChatSessionRow);
+  }
+
+  it.each([
+    ['budget', 'cooldown:budget:session:sess-1'],
+    ['guardFailure', 'cooldown:guardFailure:session:sess-1'],
+  ] as const)('%s trigger records cooldown after post-guard', async (trigger, key) => {
+    const updateSpy = vi.spyOn(sessionService, 'updateSessionBehavioralState').mockResolvedValue();
+    stubSession('sess-1');
     vi.spyOn(sessionService, 'loadMergedUserBehavioralState').mockResolvedValue({});
 
-    const turnCtx = {
-      sessionId: 'sess-1',
-      ordinal: 1,
-      userId: 'user-1',
-      audience: 'user',
-      locale: 'en',
-    };
-
-    await behavioralPostGuard(turnCtx, {
+    await behavioralPostGuard(guardTurn('sess-1', 'user-1', 1), {
       ctx: createTestContext(),
       chatName: 'help',
       policy: {
         behavioral: {
-          cooldowns: [{ trigger: 'budget', count: 1, durationSeconds: 60, scope: 'session' }],
+          cooldowns: [{ trigger, count: 1, durationSeconds: 60, scope: 'session' }],
+        },
+      },
+      resolvedSources: new Set(),
+      saveToDb: true,
+      lastBudgetOrGuardSignal: trigger,
+      modelOutput: { inScope: true, answer: 'ok' },
+    });
+
+    expect(updateSpy).toHaveBeenCalledWith(
+      expect.anything(),
+      'sess-1',
+      expect.objectContaining({
+        [key]: expect.objectContaining({
+          until: expect.any(Number),
+        }),
+      }),
+    );
+  });
+
+  const userCooldown = 'cooldown:budget:user:user-1';
+  it.each([
+    {
+      scenario: 'merges user cooldowns across sessions',
+      sessionId: 'sess-2',
+      mergedKey: userCooldown,
+      staleLocal: false,
+      expected: { decision: 'block', reason: 'cooldown_active' },
+    },
+    {
+      scenario: 'ignores another session’s local cooldown',
+      sessionId: 'sess-b',
+      mergedKey: 'cooldown:budget:session:sess-a',
+      staleLocal: false,
+      expected: { decision: 'allow' },
+    },
+    {
+      scenario: 'prefers a fresh user cooldown over the stale local copy',
+      sessionId: 'sess-b',
+      mergedKey: userCooldown,
+      staleLocal: true,
+      expected: { decision: 'block', reason: 'cooldown_active' },
+    },
+  ])('user scope pre-guard $scenario', async ({ sessionId, mergedKey, staleLocal, expected }) => {
+    stubSession(sessionId, staleLocal ? { [userCooldown]: { until: Date.now() - 60_000 } } : {});
+    vi.spyOn(sessionService, 'loadMergedUserBehavioralState').mockResolvedValue({
+      [mergedKey]: { until: Date.now() + 60_000 },
+    });
+
+    const verdict = await behavioralPreGuard(guardTurn(sessionId, 'user-1'), {
+      ctx: createTestContext(),
+      chatName: 'help',
+      policy: {
+        behavioral: {
+          cooldowns: [{ trigger: 'budget', count: 1, durationSeconds: 60, scope: 'user' }],
+        },
+      },
+      resolvedSources: new Set(),
+      saveToDb: true,
+    });
+
+    expect(verdict).toMatchObject(expected);
+  });
+
+  it('windowSeconds resets trigger count after the sliding window elapses', async () => {
+    const updateSpy = vi.spyOn(sessionService, 'updateSessionBehavioralState').mockResolvedValue();
+    stubSession('sess-1', {
+      'budget:session:sess-1': { count: 1, windowStart: Date.now() - 120_000 },
+    });
+    vi.spyOn(sessionService, 'loadMergedUserBehavioralState').mockResolvedValue({});
+
+    await behavioralPostGuard(guardTurn('sess-1', 'user-1', 2), {
+      ctx: createTestContext(),
+      chatName: 'help',
+      policy: {
+        behavioral: {
+          cooldowns: [
+            {
+              trigger: 'budget',
+              count: 2,
+              windowSeconds: 60,
+              durationSeconds: 30,
+              scope: 'session',
+            },
+          ],
         },
       },
       resolvedSources: new Set(),
@@ -44,214 +128,9 @@ describe('C8 behavioral cooldown matrix', () => {
       modelOutput: { inScope: true, answer: 'ok' },
     });
 
-    expect(updateSpy).toHaveBeenCalledWith(
-      expect.anything(),
-      'sess-1',
-      expect.objectContaining({
-        'cooldown:budget:session:sess-1': expect.objectContaining({
-          until: expect.any(Number),
-        }),
-      }),
-    );
-
-    updateSpy.mockRestore();
-  });
-
-  it('user scope pre-guard merges behavioral state across sessions', async () => {
-    vi.spyOn(sessionService, 'loadSession').mockResolvedValue({
-      id: 'sess-2',
-      behavioralState: {},
-    } as ChatSessionRow);
-    vi.spyOn(sessionService, 'loadMergedUserBehavioralState').mockResolvedValue({
-      'cooldown:budget:user:user-1': { until: Date.now() + 60_000 },
-    });
-
-    const verdict = await behavioralPreGuard(
-      {
-        sessionId: 'sess-2',
-        ordinal: 0,
-        userId: 'user-1',
-        audience: 'user',
-        locale: 'en',
-      },
-      {
-        ctx: createTestContext(),
-        chatName: 'help',
-        policy: {
-          behavioral: {
-            cooldowns: [{ trigger: 'budget', count: 1, durationSeconds: 60, scope: 'user' }],
-          },
-        },
-        resolvedSources: new Set(),
-        saveToDb: true,
-      },
-    );
-
-    expect(verdict.decision).toBe('block');
-    expect(verdict.reason).toBe('cooldown_active');
-  });
-
-  it('session-scoped cooldown from another session does not block the current session', async () => {
-    vi.spyOn(sessionService, 'loadSession').mockResolvedValue({
-      id: 'sess-b',
-      behavioralState: {},
-    } as ChatSessionRow);
-    vi.spyOn(sessionService, 'loadMergedUserBehavioralState').mockResolvedValue({
-      'cooldown:budget:session:sess-a': { until: Date.now() + 60_000 },
-    });
-
-    const verdict = await behavioralPreGuard(
-      {
-        sessionId: 'sess-b',
-        ordinal: 0,
-        userId: 'user-1',
-        audience: 'user',
-        locale: 'en',
-      },
-      {
-        ctx: createTestContext(),
-        chatName: 'help',
-        policy: {
-          behavioral: {
-            cooldowns: [{ trigger: 'budget', count: 1, durationSeconds: 60, scope: 'user' }],
-          },
-        },
-        resolvedSources: new Set(),
-        saveToDb: true,
-      },
-    );
-
-    expect(verdict.decision).toBe('allow');
-  });
-
-  it('fresher cross-session user cooldown overrides stale local copy', async () => {
-    vi.spyOn(sessionService, 'loadSession').mockResolvedValue({
-      id: 'sess-b',
-      behavioralState: {
-        'cooldown:budget:user:user-1': { until: Date.now() - 60_000 },
-      },
-    } as ChatSessionRow);
-    vi.spyOn(sessionService, 'loadMergedUserBehavioralState').mockResolvedValue({
-      'cooldown:budget:user:user-1': { until: Date.now() + 60_000 },
-    });
-
-    const verdict = await behavioralPreGuard(
-      {
-        sessionId: 'sess-b',
-        ordinal: 0,
-        userId: 'user-1',
-        audience: 'user',
-        locale: 'en',
-      },
-      {
-        ctx: createTestContext(),
-        chatName: 'help',
-        policy: {
-          behavioral: {
-            cooldowns: [{ trigger: 'budget', count: 1, durationSeconds: 60, scope: 'user' }],
-          },
-        },
-        resolvedSources: new Set(),
-        saveToDb: true,
-      },
-    );
-
-    expect(verdict.decision).toBe('block');
-    expect(verdict.reason).toBe('cooldown_active');
-  });
-
-  it('guardFailure trigger records cooldown after post-guard', async () => {
-    const updateSpy = vi.spyOn(sessionService, 'updateSessionBehavioralState').mockResolvedValue();
-    vi.spyOn(sessionService, 'loadSession').mockResolvedValue({
-      id: 'sess-1',
-      behavioralState: {},
-    } as ChatSessionRow);
-    vi.spyOn(sessionService, 'loadMergedUserBehavioralState').mockResolvedValue({});
-
-    await behavioralPostGuard(
-      {
-        sessionId: 'sess-1',
-        ordinal: 1,
-        userId: 'user-1',
-        audience: 'user',
-        locale: 'en',
-      },
-      {
-        ctx: createTestContext(),
-        chatName: 'help',
-        policy: {
-          behavioral: {
-            cooldowns: [
-              { trigger: 'guardFailure', count: 1, durationSeconds: 60, scope: 'session' },
-            ],
-          },
-        },
-        resolvedSources: new Set(),
-        saveToDb: true,
-        lastBudgetOrGuardSignal: 'guardFailure',
-        modelOutput: { inScope: true, answer: 'ok' },
-      },
-    );
-
-    expect(updateSpy).toHaveBeenCalledWith(
-      expect.anything(),
-      'sess-1',
-      expect.objectContaining({
-        'cooldown:guardFailure:session:sess-1': expect.objectContaining({
-          until: expect.any(Number),
-        }),
-      }),
-    );
-
-    updateSpy.mockRestore();
-  });
-
-  it('windowSeconds resets trigger count after the sliding window elapses', async () => {
-    const updateSpy = vi.spyOn(sessionService, 'updateSessionBehavioralState').mockResolvedValue();
-    vi.spyOn(sessionService, 'loadSession').mockResolvedValue({
-      id: 'sess-1',
-      behavioralState: {
-        'budget:session:sess-1': { count: 1, windowStart: Date.now() - 120_000 },
-      },
-    } as ChatSessionRow);
-    vi.spyOn(sessionService, 'loadMergedUserBehavioralState').mockResolvedValue({});
-
-    await behavioralPostGuard(
-      {
-        sessionId: 'sess-1',
-        ordinal: 2,
-        userId: 'user-1',
-        audience: 'user',
-        locale: 'en',
-      },
-      {
-        ctx: createTestContext(),
-        chatName: 'help',
-        policy: {
-          behavioral: {
-            cooldowns: [
-              {
-                trigger: 'budget',
-                count: 2,
-                windowSeconds: 60,
-                durationSeconds: 30,
-                scope: 'session',
-              },
-            ],
-          },
-        },
-        resolvedSources: new Set(),
-        saveToDb: true,
-        lastBudgetOrGuardSignal: 'budget',
-        modelOutput: { inScope: true, answer: 'ok' },
-      },
-    );
-
     const saved = updateSpy.mock.calls[0]?.[2] as Record<string, { count?: number }>;
     expect(saved['budget:session:sess-1']?.count).toBe(1);
     expect(saved['cooldown:budget:session:sess-1']).toBeUndefined();
-
-    updateSpy.mockRestore();
   });
 
   it('reads fresh session in pre-guard and skips redundant post-guard DB reads on normal no-trigger turns', async () => {

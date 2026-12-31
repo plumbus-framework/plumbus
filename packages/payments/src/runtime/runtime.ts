@@ -181,7 +181,7 @@ export interface BillingOwner {
   ownerId: string;
 }
 
-function requireTenant(ctx: ExecutionContext): string {
+export function requireTenant(ctx: ExecutionContext): string {
   const tenantId = ctx.auth.tenantId;
   if (!tenantId) {
     throw ctx.errors.forbidden('Payments need a tenant context (auth.tenantId)', {
@@ -236,6 +236,29 @@ export async function requireOwnMerchant(
     });
   }
   return { owner, merchant };
+}
+
+export async function requireReadyMerchant(ctx: ExecutionContext, runtime: PaymentsRuntime) {
+  const { owner, merchant } = await requireOwnMerchant(ctx, runtime);
+  if (!canTakePayments(runtime, merchant)) {
+    throw ctx.errors.conflict('This payment account cannot take payments yet', {
+      reason: 'payments_charges_disabled',
+      status: merchant.status,
+    });
+  }
+  return { owner, merchant };
+}
+
+export function requireCurrency(
+  ctx: ExecutionContext,
+  config: NormalizedPaymentsConfig,
+  currency: string,
+) {
+  if (config.currencies && !config.currencies.includes(currency)) {
+    throw ctx.errors.validation(`Charges in ${currency} are not supported`, {
+      reason: 'payments_currency_not_allowed',
+    });
+  }
 }
 
 /** The billing customer identity of the caller, for the platform's own plans. */
@@ -449,8 +472,6 @@ const iso = (value: Date | string | null | undefined): string | null => {
   return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
 };
 
-export const isoDate = iso;
-
 export function merchantView(row: PaymentMerchantAccountRow) {
   return {
     id: row.id,
@@ -644,6 +665,20 @@ export function linkView(row: PaymentLinkRow) {
     customAmount: row.customAmount ?? false,
     platformFeeAmount: row.platformFeeAmount ?? 0,
     createdAt: iso(row.createdAt),
+  };
+}
+
+export function transferPayload(row: PaymentTransferRow, merchant: PaymentMerchantAccountRow) {
+  return {
+    merchantAccountId: merchant.id,
+    ownerType: merchant.ownerType,
+    ownerId: merchant.ownerId,
+    transferId: row.id,
+    chargeId: row.chargeId ?? null,
+    amount: row.amount,
+    amountReversed: row.amountReversed ?? 0,
+    currency: row.currency,
+    transferGroup: row.transferGroup ?? null,
   };
 }
 

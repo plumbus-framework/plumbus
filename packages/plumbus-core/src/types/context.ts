@@ -336,7 +336,6 @@ export interface FlowService {
   describe?(flowName: string): FlowDescription | undefined;
 }
 
-// ── Job Dispatch Service ──
 // ── AI Document (RAG retrieval result) ──
 export interface AIDocument {
   content: string;
@@ -447,16 +446,22 @@ export type AIToolEnabledGenerateResult<T = Record<string, any>> =
 /** TIER-1 public back-compat alias (was `{ data; usage; model; provider; cost }`). */
 export type AIGenerateResult<T = Record<string, any>> = AIFinalGenerateResult<T>;
 
-/** Base config for generateWithUsage (existing inline fields + outputValidation). */
-export interface AIGenerateWithUsageConfig {
+type AIGenerationConfig = {
   prompt: string;
   input: Record<string, unknown>;
+  /**
+   * Optional native multi-turn history (`user` / `assistant` turns). When
+   * set, providers receive the thread instead of a single synthesized user
+   * message from the rendered prompt; the rendered description is merged into
+   * `system` by the AI service. Last turn should be `user`.
+   */
   messages?: ChatMessage[];
-  validation?: AIValidationOptions;
+  /** Abort the in-flight HTTP request to the provider when this signal fires. Defaults to ctx.signal inside flow steps. */
   signal?: AbortSignal;
+  /** Per-call billing metadata forwarded to the framework `onAICostRecorded` hook. */
   costContext?: AICostContext;
+  /** Deterministic sampling seed forwarded to providers that support it (OpenAI-compatible). Ignored by others. */
   seed?: number;
-  outputValidation?: 'prompt' | 'none';
   /** Override the prompt/config provider for this call. */
   provider?: string;
   /** Override the prompt/config model for this call. */
@@ -476,6 +481,11 @@ export interface AIGenerateWithUsageConfig {
    * default when set. OpenAI ignores this option.
    */
   cache?: AIPromptCacheOption;
+};
+
+export interface AIGenerateWithUsageConfig extends AIGenerationConfig {
+  validation?: AIValidationOptions;
+  outputValidation?: 'prompt' | 'none';
 }
 
 export interface AIValidationOptions {
@@ -537,37 +547,9 @@ export interface AIService {
    */
   checkProviderCostBudget(config?: { estimatedTokens?: number; estimatedCostUsd?: number }): void;
 
-  generate(config: {
-    prompt: string;
-    input: Record<string, unknown>;
-    /**
-     * Optional native multi-turn history (`user` / `assistant` turns). When
-     * set, providers receive the thread instead of a single synthesized user
-     * message from the rendered prompt; the rendered description is merged into
-     * `system` by the AI service. Last turn should be `user`.
-     */
-    messages?: ChatMessage[];
-    validation?: AIValidationOptions;
-    /** Abort the in-flight HTTP request to the provider when this signal fires. Defaults to ctx.signal inside flow steps. */
-    signal?: AbortSignal;
-    /** Per-call billing metadata forwarded to the framework `onAICostRecorded` hook. */
-    costContext?: AICostContext;
-    /** Deterministic sampling seed forwarded to providers that support it (OpenAI-compatible). Ignored by others. */
-    seed?: number;
-    /** Per-call provider override. */
-    provider?: string;
-    /** Per-call model override. */
-    model?: string;
-    /** Provider-neutral per-call reasoning override; `null` restores provider default. */
-    reasoning?: AIReasoningConfig | null;
-    /** @deprecated Use `reasoning`. */
-    reasoningEffort?: ReasoningEffort | null;
-    /**
-     * Explicit prompt caching for Anthropic / Bedrock. Overrides the service
-     * default when set. OpenAI ignores this option.
-     */
-    cache?: AIPromptCacheOption;
-  }): Promise<Record<string, any>>;
+  generate(
+    config: AIGenerationConfig & { validation?: AIValidationOptions },
+  ): Promise<Record<string, any>>;
 
   /** Like generate(), but also returns actual token usage. No tools → flat result; `.data` unconditional (C1). */
   generateWithUsage<T extends Record<string, any> = Record<string, any>>(
@@ -587,31 +569,7 @@ export interface AIService {
   ): Promise<AIToolEnabledGenerateResult<T>>;
 
   /** Stream AI generation, yielding incremental text deltas and a final validated result */
-  streamGenerate(config: {
-    prompt: string;
-    input: Record<string, unknown>;
-    /** Same semantics as `generate({ messages })`. */
-    messages?: ChatMessage[];
-    /** Abort the stream when this signal fires. Defaults to ctx.signal inside flow steps. */
-    signal?: AbortSignal;
-    /** Per-call billing metadata forwarded to the framework `onAICostRecorded` hook. */
-    costContext?: AICostContext;
-    /** Deterministic sampling seed forwarded to providers that support it (OpenAI-compatible). Ignored by others. */
-    seed?: number;
-    /** Per-call provider override. */
-    provider?: string;
-    /** Per-call model override. */
-    model?: string;
-    /** Provider-neutral per-call reasoning override; `null` restores provider default. */
-    reasoning?: AIReasoningConfig | null;
-    /** @deprecated Use `reasoning`. */
-    reasoningEffort?: ReasoningEffort | null;
-    /**
-     * Explicit prompt caching for Anthropic / Bedrock. Overrides the service
-     * default when set. OpenAI ignores this option.
-     */
-    cache?: AIPromptCacheOption;
-  }): AsyncIterable<AIStreamEvent>;
+  streamGenerate(config: AIGenerationConfig): AsyncIterable<AIStreamEvent>;
 
   extract(config: {
     schema: z.ZodTypeAny;

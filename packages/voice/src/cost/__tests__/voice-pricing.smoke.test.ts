@@ -1,3 +1,4 @@
+import { mockAI } from '@plumbus/core/testing';
 import { describe, expect, it, vi } from 'vitest';
 import { calculateVoiceCost, createVoiceSessionBudget, recordVoiceCost } from '../../index.js';
 
@@ -9,14 +10,11 @@ describe('voice pricing smoke', () => {
   });
 
   it('records provider cost with an explicit add-on cost override', async () => {
-    const recordProviderCost = vi.fn(async () => {});
+    const ai = mockAI();
+    const recordProviderCost = vi.spyOn(ai, 'recordProviderCost');
 
     const result = await recordVoiceCost(
-      {
-        ai: {
-          recordProviderCost,
-        },
-      },
+      { ai },
       {
         operation: 'transport',
         provider: 'livekit',
@@ -38,6 +36,7 @@ describe('voice pricing smoke', () => {
       expect.objectContaining({
         operation: 'transport',
         provider: 'livekit',
+        model: 'livekit-cloud',
         cost: 0.08,
         mediaUsage: { connectionMinutes: 2, participantMinutes: 4 },
       }),

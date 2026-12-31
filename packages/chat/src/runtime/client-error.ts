@@ -45,13 +45,8 @@ export function clientSafeErrorMessage(ctx: ExecutionContext, err: unknown, wher
     name: err instanceof Error ? err.name : undefined,
     stack: err instanceof Error ? err.stack : undefined,
   };
-  const logger = (ctx as { logger?: { error?: unknown } }).logger;
-  if (logger && typeof logger.error === 'function') {
-    (logger.error as (m: string, d: Record<string, unknown>) => void).call(
-      logger,
-      'chat turn failed',
-      detail,
-    );
+  if (typeof ctx.logger?.error === 'function') {
+    ctx.logger.error('chat turn failed', detail);
   } else {
     console.error('[@plumbus/chat] chat turn failed', detail);
   }

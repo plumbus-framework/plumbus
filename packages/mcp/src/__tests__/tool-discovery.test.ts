@@ -1,16 +1,11 @@
 import { PassThrough } from 'node:stream';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { ReadBuffer, serializeMessage } from '@modelcontextprotocol/sdk/shared/stdio.js';
-import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
-import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
 import {
   type AuthAdapter,
   type AuthContext,
   type CapabilityContract,
   CapabilityRegistry,
-  type ContextDependencies,
   defineCapability,
 } from '@plumbus/core';
 import { createTestContext } from '@plumbus/core/testing';
@@ -20,8 +15,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createMcpAuthAdapter } from '../auth/mcp-auth-adapter.js';
 import { createMcpServer } from '../server.js';
 import { mcpTaskEntity } from '../tasks/mcp-task-entity.js';
-import { type RegisterMcpOnFastifyOptions, registerMcpOnFastify } from '../transports/http.js';
+import type { RegisterMcpOnFastifyOptions } from '../transports/http.js';
 import type { McpServerConfig } from '../types.js';
+import { dependenciesFor } from './test-dependencies.js';
+import { connectHttp, listenHttp, StreamClientTransport } from './test-transports.js';
 
 const effects = { data: [], events: [], external: [], ai: false };
 
@@ -134,18 +131,7 @@ function buildConfig(
     authAdapter: {
       authenticate: async (header) => (header !== undefined && table[header]) || null,
     },
-    createDependencies: (auth): ContextDependencies => ({
-      auth,
-      data: shared.data,
-      events: shared.events,
-      flows: shared.flows,
-      audit: shared.audit,
-      logger: shared.logger,
-      time: shared.time,
-      config: shared.config,
-      translations: shared.translations,
-      ai: shared.ai,
-    }),
+    createDependencies: (auth) => ({ ...dependenciesFor(shared, auth), ai: shared.ai }),
     ...extra,
   };
 }
@@ -163,20 +149,11 @@ async function startHttp(
   options: RegisterMcpOnFastifyOptions = {},
 ): Promise<URL> {
   app = Fastify();
-  await registerMcpOnFastify(app, config, options);
-  await app.listen({ host: '127.0.0.1', port: 0 });
-  const address = app.server.address();
-  if (!address || typeof address === 'string') throw new Error('no address');
-  return new URL(`http://127.0.0.1:${address.port}/mcp`);
+  return listenHttp(app, config, options);
 }
 
 async function httpClient(url: URL, token: string): Promise<Client> {
-  const transport = new StreamableHTTPClientTransport(url, {
-    requestInit: { headers: { authorization: token } },
-  });
-  const client = new Client({ name: 'discovery-test', version: '0.0.0' });
-  await client.connect(transport);
-  return client;
+  return (await connectHttp(url, token, 'discovery-test')).client;
 }
 
 async function toolNames(client: Client): Promise<string[]> {
@@ -375,36 +352,6 @@ describe('discovery route', () => {
   });
 });
 
-/** Minimal newline-delimited JSON-RPC client transport over in-process streams. */
-class StreamClientTransport implements Transport {
-  onmessage?: (message: JSONRPCMessage) => void;
-  onclose?: () => void;
-  onerror?: (error: Error) => void;
-  private readonly buffer = new ReadBuffer();
-
-  constructor(
-    private readonly toServer: PassThrough,
-    private readonly fromServer: PassThrough,
-  ) {}
-
-  async start(): Promise<void> {
-    this.fromServer.on('data', (chunk: Buffer) => {
-      this.buffer.append(chunk);
-      for (let message = this.buffer.readMessage(); message; message = this.buffer.readMessage()) {
-        this.onmessage?.(message);
-      }
-    });
-  }
-
-  async send(message: JSONRPCMessage): Promise<void> {
-    this.toServer.write(serializeMessage(message));
-  }
-
-  async close(): Promise<void> {
-    this.onclose?.();
-  }
-}
-
 describe('stdio transport', () => {
   it('filters tools/list by the identity resolved from the env token', async () => {
     const config = buildConfig(principals(), {
@@ -433,16 +380,11 @@ describe('stdio transport', () => {
     // The agent has no roles: only the public tool passes its policy.
     expect(await listFor(config)).toEqual(['ops.ping']);
 
-    const withServiceAccount = buildConfig(principals(), {
-      authAdapter: config.authAdapter,
-    });
-    const purgeCap = withServiceAccount.registry.get('ops.purge');
-    if (!purgeCap) throw new Error('fixture missing');
-    withServiceAccount.registry = new CapabilityRegistry();
-    withServiceAccount.registry.registerAll([
+    const registry = new CapabilityRegistry();
+    registry.registerAll([
       ping as unknown as CapabilityContract,
-      { ...purgeCap, access: { serviceAccounts: ['report-bot'] } } as CapabilityContract,
+      { ...purge, access: { serviceAccounts: ['report-bot'] } } as CapabilityContract,
     ]);
-    expect(await listFor(withServiceAccount)).toEqual(['ops.ping', 'ops.purge']);
+    expect(await listFor({ ...config, registry })).toEqual(['ops.ping', 'ops.purge']);
   });
 });

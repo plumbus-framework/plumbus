@@ -34,13 +34,7 @@ export class AIValidationError extends Error {
   readonly attempts: number;
   readonly rawOutput: string | null;
   readonly validationMessage: string | null;
-  /**
-   * Accumulated token usage across all retry attempts the provider actually
-   * ran before this error was thrown. Present when the caller threaded
-   * provider metadata through `generateWithValidation`; otherwise a zero
-   * record (kept non-optional so failure-path cost recording does not need
-   * null-checks).
-   */
+  /** Total usage across all completed attempts, regardless of provider metadata. */
   readonly usage: TokenUsage;
   /** Resolved model name when the error was thrown (empty string if unknown). */
   readonly model: string;
@@ -156,15 +150,11 @@ function parseJsonCandidate(candidate: string): unknown {
     disallowComments: false,
   });
 
-  if (errors.length > 0) {
-    const firstError = errors[0];
-    if (firstError) {
-      throw new SyntaxError(
-        `JSONC parse failed with code ${firstError.error} at offset ${firstError.offset}`,
-      );
-    }
-
-    throw new SyntaxError('JSONC parse failed');
+  const firstError = errors[0];
+  if (firstError) {
+    throw new SyntaxError(
+      `JSONC parse failed with code ${firstError.error} at offset ${firstError.offset}`,
+    );
   }
 
   return parsed;
@@ -239,14 +229,7 @@ function parseStructuredResponse(content: string): unknown {
       (sanitized.startsWith('{') && sanitized.includes('}')) ||
       (sanitized.startsWith('[') && sanitized.includes(']'));
 
-    if (completeJsonLikeObject) {
-      try {
-        return parseJsonCandidate(sanitized);
-      } catch (jsoncError) {
-        lastError = jsoncError instanceof Error ? jsoncError : new Error(String(jsoncError));
-      }
-    }
-
+    if (completeJsonLikeObject) return parseJsonCandidate(sanitized);
     throw lastError;
   }
 }
@@ -270,15 +253,12 @@ export async function generateWithValidation<T>(
   config?: ValidationRetryConfig & {
     /** Fallback when the request omits a model. */
     model?: string;
+    /** Defaults to the adapter name on validation errors. */
     provider?: string;
   },
 ): Promise<ValidatedResponse<T>> {
   const maxRetries = config?.maxRetries ?? 2;
   const feedbackOnError = config?.feedbackOnError ?? true;
-  // Prompts with `output: z.string()` want raw text (e.g. a pipe-separated
-  // line format parsed by the capability). Forcing JSON mode on those
-  // would make the model wrap the text in a JSON object and shatter
-  // schema validation, so we switch to text mode and skip JSON parsing.
   const textOutput = isStringOutputSchema(schema);
 
   let totalUsage: TokenUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };

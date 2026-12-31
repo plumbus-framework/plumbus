@@ -20,7 +20,6 @@ export {
   type PendingMigration,
 } from './migration.js';
 export {
-  extractCreateTableNames,
   extractUnconditionalCreateTableNames,
   formatDriftReport,
   FRAMEWORK_TABLE_NAMES,
@@ -51,7 +50,7 @@ export {
   resolveEncryptionKey,
   ENCRYPTION_PREFIX,
 } from './field-encryption.js';
-export { resolveSelectedFields } from './projection.js';
+export { asColumnList, resolveSelectedFields } from './projection.js';
 export { createRepository, type RepositoryOptions } from './repository.js';
 export { generateDrizzleSchema, generateSchemas } from './schema-generator.js';
 export {
@@ -71,6 +70,7 @@ export {
   resolveEntityIndexName,
   SEARCH_VECTOR_MAX_COLUMNS,
   TEXT_SEARCH_MAX_QUERY_LENGTH,
+  validateTextSearch,
   tokenizeText,
   type NormalizedEntityIndex,
   type NormalizedSearchVectorColumn,

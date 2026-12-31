@@ -56,13 +56,7 @@ describe('configuration resolution', () => {
     expect(config.database.database).toBe('file-db');
   });
   it('loads a compiled JS config natively in JavaScript-only mode', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'plumbus-config-'));
-    directories.push(root);
-    await mkdir(join(root, 'config'));
-    await writeFile(
-      join(root, 'config/app.config.ts'),
-      `export const config = { queue: { prefix: 'ts' } };`,
-    );
+    const root = await fixture(`export const config = { queue: { prefix: 'ts' } };`);
     await writeFile(
       join(root, 'config/app.config.js'),
       `export const config = { queue: { prefix: 'compiled-js' } };`,

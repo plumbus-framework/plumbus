@@ -1,5 +1,11 @@
-// packages/chat/src/runtime/tool-phase.ts
-import type { AIService, AIToolCall, ChatMessage, ExecutionContext } from '@plumbus/core';
+import type {
+  AIFinalGenerateResult,
+  AIService,
+  AIStreamEvent,
+  AIToolCall,
+  ChatMessage,
+  ExecutionContext,
+} from '@plumbus/core';
 import { executeCapability, safeJsonStringify } from '@plumbus/core/sdk';
 import { clientToolFailure } from './client-error.js';
 import type { BoundChatTool } from './bind-tools.js';
@@ -16,27 +22,45 @@ const MAX_OBSERVATION_BYTES = 8 * 1024;
 const MAX_ANSWER_OBS_BYTES = 16 * 1024;
 const MAX_ARGS_PREVIEW_BYTES = 2 * 1024;
 
+export function toolAiOverrides(ai?: ChatToolAiConfig) {
+  return {
+    ...(ai?.provider ? { provider: ai.provider } : {}),
+    ...(ai?.model ? { model: ai.model } : {}),
+    ...(ai?.reasoning !== undefined ? { reasoning: ai.reasoning } : {}),
+    ...(ai?.reasoningEffort !== undefined ? { reasoningEffort: ai.reasoningEffort } : {}),
+  };
+}
+
+type GenerationUsage = Pick<AIStreamEvent, 'usage' | 'cost'>;
+
 function execCtxWithTrackedAi(
   ctx: ExecutionContext,
   signal: AbortSignal | undefined,
   toolName: string,
-  addUsage: (usage: { inputTokens?: number; outputTokens?: number }, cost?: number) => void,
+  addUsage: (result: GenerationUsage) => void,
   includeNestedAiUsage: boolean,
   onNestedAiCall?: (call: ChatNestedAiCall) => void,
 ): ExecutionContext {
   const withSignal = signal ? { ...ctx, signal } : ctx;
   if (!includeNestedAiUsage && !onNestedAiCall) return withSignal;
   const base = ctx.ai;
-  const reportNestedCall = (call: ChatNestedAiCall): void => {
-    if (includeNestedAiUsage) {
-      addUsage(
-        {
-          inputTokens: call.usage.tokensIn,
-          outputTokens: call.usage.tokensOut,
-        },
-        call.cost,
-      );
-    }
+  const reportNestedCall = (
+    prompt: unknown,
+    result: GenerationUsage & Pick<AIStreamEvent, 'model' | 'provider'>,
+  ): void => {
+    const call: ChatNestedAiCall = {
+      toolName,
+      prompt: String(prompt ?? ''),
+      usage: {
+        tokensIn: result.usage?.inputTokens ?? 0,
+        tokensOut: result.usage?.outputTokens ?? 0,
+      },
+      cost: result.cost ?? 0,
+      model: result.model ?? 'unknown',
+      provider: result.provider ?? 'unknown',
+      includedInTurnUsage: includeNestedAiUsage,
+    };
+    if (includeNestedAiUsage) addUsage(result);
     try {
       onNestedAiCall?.(call);
     } catch (error) {
@@ -51,36 +75,12 @@ function execCtxWithTrackedAi(
     generateWithUsage: (async (config: never) => {
       const result = await base.generateWithUsage(config);
       const request = config as unknown as { prompt?: unknown };
-      reportNestedCall({
-        toolName,
-        prompt: String(request.prompt ?? ''),
-        usage: {
-          tokensIn: result.usage?.inputTokens ?? 0,
-          tokensOut: result.usage?.outputTokens ?? 0,
-        },
-        cost: result.cost ?? 0,
-        model: result.model ?? 'unknown',
-        provider: result.provider ?? 'unknown',
-        includedInTurnUsage: includeNestedAiUsage,
-      });
+      reportNestedCall(request.prompt, result);
       return result;
     }) as AIService['generateWithUsage'],
     async *streamGenerate(config) {
       for await (const event of base.streamGenerate(config)) {
-        if (event.type === 'done') {
-          reportNestedCall({
-            toolName,
-            prompt: String(config.prompt ?? ''),
-            usage: {
-              tokensIn: event.usage?.inputTokens ?? 0,
-              tokensOut: event.usage?.outputTokens ?? 0,
-            },
-            cost: event.cost ?? 0,
-            model: event.model ?? 'unknown',
-            provider: event.provider ?? 'unknown',
-            includedInTurnUsage: includeNestedAiUsage,
-          });
-        }
+        if (event.type === 'done') reportNestedCall(config.prompt, event);
         yield event;
       }
     },
@@ -218,23 +218,6 @@ export async function runToolPhase(args: RunToolPhaseArgs): Promise<ToolPhaseRes
   };
   const persistToolArgs = args.persistToolArgs ?? true;
 
-  const emptyCompleted = (): ToolPhaseResult => ({
-    status: 'completed',
-    toolsExecuted: [],
-    observationsForAnswer: '[]',
-    rounds: 0,
-    roundLimitReached: false,
-    usage: { tokensIn: 0, tokensOut: 0 },
-    cost: 0,
-  });
-
-  if (boundTools.length === 0 && !args.agentPrompt) return emptyCompleted();
-
-  const byName = new Map(boundTools.map((b) => [b.tool.name, b]));
-  const providerTools = boundTools.map((b) => b.tool);
-
-  const baseThread: ChatMessage[] = [...args.history, { role: 'user', content: args.userMessage }];
-  const exchange: ChatMessage[] = [];
   const toolsExecuted: ToolExecutionRecord[] = [];
   const answerObs: Record<string, unknown>[] = [];
 
@@ -242,7 +225,42 @@ export async function runToolPhase(args: RunToolPhaseArgs): Promise<ToolPhaseRes
   let usageOut = 0;
   let cost = 0;
   let rounds = 0;
-  let roundLimitReached = false;
+  const addUsage = ({ usage, cost: amount }: GenerationUsage) => {
+    usageIn += usage?.inputTokens ?? 0;
+    usageOut += usage?.outputTokens ?? 0;
+    cost += amount ?? 0;
+  };
+
+  const completed = (
+    roundLimitReached: boolean,
+    agent?: AIFinalGenerateResult,
+  ): ToolPhaseResult => {
+    if (agent) args.onAgentOutput?.(agent.data);
+    return {
+      status: 'completed',
+      toolsExecuted,
+      observationsForAnswer: truncateJson(answerObs, MAX_ANSWER_OBS_BYTES),
+      rounds,
+      roundLimitReached,
+      ...(agent
+        ? {
+            finalAnswer: String(agent.data?.content ?? ''),
+            finalModel: agent.model ?? 'unknown',
+            finalProvider: agent.provider ?? 'unknown',
+          }
+        : {}),
+      usage: { tokensIn: usageIn, tokensOut: usageOut },
+      cost,
+    };
+  };
+
+  if (boundTools.length === 0 && !args.agentPrompt) return completed(false);
+
+  const byName = new Map(boundTools.map((b) => [b.tool.name, b]));
+  const providerTools = boundTools.map((b) => b.tool);
+
+  const baseThread: ChatMessage[] = [...args.history, { role: 'user', content: args.userMessage }];
+  const exchange: ChatMessage[] = [];
   let pausePayload: ToolPhasePause | undefined;
 
   const argsPreviewFor = (normalized: unknown): unknown | undefined => {
@@ -251,98 +269,75 @@ export async function runToolPhase(args: RunToolPhaseArgs): Promise<ToolPhaseRes
   };
 
   const processCall = async (call: AIToolCall): Promise<string | null> => {
-    const boundLookup = byName.get(call.name);
-    const kind = toolKind(boundLookup, call.name);
+    const bound = byName.get(call.name);
+    const kind = toolKind(bound, call.name);
+
+    emit({ type: 'tool.started', toolCallId: call.id, name: call.name, kind });
+    const notExecuted = (
+      code: 'chat.tool_arguments_invalid' | 'chat.tool_not_bound' | 'chat.tool_unknown_capability',
+      message: string,
+      failedKind: ToolExecutionRecord['kind'] = 'capability',
+    ) => {
+      const tool = { toolCallId: call.id, name: call.name, kind: failedKind };
+      toolsExecuted.push({
+        ...tool,
+        mode: bound?.mode ?? 'auto',
+        status: 'not_executed',
+        errorCode: code,
+      });
+      emit({ type: 'tool.failed', ...tool, code, message });
+      answerObs.push({ name: call.name, ok: false, code });
+      // The tool message uses a shorter argument-error code than the chat event.
+      return safeJsonStringify({
+        ok: false,
+        code: code === 'chat.tool_arguments_invalid' ? 'tool_arguments_invalid' : code,
+      });
+    };
 
     if (call.argumentsStatus === 'invalid') {
-      emit({ type: 'tool.started', toolCallId: call.id, name: call.name, kind });
-      toolsExecuted.push({
-        toolCallId: call.id,
-        name: call.name,
-        kind,
-        mode: boundLookup?.mode ?? 'auto',
-        status: 'not_executed',
-        errorCode: 'chat.tool_arguments_invalid',
-      });
-      emit({
-        type: 'tool.failed',
-        toolCallId: call.id,
-        name: call.name,
-        kind,
-        code: 'chat.tool_arguments_invalid',
-        message: 'Tool arguments could not be parsed',
-      });
-      answerObs.push({ name: call.name, ok: false, code: 'chat.tool_arguments_invalid' });
-      return safeJsonStringify({ ok: false, code: 'tool_arguments_invalid' });
+      return notExecuted('chat.tool_arguments_invalid', 'Tool arguments could not be parsed', kind);
     }
-
-    const bound = boundLookup;
-    emit({ type: 'tool.started', toolCallId: call.id, name: call.name, kind });
-
     if (!bound) {
-      toolsExecuted.push({
-        toolCallId: call.id,
-        name: call.name,
-        kind: 'capability',
-        mode: 'auto',
-        status: 'not_executed',
-        errorCode: 'chat.tool_not_bound',
-      });
-      emit({
-        type: 'tool.failed',
-        toolCallId: call.id,
-        name: call.name,
-        kind: 'capability',
-        code: 'chat.tool_not_bound',
-        message: 'Requested tool is not bound for this turn',
-      });
-      answerObs.push({ name: call.name, ok: false, code: 'chat.tool_not_bound' });
-      return safeJsonStringify({ ok: false, code: 'chat.tool_not_bound' });
+      return notExecuted('chat.tool_not_bound', 'Requested tool is not bound for this turn');
     }
 
-    if (bound.mode === 'confirm') {
-      const cap = bound.capability ?? ctx.__runtime?.resolveCapability?.(bound.targetName);
-      if (!cap) {
-        toolsExecuted.push({
-          toolCallId: call.id,
-          name: call.name,
-          kind: 'capability',
-          mode: 'confirm',
-          status: 'not_executed',
-          errorCode: 'chat.tool_unknown_capability',
-        });
-        emit({
-          type: 'tool.failed',
-          toolCallId: call.id,
-          name: call.name,
-          kind: 'capability',
-          code: 'chat.tool_unknown_capability',
-          message: `Capability "${bound.targetName}" cannot be resolved`,
-        });
-        answerObs.push({ name: call.name, ok: false, code: 'chat.tool_unknown_capability' });
-        return safeJsonStringify({ ok: false, code: 'chat.tool_unknown_capability' });
-      }
+    if (bound.kind === 'flow' && bound.mode !== 'confirm') {
+      const toolBudget: FlowToolTurnBudget = args.flowBudget ?? {
+        maxFlowStartsPerTurn: 2,
+        flowAwaitBudgetMsPerTurn: 15_000,
+        flowAwaitMs: 10_000,
+        flowPollIntervalMs: 250,
+      };
+      const flowRun = await runFlowToolCall({
+        ctx,
+        toolCallId: call.id,
+        bound: { kind: 'flow', targetName: bound.targetName, tool: { name: bound.tool.name } },
+        input: call.arguments,
+        budget: toolBudget,
+        counters: flowCounters,
+        signal: args.signal,
+      });
+      flowCounters.flowStartsUsed = flowRun.counters.flowStartsUsed;
+      flowCounters.flowAwaitMsUsed = flowRun.counters.flowAwaitMsUsed;
+      emit(flowRun.toolEvent);
+      toolsExecuted.push(flowRun.record);
+      answerObs.push(JSON.parse(flowRun.observation) as Record<string, unknown>);
+      return flowRun.observation;
+    }
 
-      const parsed = cap.input.safeParse(call.arguments);
+    const capKind = 'capability' as const;
+    const cap = bound.capability ?? ctx.__runtime?.resolveCapability?.(bound.targetName);
+    if (!cap) {
+      return notExecuted(
+        'chat.tool_unknown_capability',
+        `Capability "${bound.targetName}" cannot be resolved`,
+      );
+    }
+
+    const parsed = cap.input.safeParse(call.arguments);
+    if (bound.mode === 'confirm') {
       if (!parsed.success) {
-        toolsExecuted.push({
-          toolCallId: call.id,
-          name: call.name,
-          kind: 'capability',
-          mode: 'confirm',
-          status: 'not_executed',
-          errorCode: 'chat.tool_arguments_invalid',
-        });
-        emit({
-          type: 'tool.failed',
-          toolCallId: call.id,
-          name: call.name,
-          kind: 'capability',
-          code: 'chat.tool_arguments_invalid',
-          message: 'Tool arguments failed validation',
-        });
-        answerObs.push({ name: call.name, ok: false, code: 'chat.tool_arguments_invalid' });
-        return safeJsonStringify({ ok: false, code: 'tool_arguments_invalid' });
+        return notExecuted('chat.tool_arguments_invalid', 'Tool arguments failed validation');
       }
 
       toolsExecuted.push({
@@ -363,58 +358,6 @@ export async function runToolPhase(args: RunToolPhaseArgs): Promise<ToolPhaseRes
       return null;
     }
 
-    if (bound.kind === 'flow') {
-      const toolBudget: FlowToolTurnBudget = args.flowBudget ?? {
-        maxFlowStartsPerTurn: 2,
-        flowAwaitBudgetMsPerTurn: 15_000,
-        flowAwaitMs: 10_000,
-        flowPollIntervalMs: 250,
-      };
-      const flowRun = await runFlowToolCall({
-        ctx,
-        toolCallId: call.id,
-        bound: { kind: 'flow', targetName: bound.targetName, tool: { name: bound.tool.name } },
-        input: call.arguments,
-        budget: toolBudget,
-        counters: flowCounters,
-        signal: args.signal,
-      });
-      flowCounters.flowStartsUsed = flowRun.counters.flowStartsUsed;
-      flowCounters.flowAwaitMsUsed = flowRun.counters.flowAwaitMsUsed;
-      emit(flowRun.toolEvent);
-      toolsExecuted.push(flowRun.record);
-      try {
-        answerObs.push(JSON.parse(flowRun.observation) as Record<string, unknown>);
-      } catch {
-        answerObs.push({ name: call.name, ok: false, code: 'chat.tool_failed' });
-      }
-      return flowRun.observation;
-    }
-
-    const capKind = 'capability' as const;
-    const cap = bound.capability ?? ctx.__runtime?.resolveCapability?.(bound.targetName);
-    if (!cap) {
-      toolsExecuted.push({
-        toolCallId: call.id,
-        name: call.name,
-        kind: capKind,
-        mode: 'auto',
-        status: 'not_executed',
-        errorCode: 'chat.tool_unknown_capability',
-      });
-      emit({
-        type: 'tool.failed',
-        toolCallId: call.id,
-        name: call.name,
-        kind: capKind,
-        code: 'chat.tool_unknown_capability',
-        message: `Capability "${bound.targetName}" cannot be resolved`,
-      });
-      answerObs.push({ name: call.name, ok: false, code: 'chat.tool_unknown_capability' });
-      return safeJsonStringify({ ok: false, code: 'chat.tool_unknown_capability' });
-    }
-
-    const parsed = cap.input.safeParse(call.arguments);
     const argsPreview = parsed.success ? argsPreviewFor(parsed.data) : undefined;
 
     const result = await executeCapability(
@@ -423,11 +366,7 @@ export async function runToolPhase(args: RunToolPhaseArgs): Promise<ToolPhaseRes
         ctx,
         args.signal,
         bound.targetName,
-        (usage, nestedCost) => {
-          usageIn += usage.inputTokens ?? 0;
-          usageOut += usage.outputTokens ?? 0;
-          cost += nestedCost ?? 0;
-        },
+        addUsage,
         args.includeNestedAiUsage === true,
         args.onNestedAiCall,
       ),
@@ -482,12 +421,7 @@ export async function runToolPhase(args: RunToolPhaseArgs): Promise<ToolPhaseRes
       toolChoice: 'auto',
       toolExecution: { parallelToolCalls: false },
       outputValidation: args.agentPrompt ? 'prompt' : 'none',
-      ...(args.ai?.provider ? { provider: args.ai.provider } : {}),
-      ...(args.ai?.model ? { model: args.ai.model } : {}),
-      ...(args.ai?.reasoning !== undefined ? { reasoning: args.ai.reasoning } : {}),
-      ...(args.ai?.reasoningEffort !== undefined
-        ? { reasoningEffort: args.ai.reasoningEffort }
-        : {}),
+      ...toolAiOverrides(args.ai),
       signal: args.signal,
       costContext: {
         serviceArea: 'chat',
@@ -496,28 +430,10 @@ export async function runToolPhase(args: RunToolPhaseArgs): Promise<ToolPhaseRes
           : `chat.${args.chatName}.toolRound`,
       },
     });
-    usageIn += res.usage?.inputTokens ?? 0;
-    usageOut += res.usage?.outputTokens ?? 0;
-    cost += res.cost ?? 0;
+    addUsage(res);
 
     if (res.finishReason !== 'tool_calls') {
-      if (args.agentPrompt) args.onAgentOutput?.(res.data);
-      return {
-        status: 'completed',
-        toolsExecuted,
-        observationsForAnswer: truncateJson(answerObs, MAX_ANSWER_OBS_BYTES),
-        rounds,
-        roundLimitReached,
-        ...(args.agentPrompt
-          ? {
-              finalAnswer: String(res.data?.content ?? ''),
-              finalModel: res.model ?? 'unknown',
-              finalProvider: res.provider ?? 'unknown',
-            }
-          : {}),
-        usage: { tokensIn: usageIn, tokensOut: usageOut },
-        cost,
-      };
+      return completed(false, args.agentPrompt ? res : undefined);
     }
 
     const batchCalls: AIToolCall[] = [];
@@ -568,7 +484,6 @@ export async function runToolPhase(args: RunToolPhaseArgs): Promise<ToolPhaseRes
     }
   }
 
-  roundLimitReached = true;
   if (args.agentPrompt) {
     // One bounded terminal request without tools. The provider cannot start
     // another tool round, so the custom agent must answer with what it has.
@@ -578,42 +493,15 @@ export async function runToolPhase(args: RunToolPhaseArgs): Promise<ToolPhaseRes
       messages: [...baseThread, ...exchange],
       outputValidation: 'prompt',
       validation: { maxRetries: 0 },
-      ...(args.ai?.provider ? { provider: args.ai.provider } : {}),
-      ...(args.ai?.model ? { model: args.ai.model } : {}),
-      ...(args.ai?.reasoning !== undefined ? { reasoning: args.ai.reasoning } : {}),
-      ...(args.ai?.reasoningEffort !== undefined
-        ? { reasoningEffort: args.ai.reasoningEffort }
-        : {}),
+      ...toolAiOverrides(args.ai),
       signal: args.signal,
       costContext: {
         serviceArea: 'chat',
         operationName: `chat.${args.chatName}.agent`,
       },
     });
-    usageIn += terminal.usage?.inputTokens ?? 0;
-    usageOut += terminal.usage?.outputTokens ?? 0;
-    cost += terminal.cost ?? 0;
-    args.onAgentOutput?.(terminal.data);
-    return {
-      status: 'completed',
-      toolsExecuted,
-      observationsForAnswer: truncateJson(answerObs, MAX_ANSWER_OBS_BYTES),
-      rounds,
-      roundLimitReached,
-      finalAnswer: String(terminal.data?.content ?? ''),
-      finalModel: terminal.model ?? 'unknown',
-      finalProvider: terminal.provider ?? 'unknown',
-      usage: { tokensIn: usageIn, tokensOut: usageOut },
-      cost,
-    };
+    addUsage(terminal);
+    return completed(true, terminal);
   }
-  return {
-    status: 'completed',
-    toolsExecuted,
-    observationsForAnswer: truncateJson(answerObs, MAX_ANSWER_OBS_BYTES),
-    rounds,
-    roundLimitReached,
-    usage: { tokensIn: usageIn, tokensOut: usageOut },
-    cost,
-  };
+  return completed(true);
 }

@@ -7,14 +7,8 @@ import {
   type IdempotencyStore,
   type RouteGeneratorConfig,
 } from '@plumbus/core';
-import {
-  createTestContext,
-  mockAudit,
-  mockEvents,
-  mockFlows,
-  mockLogger,
-  mockAI,
-} from '@plumbus/core/testing';
+import { createTestContext, mockAudit } from '@plumbus/core/testing';
+import { testRouteConfig } from './route-config.js';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { afterEach, describe, expect, it } from 'vitest';
 import { z } from 'zod';
@@ -33,20 +27,7 @@ const principals: Record<string, AuthContext> = {
 };
 
 function routeConfig(audit = mockAudit()): RouteGeneratorConfig {
-  return {
-    db: {} as RouteGeneratorConfig['db'],
-    authAdapter: { authenticate: async (header) => (header ? (principals[header] ?? null) : null) },
-    createDependencies: (auth) => ({
-      auth,
-      data: {} as never,
-      events: mockEvents(),
-      flows: mockFlows(),
-      ai: mockAI(),
-      audit,
-      logger: mockLogger(),
-      config: {},
-    }),
-  };
+  return testRouteConfig(async (header) => (header ? (principals[header] ?? null) : null), audit);
 }
 
 function chargeCapability(
@@ -344,7 +325,7 @@ describe('registerApiRoutes — anonymous callers on public idempotent routes', 
     await app?.close();
   });
 
-  async function setupPublic(apiRequired: boolean | undefined) {
+  async function setupPublic(apiRequired: boolean) {
     const sideEffects: string[] = [];
     app = Fastify();
     const cap = defineCapability({
@@ -361,9 +342,7 @@ describe('registerApiRoutes — anonymous callers on public idempotent routes', 
         operationId: 'subscribe',
         method: 'POST',
         path: '/subscribe',
-        ...(apiRequired !== undefined
-          ? { idempotency: { required: apiRequired, header: 'Idempotency-Key' } }
-          : {}),
+        idempotency: { required: apiRequired, header: 'Idempotency-Key' },
       },
       handler: async () => {
         sideEffects.push('subscribed');

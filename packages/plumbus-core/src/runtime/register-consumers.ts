@@ -434,7 +434,7 @@ export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOpt
           // `false` only when the fence kept the write out: another delivery reclaimed the job
           // (this claim went stale) and owns its outcome. Then this run's result is not the
           // job's, so no completion hook or delivery metric fires and the delivery is
-          // acknowledged. A custom job service resolving `void` counts as recorded.
+          // acknowledged.
           const notRecorded = (): void => {
             opts.logger?.warn('Job result not recorded: another worker reclaimed the job', {
               jobExecutionId: payload.jobExecutionId,
@@ -442,8 +442,7 @@ export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOpt
             });
           };
           if (result.success) {
-            const recorded =
-              (await jobs.recordCompleted(payload.jobExecutionId, result.data, fence)) !== false;
+            const recorded = await jobs.recordCompleted(payload.jobExecutionId, result.data, fence);
             if (!recorded) {
               notRecorded();
               return;
@@ -457,14 +456,13 @@ export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOpt
             );
             opts.metrics?.eventDelivered.inc({ consumer: consumerId });
           } else {
-            let recorded = true;
+            let recorded: boolean;
             try {
-              recorded =
-                (await jobs.recordFailed(
-                  payload.jobExecutionId,
-                  { code: result.error.code, message: result.error.message },
-                  fence,
-                )) !== false;
+              recorded = await jobs.recordFailed(
+                payload.jobExecutionId,
+                { code: result.error.code, message: result.error.message },
+                fence,
+              );
               if (recorded) {
                 await opts.onMcpJobComplete?.(
                   payload.jobExecutionId,

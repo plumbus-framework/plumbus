@@ -7,7 +7,7 @@ import { generateAuthStore, generateClientAuth } from '../auth-store.js';
 import { generateBackground } from '../background.js';
 import { generateInvoke } from '../invoke.js';
 
-function createExtension(fetch: typeof globalThis.fetch) {
+function createExtension(fetch: typeof globalThis.fetch, remove = vi.fn()) {
   const config = {
     appName: 'Demo',
     apiBaseUrl: 'https://api.example.com',
@@ -30,6 +30,7 @@ function createExtension(fetch: typeof globalThis.fetch) {
       local: {
         get: async () => ({ ...storage }),
         remove: async (keys: string[]) => {
+          remove(keys);
           for (const key of keys) delete storage[key];
         },
         set: async (next: object) => Object.assign(storage, next),
@@ -101,6 +102,25 @@ describe('extension message serialization', () => {
         }),
       }),
     );
+  });
+
+  it.each([401, 403])('clears auth only for a second 401 on retry (status=%i)', async (status) => {
+    const remove = vi.fn();
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(Response.json({}, { status: 401 }))
+      .mockResolvedValueOnce(Response.json({ token: 'second' }))
+      .mockResolvedValueOnce(
+        Response.json({ error: { code: 'denied', message: 'Denied' } }, { status }),
+      );
+    const invoke = createExtension(fetch, remove);
+    await expect(invoke('saveItem', {})).resolves.toEqual({
+      ok: false,
+      error: { status, code: 'denied', message: 'Denied' },
+    });
+    // Refresh also drops stale profile metadata. Only a second 401 clears the new token.
+    const removedTokens = remove.mock.calls.filter(([keys]) => keys.includes('plumbus_auth_token'));
+    expect(removedTokens).toHaveLength(status === 401 ? 1 : 0);
   });
 
   it('preserves HTTP errors through JSON', async () => {

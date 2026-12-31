@@ -2,20 +2,17 @@ import { createProviderRegistry, createSTTProvider } from '@plumbus/voice';
 import { describe, expect, it } from 'vitest';
 import { SONIOX_STT_REGISTRATION } from '../soniox-stt.js';
 
-const live = process.env.VOICE_LIVE_TEST === '1';
+const apiKey = process.env.SONIOX_API_KEY;
+const live = process.env.VOICE_LIVE_TEST === '1' && Boolean(apiKey);
 
 describe.runIf(live)('Soniox STT live smoke', () => {
   it('connects and finalizes a short session when configured', async () => {
-    if (!process.env.SONIOX_API_KEY) {
-      return;
-    }
-
     const registry = createProviderRegistry({
       stt: { soniox: SONIOX_STT_REGISTRATION },
     });
     const provider = createSTTProvider({
       registry,
-      providers: { providers: { soniox: { apiKey: process.env.SONIOX_API_KEY } } },
+      providers: { providers: { soniox: { apiKey } } },
       voiceSlice: { provider: 'soniox', model: 'stt-rt-preview', languages: ['en'] },
     });
 
@@ -28,10 +25,4 @@ describe.runIf(live)('Soniox STT live smoke', () => {
     expect(finalized?.text).toBeTypeOf('string');
     await provider.disconnect?.();
   }, 30_000);
-});
-
-describe.skipIf(live)('Soniox STT live smoke', () => {
-  it('is skipped unless VOICE_LIVE_TEST=1', () => {
-    expect(process.env.VOICE_LIVE_TEST).not.toBe('1');
-  });
 });

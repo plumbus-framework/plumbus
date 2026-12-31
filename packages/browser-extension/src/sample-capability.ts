@@ -30,27 +30,13 @@ function isFieldOptional(schema: unknown): boolean {
   return false;
 }
 
-function listObjectFields(schema: unknown): Array<{ key: string; optional: boolean }> {
-  const def = getZodDef(unwrapWrappers(schema));
-  if (!def || def.typeName !== 'ZodObject' || typeof def.shape !== 'function') {
-    return [];
-  }
-  const shape = (def.shape as () => Record<string, unknown>)();
-  return Object.entries(shape).map(([key, fieldSchema]) => ({
-    key,
-    optional: isFieldOptional(fieldSchema),
-  }));
-}
-
-/** True only for a plain Zod object with no required fields (not transforms, not non-objects). */
+/** A sample query needs an object input with no required fields. */
 export function isZeroInputCapabilityInput(schema: unknown): boolean {
-  const inner = unwrapWrappers(schema);
-  const def = getZodDef(inner);
-  if (!def || def.typeName !== 'ZodObject') {
-    return false;
-  }
-  const fields = listObjectFields(inner);
-  return fields.every((f) => f.optional);
+  const def = getZodDef(unwrapWrappers(schema));
+  if (def?.typeName !== 'ZodObject' || typeof def.shape !== 'function') return false;
+  const shape = def.shape();
+  if (!shape || typeof shape !== 'object' || Array.isArray(shape)) return false;
+  return Object.values(shape).every(isFieldOptional);
 }
 
 export type SampleCapabilityMode = 'zero-input' | 'none';

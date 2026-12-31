@@ -262,7 +262,9 @@ The `provider` field is part of the config shape, but the current generator does
 | Transport | Generated behavior |
 |---|---|
 | `bearer` (default) | `localStorage` token storage, `Authorization: Bearer` headers |
-| `session` | `credentials: 'include'`, in-memory CSRF from `GET /auth/session`, no `AUTH_SECRET` in `.env.local` |
+| `session` | `credentials: 'include'`, in-memory CSRF from `GET /auth/session` |
+
+Neither frontend template writes `AUTH_SECRET` to `.env.local`. Keep signing keys on the server.
 
 Use **`session`** when the backend wires `@plumbus/auth`. Use **`bearer`** for JWT/OIDC adapter apps or service-style clients.
 

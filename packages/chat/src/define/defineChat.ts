@@ -147,11 +147,6 @@ export function defineChat(config: ChatConfig): ChatDefinition {
     warnMissingChatPromptBaseFields(config.prompt);
   }
 
-  const audience = config.policy?.audience;
-  if (audience && (audience.mode ?? 'strict') === 'strict' && audience.roles.length === 0) {
-    throwDefineValidationError('defineChat: audience.roles must not be empty in strict mode');
-  }
-
   const saveToDb = config.persistence?.saveToDb ?? true;
   if (!saveToDb && config.persistence?.messageContent === 'server') {
     throwDefineValidationError(

@@ -1,15 +1,24 @@
 import { defineCapability, executeCapability } from '@plumbus/core/sdk';
 import { z } from '@plumbus/core/zod';
 import { chatActionConfirmedEvent, chatActionRejectedEvent } from '../events/chat-events.js';
-import {
-  assertChatStorageSupported,
-  createChatConversationStore,
-} from '../runtime/chat-conversation-store.js';
+import { createChatConversationStore } from '../runtime/chat-conversation-store.js';
+import type { ChatEvent } from '../types/event.js';
 import { confirmedCapability } from '../policy/pending-action-factory.js';
 import { clientToolFailure } from '../runtime/client-error.js';
 import { confirmDecision } from '../runtime/confirm-decision.js';
 import { isToolProposal } from '../session/pending-action-v2.js';
 import { rejectPending } from '../runtime/pending-actions.js';
+
+type Resolution = Extract<ChatEvent, { type: 'confirmation.resolved' }>;
+
+function decisionResult(event: Resolution, failure?: Extract<ChatEvent, { type: 'tool.failed' }>) {
+  return {
+    decisionRecorded: true,
+    pendingStatus: event.pendingStatus,
+    executionStatus: event.executionStatus,
+    events: failure ? [event, failure] : [event],
+  };
+}
 
 export const chatConfirmAction = defineCapability({
   name: 'chatConfirmAction',
@@ -46,7 +55,6 @@ export const chatConfirmAction = defineCapability({
   },
 
   async handler(ctx, input) {
-    assertChatStorageSupported(ctx);
     const store = createChatConversationStore(ctx);
     const sessions = (ctx.data as Record<string, unknown>).ChatSession as {
       findById(id: string): Promise<{ userId: string; revision: number } | null>;
@@ -71,6 +79,22 @@ export const chatConfirmAction = defineCapability({
       });
     }
 
+    const resolved = (
+      pendingStatus: Resolution['pendingStatus'],
+      executionStatus: Resolution['executionStatus'],
+      failure?: Extract<ChatEvent, { type: 'tool.failed' }>,
+    ) =>
+      decisionResult(
+        {
+          type: 'confirmation.resolved',
+          actionId: input.actionId,
+          decision: input.decision,
+          pendingStatus,
+          executionStatus,
+        },
+        failure,
+      );
+
     // ── Reject path (decision-only, single-winner CAS) ──
     if (input.decision === 'reject') {
       const outcome = await rejectPending(ctx, {
@@ -83,20 +107,7 @@ export const chatConfirmAction = defineCapability({
           actionId: input.actionId,
           capabilityName: outcome.capabilityName,
         });
-        return {
-          decisionRecorded: true,
-          pendingStatus: 'rejected' as const,
-          executionStatus: 'not_requested' as const,
-          events: [
-            {
-              type: 'confirmation.resolved',
-              actionId: input.actionId,
-              decision: 'reject',
-              pendingStatus: 'rejected',
-              executionStatus: 'not_requested',
-            },
-          ],
-        };
+        return resolved('rejected', 'not_requested');
       }
       if (outcome.reason === 'busy') {
         throw ctx.errors.conflict('Pending action is being confirmed', {
@@ -206,32 +217,14 @@ export const chatConfirmAction = defineCapability({
         });
       }
       if (claim.outcome === 'expired') {
-        return {
-          decisionRecorded: true,
-          pendingStatus: 'expired' as const,
-          executionStatus: 'not_requested' as const,
-          events: [
-            {
-              type: 'confirmation.resolved',
-              actionId: input.actionId,
-              decision: 'confirm',
-              pendingStatus: 'expired',
-              executionStatus: 'not_requested',
-            },
-          ],
-        };
+        return resolved('expired', 'not_requested');
       }
 
       const pending = claim.pending;
 
       if (!input.execute || !isToolProposal(pending.resumePayload)) {
         const event = await confirmDecision(ctx, store, pending, lease, attemptId);
-        return {
-          decisionRecorded: true,
-          pendingStatus: event.pendingStatus,
-          executionStatus: event.executionStatus,
-          events: [event],
-        };
+        return decisionResult(event);
       }
 
       // D4 invocation path: resolve + executeCapability(cap, ctx, pending.input).
@@ -277,20 +270,7 @@ export const chatConfirmAction = defineCapability({
           actionId: input.actionId,
           capabilityName: pending.capabilityName,
         });
-        return {
-          decisionRecorded: true,
-          pendingStatus: 'confirmed' as const,
-          executionStatus: 'succeeded' as const,
-          events: [
-            {
-              type: 'confirmation.resolved',
-              actionId: input.actionId,
-              decision: 'confirm',
-              pendingStatus: 'confirmed',
-              executionStatus: 'succeeded',
-            },
-          ],
-        };
+        return resolved('confirmed', 'succeeded');
       }
 
       // Failure — map access-denied vs generic failure.
@@ -302,27 +282,13 @@ export const chatConfirmAction = defineCapability({
         terminalStatus: 'failed',
         completedAt: ctx.time.now().toISOString(),
       });
-      return {
-        decisionRecorded: true,
-        pendingStatus: 'failed' as const,
-        executionStatus: 'failed' as const,
-        events: [
-          {
-            type: 'confirmation.resolved',
-            actionId: input.actionId,
-            decision: 'confirm',
-            pendingStatus: 'failed',
-            executionStatus: 'failed',
-          },
-          {
-            type: 'tool.failed',
-            toolCallId: input.actionId,
-            name: pending.capabilityName,
-            kind: 'capability',
-            ...clientToolFailure(ctx, result.error, 'confirm_action'),
-          },
-        ],
-      };
+      return resolved('failed', 'failed', {
+        type: 'tool.failed',
+        toolCallId: input.actionId,
+        name: pending.capabilityName,
+        kind: 'capability',
+        ...clientToolFailure(ctx, result.error, 'confirm_action'),
+      });
     } finally {
       if (renewTimer) clearInterval(renewTimer);
       await store.releaseSessionMutation({

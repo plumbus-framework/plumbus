@@ -72,63 +72,19 @@ export async function replayOutboxEvents(
   queue: Pick<EventQueue, 'publish' | 'publishMany'>,
   opts: ReplayOutboxOptions,
 ): Promise<number> {
-  if (opts.from) {
-    const rows = await db
-      .select()
-      .from(outboxTable)
-      .where(
-        and(eq(outboxTable.status, 'dispatched'), gte(outboxTable.occurredAt, new Date(opts.from))),
-      )
-      .limit(100);
-
-    if (rows.length === 0) {
-      return 0;
-    }
-
-    const envelopes: EventEnvelope[] = rows.map((row) => ({
-      id: row.id,
-      eventType: row.eventType,
-      version: row.version,
-      occurredAt: row.occurredAt,
-      actor: TrustedReplayActor.OutboxReplay,
-      tenantId: row.tenantId ?? undefined,
-      correlationId: row.correlationId,
-      payload: row.payload as Record<string, unknown>,
-    }));
-
-    if (opts.consumer) {
-      for (const envelope of envelopes) {
-        await db
-          .delete(idempotencyTable)
-          .where(
-            and(
-              eq(idempotencyTable.eventId, envelope.id),
-              eq(idempotencyTable.consumerId, opts.consumer),
-            ),
-          );
-        await queue.publish(envelope);
-      }
-      return rows.length;
-    }
-
-    await publishEnvelopesBatched(queue, envelopes);
-    return rows.length;
-  }
-
   const eventId = opts.eventId ?? '';
-  const rows = await db.select().from(outboxTable).where(eq(outboxTable.id, eventId)).limit(1);
-  const row = rows[0];
-  if (!row) {
+  const filter = opts.from
+    ? and(eq(outboxTable.status, 'dispatched'), gte(outboxTable.occurredAt, new Date(opts.from)))
+    : eq(outboxTable.id, eventId);
+  const rows = await db
+    .select()
+    .from(outboxTable)
+    .where(filter)
+    .limit(opts.from ? 100 : 1);
+  if (!opts.from && rows.length === 0) {
     throw new DataValidationError(`Outbox event "${eventId}" not found`);
   }
-  if (opts.consumer) {
-    await db
-      .delete(idempotencyTable)
-      .where(
-        and(eq(idempotencyTable.eventId, eventId), eq(idempotencyTable.consumerId, opts.consumer)),
-      );
-  }
-  await queue.publish({
+  const envelopes: EventEnvelope[] = rows.map((row) => ({
     id: row.id,
     eventType: row.eventType,
     version: row.version,
@@ -137,8 +93,25 @@ export async function replayOutboxEvents(
     tenantId: row.tenantId ?? undefined,
     correlationId: row.correlationId,
     payload: row.payload as Record<string, unknown>,
-  });
-  return 1;
+  }));
+  if (opts.from && !opts.consumer) {
+    await publishEnvelopesBatched(queue, envelopes);
+  } else {
+    for (const envelope of envelopes) {
+      if (opts.consumer) {
+        await db
+          .delete(idempotencyTable)
+          .where(
+            and(
+              eq(idempotencyTable.eventId, envelope.id),
+              eq(idempotencyTable.consumerId, opts.consumer),
+            ),
+          );
+      }
+      await queue.publish(envelope);
+    }
+  }
+  return envelopes.length;
 }
 
 type Db = Awaited<ReturnType<typeof resolveDatabaseConnection>>['db'];
@@ -173,7 +146,7 @@ async function withEventPublisher(
 }
 
 export async function getEventsStatus(): Promise<Record<string, unknown>> {
-  return withDb(async (db) => {
+  return withDb(async (db, config) => {
     const pending = await db
       .select({ count: sql<number>`count(*)::int` })
       .from(outboxTable)
@@ -186,7 +159,6 @@ export async function getEventsStatus(): Promise<Record<string, unknown>> {
       .orderBy(outboxTable.occurredAt)
       .limit(1);
 
-    const config = await loadAppConfig();
     const queues = await resolveRuntimeQueues(config, { preferInMemory: true });
     const queueDepths = queues.getDepths ? await queues.getDepths() : null;
 

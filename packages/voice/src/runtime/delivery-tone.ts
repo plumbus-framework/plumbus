@@ -29,28 +29,8 @@ export function normalizeResolvedTone(
 ): ResolvedDeliveryTone {
   if (!resolved) return { tone: undefined };
 
-  if (typeof resolved === 'string') {
-    return {
-      profileId: resolved,
-      tone: mergeDeliveryTone(voice.toneProfiles[resolved], { profile: resolved }),
-    };
-  }
-
-  const profileId = resolved.profile;
+  const override = typeof resolved === 'string' ? { profile: resolved } : resolved;
+  const profileId = override.profile;
   const baseTone = profileId ? voice.toneProfiles[profileId] : undefined;
-  return {
-    profileId,
-    tone: mergeDeliveryTone(baseTone, resolved),
-  };
-}
-
-export function mergeDeliveryTone(
-  base: DeliveryTone | undefined,
-  override: DeliveryTone | undefined,
-): DeliveryTone | undefined {
-  if (!base && !override) return undefined;
-  return {
-    ...base,
-    ...override,
-  };
+  return { profileId, tone: { ...baseTone, ...override } };
 }

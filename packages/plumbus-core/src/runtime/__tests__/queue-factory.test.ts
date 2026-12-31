@@ -2,7 +2,10 @@ import { describe, expect, it, vi } from 'vitest';
 import { createRedisQueue, RedisQueueScripts, type RedisClient } from '../../events/queue.js';
 
 describe('createRedisQueue shared client close', () => {
-  it('does not quit Redis client when ownsClient is false', async () => {
+  it.each([
+    [{ ownsClient: false }, 0],
+    [{}, 1],
+  ] as const)('closes the queue with options %j and quits the client %i times', async (options, calls) => {
     const quit = vi.fn().mockResolvedValue(undefined);
     const client: RedisClient = {
       lpush: vi.fn().mockResolvedValue(1),
@@ -13,25 +16,9 @@ describe('createRedisQueue shared client close', () => {
       quit,
     };
 
-    const queue = createRedisQueue(client, { prefix: 'test', ownsClient: false });
+    const queue = createRedisQueue(client, { prefix: 'test', ...options });
     await queue.close();
-    expect(quit).not.toHaveBeenCalled();
-  });
-
-  it('quits Redis client by default', async () => {
-    const quit = vi.fn().mockResolvedValue(undefined);
-    const client: RedisClient = {
-      lpush: vi.fn().mockResolvedValue(1),
-      rpoplpush: vi.fn().mockResolvedValue(null),
-      lrem: vi.fn().mockResolvedValue(0),
-      lrange: vi.fn().mockResolvedValue([]),
-      eval: vi.fn().mockResolvedValue(null),
-      quit,
-    };
-
-    const queue = createRedisQueue(client, { prefix: 'test' });
-    await queue.close();
-    expect(quit).toHaveBeenCalledTimes(1);
+    expect(quit).toHaveBeenCalledTimes(calls);
   });
 });
 

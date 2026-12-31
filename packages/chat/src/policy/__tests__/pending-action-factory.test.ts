@@ -1,64 +1,15 @@
-import { describe, expect, it } from 'vitest';
-import { z } from '@plumbus/core/zod';
-import {
-  CapabilityRegistry,
-  buildCapabilityRuntimeDeps,
-  createExecutionContext,
-  defineCapability,
-} from '@plumbus/core';
 import { createTestContext } from '@plumbus/core/testing';
+import { z } from '@plumbus/core/zod';
+import { describe, expect, it } from 'vitest';
+import { orderAction } from '../../capabilities/__tests__/order-action.js';
+import { minimalResume } from '../../session/__tests__/pending-fixtures.js';
+import { CHAT_RESUME_PAYLOAD_MAX_BYTES } from '../../session/pending-action-v2.js';
 import { buildNormalizedPending, confirmedCapability } from '../pending-action-factory.js';
-import {
-  CHAT_RESUME_PAYLOAD_MAX_BYTES,
-  type ChatToolResumePayloadV1,
-} from '../../session/pending-action-v2.js';
-
-function ctxWithCap(cap: ReturnType<typeof defineCapability>) {
-  const base = createTestContext();
-  const registry = new CapabilityRegistry();
-  registry.register(cap);
-  return createExecutionContext({
-    auth: base.auth,
-    data: base.data,
-    events: base.events,
-    audit: base.audit,
-    logger: base.logger,
-    time: base.time,
-    ...buildCapabilityRuntimeDeps(registry),
-  });
-}
-
-function minimalResume(): ChatToolResumePayloadV1 {
-  return {
-    version: 1,
-    chatName: 'help',
-    logicalTurnId: 'lt-1',
-    proposalAssistantTurnId: 'lt-1',
-    toolCallId: 'tc-1',
-    toolName: 'orders.ship',
-    messages: [{ role: 'user', content: 'go' }],
-    counters: {
-      toolRoundsUsed: 0,
-      flowStartsUsed: 0,
-      flowAwaitMsUsed: 0,
-      inputTokensUsed: 0,
-      outputTokensUsed: 0,
-      costUsed: 0,
-    },
-    toolsExecuted: [],
-    sourceRefs: [],
-  };
-}
 
 describe('buildNormalizedPending', () => {
-  const shipCap = defineCapability({
+  const shipCap = orderAction({
     name: 'ship',
-    kind: 'action',
-    domain: 'orders',
     input: z.object({ orderId: z.string(), priority: z.number().default(1) }),
-    output: z.object({ ok: z.boolean() }),
-    effects: { data: [], events: [], external: [], ai: false },
-    handler: async () => ({ ok: true }),
   });
 
   it('stores ISO dates, omits undefined fields and restores typed dates when confirming', () => {
@@ -90,7 +41,7 @@ describe('buildNormalizedPending', () => {
   });
 
   it('normalizes input via the capability Zod validator and stores only the normalized value', () => {
-    const ctx = ctxWithCap(shipCap);
+    const ctx = createTestContext({ capabilities: [shipCap] });
     const raw = { orderId: 'o-1' };
     const built = buildNormalizedPending({
       ctx,
@@ -113,7 +64,7 @@ describe('buildNormalizedPending', () => {
     ['changes the field type', z.string().transform(Number), '5'],
     ['loses data in JSON', z.number().transform(() => Number.NaN), 5],
   ] as const)('rejects a proposal whose normalized input %s', (_name, amount, value) => {
-    const ctx = ctxWithCap({ ...shipCap, input: z.object({ amount }) });
+    const ctx = createTestContext({ capabilities: [{ ...shipCap, input: z.object({ amount }) }] });
     const built = buildNormalizedPending({
       ctx,
       sessionId: 's1',
@@ -128,7 +79,7 @@ describe('buildNormalizedPending', () => {
   });
 
   it('returns chat.tool_arguments_invalid on parse failure with no pending built', () => {
-    const ctx = ctxWithCap(shipCap);
+    const ctx = createTestContext({ capabilities: [shipCap] });
     const built = buildNormalizedPending({
       ctx,
       sessionId: 's1',
@@ -158,7 +109,7 @@ describe('buildNormalizedPending', () => {
   });
 
   it('returns chat.resume_payload_invalid when the serialized payload exceeds 256 KiB', () => {
-    const ctx = ctxWithCap(shipCap);
+    const ctx = createTestContext({ capabilities: [shipCap] });
     const huge = 'x'.repeat(CHAT_RESUME_PAYLOAD_MAX_BYTES);
     const built = buildNormalizedPending({
       ctx,
@@ -168,10 +119,9 @@ describe('buildNormalizedPending', () => {
       rawInput: { orderId: 'o-1' },
       confirmationMessage: 'Ship?',
       ttlMs: 60_000,
-      resumePayload: {
-        ...minimalResume(),
+      resumePayload: minimalResume({
         messages: [{ role: 'user', content: huge }],
-      },
+      }),
     });
     expect(built).toEqual({ ok: false, code: 'chat.resume_payload_invalid' });
   });

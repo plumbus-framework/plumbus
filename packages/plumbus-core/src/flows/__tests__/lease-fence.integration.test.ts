@@ -77,6 +77,7 @@ function engineFor(
   capability: ReturnType<typeof saveResult>,
   fenceWrites: boolean,
   db = pg.db,
+  options: { heartbeatMs?: number; leaseMs?: number } = {},
 ) {
   const registry = new FlowRegistry();
   registry.register(
@@ -94,7 +95,8 @@ function engineFor(
     workerId,
     logger,
     // The stalled worker's timers do not run either.
-    flowHeartbeatIntervalMs: 60_000,
+    flowHeartbeatIntervalMs: options.heartbeatMs ?? 60_000,
+    ...(options.leaseMs ? { flowLeaseDurationMs: options.leaseMs } : {}),
     stepDeps: {
       executeCapability: (_name, ctx, input) => executeCapability(capability, ctx, input) as never,
       evaluateCondition: () => true,
@@ -213,28 +215,13 @@ async function runStep(
     onEngine?: (engine: ReturnType<typeof createFlowEngine>, id: string) => void;
   } = {},
 ) {
-  const registry = new FlowRegistry();
-  registry.register(
-    defineFlow({
-      name: 'test',
-      domain: 'test',
-      input: z.object({}),
-      steps: [{ name: 'save', type: 'capability' }],
-      ...(options.fenceWrites ? { fenceWrites: true } : {}),
-    }),
+  const engine = engineFor(
+    'A',
+    capability,
+    options.fenceWrites ?? false,
+    pg.connect({ max: 4 }).db,
+    options,
   );
-  const engine = createFlowEngine({
-    db: pg.connect({ max: 4 }).db,
-    registry,
-    workerId: 'A',
-    logger,
-    flowHeartbeatIntervalMs: options.heartbeatMs ?? 60_000,
-    ...(options.leaseMs ? { flowLeaseDurationMs: options.leaseMs } : {}),
-    stepDeps: {
-      executeCapability: (_name, ctx, input) => executeCapability(capability, ctx, input) as never,
-      evaluateCondition: () => true,
-    },
-  });
   const { id } = await engine.start('test', {}, auth);
   await engine.claimExecution(id);
   options.onEngine?.(engine, id);

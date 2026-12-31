@@ -41,8 +41,7 @@ export function resolveOpenAIBaseURL(credentials: VoiceProviderCredentials): str
 export function resolveOpenAIClientFactory(
   credentials: VoiceProviderCredentials,
 ): OpenAIClientFactory {
-  const injected = (credentials.options as Record<string, unknown> | undefined)
-    ?.openaiClientFactory;
+  const injected = credentials.options?.openaiClientFactory;
   if (typeof injected === 'function') {
     return injected as OpenAIClientFactory;
   }

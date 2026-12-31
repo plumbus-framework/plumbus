@@ -68,6 +68,24 @@ describe('decision protocol', () => {
     expect(result.usage).toEqual({ inputTokens: 120, outputTokens: 20, totalTokens: 140 });
   });
 
+  it('requires a valid cost on normalized results and keeps usage on failure', () => {
+    const result = {
+      ...parseDecisionResponse(response(), questions, 'test'),
+      costAvailable: true,
+      latencyMs: 1,
+    };
+    for (const cost of [undefined, -1, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(() => validateDecisionResult({ ...result, cost }, questions, 'test')).toThrow(
+        expect.objectContaining({
+          kind: 'invalid_response',
+          model: result.model,
+          usage: result.usage,
+        }),
+      );
+    }
+    expect(validateDecisionResult({ ...result, cost: 0 }, questions, 'test').cost).toBe(0);
+  });
+
   it.each([
     [
       'extra answer',

@@ -28,49 +28,42 @@ export interface EventEmitterConfig {
 export function createEventEmitter(config: EventEmitterConfig): EventService {
   const { db, auth, registry, audit, correlationId, causationId, getCausationId } = config;
 
-  function resolveCausationId(): string | undefined {
-    return getCausationId?.() ?? causationId;
+  function buildEnvelope(eventName: string, payload: unknown): EventEnvelope {
+    const eventDef = registry.get(eventName);
+    if (eventDef) {
+      const parseResult = eventDef.payload.safeParse(payload);
+      if (!parseResult.success) {
+        throw new Error(`Event "${eventName}": invalid payload — ${parseResult.error.message}`);
+      }
+    }
+
+    return {
+      id: randomUUID(),
+      eventType: eventName,
+      version: eventDef?.version ?? '1',
+      occurredAt: new Date(),
+      actor: auth.userId ?? 'anonymous',
+      tenantId: auth.tenantId,
+      correlationId: correlationId ?? randomUUID(),
+      causationId: getCausationId?.() ?? causationId,
+      payload: payload as Record<string, unknown>,
+    };
+  }
+
+  function outboxRow(envelope: EventEnvelope): typeof outboxTable.$inferInsert {
+    return {
+      ...envelope,
+      tenantId: envelope.tenantId ?? null,
+      causationId: envelope.causationId ?? null,
+      status: 'pending',
+    };
   }
 
   return {
     async emit(eventName: string, payload: unknown): Promise<void> {
-      // 1. Look up event definition for schema validation
-      const eventDef = registry.get(eventName);
-      if (eventDef) {
-        const parseResult = eventDef.payload.safeParse(payload);
-        if (!parseResult.success) {
-          throw new Error(`Event "${eventName}": invalid payload — ${parseResult.error.message}`);
-        }
-      }
+      const envelope = buildEnvelope(eventName, payload);
+      await db.insert(outboxTable).values(outboxRow(envelope));
 
-      // 2. Build envelope metadata
-      const envelope: EventEnvelope = {
-        id: randomUUID(),
-        eventType: eventName,
-        version: eventDef?.version ?? '1',
-        occurredAt: new Date(),
-        actor: auth.userId ?? 'anonymous',
-        tenantId: auth.tenantId,
-        correlationId: correlationId ?? randomUUID(),
-        causationId: resolveCausationId(),
-        payload: payload as Record<string, unknown>,
-      };
-
-      // 3. Write to outbox table (pending for dispatcher pickup)
-      await db.insert(outboxTable).values({
-        id: envelope.id,
-        eventType: envelope.eventType,
-        version: envelope.version,
-        payload: envelope.payload as any,
-        actor: envelope.actor,
-        tenantId: envelope.tenantId ?? null,
-        correlationId: envelope.correlationId,
-        causationId: envelope.causationId ?? null,
-        occurredAt: envelope.occurredAt,
-        status: 'pending',
-      });
-
-      // 4. Record audit
       if (audit) {
         await audit.record(`event.emitted.${eventName}`, {
           eventId: envelope.id,
@@ -85,45 +78,9 @@ export function createEventEmitter(config: EventEmitterConfig): EventService {
     async emitMany(events): Promise<void> {
       if (events.length === 0) return;
 
-      // 1. Validate each payload and build envelopes
-      const envelopes: EventEnvelope[] = events.map(({ eventName, payload }) => {
-        const eventDef = registry.get(eventName);
-        if (eventDef) {
-          const parseResult = eventDef.payload.safeParse(payload);
-          if (!parseResult.success) {
-            throw new Error(`Event "${eventName}": invalid payload — ${parseResult.error.message}`);
-          }
-        }
-        return {
-          id: randomUUID(),
-          eventType: eventName,
-          version: eventDef?.version ?? '1',
-          occurredAt: new Date(),
-          actor: auth.userId ?? 'anonymous',
-          tenantId: auth.tenantId,
-          correlationId: correlationId ?? randomUUID(),
-          causationId: resolveCausationId(),
-          payload: payload as Record<string, unknown>,
-        };
-      });
+      const envelopes = events.map(({ eventName, payload }) => buildEnvelope(eventName, payload));
+      await db.insert(outboxTable).values(envelopes.map(outboxRow));
 
-      // 2. Single bulk outbox INSERT
-      await db.insert(outboxTable).values(
-        envelopes.map((envelope) => ({
-          id: envelope.id,
-          eventType: envelope.eventType,
-          version: envelope.version,
-          payload: envelope.payload as any,
-          actor: envelope.actor,
-          tenantId: envelope.tenantId ?? null,
-          correlationId: envelope.correlationId,
-          causationId: envelope.causationId ?? null,
-          occurredAt: envelope.occurredAt,
-          status: 'pending' as const,
-        })),
-      );
-
-      // 3. Single summary audit row per batch
       if (audit) {
         const first = envelopes[0];
         if (!first) return;

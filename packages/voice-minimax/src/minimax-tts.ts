@@ -194,7 +194,7 @@ class MiniMaxTTSProvider implements TTSProvider {
     });
 
     await assertOkResponse(response, url);
-    yield* decodeMiniMaxEventStream(response, { onUsageCharacters: applyUsageCharacters }, signal);
+    yield* decodeMiniMaxEventStream(response, applyUsageCharacters, signal);
   }
 
   async *synthesizeStreamWebSocket(
@@ -254,7 +254,8 @@ class MiniMaxTTSProvider implements TTSProvider {
             // Server finished the task; let finally close the socket instead of reusing it.
             return;
           }
-          const audio = getNestedString(message, ['data', 'audio']);
+          const rawAudio = readField(message.data, 'audio');
+          const audio = typeof rawAudio === 'string' ? rawAudio : undefined;
           const isContinuedResponse =
             event === 'task_continued' ||
             event === 'task_continue' ||
@@ -451,7 +452,7 @@ function assertMiniMaxAudioOptions(options: VoiceTtsConfig['options']): void {
     );
   }
 
-  const sampleRate = resolveSampleRate(options, DEFAULT_PCM_SAMPLE_RATE);
+  const sampleRate = numericOption(options?.sampleRate, DEFAULT_PCM_SAMPLE_RATE);
   if (!SAMPLE_RATES.has(sampleRate)) {
     throw new PlumbusError(
       ErrorCode.Validation,
@@ -460,7 +461,7 @@ function assertMiniMaxAudioOptions(options: VoiceTtsConfig['options']): void {
     );
   }
 
-  const channel = resolveChannel(options, 1);
+  const channel = numericOption(options?.channel, 1);
   if (!CHANNELS.has(channel)) {
     throw new PlumbusError(
       ErrorCode.Validation,
@@ -472,7 +473,7 @@ function assertMiniMaxAudioOptions(options: VoiceTtsConfig['options']): void {
   }
 
   if (format === 'mp3') {
-    const bitrate = resolveBitrate(options, 128_000);
+    const bitrate = numericOption(options?.bitrate, 128_000);
     if (!BITRATES.has(bitrate)) {
       throw new PlumbusError(
         ErrorCode.Validation,
@@ -485,6 +486,14 @@ function assertMiniMaxAudioOptions(options: VoiceTtsConfig['options']): void {
   assertVoiceModifyOptions(options);
 }
 
+function resolveSoundEffects({ soundEffects, sound_effects }: Record<string, unknown>) {
+  return typeof soundEffects === 'string'
+    ? soundEffects
+    : typeof sound_effects === 'string'
+      ? sound_effects
+      : undefined;
+}
+
 function assertVoiceModifyOptions(options: VoiceTtsConfig['options']): void {
   const raw = options?.voiceModify;
   if (raw === undefined) {
@@ -493,14 +502,7 @@ function assertVoiceModifyOptions(options: VoiceTtsConfig['options']): void {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new PlumbusError(ErrorCode.Validation, 'MiniMax options.voiceModify must be an object.');
   }
-  const soundEffects = (raw as Record<string, unknown>).soundEffects;
-  const soundEffectsSnake = (raw as Record<string, unknown>).sound_effects;
-  const effect =
-    typeof soundEffects === 'string'
-      ? soundEffects
-      : typeof soundEffectsSnake === 'string'
-        ? soundEffectsSnake
-        : undefined;
+  const effect = resolveSoundEffects(raw as Record<string, unknown>);
   if (effect !== undefined && !VOICE_MODIFY_SOUND_EFFECTS.has(effect)) {
     throw new PlumbusError(
       ErrorCode.Validation,
@@ -546,23 +548,13 @@ function buildT2aRequestBody(
   mapped: MiniMaxToneParams,
   options: VoiceTtsConfig['options'],
 ): Record<string, unknown> {
-  const body: Record<string, unknown> = {
-    model: mapped.model,
+  return {
+    ...buildT2aTaskStartBody(mapped, options),
     text,
     stream: true,
     output_format: 'hex',
-    stream_options: {
-      exclude_aggregated_audio: true,
-    },
-    language_boost: mapped.languageBoost,
-    voice_setting: buildVoiceSetting(mapped, options),
-    audio_setting: buildAudioSetting(options),
+    stream_options: { exclude_aggregated_audio: true },
   };
-  const voiceModify = buildVoiceModify(options);
-  if (voiceModify) {
-    body.voice_modify = voiceModify;
-  }
-  return body;
 }
 
 function buildT2aTaskStartBody(
@@ -616,12 +608,7 @@ function buildVoiceModify(options: VoiceTtsConfig['options']): Record<string, un
   if (typeof record.timbre === 'number') {
     modify.timbre = record.timbre;
   }
-  const soundEffects =
-    typeof record.soundEffects === 'string'
-      ? record.soundEffects
-      : typeof record.sound_effects === 'string'
-        ? record.sound_effects
-        : undefined;
+  const soundEffects = resolveSoundEffects(record);
   if (soundEffects) {
     modify.sound_effects = soundEffects;
   }
@@ -637,12 +624,12 @@ function buildAudioSetting(options: VoiceTtsConfig['options']) {
     bitrate?: number;
     force_cbr?: boolean;
   } = {
-    sample_rate: resolveSampleRate(options, DEFAULT_PCM_SAMPLE_RATE),
+    sample_rate: numericOption(options?.sampleRate, DEFAULT_PCM_SAMPLE_RATE),
     format,
-    channel: resolveChannel(options, 1),
+    channel: numericOption(options?.channel, 1),
   };
   if (format === 'mp3') {
-    setting.bitrate = resolveBitrate(options, 128_000);
+    setting.bitrate = numericOption(options?.bitrate, 128_000);
   }
   const forceCbr = options?.forceCbr;
   if (typeof forceCbr === 'boolean') {
@@ -665,17 +652,15 @@ function mapPace(pace: DeliveryTone['pace']): number {
 function mapWarmth(warmth: DeliveryTone['warmth']): number {
   switch (warmth) {
     case 'low':
-      return clampPitch(-2);
+      return -2;
     case 'high':
-      return clampPitch(2);
+      return 2;
     default:
-      return clampPitch(0);
+      return 0;
   }
 }
 
 /** MiniMax pitch is an integer semitone offset in [-12, 12]. */
-function clampPitch(value: number): number;
-function clampPitch(value: number | undefined): number | undefined;
 function clampPitch(value: number | undefined): number | undefined {
   if (typeof value !== 'number' || Number.isNaN(value)) {
     return undefined;
@@ -742,13 +727,9 @@ function isSpeech26Model(model: string | undefined): boolean {
   return typeof model === 'string' && model.startsWith('speech-2.6');
 }
 
-interface MiniMaxStreamHooks {
-  onUsageCharacters?: (usageChars: number) => void;
-}
-
 async function* decodeMiniMaxEventStream(
   response: Parameters<typeof readResponseChunks>[0],
-  hooks: MiniMaxStreamHooks = {},
+  onUsageCharacters: (usageChars: number) => void,
   signal?: AbortSignal,
 ): AsyncIterable<Uint8Array> {
   const pendingEvents: string[] = [];
@@ -761,32 +742,24 @@ async function* decodeMiniMaxEventStream(
     },
   });
 
+  function* feed(text: string) {
+    parser.feed(text);
+    while (pendingEvents.length > 0) {
+      if (signal?.aborted) return;
+      const data = pendingEvents.shift();
+      if (!data || data === '[DONE]') continue;
+      const audio = decodeMiniMaxSseData(data, onUsageCharacters);
+      if (audio) yield audio;
+    }
+  }
+
   for await (const chunk of readResponseChunks(response)) {
     if (signal?.aborted) return;
-    parser.feed(decoder.decode(chunk, { stream: true }));
-    while (pendingEvents.length > 0) {
-      if (signal?.aborted) return;
-      const data = pendingEvents.shift();
-      if (!data || data === '[DONE]') continue;
-      const audio = decodeMiniMaxSseData(data, hooks);
-      if (audio) {
-        yield audio;
-      }
-    }
+    yield* feed(decoder.decode(chunk, { stream: true }));
+    if (signal?.aborted) return;
   }
   const trailing = decoder.decode();
-  if (trailing && !signal?.aborted) {
-    parser.feed(trailing);
-    while (pendingEvents.length > 0) {
-      if (signal?.aborted) return;
-      const data = pendingEvents.shift();
-      if (!data || data === '[DONE]') continue;
-      const audio = decodeMiniMaxSseData(data, hooks);
-      if (audio) {
-        yield audio;
-      }
-    }
-  }
+  if (trailing && !signal?.aborted) yield* feed(trailing);
 }
 
 function resolveLanguageBoost(voiceSlice: VoiceTtsConfig): string | undefined {
@@ -799,7 +772,7 @@ function resolveLanguageBoost(voiceSlice: VoiceTtsConfig): string | undefined {
 
 function decodeMiniMaxSseData(
   data: string,
-  hooks: MiniMaxStreamHooks = {},
+  onUsageCharacters: (usageChars: number) => void,
 ): Uint8Array | undefined {
   let payload: Record<string, unknown>;
   try {
@@ -818,7 +791,7 @@ function decodeMiniMaxSseData(
 
   // status 2 = synthesis completed (metadata / aggregated audio). Never play it.
   if (status === 2) {
-    maybeApplyUsageCharacters(payload, hooks.onUsageCharacters);
+    maybeApplyUsageCharacters(payload, onUsageCharacters);
     return undefined;
   }
 
@@ -881,51 +854,19 @@ function mapMiniMaxStatusCode(statusCode: number | undefined): {
 
 function maybeApplyUsageCharacters(
   payload: Record<string, unknown>,
-  onUsageCharacters?: (usageChars: number) => void,
+  onUsageCharacters: (usageChars: number) => void,
 ): void {
-  if (!onUsageCharacters) {
-    return;
-  }
-  const usage = getNestedNumber(payload, ['extra_info', 'usage_characters']);
-  if (usage !== undefined) {
+  const usage = readField(payload.extra_info, 'usage_characters');
+  if (typeof usage === 'number' && Number.isFinite(usage)) {
     onUsageCharacters(usage);
   }
 }
 
-function getNestedString(payload: Record<string, unknown>, path: string[]): string | undefined {
-  let current: unknown = payload;
-  for (const segment of path) {
-    if (!current || typeof current !== 'object') {
-      return undefined;
-    }
-    current = (current as Record<string, unknown>)[segment];
-  }
-  return typeof current === 'string' && current.length > 0 ? current : undefined;
+function readField(value: unknown, key: string): unknown {
+  return value && typeof value === 'object' ? (value as Record<string, unknown>)[key] : undefined;
 }
 
-function getNestedNumber(payload: Record<string, unknown>, path: string[]): number | undefined {
-  let current: unknown = payload;
-  for (const segment of path) {
-    if (!current || typeof current !== 'object') {
-      return undefined;
-    }
-    current = (current as Record<string, unknown>)[segment];
-  }
-  return typeof current === 'number' && Number.isFinite(current) ? current : undefined;
-}
-
-function resolveSampleRate(options: VoiceTtsConfig['options'], fallback: number): number {
-  const configured = options?.sampleRate;
-  return typeof configured === 'number' ? configured : fallback;
-}
-
-function resolveBitrate(options: VoiceTtsConfig['options'], fallback: number): number {
-  const configured = options?.bitrate;
-  return typeof configured === 'number' ? configured : fallback;
-}
-
-function resolveChannel(options: VoiceTtsConfig['options'], fallback: number): number {
-  const configured = options?.channel;
+function numericOption(configured: unknown, fallback: number): number {
   return typeof configured === 'number' ? configured : fallback;
 }
 

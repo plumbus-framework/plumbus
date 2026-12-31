@@ -7,54 +7,22 @@
 
 import type { Command } from 'commander';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
-import * as fs from 'node:fs';
-import { createRequire } from 'node:module';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { loadAppConfig } from '../../config/index.js';
-import { postgresConnectionOptions } from '../../data/connection.js';
+import { connectDb } from '../database.js';
+import { discoverScripts, registerTsx } from '../discover.js';
 import { info, error as logError, resolvePath, success, warn } from '../utils.js';
 
 interface RunOptions {
   json?: boolean;
 }
 
-/**
- * Create a database connection from the loaded config.
- */
-async function connectDb(): Promise<{
-  db: PostgresJsDatabase;
+type RunScript = (ctx: {
+  db: PostgresJsDatabase | null;
   sql: any;
+  args: string[];
   close: () => Promise<void>;
-} | null> {
-  try {
-    const config = await loadAppConfig({});
-    const { drizzle } = await import('drizzle-orm/postgres-js');
-    const postgres = (await import('postgres')).default;
-    const sql = postgres(postgresConnectionOptions(config.database));
-    return { db: drizzle(sql), sql, close: () => sql.end() };
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Discover command scripts in app/commands/.
- */
-function discoverCommands(commandsDir: string): string[] {
-  if (!fs.existsSync(commandsDir)) return [];
-  return fs
-    .readdirSync(commandsDir)
-    .filter(
-      (f) =>
-        (f.endsWith('.ts') || f.endsWith('.js')) &&
-        !f.endsWith('.d.ts') &&
-        !f.endsWith('.test.ts') &&
-        !f.endsWith('.test.js'),
-    )
-    .sort()
-    .map((f) => path.join(commandsDir, f));
-}
+}) => Promise<void>;
 
 export function registerRunCommand(program: Command): void {
   program
@@ -67,7 +35,7 @@ export function registerRunCommand(program: Command): void {
       const commandsDir = resolvePath('app', 'commands');
 
       // Discover available command scripts
-      const commandFiles = discoverCommands(commandsDir);
+      const commandFiles = discoverScripts(commandsDir);
       if (commandFiles.length === 0) {
         if (opts.json) {
           console.log(
@@ -126,39 +94,13 @@ export function registerRunCommand(program: Command): void {
       // Connect to the database
       const conn = await connectDb();
 
-      // Register tsx loader for TypeScript files
-      let unregister: (() => void) | undefined;
+      const unregister = await registerTsx();
       try {
-        const require = createRequire(import.meta.url);
-        const tsxPath = require.resolve('tsx/esm/api');
-        const tsx = await import(pathToFileURL(tsxPath).href);
-        unregister = tsx.register();
-      } catch {
-        // tsx not available; only .js command files will work
-      }
-
-      try {
-        const fileUrl = pathToFileURL(match).href;
-        const mod = (await import(fileUrl)) as Record<string, unknown>;
-
-        const runFn =
-          typeof mod.default === 'function'
-            ? (mod.default as (ctx: {
-                db: PostgresJsDatabase | null;
-                sql: any;
-                args: string[];
-                close: () => Promise<void>;
-              }) => Promise<void>)
-            : typeof mod.run === 'function'
-              ? (mod.run as (ctx: {
-                  db: PostgresJsDatabase | null;
-                  sql: any;
-                  args: string[];
-                  close: () => Promise<void>;
-                }) => Promise<void>)
-              : null;
-
-        if (!runFn) {
+        const mod: { default?: RunScript; run?: RunScript } = await import(
+          pathToFileURL(match).href
+        );
+        const runFn = typeof mod.default === 'function' ? mod.default : mod.run;
+        if (typeof runFn !== 'function') {
           throw new Error(
             `Command file ${path.basename(match)} must export a default function or a named "run" function`,
           );

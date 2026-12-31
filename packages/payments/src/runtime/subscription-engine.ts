@@ -6,7 +6,7 @@
 
 import { randomUUID } from 'node:crypto';
 import type { ExecutionContext } from '@plumbus/core';
-import { ErrorCode, isPlumbusError, PlumbusError } from '@plumbus/core';
+import { isPlumbusError } from '@plumbus/core';
 import { serializeSubscription } from '../capabilities/schemas.js';
 import type {
   ChargeRouting,
@@ -23,7 +23,7 @@ import type {
   SubscriptionItemView,
 } from '../types/records.js';
 import { expireSubscriptionCheckout, recordSubscription } from './apply-state.js';
-import { checkoutDeadline, completeCreation } from './charge-engine.js';
+import { checkoutDeadline, completeCreation, unsupported } from './charge-engine.js';
 import { creationPending, fingerprint, runPendingCreation } from './pending-creation.js';
 import {
   findOne,
@@ -45,7 +45,6 @@ export interface SubscriptionParty {
   payee: 'seller' | 'platform';
   merchantAccountId: string | null;
   billingCustomerId: string | null;
-  owner: { tenantId: string; ownerType: string; ownerId: string };
   routing: ChargeRouting;
 }
 
@@ -68,14 +67,6 @@ export interface SubscriptionSpec {
   metadata: Record<string, string> | null;
   providerMetadata: Record<string, string>;
   createdBy: string | null;
-}
-
-function unsupported(runtime: PaymentsRuntime, feature: string): PlumbusError {
-  return new PlumbusError(
-    ErrorCode.Validation,
-    `${runtime.provider.displayName} does not support ${feature}`,
-    { reason: 'payments_provider_feature_unsupported', feature },
-  );
 }
 
 function checkoutResult(

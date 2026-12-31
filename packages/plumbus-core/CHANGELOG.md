@@ -8,6 +8,7 @@
 - Multi-statement `createMany` requires a transaction, including in database test doubles. Literal null equality filters now match SQL `IS NULL`. Scoped updates reject a different tenant ID.
 - Startup rejects ambiguous event handler names. Flow definitions reject blank or repeated step names and unsupported parallel branches.
 - Blank AI model names fall back to the configured default. Shared spending limits use the lowest configured cap. API startup honors AI security settings.
+- Generated flow tests check declared step names and allow conditional paths. Capability and governance test templates omit unused imports.
 
 ## 0.8.13 — 2026-12-30
 

@@ -6,6 +6,8 @@ Integration tests should exercise the real `/auth/*` routes and composite authen
 
 ---
 
+For session tests, count store reads per request. Session inspection loads the cookie's record once and uses it for expiry and authorization checks. Verify that an invalid origin or CSRF token stops a state-changing request before `resolveAuthorization` runs.
+
 ## Fake OIDC provider
 
 `@plumbus/auth/testing` exports **`startFakeOidcProvider()`** — a local HTTP issuer that speaks discovery, authorization redirect, and token exchange with PKCE.

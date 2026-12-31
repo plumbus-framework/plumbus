@@ -1,33 +1,19 @@
-import { describe, expect, it, vi } from 'vitest';
-import { z } from '@plumbus/core/zod';
 import type {
+  AIService,
+  AITool,
   AIToolCall,
   AIToolCallsGenerateResult,
   AIToolEnabledGenerateResult,
-  AIService,
   CapabilityContract,
-  ExecutionContext,
 } from '@plumbus/core';
-import { createTestContext } from '@plumbus/core/testing';
+import { mockAI } from '@plumbus/core/testing';
+import { z } from '@plumbus/core/zod';
+import { describe, expect, it, vi } from 'vitest';
+import type { ChatEvent } from '../../types/event.js';
+import type { ChatNestedAiCall } from '../../types/tool.js';
 import { bindChatCapabilityTools } from '../bind-tools.js';
 import { runToolPhase, truncateJson } from '../tool-phase.js';
-import type { ChatEvent } from '../../types/event.js';
-
-function ctxWithCaps(
-  caps: CapabilityContract[],
-  options: Parameters<typeof createTestContext>[0] = {},
-): ExecutionContext {
-  const byName = new Map(caps.map((c) => [c.name, c]));
-  const ctx = createTestContext({ ...options, capabilities: caps });
-  return {
-    ...ctx,
-    __runtime: {
-      ...ctx.__runtime,
-      resolveCapability: (name: string) =>
-        byName.get(name) ?? ctx.__runtime?.resolveCapability?.(name),
-    },
-  };
-}
+import { ctxWithCaps } from './tool-context.js';
 
 function makeCap(name: string, overrides: Partial<CapabilityContract> = {}): CapabilityContract {
   return {
@@ -70,41 +56,45 @@ function toolCallsResult(toolCalls: AIToolCall[]): AIToolCallsGenerateResult {
 
 function createScriptedAI(script: AIToolEnabledGenerateResult[]): {
   ai: AIService;
-  capturedTools: unknown[][];
+  capturedTools: AITool[][];
 } {
   let index = 0;
-  const capturedTools: unknown[][] = [];
-  const ai: AIService = {
-    async recordProviderCost() {},
-    checkProviderCostBudget() {},
-    async generate() {
-      return {};
-    },
-    generateWithUsage: vi.fn(async (config) => {
-      if ('tools' in config && config.tools) {
-        capturedTools.push(config.tools as unknown[]);
-      }
-      const next = script[index];
-      index += 1;
-      if (next === undefined) {
-        throw new Error(`Unexpected generateWithUsage call #${index}`);
-      }
-      return next;
-    }),
-    async *streamGenerate() {
-      yield { type: 'done' as const, data: {} };
-    },
-    async extract() {
-      return {};
-    },
-    async classify() {
-      return [];
-    },
-    async retrieve() {
-      return [];
-    },
-  };
+  const capturedTools: AITool[][] = [];
+  const ai = mockAI();
+  vi.spyOn(ai, 'generateWithUsage').mockImplementation(async (config) => {
+    if ('tools' in config && config.tools) {
+      capturedTools.push(config.tools);
+    }
+    const next = script[index];
+    index += 1;
+    if (next === undefined) {
+      throw new Error(`Unexpected generateWithUsage call #${index}`);
+    }
+    return next;
+  });
   return { ai, capturedTools };
+}
+
+function nestedUsageAI(callId: string, content: string) {
+  return createScriptedAI([
+    toolCallsResult([parsedCall(callId, 'explainProcess', {})]),
+    {
+      finishReason: 'stop',
+      data: { answer: 'Nested explanation.' },
+      usage: { inputTokens: 3, outputTokens: 2, totalTokens: 5 },
+      model: 'tool-model',
+      provider: 'mock',
+      cost: 0.02,
+    },
+    {
+      finishReason: 'stop',
+      data: { content },
+      usage: { inputTokens: 7, outputTokens: 4, totalTokens: 11 },
+      model: 'agent-model',
+      provider: 'mock',
+      cost: 0.01,
+    },
+  ]);
 }
 
 describe('runToolPhase', () => {
@@ -252,28 +242,10 @@ describe('runToolPhase', () => {
         return { value: String(nested.data?.answer ?? '') };
       },
     });
-    const { ai } = createScriptedAI([
-      toolCallsResult([parsedCall('tc-cost', 'explainProcess', {})]),
-      {
-        finishReason: 'stop',
-        data: { answer: 'Nested explanation.' },
-        usage: { inputTokens: 3, outputTokens: 2, totalTokens: 5 },
-        model: 'tool-model',
-        provider: 'mock',
-        cost: 0.02,
-      },
-      {
-        finishReason: 'stop',
-        data: { content: 'Final interviewer answer.' },
-        usage: { inputTokens: 7, outputTokens: 4, totalTokens: 11 },
-        model: 'agent-model',
-        provider: 'mock',
-        cost: 0.01,
-      },
-    ]);
+    const { ai } = nestedUsageAI('tc-cost', 'Final interviewer answer.');
     const ctx = ctxWithCaps([cap], { ai, auth: { roles: ['user'] } });
     const bound = bindChatCapabilityTools(ctx, ['explainProcess'], { maxTools: 32 });
-    const nestedCalls: Record<string, unknown>[] = [];
+    const nestedCalls: ChatNestedAiCall[] = [];
 
     const result = await runToolPhase({
       ctx,
@@ -314,25 +286,7 @@ describe('runToolPhase', () => {
         return { value: 'ok' };
       },
     });
-    const { ai } = createScriptedAI([
-      toolCallsResult([parsedCall('tc-legacy-cost', 'explainProcess', {})]),
-      {
-        finishReason: 'stop',
-        data: { answer: 'Nested explanation.' },
-        usage: { inputTokens: 3, outputTokens: 2, totalTokens: 5 },
-        model: 'tool-model',
-        provider: 'mock',
-        cost: 0.02,
-      },
-      {
-        finishReason: 'stop',
-        data: { content: 'Final answer.' },
-        usage: { inputTokens: 7, outputTokens: 4, totalTokens: 11 },
-        model: 'agent-model',
-        provider: 'mock',
-        cost: 0.01,
-      },
-    ]);
+    const { ai } = nestedUsageAI('tc-legacy-cost', 'Final answer.');
     const ctx = ctxWithCaps([cap], { ai, auth: { roles: ['user'] } });
 
     const result = await runToolPhase({
@@ -380,14 +334,10 @@ describe('runToolPhase', () => {
       emit: (e) => events.push(e),
     });
 
-    const started = events.filter((e) => e.type === 'tool.started');
-    const completed = events.filter((e) => e.type === 'tool.completed');
-    expect(started[0]?.type).toBe('tool.started');
-    expect(completed[0]?.type).toBe('tool.completed');
-    if (started[0]?.type === 'tool.started' && completed[0]?.type === 'tool.completed') {
-      expect(started[0].toolCallId).toBe('tc1');
-      expect(completed[0].toolCallId).toBe('tc1');
-    }
+    expect(events).toMatchObject([
+      { type: 'tool.started', toolCallId: 'tc1' },
+      { type: 'tool.completed', toolCallId: 'tc1' },
+    ]);
     expect(result.toolsExecuted[0]?.status).toBe('completed');
   });
 
@@ -529,7 +479,7 @@ describe('runToolPhase', () => {
       maxToolRounds: 5,
       emit: (e) => events.push(e),
     });
-    expect(capturedTools[0]?.map((t: { name: string }) => t.name)).toContain('writeThing');
+    expect(capturedTools[0]?.map((t) => t.name)).toContain('writeThing');
     expect(result.status).toBe('paused');
     if (result.status === 'paused') {
       expect(result.pause.bound.mode).toBe('confirm');

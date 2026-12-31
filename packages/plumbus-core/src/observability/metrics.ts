@@ -171,21 +171,17 @@ export function createMetricsRegistry(options?: MetricsRegistryOptions): Metrics
     serialize(): string {
       const lines: string[] = [];
 
-      for (const [name, entry] of counters) {
-        lines.push(`# HELP ${name} ${entry.help}`);
-        lines.push(`# TYPE ${name} counter`);
-        for (const [key, value] of entry.values) {
-          const labels = key ? `{${key}}` : '';
-          lines.push(`${name}${labels} ${value}`);
-        }
-      }
-
-      for (const [name, entry] of gauges) {
-        lines.push(`# HELP ${name} ${entry.help}`);
-        lines.push(`# TYPE ${name} gauge`);
-        for (const [key, value] of entry.values) {
-          const labels = key ? `{${key}}` : '';
-          lines.push(`${name}${labels} ${value}`);
+      for (const [type, metrics] of [
+        ['counter', counters],
+        ['gauge', gauges],
+      ] as const) {
+        for (const [name, entry] of metrics) {
+          lines.push(`# HELP ${name} ${entry.help}`);
+          lines.push(`# TYPE ${name} ${type}`);
+          for (const [key, value] of entry.values) {
+            const labels = key ? `{${key}}` : '';
+            lines.push(`${name}${labels} ${value}`);
+          }
         }
       }
 

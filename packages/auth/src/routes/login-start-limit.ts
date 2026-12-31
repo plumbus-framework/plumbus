@@ -1,17 +1,5 @@
 import { BlockList, isIPv4, isIPv6 } from 'node:net';
-
-/** Normalized login-start limiter settings (`transactions.loginStartLimit`). */
-export interface LoginStartLimitSettings {
-  /** Login starts allowed per client key (and per aggregate prefix) per window. */
-  max: number;
-  windowMs: number;
-  /** Upper bound on exact client keys tracked at once. */
-  maxTrackedClients: number;
-  /** Login starts allowed per window in the shared overflow bucket. */
-  overflowMax: number;
-  /** Limit loopback/private client addresses too (default false: never limited). */
-  limitPrivateClients?: boolean;
-}
+import type { LoginStartLimitSettings } from '../config/types.js';
 
 /** Key of the shared bucket used once the client and aggregate tables are full. */
 export const LOGIN_START_OVERFLOW_BUCKET = 'overflow';
@@ -218,11 +206,6 @@ export function loginStartClient(
   }
   const parentKey = ipv6Prefix(parsed.groups, 3, 48);
   return { key: ipv6Prefix(parsed.groups, 4, 64), parentKey, fairnessBucket: parentKey };
-}
-
-/** Exact limiter key for an address (IPv4 address or IPv6 /64). */
-export function loginStartClientKey(ip: string | undefined): string {
-  return loginStartClient(ip).key;
 }
 
 const NON_PUBLIC_ADDRESSES = (() => {

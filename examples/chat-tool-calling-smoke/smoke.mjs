@@ -8,6 +8,7 @@
 //
 // Exits 0 when the turn completes; prints whether the model actually invoked the
 // getWeather tool (the point of the exercise) and the final answer.
+import { deepStrictEqual } from 'node:assert/strict';
 import { buildApp, runTurn } from './lib/app.mjs';
 import { loadConfig, mask } from './lib/config.mjs';
 
@@ -70,6 +71,13 @@ async function main() {
       default:
         console.log(`· ${evt.type}`);
     }
+  }
+
+  if (completed && toolCompleted) {
+    deepStrictEqual(
+      app.sessionStore.__turns.map((turn) => [turn.ordinal, turn.role]),
+      [[0, 'user'], [1, 'assistant']],
+    );
   }
 
   line();

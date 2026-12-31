@@ -823,6 +823,8 @@ plumbus migrate rollback [options]   # Rollback last migration
 | `--create-db` | `boolean` | `false` | Create database if it doesn't exist (apply/push only) |
 | `--dry-run` | `boolean` | `false` | Preview migrations that reconcile would mark applied (`reconcile` only) |
 
+The schema count includes framework tables alongside discovered app schemas.
+
 `generate`, `reconcile` and `push` stop if a module in `app/entities/` or `app/schemas/` fails to import. Fix the reported module and retry. This prevents a missing definition from appearing as a table removal in the diff.
 
 Both `plumbus migrate` and `plumbus db` exit nonzero on failure, including required database connection failures, SQL errors, drift refusals and reconciliation mismatches. This also applies with `--json`. No pending changes, empty rollback history and a missing `drizzle/` directory on apply or reconcile remain successful no-ops. For deployments that require migration files, check that the release contains `drizzle/meta/_journal.json`.

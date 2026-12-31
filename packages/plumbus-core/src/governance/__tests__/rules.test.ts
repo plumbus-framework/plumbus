@@ -1,11 +1,10 @@
+import { mockCap, mockEntity } from './inventory.js';
+import { emptyInventory } from '../../testing/governance.js';
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
-import type { CapabilityContract } from '../../types/capability.js';
-import type { EntityDefinition } from '../../types/entity.js';
 import { FieldClassification, GovernanceSeverity } from '../../types/enums.js';
 import type { FlowDefinition } from '../../types/flow.js';
 import type { PromptDefinition } from '../../types/prompt.js';
-import type { SystemInventory } from '../rule-engine.js';
 import { createGovernanceRuleEngine } from '../rule-engine.js';
 import {
   ruleAIWithoutExplanation,
@@ -34,27 +33,6 @@ import {
   securityRules,
 } from '../rules/security.js';
 
-function mockCap(overrides?: Partial<CapabilityContract>): CapabilityContract {
-  return {
-    name: 'test',
-    kind: 'action',
-    domain: 'test',
-    input: z.object({}),
-    output: z.object({}),
-    effects: { data: [], events: [], external: [], ai: false },
-    handler: async () => ({}),
-    ...overrides,
-  };
-}
-
-function mockEntity(overrides?: Partial<EntityDefinition>): EntityDefinition {
-  return {
-    name: 'TestEntity',
-    fields: { id: { type: 'id', options: {} } },
-    ...overrides,
-  };
-}
-
 function mockFlow(overrides?: Partial<FlowDefinition>): FlowDefinition {
   return {
     name: 'test-flow',
@@ -71,17 +49,6 @@ function mockPrompt(overrides?: Partial<PromptDefinition>): PromptDefinition {
     name: 'test-prompt',
     input: z.object({}),
     output: z.object({}),
-    ...overrides,
-  };
-}
-
-function emptyInventory(overrides?: Partial<SystemInventory>): SystemInventory {
-  return {
-    capabilities: [],
-    entities: [],
-    flows: [],
-    events: [],
-    prompts: [],
     ...overrides,
   };
 }

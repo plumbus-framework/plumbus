@@ -128,28 +128,20 @@ it('leaves a query out of the position it reports', async () => {
 
 describe('PLUMBUS_STRICT_DISCOVERY', () => {
   it.each([
-    'capabilities',
-    'entities',
-    'flows',
-    'events',
-    'prompts',
-    'translations',
-    'schemas',
-  ])('covers app/%s', async (directory) => {
+    ['capabilities', 'capability'],
+    ['entities', 'entity'],
+    ['flows', 'flow'],
+    ['events', 'event'],
+    ['prompts', 'prompt'],
+    ['translations', 'translation'],
+    ['schemas', 'schema'],
+  ])('covers app/%s', async (directory, kind) => {
     vi.spyOn(process, 'cwd').mockReturnValue(
       appWith({ [`${directory}/broken.js`]: 'throw new Error("secret contents");' }),
     );
     vi.stubEnv(STRICT_DISCOVERY_ENV, 'true');
-    await expect(discoverRuntimeResources()).rejects.toThrow(/Unable to load .*broken\.js/);
-  });
-
-  it('fails the runtime commands on a module that cannot load', async () => {
-    vi.spyOn(process, 'cwd').mockReturnValue(
-      appWith({ 'capabilities/broken.js': 'throw new Error("secret contents");' }),
-    );
-    vi.stubEnv(STRICT_DISCOVERY_ENV, 'true');
     await expect(discoverRuntimeResources()).rejects.toThrow(
-      'Unable to load capability module: broken.js',
+      `Unable to load ${kind} module: broken.js`,
     );
   });
 

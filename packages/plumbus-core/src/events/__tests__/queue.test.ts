@@ -12,18 +12,7 @@ import {
   RedisQueueScripts,
 } from '../queue.js';
 
-function makeEnvelope(overrides?: Partial<EventEnvelope>): EventEnvelope {
-  return {
-    id: 'evt-1',
-    eventType: 'order.created',
-    version: '1',
-    occurredAt: new Date(),
-    actor: 'user-1',
-    correlationId: 'corr-1',
-    payload: { orderId: '123' },
-    ...overrides,
-  };
-}
+import { makeEnvelope } from './envelope.js';
 
 describe('InMemoryQueue', () => {
   it('delivers published events to subscribers', async () => {

@@ -1,3 +1,4 @@
+import { defaultClaimMapping, extractBearerToken, mapJwtClaims } from './jwt-claims.js';
 import { z } from 'zod';
 import { createErrorService } from '../errors/index.js';
 import { isValidJwtSecret } from './jwt-policy.js';
@@ -51,13 +52,6 @@ export interface JwtClaimMapping {
   tenantId: string;
 }
 
-const defaultClaimMapping: JwtClaimMapping = {
-  userId: 'sub',
-  roles: 'roles',
-  scopes: 'scope',
-  tenantId: 'tenant_id',
-};
-
 /**
  * JWT-based auth adapter. Decodes, verifies HMAC-SHA256 signatures,
  * and validates JWT tokens, mapping claims to an AuthContext.
@@ -101,8 +95,6 @@ export function createJwtAdapter(config: JwtAdapterConfig): AuthAdapter {
       verifiesAudience: Object.freeze([...expectedAudiences]),
     }),
     async authenticate(authorizationHeader: string | undefined): Promise<AuthContext | null> {
-      if (!authorizationHeader) return null;
-
       const token = extractBearerToken(authorizationHeader);
       if (!token) return null;
 
@@ -174,52 +166,8 @@ export function createJwtAdapter(config: JwtAdapterConfig): AuthAdapter {
 
       const parsedUserId = nonEmptyStringSchema.safeParse(payload[mapping.userId]);
       if (!parsedUserId.success) return null;
-      const rawUserId = parsedUserId.data;
 
-      // Map claims to AuthContext
-      const rawRoles = payload[mapping.roles];
-      const rawScopes = payload[mapping.scopes];
-      const rawTenantId = payload[mapping.tenantId];
-
-      let roles: string[];
-      if (Array.isArray(rawRoles)) {
-        roles = new Array<string>(rawRoles.length);
-        for (let i = 0; i < rawRoles.length; i++) {
-          const item = rawRoles[i];
-          roles[i] = typeof item === 'string' ? item : String(item);
-        }
-      } else if (typeof rawRoles === 'string') {
-        const parts = rawRoles.split(',');
-        roles = new Array<string>(parts.length);
-        for (let i = 0; i < parts.length; i++) {
-          roles[i] = parts[i]?.trim() ?? '';
-        }
-      } else {
-        roles = [];
-      }
-
-      let scopes: string[];
-      if (Array.isArray(rawScopes)) {
-        scopes = new Array<string>(rawScopes.length);
-        for (let i = 0; i < rawScopes.length; i++) {
-          const item = rawScopes[i];
-          scopes[i] = typeof item === 'string' ? item : String(item);
-        }
-      } else if (typeof rawScopes === 'string') {
-        scopes = rawScopes.split(' ').filter(Boolean);
-      } else {
-        scopes = [];
-      }
-
-      return {
-        userId: rawUserId,
-        roles,
-        scopes,
-        tenantId: rawTenantId ? String(rawTenantId) : undefined,
-        provider: 'jwt',
-        sessionId: payload.sid ? String(payload.sid) : undefined,
-        authenticatedAt: iat ? new Date(iat * 1000) : undefined,
-      };
+      return mapJwtClaims(payload, mapping, 'jwt');
     },
   };
 }
@@ -231,13 +179,6 @@ function normalizeAudience(audience: string | readonly string[] | undefined): st
   if (!nonEmptyStringArraySchema.safeParse(list).success)
     throw createErrorService().validation('JWT audience values must be non-empty strings');
   return list;
-}
-
-function extractBearerToken(header: string): string | null {
-  if (header.startsWith('Bearer ')) {
-    return header.slice(7);
-  }
-  return null;
 }
 
 function verifyJwtHs256(

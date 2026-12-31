@@ -294,7 +294,10 @@ describe('createOidcAdapter', () => {
     clock.mockRestore();
   });
 
-  it('supports custom claim mapping', async () => {
+  it.each([
+    { groups: ['editors'], roles: ['editors'] },
+    { groups: 'editors, reviewers', roles: ['editors', 'reviewers'] },
+  ])('supports custom claim mapping for $groups', async ({ groups, roles }) => {
     const adapter = createOidcAdapter({
       issuer: ISSUER,
       audience: AUDIENCE,
@@ -302,6 +305,7 @@ describe('createOidcAdapter', () => {
       claimMapping: {
         userId: 'email',
         roles: 'groups',
+        scopes: 'permissions',
         tenantId: 'org_id',
       },
     });
@@ -309,13 +313,17 @@ describe('createOidcAdapter', () => {
     const token = signRsaJwt({
       ...validPayload(),
       email: 'user@example.com',
-      groups: ['editors'],
+      groups,
+      permissions: ['draft', 'publish'],
+      sid: 's-1',
       org_id: 'org-123',
     });
 
     const result = await adapter.authenticate(`Bearer ${token}`);
     expect(result?.userId).toBe('user@example.com');
-    expect(result?.roles).toEqual(['editors']);
+    expect(result?.roles).toEqual(roles);
+    expect(result?.scopes).toEqual(['draft', 'publish']);
+    expect(result?.sessionId).toBe('s-1');
     expect(result?.tenantId).toBe('org-123');
   });
 

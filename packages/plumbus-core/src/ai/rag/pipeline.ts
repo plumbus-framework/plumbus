@@ -2,7 +2,7 @@
 // Ingestion, embedding, storage, and retrieval
 
 import type { AIDocument } from '../../types/context.js';
-import type { AIProviderAdapter } from '../provider.js';
+import type { AIProviderAdapter, EmbeddingResponse } from '../provider.js';
 import { type ChunkConfig, chunkDocument, type DocumentChunk } from './chunking.js';
 
 // ── Ingestion Input ──
@@ -132,6 +132,16 @@ export function createRAGPipeline(config: RAGPipelineConfig): RAGPipeline {
     ? Math.max(1, Math.floor(rawConcurrency))
     : 1;
 
+  function reportCost(operation: 'ingest' | 'retrieve', response: EmbeddingResponse) {
+    return config.onEmbeddingCost?.({
+      operation,
+      model: response.model,
+      totalTokens: response.usage.totalTokens,
+      cost: response.cost ?? 0,
+      costAvailable: response.cost != null,
+    });
+  }
+
   return {
     supportsProviderGuard: true,
     async ingest(input: IngestDocumentInput) {
@@ -198,18 +208,8 @@ export function createRAGPipeline(config: RAGPipelineConfig): RAGPipeline {
       };
       input.signal?.addEventListener('abort', onExternalAbort, { once: true });
 
-      const recordEmbeddingCostSerialized = (info: {
-        operation: 'ingest';
-        model: string;
-        totalTokens: number;
-        cost: number;
-        costAvailable: boolean;
-      }): Promise<void> => {
-        const callback = config.onEmbeddingCost;
-        if (!callback) return Promise.resolve();
-        const next = costChain.then(async () => {
-          await callback.call(config, info);
-        });
+      const recordEmbeddingCostSerialized = (response: EmbeddingResponse): Promise<void> => {
+        const next = costChain.then(() => reportCost('ingest', response));
         costChain = next.catch((err) => {
           recordError(err);
         });
@@ -267,13 +267,7 @@ export function createRAGPipeline(config: RAGPipelineConfig): RAGPipeline {
             });
 
             if (config.onEmbeddingCost) {
-              await recordEmbeddingCostSerialized({
-                operation: 'ingest',
-                model: embeddingResponse.model,
-                totalTokens: embeddingResponse.usage.totalTokens,
-                cost: embeddingResponse.cost ?? 0,
-                costAvailable: embeddingResponse.cost != null,
-              });
+              await recordEmbeddingCostSerialized(embeddingResponse);
             }
 
             if (hasError || ingestAbort.signal.aborted) break;
@@ -354,7 +348,6 @@ export function createRAGPipeline(config: RAGPipelineConfig): RAGPipeline {
       const limit = query.limit ?? 5;
       const minScore = query.minScore ?? 0.0;
 
-      // 1. Embed the query
       const embedder = query.guardProvider?.(provider) ?? provider;
       const embeddingResponse = await embedder.embed({
         texts: [query.query],
@@ -362,20 +355,11 @@ export function createRAGPipeline(config: RAGPipelineConfig): RAGPipeline {
         signal: query.signal,
       });
 
-      if (config.onEmbeddingCost) {
-        await config.onEmbeddingCost({
-          operation: 'retrieve',
-          model: embeddingResponse.model,
-          totalTokens: embeddingResponse.usage.totalTokens,
-          cost: embeddingResponse.cost ?? 0,
-          costAvailable: embeddingResponse.cost != null,
-        });
-      }
+      await reportCost('retrieve', embeddingResponse);
 
       const queryEmbedding = embeddingResponse.embeddings[0];
       if (!queryEmbedding) return [];
 
-      // 2. Search vector store
       const results = await vectorStore.search(queryEmbedding, {
         tenantId: query.tenantId,
         maxClassification: query.maxClassification,
@@ -383,7 +367,6 @@ export function createRAGPipeline(config: RAGPipelineConfig): RAGPipeline {
         minScore,
       });
 
-      // 3. Corpus + metadata filter
       const filtered = results.filter((r) => {
         // Defense in depth for custom stores that omit the search predicate.
         if ((r.tenantId ?? undefined) !== (query.tenantId ?? undefined)) return false;
@@ -399,7 +382,7 @@ export function createRAGPipeline(config: RAGPipelineConfig): RAGPipeline {
         return true;
       });
 
-      // 4. Deduplicate by documentId+chunkIndex
+      // Deduplicate by documentId+chunkIndex
       const seen = new Set<string>();
       const deduplicated = filtered.filter((r) => {
         const key = `${r.documentId}:${r.chunkIndex}`;
@@ -408,7 +391,6 @@ export function createRAGPipeline(config: RAGPipelineConfig): RAGPipeline {
         return true;
       });
 
-      // 4. Map to AIDocument
       return deduplicated.map((r) => ({
         content: r.content,
         source: r.source ?? r.documentId,

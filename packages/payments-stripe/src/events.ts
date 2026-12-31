@@ -225,22 +225,9 @@ export function verifyStripeWebhook(input: {
   }
   if (body.object === 'v2.core.event') {
     const related = body.related_object ?? null;
-    if (METER_EVENTS.has(body.type)) {
-      // A report about the platform's meter covering many customers: no tenant.
-      return {
-        eventId: body.id,
-        type: body.type,
-        format: 'thin',
-        livemode: body.livemode,
-        occurredAt: new Date(body.created),
-        accountId: body.context ?? null,
-        objectId: related?.id ?? null,
-        objectType: related?.type ?? null,
-        routing: { ...NO_ROUTING, platformWide: true },
-        payload: body,
-      };
-    }
-    const isAccount = related?.type === 'v2.core.account';
+    // A meter report spans customers. Its related object never identifies a seller.
+    const isMeter = isStripeMeterEvent(body.type);
+    const isAccount = !isMeter && related?.type === 'v2.core.account';
     return {
       eventId: body.id,
       type: body.type,
@@ -250,7 +237,7 @@ export function verifyStripeWebhook(input: {
       accountId: isAccount ? (related?.id ?? null) : (body.context ?? null),
       objectId: related?.id ?? null,
       objectType: related?.type ?? null,
-      routing: NO_ROUTING,
+      routing: isMeter ? { ...NO_ROUTING, platformWide: true } : NO_ROUTING,
       payload: body,
     };
   }

@@ -122,6 +122,7 @@ describe('plumbus flow schedule sync', () => {
     await sync('--apply', '--expected-revision', 'r1', '--allow-remove', 'old');
     expect(stdout).toHaveBeenCalledTimes(1);
     expect(JSON.parse(String(stdout.mock.calls[0]?.[0]))).toEqual(result);
+    expect(stderr).toHaveBeenCalledTimes(1);
     expect(stderr).toHaveBeenCalledWith('⚠ Removed schedule: old');
   });
 

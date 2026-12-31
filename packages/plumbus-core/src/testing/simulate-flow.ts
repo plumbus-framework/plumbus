@@ -5,6 +5,8 @@
 import type { CapabilityRegistry } from '../execution/capability-registry.js';
 import {
   FlowStatus,
+  collectBranchNames,
+  mergeExecutionState,
   type StepHistoryEntry,
   StepStatus,
   validateFlowSteps,
@@ -15,7 +17,7 @@ import {
 } from '../flows/index.js';
 import { buildStepDeps } from '../runtime/bootstrap.js';
 import type { ExecutionContext } from '../types/context.js';
-import type { FlowDefinition, ParallelStep } from '../types/flow.js';
+import type { FlowDefinition } from '../types/flow.js';
 import {
   createTestContext,
   getCachedCapabilityRegistry,
@@ -115,21 +117,10 @@ export async function simulateFlow(
       }),
     evaluateCondition:
       options?.stepDeps?.evaluateCondition ??
-      ((expression) => {
-        if (options?.conditionResults?.[expression] !== undefined) {
-          return options.conditionResults[expression] ?? true;
-        }
-        return true;
-      }),
+      ((expression) => options?.conditionResults?.[expression] ?? true),
   };
 
-  // Collect branch step names to skip during linear iteration
-  const branchNames = new Set<string>();
-  for (const step of flow.steps) {
-    if (step.type === 'parallel' && 'branches' in step) {
-      for (const b of (step as ParallelStep).branches) branchNames.add(b);
-    }
-  }
+  const branchNames = collectBranchNames(flow.steps);
 
   const history: StepHistoryEntry[] = [];
   const stepResults = new Map<string, StepResult>();
@@ -164,7 +155,7 @@ export async function simulateFlow(
     const entry = buildHistoryEntry(step.name, result, startedAt, completedAt);
     history.push(entry);
     stepResults.set(step.name, result);
-    state = mergeFlowState(state, result.data);
+    state = mergeExecutionState(state, result.data);
 
     // Handle step failure
     if (result.status === StepStatus.Failed) {
@@ -188,12 +179,6 @@ export async function simulateFlow(
       };
     }
 
-    if (result.delayDuration) {
-      // In simulation, skip delays and continue to next step
-      currentStepIndex++;
-      continue;
-    }
-
     if (result.parallelBranches) {
       // Execute parallel branches sequentially in simulation
       for (const branchName of result.parallelBranches) {
@@ -205,7 +190,7 @@ export async function simulateFlow(
           const bEnd = ctx.time.now();
           history.push(buildHistoryEntry(branchName, bResult, bStart, bEnd));
           stepResults.set(branchName, bResult);
-          state = mergeFlowState(state, bResult.data);
+          state = mergeExecutionState(state, bResult.data);
 
           if (bResult.status === StepStatus.Failed) {
             return {
@@ -234,7 +219,7 @@ export async function simulateFlow(
       continue;
     }
 
-    // Normal completion — advance to next step
+    // Simulated delays also advance immediately.
     currentStepIndex++;
   }
 
@@ -254,26 +239,4 @@ export async function simulateFlow(
     state,
     stepResults,
   };
-}
-
-function mergeFlowState(currentState: unknown, stepData: unknown): unknown {
-  if (stepData === undefined) {
-    return currentState;
-  }
-
-  if (
-    currentState &&
-    typeof currentState === 'object' &&
-    !Array.isArray(currentState) &&
-    stepData &&
-    typeof stepData === 'object' &&
-    !Array.isArray(stepData)
-  ) {
-    return {
-      ...(currentState as Record<string, unknown>),
-      ...(stepData as Record<string, unknown>),
-    };
-  }
-
-  return stepData;
 }

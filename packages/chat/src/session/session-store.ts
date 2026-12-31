@@ -1,5 +1,9 @@
 import type { ExecutionContext } from '@plumbus/core';
-import { storedPendingActionRepo, chatTurnRepo } from '../internal/chat-repos.js';
+import {
+  storedPendingActionRepo,
+  chatTurnRepo,
+  countSessionTurns,
+} from '../internal/chat-repos.js';
 import { runWithConcurrency } from '../internal/concurrency.js';
 import type { ChatBudget } from '../types/budget.js';
 import type { ChatSessionRow, ChatTurnRow } from '../types/session.js';
@@ -253,12 +257,7 @@ export const dbChatSessionStore: ChatSessionStore = Object.freeze({
   createSession: (ctx: ExecutionContext, args: CreateChatSessionArgs) => createSession(ctx, args),
 
   async countTurns(ctx: ExecutionContext, sessionId: string): Promise<number> {
-    const repo = chatTurnRepo(ctx);
-    if (typeof repo.count === 'function') {
-      return repo.count({ sessionId });
-    }
-    const rows = await repo.findMany({ sessionId });
-    return rows.length;
+    return countSessionTurns(chatTurnRepo(ctx), sessionId);
   },
 
   async listTurns(

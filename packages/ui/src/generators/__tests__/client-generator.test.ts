@@ -65,12 +65,14 @@ describe('generateCapabilityTypes', () => {
         name: z.string(),
         role: z.enum(['admin', 'user']),
         bio: z.string().optional(),
+        metadata: z.any(),
       }),
     });
     const code = generateCapabilityTypes(cap);
     expect(code).toContain('name: string');
     expect(code).toContain('role: "admin" | "user"');
     expect(code).toContain('bio?: string');
+    expect(code).toContain('metadata: unknown');
   });
 
   it('converts name to PascalCase', () => {

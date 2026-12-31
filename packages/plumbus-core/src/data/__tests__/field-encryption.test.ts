@@ -40,6 +40,11 @@ describe('field encryption', () => {
     expect(key?.equals(Buffer.from(hex, 'hex'))).toBe(true);
   });
 
+  it.each(['base64', 'base64url'] as const)('resolves %s keys from env', (encoding) => {
+    const key = Buffer.alloc(32, 0xfb);
+    expect(resolveEncryptionKey({ PLUMBUS_ENCRYPTION_KEY: key.toString(encoding) })).toEqual(key);
+  });
+
   it('returns undefined when env key is missing', () => {
     expect(resolveEncryptionKey({})).toBeUndefined();
   });

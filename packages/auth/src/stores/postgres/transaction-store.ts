@@ -933,9 +933,7 @@ export function createPostgresLoginTransactionStore(
         eq(table.providerId, q.providerId),
         gt(table.expiresAt, q.now),
       );
-      const deleted = fair
-        ? await db.delete(authLoginTransactionsWithClientBucket).where(where).returning()
-        : await db.delete(t).where(where).returning();
+      const deleted = await db.delete(table).where(where).returning();
       const row = deleted[0];
       return row ? mapRow(row) : null;
     },

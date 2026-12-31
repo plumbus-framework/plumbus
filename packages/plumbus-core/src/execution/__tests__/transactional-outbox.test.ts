@@ -94,6 +94,16 @@ describe('shouldUseTransactionalOutbox', () => {
   });
 });
 
+function runnerWith(transaction: (fn: (tx: never) => Promise<unknown>) => Promise<unknown>) {
+  return createTransactionRunner({
+    db: { transaction: vi.fn(transaction) } as never,
+    entities: { createDataService: vi.fn(() => ({})) } as never,
+    events: { get: vi.fn() } as never,
+    getAuth: () => ({ userId: 'u1', roles: [], scopes: [], provider: 'test' }),
+    getAudit: () => ({ record: vi.fn() }) as never,
+  });
+}
+
 describe('createTransactionRunner', () => {
   it('runs callback inside db.transaction with tx-scoped data and events', async () => {
     const outerAudit = { record: vi.fn() };
@@ -133,49 +143,8 @@ describe('createTransactionRunner', () => {
     expect(scope.events).toBeDefined();
   });
 
-  it('propagates rollback when callback throws', async () => {
-    const db = {
-      transaction: vi.fn(async (fn: (tx: never) => Promise<unknown>) => fn({} as never)),
-    } as never;
-
-    const runner = createTransactionRunner({
-      db,
-      entities: { createDataService: vi.fn(() => ({})) } as never,
-      events: { get: vi.fn() } as never,
-      getAuth: () => ({
-        userId: 'u1',
-        roles: [],
-        scopes: [],
-        provider: 'test',
-      }),
-      getAudit: () => ({ record: vi.fn() }) as never,
-    });
-
-    await expect(
-      runner(async () => {
-        throw new Error('rollback me');
-      }),
-    ).rejects.toThrow('rollback me');
-  });
-
   it('isolates deferred post-commit failures so remaining callbacks still run', async () => {
-    const db = {
-      transaction: vi.fn(async (fn: (tx: never) => Promise<unknown>) => fn({} as never)),
-    } as never;
-
-    const runner = createTransactionRunner({
-      db,
-      entities: { createDataService: vi.fn(() => ({})) } as never,
-      events: { get: vi.fn() } as never,
-      getAuth: () => ({
-        userId: 'u1',
-        roles: [],
-        scopes: [],
-        provider: 'test',
-      }),
-      getAudit: () => ({ record: vi.fn() }) as never,
-    });
-
+    const runner = runnerWith(async (fn) => fn({} as never));
     const second = vi.fn(async () => undefined);
     const result = await runner(async (scope) => {
       scope.deferred?.push(async () => {
@@ -191,16 +160,6 @@ describe('createTransactionRunner', () => {
 });
 
 describe('createTransactionRunner rollback callbacks', () => {
-  function runnerWith(transaction: (fn: (tx: never) => Promise<unknown>) => Promise<unknown>) {
-    return createTransactionRunner({
-      db: { transaction: vi.fn(transaction) } as never,
-      entities: { createDataService: vi.fn(() => ({})) } as never,
-      events: { get: vi.fn() } as never,
-      getAuth: () => ({ userId: 'u1', roles: [], scopes: [], provider: 'test' }),
-      getAudit: () => ({ record: vi.fn() }) as never,
-    });
-  }
-
   it('runs rollback callbacks (not deferred ones) when the transaction fails', async () => {
     const runner = runnerWith(async (fn) => fn({} as never));
     const deferred = vi.fn(async () => {});

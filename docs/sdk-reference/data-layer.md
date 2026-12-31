@@ -240,7 +240,7 @@ guards remain unchanged; selected encrypted values are decrypted normally, and
 omitted fields are not read or decrypted. Projection does not change the entity's
 AI security classifications or grant any additional access.
 
-The in-memory test repository projects after filtering, ordering and paging and
+The in-memory test repository validates search vector names, query length, NUL bytes and search modes using the same rules as PostgreSQL repositories. It projects after filtering, ordering and paging and
 validates the selection's shape. Schema-less test repositories cannot validate
 column existence; database repositories always validate against actual columns.
 Custom repository implementations must implement the selection semantics before

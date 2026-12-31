@@ -2,11 +2,14 @@
 // methods, subscriptions, links, transfers, payouts, and disputes — and how
 // each Stripe object comes back as neutral state.
 
-import type { ChargeRouting, CreateChargeInput } from '@plumbus/payments';
+import type { ChargeRouting } from '@plumbus/payments';
 import { describe, expect, it } from 'vitest';
-import { stripeProvider } from '../provider.js';
-import { createStripeHttpStub, type RecordedStripeRequest } from '../testing/index.js';
+import { mapInvoiceCharge, mapSession } from '../mapping.js';
+import type { StripeHttpStub } from '../testing/index.js';
 import {
+  charge,
+  direct,
+  setupStripe,
   checkoutSession,
   dispute,
   invoice,
@@ -20,12 +23,6 @@ import {
   transfer,
 } from './fixtures.js';
 
-const direct: ChargeRouting = {
-  flow: 'direct',
-  sellerAccountId: 'acct_seller',
-  onBehalfOf: false,
-  transferGroup: null,
-};
 const destination: ChargeRouting = { ...direct, flow: 'destination' };
 const platform: ChargeRouting = {
   flow: 'platform',
@@ -34,46 +31,7 @@ const platform: ChargeRouting = {
   transferGroup: 'order-1',
 };
 
-function setup() {
-  const stub = createStripeHttpStub();
-  const provider = stripeProvider({
-    secretKey: 'sk_test_flows',
-    webhookSecrets: ['whsec_1', 'whsec_2'],
-    publishableKey: 'pk_test_flows',
-    maxNetworkRetries: 0,
-    httpClient: stub.httpClient,
-  });
-  const sent = (method: string, path: string) =>
-    stub.requests.filter((r) => r.method === method && r.path === path);
-  const one = (method: string, path: string): RecordedStripeRequest => {
-    const [request] = sent(method, path);
-    if (!request) throw new Error(`no ${method} ${path}`);
-    return request;
-  };
-  return { stub, provider, sent, one };
-}
-
-function charge(overrides: Partial<CreateChargeInput> = {}): CreateChargeInput {
-  return {
-    ...direct,
-    reference: 'charge-local-1',
-    currency: 'usd',
-    items: [{ name: 'Lesson', unitAmount: 2500, quantity: 2 }],
-    description: 'Two lessons',
-    platformFeeAmount: 500,
-    ui: 'hosted',
-    successUrl: 'https://app.test/paid',
-    cancelUrl: 'https://app.test/cancelled',
-    returnUrl: 'https://app.test/returned',
-    expiresAt: new Date(Date.now() + 3_600_000),
-    capture: 'automatic',
-    saveMethod: false,
-    options: {},
-    metadata: { plumbus_charge_id: 'charge-local-1', plumbus_tenant_id: 't1' },
-    idempotencyKey: 'plumbus-charge:1',
-    ...overrides,
-  };
-}
+const setup = () => setupStripe('sk_test_flows', undefined, 'pk_test_flows');
 
 describe('charge flows', () => {
   it('puts a destination charge on the platform and pays the seller through transfer_data', async () => {
@@ -195,9 +153,7 @@ describe('charge flows', () => {
     });
   });
 
-  it('maps discounts, tax, holds, and saved methods from a completed page', async () => {
-    const { provider } = setup();
-    const { mapSession } = await import('../mapping.js');
+  it('maps discounts, tax, holds, and saved methods from a completed page', () => {
     const held = mapSession(
       paidSession({
         payment_status: 'unpaid',
@@ -243,7 +199,6 @@ describe('charge flows', () => {
     expect(
       mapSession(paidSession({ payment_intent: paymentIntent({ status: 'canceled' }) })).status,
     ).toBe('canceled');
-    void provider;
   });
 });
 
@@ -277,7 +232,7 @@ describe('invoices', () => {
     };
   }
 
-  function stubReadback(stub: ReturnType<typeof createStripeHttpStub>, items = input.items) {
+  function stubReadback(stub: StripeHttpStub, items = input.items) {
     stub.on('GET /v1/invoices/*', (req) =>
       invoice({
         id: req.path.split('/').at(-1),
@@ -528,8 +483,7 @@ describe('invoices', () => {
     expect(request.body['transfer_data[destination]']).toBe('acct_seller');
   });
 
-  it('maps a paid invoice to a paid charge with its payment', async () => {
-    const { mapInvoiceCharge } = await import('../mapping.js');
+  it('maps a paid invoice to a paid charge with its payment', () => {
     expect(
       mapInvoiceCharge(
         invoice({
@@ -1062,8 +1016,33 @@ describe('payment links', () => {
     expect(link).toEqual({ id: 'plink_1', url: 'https://buy.stripe.com/test_1', active: true });
   });
 
-  it('maps a payment through a link to a charge that names the link', async () => {
-    const { mapSession } = await import('../mapping.js');
+  it('saves the custom price on the seller account with the link request key', async () => {
+    const { stub, provider, one } = setup();
+    stub.on('POST /v1/prices', () => price({ id: 'price_tip', recurring: null }));
+    stub.on('POST /v1/payment_links', () => ({
+      id: 'plink_tip',
+      active: true,
+      url: 'https://buy.stripe.com/tip',
+    }));
+    await provider.createPaymentLink?.({
+      ...direct,
+      reference: 'tip',
+      currency: 'usd',
+      items: [],
+      customAmount: { minimum: 100 },
+      platformFeeAmount: 0,
+      options: {},
+      completedUrl: null,
+      metadata: {},
+    });
+    const saved = one('POST', '/v1/prices');
+    expect(saved.headers['stripe-account']).toBe('acct_seller');
+    expect(saved.headers['idempotency-key']).toBe('plumbus-link:tip:price');
+    expect(saved.body['product_data[name]']).toBe('Payment');
+    expect(one('POST', '/v1/payment_links').body['line_items[0][price]']).toBe('price_tip');
+  });
+
+  it('maps a payment through a link to a charge that names the link', () => {
     expect(
       mapSession(
         paidSession({
@@ -1131,7 +1110,6 @@ describe('transfers and payouts', () => {
       },
     };
     stub.on('POST /v1/balance_settings', () => settings);
-    stub.on('GET /v1/balance_settings', () => settings);
     stub.on('GET /v1/balance', () => ({
       object: 'balance',
       available: [],

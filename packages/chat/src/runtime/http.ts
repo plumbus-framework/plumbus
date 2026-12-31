@@ -255,7 +255,6 @@ export function registerChatRoutes(
   chats: ChatDefinition[],
   opts?: RegisterChatRoutesOpts,
 ): void {
-  const byName = new Map(chats.map((c) => [c.name, c]));
   const cookieNames = opts?.authCookieNames ?? [];
   const authenticator = opts?.authenticator ?? defaultAuthenticator(routeConfig, cookieNames);
   const store = opts?.store;
@@ -382,25 +381,6 @@ export function registerChatRoutes(
         }
       }
 
-      const definition = byName.get(chat.name);
-      if (!definition) {
-        if (!streaming) {
-          return reply.status(404).send({
-            events: [{ type: 'turn.failed', code: 'chat.not_found', message: 'Chat not found' }],
-          });
-        }
-        reply.raw.writeHead(200, {
-          'Content-Type': 'text/event-stream',
-          'Cache-Control': 'no-cache',
-          Connection: 'keep-alive',
-        });
-        reply.raw.write(
-          `data: ${JSON.stringify({ type: 'turn.failed', code: 'chat.not_found', message: 'Chat not found' })}\n\n`,
-        );
-        reply.raw.end();
-        return;
-      }
-
       const abortOnDisconnect = streaming && opts?.abortOnDisconnect === true;
       const disconnectController = abortOnDisconnect ? new AbortController() : undefined;
       const onDisconnect = () => {
@@ -414,7 +394,7 @@ export function registerChatRoutes(
       }
 
       const runArgs = {
-        chatDefinition: definition,
+        chatDefinition: chat,
         sessionId: parsed.data.sessionId,
         userMessage: effectiveUserMessage,
         audience: parsed.data.audience,
@@ -496,7 +476,7 @@ export function registerChatRoutes(
           externalBaseUrl,
           csrfSecret,
           csrfSecure,
-          opts,
+          sessionStore: opts?.sessionStore,
         });
       });
     }
@@ -513,7 +493,7 @@ interface ConfirmDeps {
   externalBaseUrl: string;
   csrfSecret: string;
   csrfSecure: boolean;
-  opts?: RegisterChatRoutesOpts;
+  sessionStore?: ChatSessionStore;
 }
 
 async function handleConfirm(
@@ -639,14 +619,8 @@ async function handleConfirm(
   const binding = await resolveToolBinding(ctx, kind, pendingRow.capabilityName, {
     bypassCache: true,
   });
-  if (!binding.ok) {
-    reply
-      .status(409)
-      .send({ code: 'chat.binding_changed', actionId, expiresAt: pendingRow.expiresAt });
-    return;
-  }
   // Client-echoed hash must match the current binding (drift-from-client check).
-  if (inputSchemaHash !== binding.inputSchemaHash) {
+  if (!binding.ok || inputSchemaHash !== binding.inputSchemaHash) {
     reply
       .status(409)
       .send({ code: 'chat.binding_changed', actionId, expiresAt: pendingRow.expiresAt });
@@ -715,7 +689,7 @@ async function handleConfirm(
       await resumeAfterConfirm(ctx, {
         chat,
         store,
-        sessionStore: deps.opts?.sessionStore,
+        sessionStore: deps.sessionStore,
         pending: claimedPending,
         owner: auth,
         emit,
@@ -741,7 +715,7 @@ async function handleConfirm(
     await resumeAfterConfirm(ctx, {
       chat,
       store,
-      sessionStore: deps.opts?.sessionStore,
+      sessionStore: deps.sessionStore,
       pending: claimedPending,
       owner: auth,
       emit,
