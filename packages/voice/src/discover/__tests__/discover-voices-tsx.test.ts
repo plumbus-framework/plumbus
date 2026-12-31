@@ -261,6 +261,63 @@ process.stdout.write(JSON.stringify((${order}).flat().sort()));`;
     },
   );
 
+  itWithTsx(
+    'loads voices, capabilities and a second app at the same time, then unregisters tsx',
+    async () => {
+      const root = await mkdtemp(join(tmpdir(), 'plumbus-voices-release-'));
+      directories.push(root);
+      await mkdir(join(root, 'app/voices'), { recursive: true });
+      await mkdir(join(root, 'app/capabilities'), { recursive: true });
+      await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'app', type: 'module' }));
+      // An enum in an extensionless import loads only while tsx is registered.
+      await writeFile(join(root, 'app/names.ts'), `export enum Names { Item = 'item' }`);
+      const source = (kind: string, rest = '') =>
+        `import { Names } from '../names';\nexport const item = { kind: '${kind}', name: Names.Item${rest} };`;
+      await writeFile(join(root, 'app/voices/a.ts'), source('voice'));
+      await writeFile(
+        join(root, 'app/capabilities/a.ts'),
+        source('query', ", domain: 'd', handler: async () => ({}), effects: {}"),
+      );
+      const second = join(root, 'second');
+      await mkdir(join(second, 'app/voices'), { recursive: true });
+      await writeFile(join(second, 'package.json'), `{ "name": "second", "type": "module" }`);
+      await writeFile(join(second, 'app/names.ts'), `export enum Names { Item = 'second' }`);
+      await writeFile(join(second, 'app/voices/a.ts'), source('voice'));
+      for (const app of [root, second]) await writeFile(join(app, 'tsconfig.json'), '{}');
+      // Without a file extension, this import fails unless tsx is still registered.
+      await writeFile(join(root, 'late.js'), `import './late-helper';`);
+      await writeFile(join(root, 'late-helper.ts'), `export {};`);
+      const discover = fileURLToPath(
+        new URL('../../../node_modules/@plumbus/core/dist/cli/discover.js', import.meta.url),
+      );
+      const script = `const { discoverVoices } = await import(${JSON.stringify(pathToFileURL(built).href)});
+const { discoverResources } = await import(${JSON.stringify(pathToFileURL(discover).href)});
+const root = ${JSON.stringify(root)};
+const voices = async (appRoot = root) => (await discoverVoices({ appRoot })).length;
+const second = () => voices(${JSON.stringify(second)});
+const caps = async () => (await discoverResources(root)).capabilities.length;
+const loader = globalThis[Symbol.for('@plumbus/tsx-loader')];
+const runs = [];
+for (const run of [voices, caps, () => Promise.all([voices(), caps()]), () => Promise.all([caps(), voices()]), () => Promise.all([voices(), second()])]) {
+  runs.push([await run()].flat().join() + ':' + (loader.active === null) + ':' + loader.users);
+}
+runs.push(await import(${JSON.stringify(pathToFileURL(join(root, 'late.js')).href)}).then(() => 'tsx', (error) => error.code));
+process.stdout.write(JSON.stringify(runs));`;
+      const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+        encoding: 'utf8',
+        cwd: tmpdir(),
+      });
+      expect(JSON.parse(out)).toEqual([
+        '1:true:0',
+        '1:true:0',
+        '1,1:true:0',
+        '1,1:true:0',
+        '1,1:true:0',
+        'ERR_MODULE_NOT_FOUND',
+      ]);
+    },
+  );
+
   it.skipIf(!nodeLoadsTypeScript)(
     'leaves voices of an app without type=module to Node 24.0–24.11.0, as voice 0.6.4 did',
     async () => {

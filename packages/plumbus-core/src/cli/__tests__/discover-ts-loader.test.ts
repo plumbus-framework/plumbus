@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -137,7 +137,7 @@ describe('lazy tsx loader & discovery compatibility', () => {
         prefix: 'js-only',
         caps: ['ping'],
         strict: true,
-        tsxRegistered: true,
+        tsxRegistered: false,
       });
     },
   );
@@ -160,7 +160,7 @@ describe('lazy tsx loader & discovery compatibility', () => {
   });
 
   itWithTsx(
-    'registers tsx once upfront for .ts apps across loadAppConfig, discoverResources, and loadServerExtensions',
+    'loads .ts apps and leaves no tsx registered across loadAppConfig, discoverResources, and loadServerExtensions',
     async () => {
       const root = await createAppRoot();
       await mkdir(join(root, 'app/shared'), { recursive: true });
@@ -207,7 +207,7 @@ describe('lazy tsx loader & discovery compatibility', () => {
         prefix: 'upfront-ts',
         caps: ['pingTs'],
         strict: true,
-        tsxRegistered: true,
+        tsxRegistered: false,
       });
     },
   );
@@ -300,19 +300,19 @@ export const cap = {
       const res = await discoverResources(${JSON.stringify(root)});
       process.stdout.write(JSON.stringify({
         caps: res.capabilities.map((c) => ({ name: c.name, domain: c.domain })),
-        tsx: isTsxRegistered(${JSON.stringify(root)}),
+        tsx: isTsxRegistered(),
       }));
     `);
 
       expect(result).toEqual({
         caps: [{ name: 'fromHelper_active', domain: 'billing' }],
-        tsx: true,
+        tsx: false,
       });
     },
   );
 
   itWithTsx(
-    'resolves tsconfig.json compilerOptions.paths aliases and registers tsx at most once across pipeline',
+    'resolves tsconfig.json compilerOptions.paths aliases and leaves no tsx registered across the pipeline',
     async () => {
       const root = await createAppRoot();
       await mkdir(join(root, 'app/shared'), { recursive: true });
@@ -363,7 +363,7 @@ export const cap = { name: 'aliasedOp', kind: 'query', domain: DOMAIN, handler: 
         prefix: cfg.queue.prefix,
         caps: res.capabilities.map((c) => ({ name: c.name, domain: c.domain })),
         mcpName: ext.mcpServer?.name,
-        tsx: isTsxRegistered(${JSON.stringify(root)}),
+        tsx: isTsxRegistered(),
       }));
     `);
 
@@ -371,10 +371,98 @@ export const cap = { name: 'aliasedOp', kind: 'query', domain: DOMAIN, handler: 
         prefix: 'aliased-prefix',
         caps: [{ name: 'aliasedOp', domain: 'aliased' }],
         mcpName: 'aliased',
-        tsx: true,
+        tsx: false,
       });
     },
   );
+
+  itWithTsx.each([
+    { app: 'with type=module', type: 'module' },
+    { app: 'without type=module', type: undefined },
+  ])(
+    'leaves an import() in a handler to Node in an app $app, as core 0.8.12 did',
+    async ({ type }) => {
+      const root = await createAppRoot();
+      await mkdir(join(root, 'node_modules/untyped'), { recursive: true });
+      await mkdir(join(root, 'types'), { recursive: true });
+      await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'app', type }));
+      // Types for a JavaScript package that ships none: a common use of `paths`.
+      await writeFile(
+        join(root, 'tsconfig.json'),
+        JSON.stringify({ compilerOptions: { paths: { untyped: ['./types/untyped.d.ts'] } } }),
+      );
+      await writeFile(join(root, 'types/untyped.d.ts'), `export declare function greet(): string;`);
+      await writeFile(
+        join(root, 'node_modules/untyped/package.json'),
+        JSON.stringify({ name: 'untyped', type: 'module', exports: './index.js' }),
+      );
+      await writeFile(
+        join(root, 'node_modules/untyped/index.js'),
+        `export const greet = () => 'installed';`,
+      );
+      await writeFile(
+        join(root, 'app/capabilities/greet.ts'),
+        `const load = (name: string) => import(name);
+export const greet = { name: 'greet', kind: 'query', domain: 'd', handler: async () => (await load('untyped')).greet(), effects: { data: [], events: [], external: [], ai: false } };`,
+      );
+      await writeFile(join(root, 'app/server.ts'), `export const onFlowError = (): void => {};`);
+
+      const result = runSubprocess<{ first: string; second: string }>(
+        `
+      const { discoverResources } = await import(${JSON.stringify(pathToFileURL(builtDiscover).href)});
+      const { loadServerExtensions } = await import(${JSON.stringify(pathToFileURL(builtLoadExt).href)});
+      const { capabilities } = await discoverResources(${JSON.stringify(root)});
+      const first = await capabilities[0].handler();
+      await loadServerExtensions(${JSON.stringify(root)});
+      process.stdout.write(JSON.stringify({ first, second: await capabilities[0].handler() }));
+    `,
+        root,
+      );
+
+      expect(result).toEqual({ first: 'installed', second: 'installed' });
+    },
+  );
+
+  itWithTsx('loads two apps at the same time and leaves no tsx registered', async () => {
+    const parent = await mkdtemp(join(tmpdir(), 'plumbus-ts-loader-two-'));
+    directories.push(parent);
+    const roots = ['a', 'b'].map((name) => join(parent, name));
+    for (const root of roots) {
+      const pkg = join(root, 'node_modules/untyped');
+      await mkdir(pkg, { recursive: true });
+      await mkdir(join(root, 'app/capabilities'), { recursive: true });
+      await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'app', type: 'module' }));
+      await writeFile(
+        join(root, 'tsconfig.json'),
+        JSON.stringify({ compilerOptions: { paths: { untyped: ['./untyped.d.ts'] } } }),
+      );
+      await writeFile(join(root, 'untyped.d.ts'), `export declare function whoami(): string;`);
+      await writeFile(join(pkg, 'package.json'), `{ "type": "module", "exports": "./index.js" }`);
+      await writeFile(
+        join(pkg, 'index.js'),
+        `export const whoami = () => ${JSON.stringify(basename(root))};`,
+      );
+      await writeFile(
+        join(root, 'app/capabilities/who.ts'),
+        `const load = (name: string) => import(name);
+export const who = { name: 'who', kind: 'query', domain: 'd', handler: async () => (await load('untyped')).whoami(), effects: { data: [], events: [], external: [], ai: false } };`,
+      );
+    }
+
+    const result = runSubprocess<{ names: string[]; tsx: boolean }>(
+      `
+      const { discoverResources } = await import(${JSON.stringify(pathToFileURL(builtDiscover).href)});
+      const { isTsxRegistered } = await import(${JSON.stringify(pathToFileURL(builtTsLoader).href)});
+      const apps = await Promise.all(${JSON.stringify(roots)}.map((root) => discoverResources(root)));
+      const names = [];
+      for (const app of apps) names.push(await app.capabilities[0].handler());
+      process.stdout.write(JSON.stringify({ names, tsx: isTsxRegistered() }));
+    `,
+      parent,
+    );
+
+    expect(result).toEqual({ names: ['a', 'b'], tsx: false });
+  });
 
   it('surfaces real syntax errors cleanly without infinite retry and keeps healthy siblings', async () => {
     const root = await createAppRoot();

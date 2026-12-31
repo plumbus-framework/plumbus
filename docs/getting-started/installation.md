@@ -12,7 +12,7 @@
 | `cron-parser` npm package | provided by core | Used by scheduled flows; consumers do not install it |
 | TypeScript | ≥ 5.7 | Type system |
 
-Keep `"type": "module"` in the app's `package.json`, as `plumbus create` writes it, and prefer Node 22.22.3+, 24.11.1+ or 26+. On older Node releases, Node itself loads the app's TypeScript files where it can, so `tsconfig` path aliases, `enum`s and extensionless imports do not work in `app/` there.
+Keep `"type": "module"` in the app's `package.json`, as `plumbus create` writes it, and prefer Node 22.22.3+, 24.11.1+ or 26+. On older Node releases, Node itself loads the app's TypeScript files where it can, so `tsconfig` path aliases, `enum`s and extensionless imports do not work in `app/` there. On every release, they work only while the app is loading: an `import()` that runs later, inside a handler, is resolved by Node itself and needs a full file name or an installed package.
 
 ## Install the CLI
 

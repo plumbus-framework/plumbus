@@ -378,7 +378,7 @@ export async function discoverResources(
       onLoadError,
     ),
     scanSchemaDirFiles(schemaDir, schemaFiles, appRoot, strict.has('schemas'), onLoadError),
-  ]).finally(() => releaseTsLoader(appRoot));
+  ]).finally(() => releaseTsLoader());
 
   const decisions: DecisionDefinition[] = [];
   if (decisionExports.length > 0) {

@@ -12,7 +12,7 @@
 
 ### Changed
 
-- **Voice discovery** shares one `tsx` registration with `@plumbus/core`. On Node before 22.22.3 and on 24.0–24.11.0, Node itself loads the voices of apps without `"type": "module"`, as in 0.6.4.
+- **Voice discovery** shares one `tsx` registration with `@plumbus/core`, removed once the voices are loaded, as in 0.6.4. On Node before 22.22.3 and on 24.0–24.11.0, Node itself loads the voices of apps without `"type": "module"`, as in 0.6.4.
 
 ### Fixed
 

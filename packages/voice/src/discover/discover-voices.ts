@@ -12,9 +12,9 @@ export interface DiscoverVoicesOptions {
 const VOICE_IMPORT_CONCURRENCY = 12;
 
 interface TsxLoaderState {
-  active: { tsconfigPath: string | undefined; unregister: () => void | Promise<void> } | null;
-  pending: { tsconfigPath: string | undefined; promise: Promise<boolean> } | null;
-  /** Imports in progress in apps without `"type": "module"`. */
+  active: { unregister: () => void | Promise<void> } | null;
+  pending: Promise<boolean> | null;
+  /** Loads in progress; tsx is unregistered when the last one ends. */
   users: number;
 }
 
@@ -66,74 +66,40 @@ function usesNodeLoaderOnly(appRoot: string, files: readonly string[]): boolean 
 }
 
 /**
- * An app without `"type": "module"` gets tsx unregistered again once nothing else is loading, so
- * another package that registers its own can still load the app's files.
+ * Unregister tsx once nothing else is loading, as in voice 0.6.4, so that it does not change how
+ * the running app resolves later imports. Same rule as `releaseTsLoader` in `@plumbus/core`.
+ * Nothing may be awaited before `active` is cleared: a load starting meanwhile would still count on it.
  */
 async function releaseVoiceTsx(): Promise<void> {
   loader.users = Math.max(0, loader.users - 1);
   if (loader.users > 0) return;
-  await loader.pending?.promise;
   const active = loader.active;
   loader.active = null;
   await active?.unregister();
 }
 
-/** The working directory's tsconfig.json first, as tsx picks it; same rule as `@plumbus/core`. */
-function findTsconfigPath(appRoot: string): string | undefined {
-  const envTsconfig = process.env.TSX_TSCONFIG_PATH?.trim();
-  if (envTsconfig) {
-    const resolved = path.resolve(envTsconfig);
-    if (fs.existsSync(resolved)) return resolved;
-  }
-  for (let dir = process.cwd(); ; dir = path.dirname(dir)) {
-    const candidate = path.join(dir, 'tsconfig.json');
-    if (fs.existsSync(candidate)) return candidate;
-    if (path.dirname(dir) === dir) break;
-  }
-  const candidate = path.join(path.resolve(appRoot), 'tsconfig.json');
-  return fs.existsSync(candidate) ? candidate : undefined;
-}
-
-function isVoiceTsxActiveFor(tsconfigPath: string | undefined): boolean {
-  if (!loader.active) return false;
-  return tsconfigPath === undefined || loader.active.tsconfigPath === tsconfigPath;
-}
-
-async function ensureVoiceTsxRegistered(tsconfigPath: string | undefined): Promise<boolean> {
-  if (isVoiceTsxActiveFor(tsconfigPath)) return true;
-  if (loader.pending && loader.pending.tsconfigPath === tsconfigPath) {
-    return loader.pending.promise;
-  }
-
-  const pending: { tsconfigPath: string | undefined; promise: Promise<boolean> } = {
-    tsconfigPath,
-    promise: Promise.resolve(false),
-  };
-  pending.promise = (async (): Promise<boolean> => {
+/**
+ * Register tsx, unless a load in progress has already. tsx picks the tsconfig itself, as in voice
+ * 0.6.4. Same rule as `ensureTsxRegistered` in `@plumbus/core`.
+ */
+function ensureVoiceTsxRegistered(): Promise<boolean> {
+  if (loader.active) return Promise.resolve(true);
+  loader.pending ??= (async (): Promise<boolean> => {
     try {
-      if (loader.active) {
-        await loader.active.unregister();
-        loader.active = null;
-      }
       // Import through ESM package exports: createRequire().resolve picks the CJS entry.
       const tsx = (await import('tsx/esm/api')) as {
-        register: (opts?: { tsconfig?: string }) => () => void | Promise<void>;
+        register: () => () => void | Promise<void>;
       };
-      const unregister = tsx.register(tsconfigPath ? { tsconfig: tsconfigPath } : undefined);
-      loader.active = { tsconfigPath, unregister };
+      loader.active = { unregister: tsx.register() };
       return true;
     } catch {
       // tsx unavailable — only natively supported voice modules can be imported
       return false;
     } finally {
-      if (loader.pending === pending) {
-        loader.pending = null;
-      }
+      loader.pending = null;
     }
   })();
-
-  loader.pending = pending;
-  return pending.promise;
+  return loader.pending;
 }
 
 function isVoiceDefinition(value: unknown): value is VoiceDefinition {
@@ -168,10 +134,9 @@ async function scanVoicesDir(
 
   // Outside compiled (JavaScript-only) workers, register tsx even when the directory has only
   // .js voices: they may import TypeScript helpers, path aliases or JSON elsewhere in the app.
-  const releaseAfterwards = !javascriptOnly && !isNearestPackageEsm(appRoot);
-  if (releaseAfterwards) loader.users += 1;
+  if (!javascriptOnly) loader.users += 1;
   if (!javascriptOnly && !usesNodeLoaderOnly(appRoot, files)) {
-    await ensureVoiceTsxRegistered(findTsconfigPath(appRoot));
+    await ensureVoiceTsxRegistered();
   }
 
   const perFileVoices: Array<VoiceDefinition[] | undefined> = new Array(files.length);
@@ -202,7 +167,7 @@ async function scanVoicesDir(
       }
     }),
   );
-  if (releaseAfterwards) await releaseVoiceTsx();
+  if (!javascriptOnly) await releaseVoiceTsx();
 
   const voices: VoiceDefinition[] = [];
   for (let i = 0; i < files.length; i++) {
