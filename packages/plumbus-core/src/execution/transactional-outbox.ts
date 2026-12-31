@@ -25,6 +25,7 @@ import type {
 import { CapabilityKind } from '../types/enums.js';
 import { createDeferredTransaction } from './deferred-transaction.js';
 import { DEFAULT_TRANSACTION_ACQUIRE_TIMEOUT_MS } from './transaction-defaults.js';
+import { databaseTransactionLimit, limitTransactionOf } from './transaction-limit.js';
 
 export interface DurableDispatchRunnerConfig {
   /** Schema for Protocol A tables. Default `core_plumbus`. */
@@ -95,7 +96,8 @@ const WRITE_METHODS = [
  * transaction deadlocks a saturated pool. `failure`/`denied` rows of a transaction that rolls
  * back are written again through the outer writer once the connection is released; `success`
  * rows roll back with the work. After the transaction ends, the bound service writes through
- * the outer writer (post-commit callbacks). A custom audit service stays on the outer path.
+ * the outer writer (post-commit callbacks). A custom audit service or writer stays on the outer
+ * path; its transactions leave one pool connection free for it (`databaseTransactionLimit`).
  * Before a lazy transaction opens, `success` rows are held: written into the transaction when
  * it opens, through the outer writer when `fn` returns without opening it, dropped when `fn`
  * throws — the outcome an eager transaction gives them. `failure`/`denied` rows are written at
@@ -173,8 +175,11 @@ export function createTransactionRunner(config: TransactionRunnerConfig): WithTr
   function createRun(acquireTimeoutMs: number | undefined, isLazy: boolean) {
     const auth = getAuth();
     const outerAudit = getAudit();
-    const transaction = createDeferredTransaction(db, acquireTimeoutMs);
-    const bindable = isLazy && isTransactionBindableAuditService(outerAudit);
+    const auditsInTransaction = isTransactionBindableAuditService(outerAudit);
+    const poolLimit = auditsInTransaction ? undefined : databaseTransactionLimit(db);
+    const limited = poolLimit && limitTransactionOf(poolLimit);
+    const transaction = createDeferredTransaction(db, acquireTimeoutMs, limited?.transaction);
+    const bindable = isLazy && auditsInTransaction;
     const heldSuccess: AuditBatchEntry[] = [];
     const opened: {
       tx?: PostgresJsDatabase;
@@ -318,6 +323,8 @@ export function createTransactionRunner(config: TransactionRunnerConfig): WithTr
     return {
       scope,
       acquire,
+      /** Run `fn`, which may start work that opens transactions of its own. */
+      handle: <T>(fn: () => Promise<T>): Promise<T> => (limited ? limited.run(fn) : fn()),
       /**
        * Open now and hand out the transaction's own data, events and audit, as an eagerly
        * opened scope always did (no routing, nothing held back).
@@ -370,7 +377,7 @@ export function createTransactionRunner(config: TransactionRunnerConfig): WithTr
     let result: T;
     try {
       if (!isLazy) await run.openEagerly();
-      result = await fn(run.scope);
+      result = await run.handle(() => fn(run.scope));
       await run.succeeded();
     } catch (err) {
       await run.failed();

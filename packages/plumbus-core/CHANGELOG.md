@@ -1,5 +1,13 @@
 # @plumbus/core changelog
 
+## 0.9.0-beta.37 — 2026-12-31 — burst of writes with an audit writer of the app
+
+Peer ranges unchanged. No migration and no new options.
+
+### Fixed
+
+- **A burst of write requests no longer freezes an app that supplies its own `auditWriter` or audit service.** Such audit rows are written outside the capability's transaction, on a second connection. When every connection was held by a transaction waiting for one, none could finish until a restart. These transactions now leave one connection of the pool free (9 at once on a pool of 10), and the others wait their turn, within `execution.transactionAcquireTimeoutMs`. `audit: { batched: true }` counts as such a writer. With the default audit service nothing changes: it writes on the transaction's own connection, so the freezes fixed in stable core 0.8.14 do not occur.
+
 ## 0.9.0-beta.36 — 2026-12-30 — performance and fixes of stable 0.8.13
 
 Peer ranges unchanged. Contains the performance work and fixes of stable core 0.8.13, fitted to the beta. No migration is required; `plumbus migrate generate` adds new indexes (below). New options are off by default.
