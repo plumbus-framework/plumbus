@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { field } from '../../fields/index.js';
+import { buildSearchVectorIndexName } from '../../data/index.js';
 import { defineEntity } from '../defineEntity.js';
 
 describe('defineEntity', () => {
@@ -124,7 +125,7 @@ describe('indexes beyond fields: framework columns, order, expressions, partial,
       { columns: ['nope'] },
       { columns: ['state'], columnOptions: { email: { order: 'desc' } } },
       { columns: [], expressions: ['lower(display_name)'] },
-      { columns: [] },
+      { columns: [], using: 'btree' },
       { columns: ['state'], where: "state = 'x'; DROP TABLE account" },
       { columns: [], expressions: [''], name: 'x_idx' },
       { columns: ['state'], columnOptions: { state: { order: 'sideways' as never } } },
@@ -135,6 +136,252 @@ describe('indexes beyond fields: framework columns, order, expressions, partial,
         /index/,
       );
     }
+  });
+});
+
+describe('indexes in the core 0.8 form', () => {
+  const richConfig = () => ({
+    name: 'Article',
+    tenantScoped: true,
+    fields: {
+      id: field.id(),
+      title: field.string({ required: true }),
+      body: field.string(),
+      status: field.enum(['draft', 'published'], { default: 'draft' }),
+      metadata: field.json(),
+      secret: field.string({ encrypted: true }),
+      deletedAt: field.timestamp({ nullable: true }),
+      views: field.number({ default: 0 }),
+      featured: field.boolean({ default: false }),
+    },
+  });
+
+  it('accepts GIN trigram, JSONB, B-tree pattern, per-column opclass, and structured partial indexes', () => {
+    const entity = defineEntity({
+      ...richConfig(),
+      indexes: [
+        { columns: ['body'], method: 'gin', opclass: 'gin_trgm_ops' },
+        { columns: [{ column: 'metadata', opclass: 'jsonb_path_ops' }], method: 'gin' },
+        { columns: ['title'], opclass: 'text_pattern_ops' },
+        { columns: ['title'], unique: true, where: { deletedAt: null, status: 'published' } },
+        { columns: ['views'], where: { featured: true, deletedAt: { isNotNull: true } } },
+        { columns: ['status'], method: 'hash', name: 'article_status_hash_custom' },
+      ],
+    });
+    expect(entity.indexes).toHaveLength(6);
+    expect(Object.isFrozen(entity.indexes)).toBe(true);
+  });
+
+  it('rejects unique on non-btree index methods', () => {
+    expect(() =>
+      defineEntity({
+        ...richConfig(),
+        indexes: [{ columns: ['body'], method: 'gin', opclass: 'gin_trgm_ops', unique: true }],
+      }),
+    ).toThrow(/unique indexes are only supported with method "btree"/);
+  });
+
+  it('rejects incompatible method + opclass combinations', () => {
+    expect(() =>
+      defineEntity({
+        ...richConfig(),
+        indexes: [{ columns: ['body'], method: 'btree', opclass: 'gin_trgm_ops' }],
+      }),
+    ).toThrow(/requires method "gin"/);
+
+    expect(() =>
+      defineEntity({
+        ...richConfig(),
+        indexes: [{ columns: ['title'], method: 'gin', opclass: 'text_pattern_ops' }],
+      }),
+    ).toThrow(/requires method "btree"/);
+  });
+
+  it('rejects incompatible field types for opclasses', () => {
+    expect(() =>
+      defineEntity({
+        ...richConfig(),
+        indexes: [{ columns: ['views'], method: 'gin', opclass: 'gin_trgm_ops' }],
+      }),
+    ).toThrow(/cannot be used on field "views" of type "number"/);
+
+    expect(() =>
+      defineEntity({
+        ...richConfig(),
+        indexes: [{ columns: ['title'], method: 'gin', opclass: 'jsonb_path_ops' }],
+      }),
+    ).toThrow(/cannot be used on field "title" of type "string"/);
+  });
+
+  it('rejects encrypted fields on trigram or pattern opclass indexes', () => {
+    expect(() =>
+      defineEntity({
+        ...richConfig(),
+        indexes: [{ columns: ['secret'], method: 'gin', opclass: 'gin_trgm_ops' }],
+      }),
+    ).toThrow(/cannot index encrypted field "secret"/);
+
+    expect(() =>
+      defineEntity({
+        ...richConfig(),
+        indexes: [{ columns: ['secret'], opclass: 'text_pattern_ops' }],
+      }),
+    ).toThrow(/cannot index encrypted field "secret"/);
+  });
+
+  it('validates structured where predicate keys and value types', () => {
+    expect(() =>
+      defineEntity({
+        ...richConfig(),
+        indexes: [{ columns: ['title'], where: {} }],
+      }),
+    ).toThrow(/at least one field/);
+
+    expect(() =>
+      defineEntity({
+        ...richConfig(),
+        indexes: [{ columns: ['title'], where: { unknownCol: null } }],
+      }),
+    ).toThrow(/unknown field "unknownCol"/);
+
+    expect(() =>
+      defineEntity({
+        ...richConfig(),
+        indexes: [{ columns: ['title'], where: { featured: 'yes' } }],
+      }),
+    ).toThrow(/incompatible type/);
+  });
+
+  it('rejects duplicate index names and extended index names > 63 bytes', () => {
+    expect(() =>
+      defineEntity({
+        ...richConfig(),
+        indexes: [
+          { columns: ['title'], name: 'same_name' },
+          { columns: ['body'], name: 'same_name' },
+        ],
+      }),
+    ).toThrow(/duplicate index name "same_name"/);
+
+    expect(() =>
+      defineEntity({
+        ...richConfig(),
+        indexes: [{ columns: ['title'], name: 'a'.repeat(64) }],
+      }),
+    ).toThrow(/63-byte limit/);
+  });
+
+  it('validates method against column types and column count', () => {
+    // Plain GIN on json is valid (default jsonb_ops)
+    expect(() =>
+      defineEntity({
+        ...richConfig(),
+        indexes: [{ columns: ['metadata'], method: 'gin' }],
+      }),
+    ).not.toThrow();
+
+    // GIN without opclass on string/number is rejected
+    expect(() =>
+      defineEntity({
+        ...richConfig(),
+        indexes: [{ columns: ['body'], method: 'gin' }],
+      }),
+    ).toThrow(/requires an explicit opclass/);
+
+    // GiST without opclass is rejected
+    expect(() =>
+      defineEntity({
+        ...richConfig(),
+        indexes: [{ columns: ['views'], method: 'gist' }],
+      }),
+    ).toThrow(/requires an explicit opclass/);
+
+    // Multi-column hash is rejected
+    expect(() =>
+      defineEntity({
+        ...richConfig(),
+        indexes: [{ columns: ['title', 'status'], method: 'hash' }],
+      }),
+    ).toThrow(/hash indexes support at most one column/);
+  });
+
+  it('rejects invalid enum values in where predicates and prototype keys as unknown fields', () => {
+    expect(() =>
+      defineEntity({
+        ...richConfig(),
+        indexes: [{ columns: ['title'], where: { status: 'nonexistent' } }],
+      }),
+    ).toThrow(/not a valid enum value/);
+
+    expect(() =>
+      defineEntity({
+        ...richConfig(),
+        indexes: [{ columns: ['constructor'], method: 'gin', opclass: 'gin_trgm_ops' }],
+      }),
+    ).toThrow(/unknown field "constructor"/);
+  });
+
+  it('accepts the plain shapes core 0.8 accepts (empty, repeated, tenantId)', () => {
+    expect(() =>
+      defineEntity({
+        ...richConfig(),
+        indexes: [[], { columns: [] }, ['title'], ['title'], ['tenantId']],
+      }),
+    ).not.toThrow();
+  });
+
+  it('refuses to combine the two forms', () => {
+    for (const index of [
+      { columns: ['metadata'], method: 'gin', using: 'gin' },
+      {
+        columns: ['title'],
+        where: { deletedAt: null },
+        columnOptions: { title: { order: 'desc' } },
+      },
+      { columns: [{ column: 'title' }], expressions: ['lower(title)'], name: 'x_idx' },
+      { columns: ['title'], opclass: 'text_pattern_ops', where: 'deleted_at IS NULL' },
+    ]) {
+      expect(() => defineEntity({ ...richConfig(), indexes: [index as never] })).toThrow(
+        /cannot combine .* write it one way/,
+      );
+    }
+  });
+
+  it('refuses options core 0.8 does not know', () => {
+    expect(() =>
+      defineEntity({
+        ...richConfig(),
+        indexes: [{ columns: ['title'], method: 'btree', order: 'desc' } as never],
+      }),
+    ).toThrow(/invalid index definition/);
+    expect(() =>
+      defineEntity({ ...richConfig(), indexes: [{ columns: ['title'], where: null as never }] }),
+    ).toThrow(/invalid index definition/);
+  });
+
+  it('compares an exact decimal field with a string that fits it', () => {
+    const price = field.decimal({ precision: 10, scale: 2 });
+    const define = (value: string | number) =>
+      defineEntity({
+        name: 'Item',
+        fields: { id: field.id(), price },
+        indexes: [{ columns: ['id'], where: { price: value } }],
+      });
+    expect(() => define('1.50')).not.toThrow();
+    expect(() => define('1.555')).toThrow(/incompatible type/);
+  });
+
+  it('refuses a search vector that takes the name of an index', () => {
+    const columns = ['title'];
+    const vector = { config: 'simple' as const, columns, indexName: 'article' };
+    const name = buildSearchVectorIndexName('article', 'content', vector);
+    expect(() =>
+      defineEntity({
+        ...richConfig(),
+        indexes: [{ columns: ['views'], name }],
+        searchVectors: { content: vector },
+      }),
+    ).toThrow(/collides with an existing index/);
   });
 });
 

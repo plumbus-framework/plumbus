@@ -26,7 +26,8 @@ export function pgIdentifierByteLength(name: string): number {
 
 const SAFE_SQL_IDENTIFIER_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
-function assertSafeSqlColumn(fieldName: string): string {
+/** The quoted column of a field; refuses a name that could end the quotes. */
+export function assertSafeSqlColumn(fieldName: string): string {
   const col = camelToSnake(fieldName);
   if (!SAFE_SQL_IDENTIFIER_RE.test(col)) {
     throw new Error(`Invalid SQL column identifier "${fieldName}" (mapped to "${col}")`);
@@ -34,7 +35,7 @@ function assertSafeSqlColumn(fieldName: string): string {
   return `"${col}"`;
 }
 
-function shortHash(input: string): string {
+export function shortHash(input: string): string {
   return createHash('sha256').update(input).digest('hex').slice(0, 8);
 }
 

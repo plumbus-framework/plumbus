@@ -19,6 +19,10 @@ Prepared for repository release `v0.9.0-beta.44` under npm dist-tag `plumbus-nex
 
 New: [full-text search](./core-concepts/entities.md#full-text-search-core-090-beta36) on entities, as in stable core 0.8.11.
 
+Index definitions written for core 0.8 (`method`, `opclass`, `{ column, opclass }`, object `where`) work unchanged and keep their names, so moving up rebuilds nothing. Trigram indexes get the `pg_trgm` extension from `plumbus migrate generate` and `plumbus migrate push`. Details: [entity indexes](./sdk-reference/data-layer.md#entity-indexes-beyond-plain-fields-core-090-beta17).
+
+Two entries with the same explicit index `name` on one entity are now refused by `defineEntity`.
+
 No migration is required. `plumbus migrate generate` adds indexes for flows, schedules, dead letters, chat, payments, MCP tasks and spending limits; on large tables create them with `CREATE INDEX CONCURRENTLY` first.
 
 ## v0.9.0-beta.43 (2026-12-28): safer retries, spending limits, lossless schedules, exact decimals
@@ -134,7 +138,7 @@ Framework columns (`createdAt`, `updatedAt`, `id`, `tenantId`), `columnOptions` 
 { columns: ['displayName'], columnOptions: { displayName: { opclass: 'gin_trgm_ops' } }, using: 'gin', name: 'customer_display_name_trgm_idx' },
 ```
 
-Then `plumbus migrate generate`. Details: [data layer › entity indexes beyond plain fields](./sdk-reference/data-layer.md#entity-indexes-beyond-plain-fields-core-090-beta17).
+Entries written for core 0.8 (`method`, `opclass`, object `where`) work as they are. Then `plumbus migrate generate`. Details: [data layer › entity indexes beyond plain fields](./sdk-reference/data-layer.md#entity-indexes-beyond-plain-fields-core-090-beta17).
 
 ### Hand-written migrations
 

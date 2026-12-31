@@ -6,6 +6,7 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { Command } from 'commander';
+import { sql } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import { loadAppConfig } from '../../config/index.js';
 import { postgresConnectionOptions } from '../../data/connection.js';
@@ -18,6 +19,7 @@ import {
   getExistingFrameworkTables,
   inspectFrameworkDrift,
 } from '../../data/drift-inspector.js';
+import { collectExtensionsForStatements } from '../../data/entity-index.js';
 import {
   formatRewriteSummary,
   rewriteFrameworkDriftMigration,
@@ -173,6 +175,22 @@ async function ensureDatabase(dbName: string): Promise<boolean> {
   }
 }
 
+/** Create the extensions a schema push needs, or say how to have them created. */
+async function ensureExtensions(db: PostgresJsDatabase, extensions: string[]): Promise<void> {
+  for (const extension of extensions) {
+    const statement = `CREATE EXTENSION IF NOT EXISTS "${extension}"`;
+    try {
+      await db.execute(sql.raw(statement));
+    } catch (err) {
+      throw new Error(
+        `Could not create the PostgreSQL extension "${extension}": ${formatConnectError(err)}\n` +
+          '  Hint: On managed PostgreSQL (RDS, Cloud SQL, Supabase, Neon), have a privileged role ' +
+          `run \`${statement};\`; its schema must be on search_path.`,
+      );
+    }
+  }
+}
+
 export function registerMigrateCommand(program: Command): void {
   const cmd = program.command('migrate').description('Database migration management');
 
@@ -319,6 +337,16 @@ export function registerMigrateCommand(program: Command): void {
             }
           }
         }
+
+        // Trigram indexes need pg_trgm. A database that has it skips the statement, whatever the
+        // role may do.
+        finalStatements = [
+          ...collectExtensionsForStatements(resources.entities, finalStatements).map(
+            (extension) =>
+              `CREATE EXTENSION IF NOT EXISTS "${extension}";\n--> statement-breakpoint`,
+          ),
+          ...finalStatements,
+        ];
 
         const migrationSql = finalStatements.join('\n');
         const migrationPath = path.join(outDir, `${tag}.sql`);
@@ -865,6 +893,10 @@ export function registerMigrateCommand(program: Command): void {
             }
           }
 
+          await ensureExtensions(
+            conn.db,
+            collectExtensionsForStatements(resources.entities, result.statementsToExecute),
+          );
           await result.apply();
 
           if (opts.json) {

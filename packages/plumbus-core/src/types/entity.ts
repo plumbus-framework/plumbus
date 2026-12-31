@@ -5,6 +5,40 @@ export interface EntityRetention {
   duration: string;
 }
 
+// ── Entity Index Method & Operator Class ──
+export const IndexMethod = {
+  btree: 'btree',
+  gin: 'gin',
+  gist: 'gist',
+  hash: 'hash',
+} as const;
+export type IndexMethod = (typeof IndexMethod)[keyof typeof IndexMethod];
+
+/** Operator classes `opclass` and `{ column, opclass }` accept. `columnOptions` takes any name. */
+export const IndexOpClass = {
+  gin_trgm_ops: 'gin_trgm_ops',
+  gist_trgm_ops: 'gist_trgm_ops',
+  jsonb_ops: 'jsonb_ops',
+  jsonb_path_ops: 'jsonb_path_ops',
+  text_pattern_ops: 'text_pattern_ops',
+  varchar_pattern_ops: 'varchar_pattern_ops',
+} as const;
+export type IndexOpClass = (typeof IndexOpClass)[keyof typeof IndexOpClass];
+
+export interface IndexColumnSpec {
+  column: string;
+  opclass?: IndexOpClass;
+}
+
+/**
+ * Structured partial-index predicate (no raw SQL strings).
+ * - `null` emits `"col" IS NULL`
+ * - `{ isNotNull: true }` emits `"col" IS NOT NULL`
+ * - primitive emits `"col" = <literal>`
+ */
+export type IndexWhereValue = string | number | boolean | null | { isNotNull: true };
+export type IndexWherePredicate = Record<string, IndexWhereValue>;
+
 // ── Entity Index Definition ──
 /** Options of one index key (`EntityIndexDefinition.columnOptions`). */
 export interface EntityIndexColumn {
@@ -22,8 +56,9 @@ export interface EntityIndexDefinition {
   /**
    * The index keys, in order: entity fields or framework columns (`id`, `createdAt`,
    * `updatedAt`, `tenantId`). May be empty when `expressions` gives the keys.
+   * `{ column, opclass }` belongs to the core 0.8 form (see `method`).
    */
-  columns: string[];
+  columns: Array<string | IndexColumnSpec>;
   /** Per-key options, by column name: sort order, nulls placement, operator class. */
   columnOptions?: Record<string, EntityIndexColumn>;
   /**
@@ -38,10 +73,24 @@ export interface EntityIndexDefinition {
    * `brin` are passed through.
    */
   using?: 'btree' | 'gin' | 'gist' | 'hash' | 'brin';
-  /** Partial index: an SQL predicate in database column names, e.g. `deleted_at IS NULL`. */
-  where?: string;
-  /** Index name (default `<table>_<columns>_idx`). Required with `expressions`. */
+  /**
+   * Partial index: an SQL predicate in database column names, e.g. `deleted_at IS NULL`, or
+   * (core 0.8 form) an object by field name, e.g. `{ deletedAt: null }`.
+   */
+  where?: string | IndexWherePredicate;
+  /**
+   * Index name (default `<table>_<columns>_idx`). Required with `expressions`. In the core 0.8
+   * form an index with a method, `opclass` or `where` also gets `_<hash8>` at the end.
+   */
   name?: string;
+  /**
+   * Index method in the core 0.8 form: `method`, `opclass`, `{ column, opclass }` columns and an
+   * object `where`. An index written this way keeps the name and SQL core 0.8 gives it. The form
+   * cannot be combined with `using`, `columnOptions`, `expressions` or an SQL `where`.
+   */
+  method?: IndexMethod;
+  /** Core 0.8 form: operator class of every column that does not name its own. */
+  opclass?: IndexOpClass;
 }
 
 // ── Full-Text Search Vectors ──
@@ -115,7 +164,7 @@ export interface EntityDefinition {
   owner?: string;
 
   fields: Record<string, FieldDescriptor>;
-  /** Backward compatible: legacy `string[][]` still valid; new entries may declare `unique`. */
+  /** Column lists, or objects with the options of `EntityIndexDefinition`. */
   indexes?: Array<string[] | EntityIndexDefinition>;
   /** Declarative PostgreSQL full-text search vectors backed by GIN expression indexes. */
   searchVectors?: Record<string, SearchVectorDefinition>;

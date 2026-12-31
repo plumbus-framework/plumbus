@@ -158,7 +158,7 @@ indexes: [
   { columns: [], expressions: ['lower(display_name)'], name: 'customer_display_name_lower_idx' },
   // Partial: only the rows a sweep reads.
   { columns: ['state'], where: "state = 'pending'", name: 'invoice_pending_idx' },
-  // Substring search (ILIKE '%x%'): trigram GIN; create the extension with `plumbus migrate new`.
+  // Substring search (ILIKE '%x%'): trigram GIN; `migrate generate` adds the pg_trgm extension.
   { columns: ['displayName'], columnOptions: { displayName: { opclass: 'gin_trgm_ops' } }, using: 'gin', name: 'customer_display_name_trgm_idx' },
 ]
 ```
@@ -167,6 +167,23 @@ indexes: [
 - `using`: `btree` (default), `gin`, `gist`, `hash`, `brin`. `gin` on one json field with no `opclass` keeps its meaning (`jsonb_path_ops`, for `contains`).
 - `expressions` and `where` are SQL fragments in database column names (snake_case), one expression each, no `;`. They are passed to the migration as written.
 - `plumbus migrate generate` emits them like any index (`CREATE INDEX IF NOT EXISTS …`). On a large table make the file concurrent (see non-transactional migrations).
+
+The form of core 0.8 works too, unchanged (core 0.9.0-beta.36+):
+
+```ts
+indexes: [
+  { columns: ['body'], method: 'gin', opclass: 'gin_trgm_ops' },
+  { columns: [{ column: 'title', opclass: 'text_pattern_ops' }, 'createdAt'] },
+  { columns: ['slug'], unique: true, where: { deletedAt: null, status: 'published' } },
+]
+```
+
+- `method` (`btree`, `gin`, `gist`, `hash`), `opclass` for every column or `{ column, opclass }` for one, and `where` as an object by field name: `null`, `{ isNotNull: true }` or a value the column must equal.
+- Such an index keeps the name and SQL core 0.8 gives it, so an application that moves up keeps its indexes. A method, `opclass` or `where` puts `_<hash8>` in the name; changing one of them replaces the index.
+- `gin` on a json field without an `opclass` means PostgreSQL's own `jsonb_ops` here, and `jsonb_path_ops` with `using`. Both serve `contains`.
+- One entry uses one form: `method`, `opclass` or an object `where` cannot be combined with `using`, `columnOptions`, `expressions` or an SQL `where`.
+
+**Trigram indexes** need the `pg_trgm` extension, in either form. `plumbus migrate generate` puts `CREATE EXTENSION IF NOT EXISTS "pg_trgm"` before the index, `plumbus migrate push` creates it first, and `plumbus doctor` reports it when it is missing (core 0.9.0-beta.36+). Where the migration role may not create extensions (some managed PostgreSQL), have a privileged role create it once; the statement then does nothing.
 
 ### Full-text search (core 0.9.0-beta.36+)
 

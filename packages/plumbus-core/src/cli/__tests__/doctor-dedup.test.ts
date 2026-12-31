@@ -31,6 +31,7 @@ const {
   checkMcpSkillFilesFresh,
   checkPostgreSQL,
   checkRedis,
+  checkRequiredPostgresExtensions,
   checkSplitDeployWorker,
   runFullDoctorChecks,
 } = await import('../commands/doctor.js');
@@ -148,6 +149,8 @@ describe('runFullDoctorChecks deduplication', () => {
       expect(mockDiscoverResources).toHaveBeenCalledTimes(1);
 
       const byName = Object.fromEntries(checks.map((c) => [c.name, c]));
+      expect(byName['postgresql-extensions']?.status).toBe('warn');
+      expect(byName['postgresql-extensions']?.message).toContain('broken decision module');
       expect(byName['mcp.no-public-tools']?.status).toBe('warn');
       expect(byName['mcp.skill-files']?.status).toBe('warn');
       expect(byName['split-deploy']?.status).toBe('warn');
@@ -172,12 +175,13 @@ describe('runFullDoctorChecks deduplication', () => {
     try {
       expect((await checkPostgreSQL()).status).toBe('ok');
       expect((await checkRedis()).status).toBe('ok');
+      expect(await checkRequiredPostgresExtensions()).toBeNull();
       expect((await checkMcpPublicCapabilityFootgun())?.status).toBe('ok');
       expect((await checkMcpSkillFilesFresh())?.status).toBe('ok');
       expect((await checkSplitDeployWorker()).status).toBe('ok');
       expect((await checkEventHandlerTriggers()).status).toBe('ok');
       expect(mockLoadAppConfig).toHaveBeenCalledTimes(2);
-      expect(mockDiscoverResources).toHaveBeenCalledTimes(4);
+      expect(mockDiscoverResources).toHaveBeenCalledTimes(5);
     } finally {
       server.close();
     }

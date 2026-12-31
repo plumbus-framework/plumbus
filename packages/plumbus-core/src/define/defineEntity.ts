@@ -1,5 +1,11 @@
 import { z } from 'zod';
 import {
+  isCore08IndexForm,
+  normalizeEntityIndex,
+  OPCLASS_RULES,
+  resolveEntityIndexName,
+} from '../data/entity-index.js';
+import {
   buildSearchVectorIndexName,
   camelToSnake,
   normalizeSearchVectorColumns,
@@ -11,11 +17,14 @@ import {
   type EntityDefinition,
   type EntityIndexDefinition,
   type EntityRetention,
+  IndexMethod,
+  IndexOpClass,
+  type IndexWhereValue,
   SearchConfig,
   type SearchVectorDefinition,
   SearchWeight,
 } from '../types/entity.js';
-import { exactDecimalFields, normalizeDecimal } from '../fields/exact-decimal.js';
+import { exactDecimalFields, exactDecimalSize, normalizeDecimal } from '../fields/exact-decimal.js';
 import type { FieldDescriptor } from '../types/fields.js';
 import { deepFreeze } from '../types/deep-freeze.js';
 import { throwDefineValidationError } from './validation-error.js';
@@ -72,10 +81,8 @@ export function defineEntity(config: DefineEntityInput): EntityDefinition {
     });
   }
 
-  if (config.indexes) {
-    for (const idx of config.indexes) validateIndex(config, idx);
-  }
-  validateSearchVectors(config);
+  const indexNames = validateIndexes(config);
+  validateSearchVectors(config, indexNames);
   if (config.audit !== undefined && config.audit !== 'none') {
     throwDefineValidationError(`Entity "${config.name}": audit must be 'none' when given`, {
       field: 'audit',
@@ -109,6 +116,8 @@ function frameworkColumns(config: DefineEntityInput): Set<string> {
 }
 
 const SQL_IDENTIFIER = /^[a-z_][a-z0-9_]{0,62}$/;
+/** An index name: mixed case is kept, since every statement quotes it. */
+const INDEX_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,62}$/;
 const INDEX_METHODS = new Set(['btree', 'gin', 'gist', 'hash', 'brin']);
 
 /** A fragment of SQL the app wrote: one expression or predicate, never a second statement. */
@@ -119,6 +128,177 @@ function assertSqlFragment(config: DefineEntityInput, what: string, text: unknow
       { field: 'indexes' },
     );
   }
+}
+
+/** Validate every index; returns the names they take. */
+function validateIndexes(config: DefineEntityInput): Set<string> {
+  const tableName = camelToSnake(config.name);
+  const names = new Set<string>();
+  if (config.tenantScoped) names.add(`${tableName}_tenant_id_idx`);
+  for (const entry of config.indexes ?? []) {
+    if (isEmptyIndex(entry)) continue;
+    const core08 = isCore08IndexForm(entry);
+    if (core08) validateCore08Index(config, entry);
+    else validateIndex(config, entry);
+    const name = resolveEntityIndexName(tableName, entry, config.fields);
+    if (core08 && pgIdentifierByteLength(name) > PG_IDENTIFIER_MAX_BYTES) {
+      throwDefineValidationError(
+        `Entity "${config.name}": index name "${name}" exceeds PostgreSQL's ${PG_IDENTIFIER_MAX_BYTES}-byte limit; provide a shorter explicit "name"`,
+        { field: 'indexes' },
+      );
+    }
+    // Plain entries may repeat, as they always could.
+    if (names.has(name) && (core08 || (!Array.isArray(entry) && entry.name !== undefined))) {
+      throwDefineValidationError(`Entity "${config.name}": duplicate index name "${name}"`, {
+        field: 'indexes',
+      });
+    }
+    names.add(name);
+  }
+  return names;
+}
+
+/** `[]` and `{ columns: [] }` declare no index, as in core 0.8. */
+function isEmptyIndex(entry: string[] | EntityIndexDefinition): boolean {
+  if (Array.isArray(entry)) return entry.length === 0;
+  const { columns, unique: _unique, ...options } = entry;
+  return Array.isArray(columns) && columns.length === 0 && Object.keys(options).length === 0;
+}
+
+const IndexColumnSpecSchema = z.union([
+  z.string().min(1),
+  z.object({ column: z.string().min(1), opclass: z.enum(IndexOpClass).optional() }).strict(),
+]);
+
+const Core08IndexSchema = z
+  .object({
+    columns: z.array(IndexColumnSpecSchema).min(1),
+    unique: z.boolean().optional(),
+    method: z.enum(IndexMethod).optional(),
+    opclass: z.enum(IndexOpClass).optional(),
+    where: z
+      .record(
+        z.string(),
+        z.union([
+          z.string(),
+          z.number(),
+          z.boolean(),
+          z.null(),
+          z.object({ isNotNull: z.literal(true) }).strict(),
+        ]),
+      )
+      .optional(),
+    name: z
+      .string()
+      .regex(SQL_IDENTIFIER_RE, 'Index name must be a valid SQL identifier')
+      .optional(),
+  })
+  .strict();
+
+function core08FieldType(
+  config: DefineEntityInput,
+  name: string,
+): FieldDescriptor['type'] | undefined {
+  if (Object.hasOwn(config.fields, name)) return config.fields[name]?.type;
+  if (name === 'tenantId' && config.tenantScoped) return 'string';
+  if (name === 'createdAt' || name === 'updatedAt') return 'timestamp';
+  return undefined;
+}
+
+/** An index in the core 0.8 form, by core 0.8's rules. */
+function validateCore08Index(config: DefineEntityInput, entry: EntityIndexDefinition): void {
+  const fail: (problem: string) => never = (problem) =>
+    throwDefineValidationError(`Entity "${config.name}": ${problem}`, { field: 'indexes' });
+
+  const other = (['using', 'columnOptions', 'expressions'] as const).find(
+    (key) => entry[key] !== undefined,
+  );
+  if (other || typeof entry.where === 'string') {
+    fail(
+      `an index cannot combine "method", "opclass", { column, opclass } columns or an object "where" with ${other ? `"${other}"` : 'an SQL "where"'}; write it one way`,
+    );
+  }
+  const parsed = Core08IndexSchema.safeParse(entry);
+  if (!parsed.success) {
+    fail(`invalid index definition: ${parsed.error.issues.map((i) => i.message).join('; ')}`);
+  }
+
+  const index = normalizeEntityIndex(entry);
+  if (index.unique && index.method !== IndexMethod.btree) {
+    fail(`unique indexes are only supported with method "btree", got "${index.method}"`);
+  }
+  if (index.method === IndexMethod.hash && index.columns.length > 1) {
+    fail(`hash indexes support at most one column, got ${index.columns.length}`);
+  }
+  for (const { column, opclass } of index.columns) {
+    const type = core08FieldType(config, column);
+    if (!type) fail(`index references unknown field "${column}"`);
+    if (!opclass) {
+      if (index.method === IndexMethod.gin && type !== 'json') {
+        fail(
+          `gin index on "${column}" (${type}) requires an explicit opclass (e.g. "gin_trgm_ops" for strings) or a json field`,
+        );
+      }
+      if (index.method === IndexMethod.gist) {
+        fail(
+          `gist index on "${column}" (${type}) requires an explicit opclass (e.g. "gist_trgm_ops")`,
+        );
+      }
+      continue;
+    }
+    const rule = OPCLASS_RULES[opclass];
+    if (!rule.methods.includes(index.method)) {
+      const methods = rule.methods.map((method) => `"${method}"`).join(' or ');
+      fail(`opclass "${opclass}" requires method ${methods}, got "${index.method}"`);
+    }
+    if (!rule.fieldTypes.includes(type)) {
+      fail(`opclass "${opclass}" cannot be used on field "${column}" of type "${type}"`);
+    }
+    if (rule.forbidEncrypted && config.fields[column]?.options.encrypted === true) {
+      fail(`opclass "${opclass}" cannot index encrypted field "${column}"`);
+    }
+  }
+
+  if (!index.where) return;
+  const conditions = Object.entries(index.where);
+  if (conditions.length === 0) {
+    fail('index where predicate must specify at least one field');
+  }
+  for (const [name, value] of conditions) {
+    const type = core08FieldType(config, name);
+    if (!type) fail(`index where predicate references unknown field "${name}"`);
+    if (!SQL_IDENTIFIER_RE.test(camelToSnake(name))) {
+      fail(`index where predicate field "${name}" is not a valid SQL identifier`);
+    }
+    const problem = whereValueProblem(config, name, type, value);
+    if (problem) fail(problem);
+  }
+}
+
+/** Why `value` cannot be compared with the field in an index predicate, if it cannot. */
+function whereValueProblem(
+  config: DefineEntityInput,
+  name: string,
+  type: FieldDescriptor['type'],
+  value: IndexWhereValue,
+): string | undefined {
+  if (value === null || typeof value === 'object') return undefined;
+  const descriptor = Object.hasOwn(config.fields, name) ? config.fields[name] : undefined;
+  const exact = exactDecimalSize(descriptor);
+  const fits = exact
+    ? normalizeDecimal(value, exact) !== undefined
+    : typeof value === 'string'
+      ? type === 'string' || type === 'enum' || type === 'id' || type === 'relation'
+      : typeof value === 'number'
+        ? type === 'number' || type === 'decimal'
+        : type === 'boolean';
+  if (!fits) {
+    return `index where predicate value for "${name}" (${type}) has incompatible type "${typeof value}"`;
+  }
+  if (descriptor?.type === 'enum' && !descriptor.values.includes(String(value))) {
+    return `index where predicate value "${value}" is not a valid enum value for "${name}" (${descriptor.values.join(', ')})`;
+  }
+  return undefined;
 }
 
 /**
@@ -174,9 +354,9 @@ function validateIndex(config: DefineEntityInput, entry: string[] | EntityIndexD
     });
   }
   if (def.where !== undefined) assertSqlFragment(config, 'where', def.where);
-  if (def.name !== undefined && !SQL_IDENTIFIER.test(def.name)) {
+  if (def.name !== undefined && !INDEX_NAME.test(def.name)) {
     throwDefineValidationError(
-      `Entity "${config.name}": index name must be a lowercase SQL identifier of at most 63 characters`,
+      `Entity "${config.name}": index name must be an SQL identifier within PostgreSQL's 63-byte limit`,
       { field: 'indexes' },
     );
   }
@@ -205,7 +385,10 @@ function validateGin(config: DefineEntityInput, def: EntityIndexDefinition): voi
       field: 'indexes',
     });
   }
-  const keys = def.columns.map((column) => ({ column, ...def.columnOptions?.[column] }));
+  const keys = (def.columns as string[]).map((column) => ({
+    column,
+    ...def.columnOptions?.[column],
+  }));
   const explicit =
     keys.some((key) => key.opclass !== undefined) || (def.expressions ?? []).length > 0;
   if (explicit) return;
@@ -219,11 +402,8 @@ function validateGin(config: DefineEntityInput, def: EntityIndexDefinition): voi
 }
 
 /** Search vectors: known text fields that are not encrypted, a known configuration, a short name. */
-function validateSearchVectors(config: DefineEntityInput): void {
+function validateSearchVectors(config: DefineEntityInput, usedNames: Set<string>): void {
   const tableName = camelToSnake(config.name);
-  const usedNames = new Set(
-    (config.indexes ?? []).map((entry) => (Array.isArray(entry) ? undefined : entry.name)),
-  );
   for (const [vectorName, def] of Object.entries(config.searchVectors ?? {})) {
     if (!VECTOR_NAME_RE.test(vectorName)) {
       throwDefineValidationError(

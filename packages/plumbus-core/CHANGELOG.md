@@ -19,6 +19,8 @@ Peer ranges unchanged. Contains the performance work and fixes of stable core 0.
 ### Added (all opt-in)
 
 - **Full-text search on entities**, as in stable core 0.8.11: `searchVectors` on `defineEntity`, `textSearch` in queries. On the beta it also works in `exists`, `findPage`, `deleteMany` and `updateMany`; the last two refuse a blank query. Index names are those of the stable line. See `docs/core-concepts/entities.md`.
+- **Index definitions of core 0.8 work unchanged:** `method`, `opclass`, `{ column, opclass }` columns and `where` as an object, next to the beta's `using`, `columnOptions`, `expressions` and SQL `where`. They keep the names and SQL core 0.8 gives them, so moving up rebuilds no index. One entry uses one form. `IndexMethod`, `IndexOpClass` and `collectRequiredExtensions` are exported again.
+- **The `pg_trgm` extension for trigram indexes:** `plumbus migrate generate` and `plumbus migrate push` create it, `plumbus doctor` reports it when it is missing, and a migration that fails for want of it says what to do.
 - `plumbus ui generate --lazy-locales` and `--query-cache-ttl <ms>` (with `@plumbus/ui` 0.10.0-beta.13).
 - `createServer({ auditWriter, audit: { batched } })`: audit rows in batches, never for a request that runs on another data plane.
 - `aiOverridesCacheTtlMs`: reuses the answer of `resolveAiOverrides`, per tenant. `0` asks every time, as before.
@@ -44,6 +46,8 @@ Peer ranges unchanged. Contains the performance work and fixes of stable core 0.
 - `scheduler.poll()` returns `0` after `stop()`, and one poll can start more than 50 schedules.
 - `plumbus_outbox_pending` counts the rows that really wait, over all tenant planes.
 - GET handlers get a copy of the query object.
+- `defineEntity` refuses two indexes with the same explicit `name` on one entity; `plumbus migrate generate` already did. Empty entries (`[]`, `{ columns: [] }`) are ignored, as in core 0.8, and names may have capital letters.
+- `EntityIndexDefinition` types: a column may be `{ column, opclass }` and `where` an object, so code that reads another entity's `indexes` may need a check.
 
 ### Indexes (optional migration)
 

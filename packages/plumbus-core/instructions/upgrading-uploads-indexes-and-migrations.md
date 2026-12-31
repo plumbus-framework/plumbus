@@ -22,7 +22,8 @@ Find it: `rg -n "createAuditOutbox|runWithAuditOutbox|relayAuditOutbox|auditOutb
 ## 3. Indexes the entity model could not declare
 
 - [ ] Sorts on framework columns (`created_at`), case-insensitive sorts (`lower(col)`), partial indexes, trigram search: declare them on the entity (`columnOptions`, `expressions` + `name`, `where`, `using: 'gin'` + `opclass: 'gin_trgm_ops'`), then `plumbus migrate generate`.
-- [ ] For a trigram index, first `plumbus migrate new "enable trigram search"` with `CREATE EXTENSION IF NOT EXISTS pg_trgm;`, then generate.
+- [ ] For a trigram index, `plumbus migrate generate` adds `CREATE EXTENSION IF NOT EXISTS "pg_trgm"` itself (core 0.9.0-beta.36+; before that, write it with `plumbus migrate new` first). If the migration role may not create extensions, have a privileged role create it once.
+- [ ] Index entries written for core 0.8 (`method`, `opclass`, `{ column, opclass }`, object `where`) stay as they are: same names, same SQL, nothing is rebuilt (core 0.9.0-beta.36+).
 
 ## 4. SQL the entity model cannot express
 

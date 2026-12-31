@@ -113,10 +113,13 @@ export type {
   EntityIndexColumn,
   EntityIndexDefinition,
   EntityRetention,
+  IndexColumnSpec,
+  IndexWherePredicate,
+  IndexWhereValue,
   SearchVectorColumn,
   SearchVectorDefinition,
 } from './entity.js';
-export { SearchConfig, SearchWeight } from './entity.js';
+export { IndexMethod, IndexOpClass, SearchConfig, SearchWeight } from './entity.js';
 // ── Enums & Constants ──
 export {
   AuthRole,

@@ -470,6 +470,7 @@ Checks performed:
 - `package.json` exists and valid
 - `app.config.ts` exists
 - PostgreSQL reachable
+- `postgresql-extensions` (only when entities declare trigram indexes: warns when an extension they need, such as `pg_trgm`, is not installed)
 - Redis reachable
 - App directory structure
 - Generated agent wiring freshness (warns when generated Copilot, Cursor, `AGENTS.md`, or `CLAUDE.md` files predate the current template version)
@@ -936,6 +937,10 @@ For `migrate apply`, the preflight detects when a pending migration would `CREAT
 If you see a drift error, you have two options:
 1. **Run `plumbus migrate reconcile`** if the live database already matches the current Plumbus schema and you only need to adopt the existing migration history.
 2. **Fix or drop the conflicting tables** and then re-run `plumbus migrate apply` or `plumbus migrate push`.
+
+**PostgreSQL extensions (`pg_trgm`):**
+
+When an entity declares a trigram index (`gin_trgm_ops` or `gist_trgm_ops`), `plumbus migrate generate` prepends `CREATE EXTENSION IF NOT EXISTS "pg_trgm";` (with a statement breakpoint) to migrations creating that index, and `plumbus migrate push` creates the extension before such an index (core 0.9.0-beta.36+). On managed PostgreSQL instances where the migration role lacks privileges to create extensions, pre-install `pg_trgm` with a privileged role and ensure its schema is on `search_path`.
 
 **Concurrent runs:**
 
