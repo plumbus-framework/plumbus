@@ -28,7 +28,7 @@ import { buildCapabilityRuntimeDeps } from '../execution/capability-invocation.j
 import type { CapabilityRegistry } from '../execution/capability-registry.js';
 import { wireContextDependencies } from '../execution/context-deps.js';
 import { createExecutionContext } from '../execution/context-factory.js';
-import { createTransactionLimit } from '../execution/transaction-limit.js';
+import { createTransactionLimit, databasePoolMax } from '../execution/transaction-limit.js';
 import type { FlowEngineConfig } from '../flows/engine.js';
 import { createFlowEngine, generateWorkerId } from '../flows/engine.js';
 import { createFlowDelayedPromoter, scheduleDelayedFlowWake } from '../flows/flow-delayed.js';
@@ -1151,13 +1151,6 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
       return running;
     },
   };
-}
-
-/** Connection limit of the driver behind `db` (postgres.js and node-postgres), when known. */
-function databasePoolMax(db: unknown): number | undefined {
-  const max = (db as { $client?: { options?: { max?: unknown } } } | undefined)?.$client?.options
-    ?.max;
-  return typeof max === 'number' && Number.isFinite(max) && max > 0 ? max : undefined;
 }
 
 /** Half the pool: a transactional handler or step can need a second connection to finish. */

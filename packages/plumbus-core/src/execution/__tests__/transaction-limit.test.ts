@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createTransactionLimit } from '../transaction-limit.js';
+import { createTransactionLimit, databaseTransactionLimit } from '../transaction-limit.js';
 
 /** Work that stays open until `finish` is called. */
 function pendingWork() {
@@ -78,5 +78,48 @@ describe('createTransactionLimit', () => {
     holder.finish();
     await Promise.all([holding, leftover]);
     expect(order).toEqual(['holder', 'leftover']);
+  });
+});
+
+describe('databaseTransactionLimit', () => {
+  /** What drizzle returns for a postgres.js client, which is a function, or a node-postgres pool. */
+  const database = (client: unknown) => ({ $client: client });
+  const postgresJs = (max: unknown) => Object.assign(() => {}, { options: { max } });
+
+  async function peakOf(limits: ReturnType<typeof databaseTransactionLimit>[]): Promise<number> {
+    let active = 0;
+    let peak = 0;
+    await Promise.all(
+      Array.from({ length: 30 }, (_, i) =>
+        limits[i % limits.length]?.(async () => {
+          active += 1;
+          peak = Math.max(peak, active);
+          await tick();
+          active -= 1;
+        }),
+      ),
+    );
+    return peak;
+  }
+
+  it('leaves one connection of the pool free', async () => {
+    expect(await peakOf([databaseTransactionLimit(database(postgresJs(10)))])).toBe(9);
+    expect(await peakOf([databaseTransactionLimit(database({ options: { max: 4 } }))])).toBe(3);
+    expect(await peakOf([databaseTransactionLimit(database(postgresJs(1)))])).toBe(1);
+  });
+
+  it('is shared by everything that uses the same client, and only by that', async () => {
+    const client = postgresJs(3);
+    const first = databaseTransactionLimit(database(client));
+    const second = databaseTransactionLimit(database(client));
+    expect(await peakOf([first, second])).toBe(2);
+    const other = databaseTransactionLimit(database(postgresJs(3)));
+    expect(await peakOf([first, other])).toBe(4);
+  });
+
+  it('does not limit a database whose pool size is unknown', () => {
+    for (const db of [undefined, {}, database(null), database({}), database(postgresJs('10'))]) {
+      expect(databaseTransactionLimit(db)).toBeUndefined();
+    }
   });
 });
