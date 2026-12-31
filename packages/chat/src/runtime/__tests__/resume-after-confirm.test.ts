@@ -207,7 +207,90 @@ describe('resumeAfterConfirm', () => {
     });
   });
 
-  it('on capability failure emits tool.failed and turn.failed chat.tool_failed', async () => {
+  it('returns a legacy client-mode continuation to the caller without persisting its prose or argument previews', async () => {
+    resumeToolLoopMock.mockResolvedValue({
+      kind: 'answer',
+      answer: 'private-answer',
+      inScope: true,
+      refusalReason: null,
+      model: 'test',
+      usage: { tokensIn: 1, tokensOut: 2 },
+      cost: 0.001,
+      sourceRefs: [],
+      toolsExecuted: [
+        {
+          toolCallId: 'tc-1',
+          name: 'orders.ship',
+          kind: 'capability',
+          mode: 'confirm',
+          status: 'completed',
+          argsPreview: { value: 'private-input' },
+        },
+      ],
+    });
+    const store = fakeStore();
+    const events: ChatEvent[] = [];
+    await resumeAfterConfirm(ctxWithCap(), {
+      chat: defineChat({ name: 'help', access: {}, persistence: { messageContent: 'client' } }),
+      store,
+      pending: pendingRow(),
+      owner: { userId: 'u1', roles: [], scopes: [], provider: 'test' },
+      emit: (event) => events.push(event),
+      onResult: () => {},
+    });
+    expect(events).toContainEqual({ type: 'message.delta', text: 'private-answer' });
+    const write = vi.mocked(store.completePending).mock.calls[0]?.[0];
+    expect(write).toMatchObject({
+      terminalStatus: 'confirmed',
+      resumeTurn: {
+        content: '',
+        tokensIn: 1,
+        tokensOut: 2,
+        toolsExecuted: [{ status: 'completed' }],
+      },
+    });
+    expect(JSON.stringify(write)).not.toContain('private-');
+  });
+
+  it('blocks a live schema transform that changes the stored input during resume', async () => {
+    const handler = vi.fn(async () => ({ ok: true }));
+    const cap = defineCapability({
+      name: 'ship',
+      domain: 'orders',
+      kind: 'action',
+      access: {},
+      input: z.object({ amount: z.number().transform((n) => n * 100) }),
+      output: z.object({ ok: z.boolean() }),
+      effects: { data: ['orders:write'], events: [], external: [], ai: false },
+      handler,
+    });
+    const ctx = createTestContext({ capabilities: [cap] });
+    const store = fakeStore();
+    const onResult = vi.fn();
+    await resumeAfterConfirm(ctx, {
+      chat: defineChat({ name: 'help', access: {}, instructions: ['x'] }),
+      store,
+      pending: pendingRow({ input: { amount: 500 } }),
+      owner: ctx.auth,
+      emit: () => {},
+      onResult,
+    });
+    expect(handler).not.toHaveBeenCalled();
+    expect(resumeToolLoopMock).not.toHaveBeenCalled();
+    expect(onResult).toHaveBeenCalledWith(
+      expect.objectContaining({
+        pendingStatus: 'failed',
+        execution: { status: 'failed' },
+      }),
+    );
+  });
+
+  it.each([
+    ['plain', 'chat.tool_failed', 'The chat turn could not be completed'],
+    ['internal', 'chat.tool_failed', 'The chat turn could not be completed'],
+    ['forbidden', 'chat.tool_access_denied', 'Access denied'],
+    ['validation', 'chat.tool_failed', 'caller-facing detail'],
+  ] as const)('maps %s to a client-safe tool.failed event', async (error, code, message) => {
     const cap = defineCapability({
       name: 'ship',
       kind: 'action',
@@ -216,8 +299,9 @@ describe('resumeAfterConfirm', () => {
       input: z.object({ orderId: z.string() }),
       output: z.object({ ok: z.boolean() }),
       effects: { data: [], events: [], external: [], ai: false },
-      handler: async () => {
-        throw new Error('boom');
+      handler: async (ctx) => {
+        if (error === 'plain') throw new TypeError('private detail');
+        throw ctx.errors[error](error === 'validation' ? 'caller-facing detail' : 'private detail');
       },
     });
     const registry = new CapabilityRegistry();
@@ -245,7 +329,8 @@ describe('resumeAfterConfirm', () => {
       },
       onResult: () => {},
     });
-    expect(events.some((e) => e.type === 'tool.failed')).toBe(true);
+    expect(events.find((evt) => evt.type === 'tool.failed')).toMatchObject({ code, message });
+    expect(JSON.stringify(events)).not.toContain('private detail');
     expect(events.some((e) => e.type === 'turn.failed' && e.code === 'chat.tool_failed')).toBe(
       true,
     );
@@ -330,7 +415,7 @@ describe('resumeAfterConfirm', () => {
     );
   });
 
-  it('nested confirm finalizes original and emits a new confirmation_required', async () => {
+  it.each(['server', 'client'] as const)('nested confirm in %s mode', async (messageContent) => {
     resumeToolLoopMock.mockResolvedValue({
       kind: 'paused',
       newPending: pendingRow({ id: '00000000-0000-4000-8000-000000000202', status: 'pending' }),
@@ -357,9 +442,14 @@ describe('resumeAfterConfirm', () => {
       toolsExecuted: [],
     });
     const store = fakeStore();
-    const events: Array<{ type: string; actionId?: string; inputSchemaHash?: string }> = [];
+    const events: ChatEvent[] = [];
     await resumeAfterConfirm(ctxWithCap(), {
-      chat: defineChat({ name: 'help', access: {}, instructions: ['x'] }),
+      chat: defineChat({
+        name: 'help',
+        access: {},
+        instructions: ['x'],
+        persistence: { messageContent },
+      }),
       store,
       pending: pendingRow(),
       owner: { userId: 'u1', roles: [], scopes: [], provider: 'test' },
@@ -368,6 +458,17 @@ describe('resumeAfterConfirm', () => {
       },
       onResult: () => {},
     });
+    if (messageContent === 'client') {
+      expect(store.commitResumeProposal).not.toHaveBeenCalled();
+      expect(store.completePending).toHaveBeenCalledWith(
+        expect.objectContaining({ terminalStatus: 'confirmed' }),
+      );
+      expect(events).toContainEqual(
+        expect.objectContaining({ type: 'turn.failed', code: 'chat.storage_unsupported' }),
+      );
+      expect(events.some((event) => event.type === 'confirmation_required')).toBe(false);
+      return;
+    }
     expect(store.commitResumeProposal).toHaveBeenCalled();
     const nested = events.find((e) => e.type === 'confirmation_required');
     expect(nested?.actionId).toBe('00000000-0000-4000-8000-000000000202');

@@ -181,7 +181,8 @@ describe('wrapAIServiceWithDynamicOverrides (real AIService integration)', () =>
       }),
       stream: vi.fn(async function* (req: { prompt?: string; model?: string }) {
         seen.push(`${req.prompt?.split('\n')[0]} ${name} ${req.model}`);
-        yield { ...response, content: '{"text":"ok"}', done: true };
+        yield { type: 'content_delta', delta: '{"text":"ok"}' };
+        yield { ...response, type: 'done', finishReason: 'stop' };
       }),
       embed: vi.fn(),
     });

@@ -41,6 +41,8 @@ import type { StepExecutorDeps } from '../flows/step-executor.js';
 import { createFlowTriggerHandler } from '../flows/triggers.js';
 import type { PlumbusMetrics } from '../observability/metrics.js';
 import { registerCapabilityConsumers } from '../runtime/register-consumers.js';
+import type { IdempotencyStore } from '../idempotency/index.js';
+import { FlowStepType } from '../types/index.js';
 import type { AuditService } from '../types/audit.js';
 import type { PlumbusConfig } from '../types/config.js';
 import type { AIService, DataService, LoggerService } from '../types/context.js';
@@ -189,6 +191,8 @@ export interface WorkerPoolConfig {
   onFlowStepEnqueue?: (executionId: string, correlationId?: string) => Promise<void>;
   /** Capability registry for auto consumer registration. */
   capabilities?: CapabilityRegistry;
+  /** Store for keyed nested capability calls from jobs, event handlers and flow steps. */
+  idempotencyStore?: IdempotencyStore;
   /** Entity registry for auto consumer registration. */
   entities?: EntityRegistry;
   /** Sync MCP task status when MCP-sourced jobs complete (optional @plumbus/mcp). */
@@ -421,6 +425,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
       db,
       config: poolConfig.config,
       flowEngine,
+      idempotencyStore: poolConfig.idempotencyStore,
       aiService: poolConfig.aiService,
       logger,
       metrics,
@@ -429,11 +434,14 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
     });
   }
 
-  // Auto-register flow trigger consumer for all event-triggered flows
+  // One consumer handles both new executions and tenant-scoped wait resumes.
   const triggerEventTypes = new Set<string>();
   for (const flow of flows.getAll()) {
     if (flow.trigger?.event) {
       triggerEventTypes.add(flow.trigger.event);
+    }
+    for (const step of flow.steps) {
+      if (step.type === FlowStepType.Wait) triggerEventTypes.add(step.event);
     }
   }
   if (triggerEventTypes.size > 0) {
@@ -717,6 +725,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
           },
           {
             jobs,
+            idempotencyStore: poolConfig.idempotencyStore,
             flows: createFlowService(flowEngine, systemAuth, flows),
             ai: poolConfig.aiService,
             logger,
@@ -746,6 +755,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
       data: dataService,
       events: eventService,
       jobs,
+      idempotencyStore: poolConfig.idempotencyStore,
       flows: createFlowService(flowEngine, systemAuth, flows),
       ai: poolConfig.aiService,
       audit: systemAudit,

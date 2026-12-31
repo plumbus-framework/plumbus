@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Regenerated capability clients unwrap the response envelope once. Remove extra `.data` access used to work around the old behavior. Queued jobs can return an acceptance receipt.
+- Session logout rejects failed requests and shares a single request between callers. The server must confirm logout with `loggedOut: true` or HTTP 204.
+
 ## 0.9.3 — 2026-12-30
 
 ### Added

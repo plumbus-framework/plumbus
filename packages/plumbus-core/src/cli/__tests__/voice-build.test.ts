@@ -6,6 +6,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { buildVoiceApplication } from '../voice-build.js';
 
+const childTimeoutMs = 20_000;
+const startupTestTimeoutMs = childTimeoutMs + 5_000;
 const roots: string[] = [];
 const coreRoot = fileURLToPath(new URL('../../../', import.meta.url));
 const packageUrl = (file: string) => pathToFileURL(join(coreRoot, file)).href;
@@ -94,7 +96,7 @@ function run(root: string, script: string, extraLoader = '') {
     {
       cwd: root,
       encoding: 'utf8',
-      timeout: 20_000,
+      timeout: childTimeoutMs,
       env: {
         ...process.env,
         AUTH_SECRET: '',
@@ -107,14 +109,16 @@ function run(root: string, script: string, extraLoader = '') {
 }
 
 describe('compiled voice applications', () => {
-  it('builds without executing app code and boots a governed child without TypeScript or tooling', async () => {
-    const { root, out } = await fixture();
-    await buildVoiceApplication(root, out);
-    // Source TypeScript must never be evaluated once the output is selected.
-    await writeFile(join(out, 'app/voice/runtime.ts'), 'throw new Error("source selected");');
-    const output = run(
-      root,
-      `
+  it(
+    'builds without executing app code and boots a governed child without TypeScript or tooling',
+    async () => {
+      const { root, out } = await fixture();
+      await buildVoiceApplication(root, out);
+      // Source TypeScript must never be evaluated once the output is selected.
+      await writeFile(join(out, 'app/voice/runtime.ts'), 'throw new Error("source selected");');
+      const output = run(
+        root,
+        `
       const { bootstrapVoiceAgentRuntime } = await import(${JSON.stringify(packageUrl('dist/cli/voice-agent-bootstrap.js'))});
       const runtime = await bootstrapVoiceAgentRuntime();
       const auth = { userId: 'u', tenantId: 't', roles: ['user'], scopes: [], provider: 'livekit' };
@@ -123,49 +127,62 @@ describe('compiled voice applications', () => {
         || !deps.resolveCapability('interview.probe')) throw new Error('incomplete context');
       console.log('compiled-child-ok');
     `,
-    );
-    expect(output).toContain('compiled-child-ok');
-    expect(await readFile(join(out, 'voice-build.json'), 'utf8')).toContain('"version":1');
-  });
+      );
+      expect(output).toContain('compiled-child-ok');
+      expect(await readFile(join(out, 'voice-build.json'), 'utf8')).toContain('"version":1');
+    },
+    startupTestTimeoutMs,
+  );
 
-  it('starts the CLI dispatch parent without loading the app resource context', async () => {
-    const { root, out } = await fixture();
-    await buildVoiceApplication(root, out);
-    await writeFile(
-      join(out, 'app/voice/runtime.js'),
-      'throw new Error("parent loaded child resources");',
-    );
-    const stub = join(root, 'livekit-stub.mjs');
-    await writeFile(
-      stub,
-      `export async function startVoiceAgentWorker(opts) {
+  it(
+    'starts the CLI dispatch parent without loading the app resource context',
+    async () => {
+      const { root, out } = await fixture();
+      await buildVoiceApplication(root, out);
+      await writeFile(
+        join(out, 'app/voice/runtime.js'),
+        'throw new Error("parent loaded child resources");',
+      );
+      const stub = join(root, 'livekit-stub.mjs');
+      await writeFile(
+        stub,
+        `export async function startVoiceAgentWorker(opts) {
       if (opts.createDependencies || !opts.bootstrapModule || opts.voices[0]?.name !== 'probe') throw new Error('parent options');
       console.log('dispatch-parent-ok'); return { stop: async () => {} };
     }`,
-    );
-    const output = run(
-      root,
-      `
+      );
+      const output = run(
+        root,
+        `
       process.argv = [process.execPath, ${JSON.stringify(join(coreRoot, 'bin/plumbus.js'))}, 'voice', 'worker', '--compiled', ${JSON.stringify(out)}];
       await import(${JSON.stringify(packageUrl('bin/plumbus.js'))});
     `,
-      `if (s === '@plumbus/voice-livekit') return { url: ${JSON.stringify(pathToFileURL(stub).href)}, shortCircuit: true };
+        `if (s === '@plumbus/voice-livekit') return { url: ${JSON.stringify(pathToFileURL(stub).href)}, shortCircuit: true };
        if (s.includes('resource-context') || s.includes('voice-runtime')) throw new Error('parent imported app context');`,
-    );
-    expect(output).toContain('dispatch-parent-ok');
-  });
+      );
+      expect(output).toContain('dispatch-parent-ok');
+    },
+    startupTestTimeoutMs,
+  );
 
-  it('fails compiled startup when a voice module cannot be imported', async () => {
-    const { root, out } = await fixture();
-    await buildVoiceApplication(root, out);
-    await writeFile(join(out, 'app/voices/broken.js'), 'throw new Error("broken compiled voice");');
-    expect(() =>
-      run(
-        root,
-        `await (await import(${JSON.stringify(packageUrl('dist/cli/voice-worker-definitions.js'))})).loadVoiceWorkerDefinitions();`,
-      ),
-    ).toThrow();
-  });
+  it(
+    'fails compiled startup when a voice module cannot be imported',
+    async () => {
+      const { root, out } = await fixture();
+      await buildVoiceApplication(root, out);
+      await writeFile(
+        join(out, 'app/voices/broken.js'),
+        'throw new Error("broken compiled voice");',
+      );
+      expect(() =>
+        run(
+          root,
+          `await (await import(${JSON.stringify(packageUrl('dist/cli/voice-worker-definitions.js'))})).loadVoiceWorkerDefinitions();`,
+        ),
+      ).toThrow('Unable to load compiled voice module: broken.js');
+    },
+    startupTestTimeoutMs,
+  );
 
   it('rejects non-literal dynamic imports instead of leaving a source loader dependency', async () => {
     const { root, out } = await fixture();

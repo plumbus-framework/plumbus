@@ -18,6 +18,7 @@ import {
 } from '@plumbus/voice/provider-kit';
 import { DEFAULT_AGENT_AUDIO_TRACK_NAME } from '../client/session-helpers.js';
 import { recordLiveKitTransportCost } from '../cost/record-livekit-transport.js';
+import { resolveLiveKitTts } from './livekit-tts.js';
 import type {
   ConnectLiveKitWorkerArgs,
   LiveKitTransportProvider,
@@ -94,6 +95,7 @@ export async function joinVoiceRoomSession(
       `Voice room session cannot start with invalid providers: ${detail}`,
     );
   }
+  const output = resolveLiveKitTts(options.voice.tts, registry);
   const sessionId = options.sessionId ?? options.roomName;
   const connectedAt = new Date();
   const metadata = options.metadata ?? {};
@@ -125,7 +127,7 @@ export async function joinVoiceRoomSession(
   const ttsProvider = createTTSProvider({
     registry,
     providers: options.providers,
-    voiceSlice: options.voice.tts,
+    voiceSlice: output.tts,
   });
   const budget = createVoiceSessionBudget(options.sessionBudget);
 
@@ -150,6 +152,7 @@ export async function joinVoiceRoomSession(
     identity: `voice-agent:${options.voice.name}`,
     metadata: JSON.stringify(metadata),
     agentAudioTrackName: resolveAgentTrackName(options.voice),
+    outputAudioFormat: output.outputAudioFormat,
     signal: options.signal,
     onAudio: async (audio) => {
       await controller.handleAudioChunk(audio, options.voice.transport.audioFormat);

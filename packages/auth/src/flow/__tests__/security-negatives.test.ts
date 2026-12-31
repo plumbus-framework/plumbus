@@ -134,6 +134,12 @@ describe('§25.2 security negatives', () => {
       );
     });
 
+    it('rejects a protocol-relative path produced by URL normalization', () => {
+      expect(() => validateReturnTo('/a/..//other.example', '/', new URL(APP_ORIGIN))).toThrow(
+        /invalid returnTo/,
+      );
+    });
+
     it('rejects return paths outside the application base path', () => {
       expect(() => validateReturnTo('/outside', '/', new URL(`${APP_ORIGIN}/app`))).toThrow(
         /invalid returnTo/,

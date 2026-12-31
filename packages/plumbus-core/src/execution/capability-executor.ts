@@ -11,6 +11,7 @@ import {
   type CapabilityInvocationRuntime,
   createCapabilityInvokeService,
   createUnavailableCapabilityService,
+  nestedExecutionContext,
   stripHandlerRuntime,
 } from './capability-invocation.js';
 import { createDeferredFlowService } from './deferred-flow-service.js';
@@ -34,14 +35,16 @@ export interface ExecutionFailure {
 export type CapabilityResult<T = unknown> = ExecutionResult<T> | ExecutionFailure;
 
 /** Validated input handed from runIdempotent to executeCapability, with optional boundary verification. */
-type InputValidation =
-  | { status: 'valid'; capability: unknown; input: unknown; verify?: (input: unknown) => void }
-  | { status: 'invalid'; capability: unknown; issues: z.ZodIssue[] };
+interface InputValidation {
+  capability: unknown;
+  input: unknown;
+  verify?: () => void;
+}
 
 const inputValidations = new WeakMap<ExecuteCapabilityOptions, InputValidation>();
 
 /**
- * @internal Pass a detached value, validation failure or boundary check from runIdempotent.
+ * @internal Pass a detached value or boundary check from runIdempotent.
  * Only the intended capability can consume it, once. Authorization always runs for valid input.
  */
 export function attachInputValidation<T extends ExecuteCapabilityOptions>(
@@ -72,18 +75,27 @@ export interface ExecuteCapabilityOptions {
   beforeCommit?: (scope: TransactionScope, output: unknown) => Promise<void>;
 }
 
+// chatConfirmAction passes its handler context directly to executeCapability.
+// Keep the pre-transaction services for that re-entry only. The non-enumerable
+// property is never spread onto the confirmed tool's handler context.
+const reentrySource = Symbol('reentrySource');
+type ReentrantContext = ExecutionContext & { [reentrySource]?: ExecutionContext };
+
 function buildHandlerContext(
   ctx: ExecutionContext,
   capability: CapabilityContract,
   invocationRuntime: CapabilityInvocationRuntime | undefined,
   scope?: TransactionScope,
 ): ExecutionContext {
+  const canReenter = getCanonicalCapabilityName(capability) === 'chat.chatConfirmAction';
   const handlerRuntime = stripHandlerRuntime(ctx.__runtime, {
-    preserveCapabilityRuntime: getCanonicalCapabilityName(capability) === 'chat.chatConfirmAction',
+    preserveCapabilityRuntime: canReenter,
   });
   const deferred = scope?.deferred;
-  const flows =
-    scope && deferred && ctx.flows ? createDeferredFlowService(ctx.flows, deferred) : ctx.flows;
+  if (scope && deferred && ctx.flows) {
+    scope.deferredFlows ??= createDeferredFlowService(ctx.flows, deferred);
+  }
+  const flows = scope?.deferredFlows ?? ctx.flows;
   const jobs =
     scope && deferred && ctx.jobs
       ? scope.db && ctx.jobs.inTransaction
@@ -104,6 +116,9 @@ function buildHandlerContext(
       withTransaction: scope ? undefined : ctx.__runtime?.withTransaction,
     },
   };
+  if (scope && canReenter) {
+    Object.defineProperty(handlerCtx, reentrySource, { value: ctx });
+  }
   handlerCtx.capabilities = invocationRuntime
     ? createCapabilityInvokeService(
         capability as unknown as CapabilityContract<z.ZodTypeAny, z.ZodTypeAny>,
@@ -197,6 +212,27 @@ async function handleExecutionError<TOutput extends z.ZodTypeAny>(
 }
 
 /**
+ * @internal Report a failed precondition without entering the handler. Keyed calls use this
+ * before claiming or replaying, including when a separate hash input failed validation.
+ */
+export async function rejectCapabilityCall(
+  capability: CapabilityContract,
+  ctx: ExecutionContext,
+  rejection: z.SafeParseError<unknown> | { reason?: string },
+): Promise<ExecutionFailure> {
+  const canonicalName = getCanonicalCapabilityName(capability);
+  const invalid = 'error' in rejection;
+  const error = invalid
+    ? ctx.errors.validation('Invalid input', {
+        capability: canonicalName,
+        issues: rejection.error.issues,
+      })
+    : ctx.errors.forbidden(rejection.reason ?? 'Access denied', { capability: canonicalName });
+  await recordAudit(ctx, capability, canonicalName, invalid ? 'failure' : 'denied', { error });
+  return { success: false, error };
+}
+
+/**
  * Execute a capability through the full pipeline:
  * 1. Validate input
  * 2. Evaluate access policy
@@ -210,35 +246,43 @@ export async function executeCapability<TInput extends z.ZodTypeAny, TOutput ext
   rawInput: unknown,
   options?: ExecuteCapabilityOptions,
 ): Promise<CapabilityResult<z.infer<TOutput>>> {
-  const canonicalName = getCanonicalCapabilityName(capability);
+  const checked = consumeInputValidation(options, capability);
+  const parsed = checked
+    ? { success: true as const, data: checked.input as z.infer<TInput> }
+    : fastSafeParse(capability.input, rawInput);
+  return executeParsedCapability(capability, ctx, parsed, options, checked?.verify);
+}
 
-  // runIdempotent already validated before claiming the key. When the parsed value
-  // cannot be detached, checked.verify re-checks its payload hash right before the handler runs.
-  let checked = consumeInputValidation(options, capability);
-  if (checked === undefined) {
-    const result = fastSafeParse(capability.input, rawInput);
-    checked = result.success
-      ? { status: 'valid', capability, input: result.data }
-      : { status: 'invalid', capability, issues: result.error.issues };
-  }
-  if (checked.status === 'invalid') {
-    const error = ctx.errors.validation('Invalid input', {
-      capability: canonicalName,
-      issues: checked.issues,
-    });
-    await recordAudit(ctx, capability, canonicalName, 'failure', { error });
-    return { success: false, error };
-  }
+/**
+ * @internal Continue from this capability's input schema result. Only core callers that
+ * already parsed the input (e.g. to claim an idempotency key) can use this entry point.
+ */
+export async function executeParsedCapability<
+  TInput extends z.ZodTypeAny,
+  TOutput extends z.ZodTypeAny,
+>(
+  capability: CapabilityContract<TInput, TOutput>,
+  sourceCtx: ExecutionContext,
+  inputResult: z.SafeParseReturnType<unknown, z.infer<TInput>>,
+  options?: ExecuteCapabilityOptions,
+  verify?: () => void,
+): Promise<CapabilityResult<z.infer<TOutput>>> {
+  const anyCap = capability as unknown as CapabilityContract;
+  const original = (sourceCtx as ReentrantContext)[reentrySource];
+  const ctx = original ? nestedExecutionContext(anyCap, sourceCtx, original) : sourceCtx;
+  if (!inputResult.success) return rejectCapabilityCall(anyCap, ctx, inputResult);
 
-  // 2. Evaluate access policy (deny-by-default) — always checked before running the handler.
+  // Recheck access even when a keyed execution had to await a claim.
   const authResult = evaluateAccess(capability.access, ctx.auth);
-  if (!authResult.allowed) {
-    const error = ctx.errors.forbidden(authResult.reason ?? 'Access denied', {
-      capability: canonicalName,
-    });
-    await recordAudit(ctx, capability, canonicalName, 'denied', { error });
-    return { success: false, error };
-  }
+  if (!authResult.allowed) return rejectCapabilityCall(anyCap, ctx, authResult);
+
+  const canonicalName = getCanonicalCapabilityName(capability);
+  // Transaction setup may have yielded since the claim. Check live, non-detachable
+  // inputs at the last synchronous boundary before handing them to the handler.
+  const inputAtHandler = () => {
+    verify?.();
+    return inputResult.data;
+  };
 
   // 3. Execute handler with scoped capabilities service (invoker not exposed on __runtime)
   const invoker = ctx.__runtime?.invokeCapability;
@@ -252,13 +296,6 @@ export async function executeCapability<TInput extends z.ZodTypeAny, TOutput ext
   if (emitScope) {
     emitScope.executingCapability = canonicalName;
   }
-
-  const anyCap = capability as unknown as CapabilityContract<z.ZodTypeAny, z.ZodTypeAny>;
-
-  const inputAtHandler = (): unknown => {
-    checked.verify?.(checked.input);
-    return checked.input;
-  };
 
   const useTransactional = shouldUseTransactionalOutbox(anyCap, ctx);
   const existingScope = ctx.__runtime?.transactionScope;
@@ -305,7 +342,10 @@ export async function executeCapability<TInput extends z.ZodTypeAny, TOutput ext
       validatedOutput = await runHandlerWithOutputValidation(anyCap, handlerCtx, inputAtHandler());
     }
   } catch (err) {
-    if (isNestedInTransaction) {
+    if (existingScope) {
+      // No savepoint separates a nested handler's writes from its caller's. Even a
+      // caught failure must prevent commit, including when failure auditing throws.
+      existingScope.rollbackOnly ??= { reason: err };
       if (isPlumbusError(err)) {
         await recordAudit(ctx, anyCap, canonicalName, 'failure', { error: err });
       } else if (err instanceof CapabilityOutputValidationError) {

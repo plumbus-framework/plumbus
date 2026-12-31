@@ -3,16 +3,19 @@
 // Walks through steps sequentially, tracking state and step history.
 
 import type { CapabilityRegistry } from '../execution/capability-registry.js';
-import { FlowStatus, type StepHistoryEntry, StepStatus } from '../flows/state-machine.js';
 import {
+  FlowStatus,
+  type StepHistoryEntry,
+  StepStatus,
+  validateFlowSteps,
   buildHistoryEntry,
   executeStep,
   type StepExecutorDeps,
   type StepResult,
-} from '../flows/step-executor.js';
+} from '../flows/index.js';
 import { buildStepDeps } from '../runtime/bootstrap.js';
 import type { ExecutionContext } from '../types/context.js';
-import type { FlowDefinition, FlowStep, ParallelStep } from '../types/flow.js';
+import type { FlowDefinition, ParallelStep } from '../types/flow.js';
 import {
   createTestContext,
   getCachedCapabilityRegistry,
@@ -75,6 +78,7 @@ export async function simulateFlow(
   input: unknown,
   options?: SimulateFlowOptions,
 ): Promise<FlowSimulationResult> {
+  const stepMap = validateFlowSteps(flow);
   const ctx = options?.ctx ?? createTestContext(options);
   const maxSteps = options?.maxSteps ?? 100;
 
@@ -118,12 +122,6 @@ export async function simulateFlow(
         return true;
       }),
   };
-
-  // Build step lookup
-  const stepMap = new Map<string, FlowStep>();
-  for (const step of flow.steps) {
-    stepMap.set(step.name, step);
-  }
 
   // Collect branch step names to skip during linear iteration
   const branchNames = new Set<string>();

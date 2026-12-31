@@ -14,7 +14,7 @@ interface PlumbusConfig {
     /** Global kill switch for transactional outbox (default: true). Env: PLUMBUS_TRANSACTIONAL_OUTBOX=false */
     transactionalOutbox?: boolean;
   };
-  ai?: AIProviderConfig;               // Single provider (legacy)
+  ai?: AIProviderConfig & { security?: AISecurityConfig }; // Single provider (legacy)
   aiProviders?: AIProvidersConfig;      // Multi-provider (takes precedence)
   auth: AuthAdapterConfig;
   complianceProfiles?: string[];
@@ -192,6 +192,17 @@ Core 0.8 owns the supported cron parser as a dependency; consumers do not instal
 
 ## AI Provider Configuration
 
+`loadAppConfig()` combines the app config file, environment variables and explicit
+options in that order. A file can declare `ai.provider` and take its key from
+`AI_API_KEY`, or declare `aiProviders.defaultProvider` and take the matching key
+from `AI_OPENAI_API_KEY` or `AI_ANTHROPIC_API_KEY`. With providers already configured,
+you can set just `AI_SECURITY_MODE=block`, `AI_DEFAULT_MODEL` or `PROMPT_WRITER_MODEL`
+without repeating credentials or the default provider. Blank API-key placeholders
+do not activate additional providers. To switch a configured legacy provider in
+the environment, set both `AI_PROVIDER` and `AI_API_KEY` so the previous key
+stays with its provider. `loadConfig()` applies the same rules to
+environment variables and explicit options without reading a file.
+
 ### Single Provider (Legacy)
 
 ```typescript
@@ -290,6 +301,14 @@ AI_BEDROCK_EMBEDDING_MODEL=amazon.titan-embed-text-v2:0
 
 Env discovery supports **`AI_OPENAI_*`**, **`AI_ANTHROPIC_*`**, and **`AI_BEDROCK_*`**. Other `AI_{NAME}_API_KEY` values are ignored with a warning. Wire Ollama / custom providers programmatically via `createOpenAIAdapter` / `createAIService`. Bedrock lives in a separate package because it needs the AWS SDK — see [Amazon Bedrock](../ai/bedrock.md).
 
+The API server and each worker share one in-memory budget across the providers
+in their AI service. For `maxTokensPerRequest` and `dailyCostLimit` separately,
+the lowest configured value applies to all calls, including calls routed to
+another provider. A zero-dollar daily cap blocks calls. Provider order and
+`AI_DEFAULT_PROVIDER` have no effect on these limits. An explicit
+[`decisions.budget`](../ai/decision-providers.md) overrides the corresponding
+limits. For a deployment-wide cap, use [AI spending limits](../ai/spending-limits.md).
+
 ### Per-Prompt Overrides
 
 Override model, provider, temperature, or maxTokens for any specific prompt via env vars:
@@ -306,7 +325,7 @@ PROMPT_INTERVIEW_EXTRACT_METADATA_MODEL=gpt-4o-mini
 
 ### Model Resolution Chain
 
-When a prompt is invoked, model and provider are resolved in this order:
+For a registered prompt, explicit call parameters take priority. The [dynamic override hook](../ai/ai-integration.md#configuration-and-model-resolution) can replace individual prompt entries and defaults for the current generation. With no call or hook overrides, model resolution follows this order.
 
 1. **Per-prompt env override** (`PROMPT_{NAME}_MODEL`) — highest priority
 2. **Prompt definition** (`model.name` in `definePrompt`) — if set
@@ -330,7 +349,7 @@ Any other value logs a warning and leaves caching off. What each section marks, 
 
 ### AI security (opt-in)
 
-Classified-field scanning runs only when `aiProviders.security` is set in config or via env vars below. Omit the block to leave AI calls without entity classification checks (capability `access` policies still apply).
+Configure classified-field scanning with `aiProviders.security` or the legacy single-provider `ai.security`. The environment variables below apply to either mode on the API server and in workers. With decision providers registered, scanning defaults to redaction. Otherwise, omitting security settings leaves scanning off. Capability `access` policies still apply.
 
 ```typescript
 interface AIProvidersConfig {

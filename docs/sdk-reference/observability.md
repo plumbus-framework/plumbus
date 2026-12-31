@@ -21,6 +21,8 @@ logger.info("Invoice created", { invoiceId: "inv-42" });
 
 `StructuredLoggerConfig` fields: `component`, `correlationId`, `tenantId`, `actorId`, `minLevel` (`debug` | `info` | `warn` | `error`), `maskKeys` (`readonly string[] | ReadonlySet<string>` — metadata keys redacted to `***MASKED***`, including nested object keys).
 
+Set `stderrOnly: true` in `StructuredLoggerConfig` to send every level to stderr while preserving the JSON level field. The MCP CLI enables this for stdio so capability logs stay off the protocol stream.
+
 Server and MCP bootstraps derive `maskKeys` from the entity registry (`maskedInLogs` and sensitive classifications) and can pass a precomputed `ReadonlySet<string>` to avoid rebuilding the set per request. Wrap custom loggers with `withLogMasking(logger, maskKeys)` (also accepting `readonly string[] | ReadonlySet<string>`) to apply the same policy.
 
 ## Metrics

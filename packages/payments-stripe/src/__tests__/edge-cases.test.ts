@@ -4,7 +4,7 @@
 import { executeCapability } from '@plumbus/core';
 import { createPayments } from '@plumbus/payments';
 import { createPaymentsTestContext, deliverTestWebhook } from '@plumbus/payments/testing';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { STRIPE_SNAPSHOT_EVENTS, STRIPE_THIN_EVENTS } from '../events.js';
 import { mapSession } from '../mapping.js';
 import { STRIPE_API_VERSION, STRIPE_DESTINATION_NAMES, stripeProvider } from '../provider.js';
@@ -183,6 +183,79 @@ describe('Stripe adapter edge cases', () => {
     const longest = Number(sentBody(stub, '/v1/checkout/sessions', 1).expires_at);
     expect(shortest).toBeGreaterThanOrEqual(now + 30 * 60 + 60);
     expect(longest).toBeLessThanOrEqual(now + 24 * 3600 - 60);
+  });
+
+  it.each([
+    { minutes: 1440, effective: 1439, delay: 1 },
+    { minutes: 30, effective: 31, delay: 1 },
+    { minutes: 60, effective: 60, delay: 40 * 60 },
+    { minutes: 30, effective: 31, delay: 32 * 60 },
+    { minutes: 1440, effective: 1439, delay: 60, legacy: true },
+  ])('persists the $minutes-minute checkout expiry across a $delay-second retry', async ({
+    minutes,
+    effective,
+    delay,
+    legacy = false,
+  }) => {
+    const start = 1_790_000_000_987;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    try {
+      const stub = createStripeHttpStub();
+      const app = () =>
+        createPayments({
+          provider: provider(stub),
+          access: {},
+          billing: { customer: 'user' },
+          checkout: { expiresAfterMinutes: minutes },
+          urls: {
+            checkoutSuccess: 'https://app.test/paid',
+            checkoutCancel: 'https://app.test/cancel',
+          },
+        });
+      const ctx = createPaymentsTestContext(app(), {
+        time: { now: () => new Date(Date.now()) },
+        auth: { userId: 'user', tenantId: 'tenant', roles: [] },
+      });
+      const input = { requestId: 'order', amount: 5000, currency: 'usd', description: 'Cart' };
+      const charge = () => app().platform.createCharge(ctx, input);
+      const charges = (ctx.data as any).PaymentCharge;
+      let persisted: Date | undefined;
+      stub.on('POST /v1/checkout/sessions', async (req) => {
+        if (stub.requests.length === 1) {
+          const row = await charges.findById(req.body.client_reference_id);
+          persisted = row.expiresAt;
+          return { status: 500, body: { error: { type: 'api_error', message: 'Lost response' } } };
+        }
+        return checkoutSession({
+          client_reference_id: req.body.client_reference_id,
+          expires_at: Number(req.body.expires_at),
+        });
+      });
+      await expect(charge()).rejects.toThrow('Lost response');
+      if (legacy) {
+        const [row] = await charges.findMany({});
+        await charges.update(row.id, { providerChargeId: `pending:${row.id}` });
+      }
+      clock.mockReturnValue(start + delay * 1000);
+      // A fresh provider instance cannot rely on an in-memory copy of the first request.
+      if (legacy || delay >= effective * 60) {
+        await expect(charge()).rejects.toMatchObject({
+          metadata: { reason: 'payments_reconciliation_required' },
+        });
+        expect(stub.requests).toHaveLength(1);
+      } else {
+        await expect(charge()).resolves.toMatchObject({ created: false });
+        expect(stub.requests).toHaveLength(2);
+        const [first, retry] = stub.requests;
+        expect(retry?.headers['idempotency-key']).toBe(first?.headers['idempotency-key']);
+        expect(retry?.body).toEqual(first?.body);
+      }
+      const expiry = Math.floor(start / 1000) + effective * 60;
+      expect(stub.requests[0]?.body.expires_at).toBe(String(expiry));
+      expect(persisted).toEqual(new Date(expiry * 1000));
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('doctor checks the destination at the given URL when an older one shares its name', async () => {

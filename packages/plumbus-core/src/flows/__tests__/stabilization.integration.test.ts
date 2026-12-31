@@ -5,6 +5,7 @@ import { EventRegistry } from '../../events/registry.js';
 import { ConsumerRegistry } from '../../events/consumer-registry.js';
 import { createInMemoryQueue } from '../../events/queue.js';
 import { loadConfig } from '../../config/index.js';
+import { registerCapabilityConsumers } from '../../runtime/index.js';
 import { buildStepDeps } from '../../runtime/bootstrap.js';
 import {
   createJobDispatchService,
@@ -13,7 +14,7 @@ import {
 } from '../../jobs/index.js';
 import { replayDeadLetterFlow } from '../dead-letter.js';
 import { defineCapability } from '../../define/defineCapability.js';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, assert, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { eq } from 'drizzle-orm';
 import { defineFlow } from '../../define/defineFlow.js';
@@ -76,6 +77,29 @@ function barrier() {
 }
 
 describe('flow persistence invariants', () => {
+  it.each(['wait', 'delay'])('finishes a terminal %s once the wait is satisfied', async (type) => {
+    const { engine } = setup({
+      steps: [
+        type === 'wait'
+          ? { name: 'pause', type, event: 'approved' }
+          : { name: 'pause', type, duration: '1m' },
+      ],
+    });
+    const { id } = await engine.start('test', {}, auth);
+    expect((await engine.runNext(id, context())).status).toBe('waiting');
+    expect(await engine.claimExecution(id)).toBeUndefined();
+    if (type === 'wait') {
+      expect(
+        await engine.resumeWaitingByEvent('approved', {}, { tenantId: auth.tenantId }),
+      ).toEqual([id]);
+    } else {
+      await pg.sql`UPDATE flow_executions SET wake_at = now() - interval '1 second' WHERE id = ${id}`;
+    }
+    expect((await engine.runNext(id, context())).status).toBe('completed');
+    const [row] = await pg.db.select().from(flowExecutionsTable);
+    expect(row?.stepHistory).toEqual([expect.objectContaining({ step: 'pause' })]);
+  });
+
   it('cannot overwrite cancellation with an in-flight completion', async () => {
     const entered = barrier();
     const release = barrier();
@@ -321,6 +345,106 @@ describe('durable scheduler', () => {
     await expect(scheduler.poll()).rejects.toThrow('invalid input');
     expect(await pg.db.select().from(flowScheduleTicksTable)).toHaveLength(0);
     expect(await pg.db.select().from(flowExecutionsTable)).toHaveLength(0);
+  });
+  it.each([
+    'input validation',
+    'cursor update',
+  ])('isolates a failed %s from healthy schedules in the same poll', async (failure) => {
+    const schedule = { cron: 'every:1h' };
+    const { engine, registry } = setup({
+      schedule: { ...schedule, catchUpPolicy: 'catch-up' },
+      input: failure === 'input validation' ? z.object({ required: z.string() }) : z.object({}),
+    });
+    registry.register(
+      defineFlow({
+        name: 'healthy',
+        domain: 'test',
+        input: z.object({}),
+        steps: [{ name: 'one', type: 'capability' }],
+        schedule,
+      }),
+    );
+    const wake = vi.fn(async () => {});
+    const scheduler = createFlowScheduler({
+      db: pg.db,
+      registry,
+      engine: { ...engine, wake },
+      logger,
+    });
+    await scheduler.syncSchedules();
+    const before = new Date('2025-01-01T00:00:00Z');
+    await pg.db
+      .update(flowSchedulesTable)
+      .set({ nextRunAt: before })
+      .where(eq(flowSchedulesTable.flowName, 'test'));
+
+    // Reject the cursor update only after all the catch-up executions have been inserted.
+    if (failure === 'cursor update') {
+      await pg.sql`ALTER TABLE flow_schedules ADD CONSTRAINT refuse_advance CHECK (flow_name <> 'test' OR last_run_at IS NULL)`;
+    }
+    try {
+      expect(await scheduler.poll()).toBe(1);
+      await expect(scheduler.poll()).rejects.toThrow();
+    } finally {
+      if (failure === 'cursor update') {
+        await pg.sql`ALTER TABLE flow_schedules DROP CONSTRAINT refuse_advance`;
+      }
+    }
+    const rows = await pg.db.select().from(flowSchedulesTable);
+    expect(rows.find((row) => row.flowName === 'test')).toMatchObject({
+      nextRunAt: before,
+      lastRunAt: null,
+    });
+    expect(rows.find((row) => row.flowName === 'healthy')?.lastRunAt).toBeInstanceOf(Date);
+    const executions = await pg.db.select().from(flowExecutionsTable);
+    expect(executions).toMatchObject([{ flowName: 'healthy' }]);
+    expect(await pg.db.select().from(flowScheduleTicksTable)).toMatchObject([
+      { executionId: executions[0]?.id },
+    ]);
+    expect(wake).toHaveBeenCalledExactlyOnceWith(executions[0]?.id);
+  });
+  it('defers failed and backlogged schedules across batches without waking rolled-back runs', async () => {
+    const schedule = { cron: 'every:1h' };
+    const { engine, registry } = setup({
+      schedule,
+      input: z.object({ required: z.string() }),
+    });
+    for (let i = 0; i < 51; i++) {
+      registry.register(
+        defineFlow({
+          name: `ready-${i}`,
+          domain: 'test',
+          input: z.object({}),
+          steps: [{ name: 'work', type: 'capability' }],
+          schedule:
+            i === 0 ? { ...schedule, catchUpPolicy: 'catch-up', preserveBacklog: true } : schedule,
+        }),
+      );
+    }
+    const wake = vi.fn(async (_id: string) => {});
+    const error = vi.fn();
+    const scheduler = createFlowScheduler({
+      db: pg.db,
+      registry,
+      engine: { ...engine, wake },
+      logger: { ...logger, error },
+      maxCatchUp: 2,
+    });
+    await scheduler.syncSchedules();
+    // The first batch must roll back, and both of these cursors will still be due after it.
+    await pg.sql`UPDATE flow_schedules SET next_run_at = now() - interval '12 hours'
+      WHERE flow_name IN ('test', 'ready-0')`;
+    expect(await scheduler.poll()).toBe(52);
+    expect(error).toHaveBeenCalledExactlyOnceWith(
+      'Schedule failed; its ticks remain due',
+      expect.objectContaining({ flowName: 'test' }),
+    );
+    const executions = await pg.db.select().from(flowExecutionsTable);
+    expect(executions.filter((row) => row.flowName === 'ready-0')).toHaveLength(2);
+    expect(executions.some((row) => row.flowName === 'test')).toBe(false);
+    expect(wake.mock.calls.map(([id]) => id).sort()).toEqual(
+      executions.map((row) => row.id).sort(),
+    );
   });
   it('reconciles changed/removed definitions with revision checks and preserves disabled state', async () => {
     const original = setup({ schedule: { cron: 'every:1h' } });
@@ -664,6 +788,86 @@ describe('durable jobs and replay', () => {
       jobService(queue as any, { ...auth, roles: [] }).enqueue('test.job', { value: 1 }),
     ).rejects.toThrow();
   });
+  it('delivers one transform of the original JSON job input and compares normalized retries', async () => {
+    const increment = vi.fn((value: number) => value + 1);
+    const job = defineCapability({
+      name: 'convert',
+      domain: 'test',
+      kind: 'job',
+      input: z.object({
+        value: z.number().transform(increment),
+        code: z.string().transform(Number),
+      }),
+      output: z.object({ value: z.number(), code: z.number() }),
+      access: { roles: ['user'] },
+      effects: { data: [], events: [], external: [], ai: false },
+      handler: async (_ctx, input) => input,
+    });
+    const capabilities = new CapabilityRegistry();
+    capabilities.register(job);
+    const consumers = new ConsumerRegistry();
+    registerCapabilityConsumers({
+      db: pg.db,
+      capabilities,
+      consumers,
+      entities: new EntityRegistry(),
+      events: new EventRegistry(),
+      config: loadConfig({ env: {} }),
+    });
+    const jobQueue = createInMemoryQueue();
+    const publish = vi.spyOn(jobQueue, 'publish');
+    const jobs = createJobDispatchService({
+      db: pg.db,
+      jobQueue,
+      auth,
+      resolveCapability: (name) => capabilities.get(name),
+    });
+    const raw = { value: 1, code: '01' };
+    await expect(jobs.enqueue('test.convert', { ...raw, code: 1 })).rejects.toThrow(
+      'Invalid job input',
+    );
+    const id = await jobs.enqueue('test.convert', { ...raw, token: 'strip-me' });
+    expect(await jobs.enqueue('test.convert', { ...raw, code: '1' }, { jobId: id })).toBe(id);
+    await expect(jobs.enqueue('test.convert', { ...raw, value: 2 }, { jobId: id })).rejects.toThrow(
+      'conflicts',
+    );
+    expect(publish).toHaveBeenCalledTimes(1);
+    const envelope = publish.mock.calls[0]?.[0];
+    const consumer = consumers.getById('job:test:convert');
+    expect(envelope?.payload).toMatchObject({ input: raw });
+    expect(envelope?.payload).not.toHaveProperty('input.token');
+    assert.isDefined(envelope);
+    assert.isDefined(consumer);
+    increment.mockClear();
+    await consumer.handler(envelope);
+    expect(increment).toHaveBeenCalledTimes(1);
+    expect(await pg.db.select().from(jobExecutionsTable)).toMatchObject([
+      { id, inputJson: raw, status: 'completed', outputJson: { value: 2, code: 1 } },
+    ]);
+  });
+  it('compares Set values on job ID reuse without losing them to JSON serialization', async () => {
+    const capability = defineCapability({
+      name: 'sets',
+      domain: 'test',
+      kind: 'job',
+      input: z.object({ keys: z.array(z.string()).transform((items) => new Set(items)) }),
+      output: z.object({}),
+      access: { roles: ['user'] },
+      effects: { data: [], events: [], external: [], ai: false },
+      handler: async () => ({}),
+    });
+    const jobs = createJobDispatchService({
+      db: pg.db,
+      jobQueue: createInMemoryQueue(),
+      auth,
+      resolveCapability: () => capability,
+    });
+    const id = await jobs.enqueue('test.sets', { keys: ['first'] });
+    expect(await jobs.enqueue('test.sets', { keys: ['first', 'first'] }, { jobId: id })).toBe(id);
+    await expect(jobs.enqueue('test.sets', { keys: ['second'] }, { jobId: id })).rejects.toThrow(
+      'conflicts',
+    );
+  });
   it('compares reusable job IDs using their validated JSON representation', async () => {
     const capability = defineCapability({
       name: 'encoded',
@@ -681,11 +885,14 @@ describe('durable jobs and replay', () => {
       auth,
       resolveCapability: () => capability,
     });
-    const id = await jobs.enqueue('test.encoded', { when: '2026-01-01T00:00:00Z', amount: '123' });
+    const id = await jobs.enqueue('test.encoded', {
+      when: new Date('2026-01-01T00:00:00Z'),
+      amount: 123n,
+    });
     expect(
       await jobs.enqueue(
         'test.encoded',
-        { when: new Date('2026-01-01T00:00:00Z'), amount: 123n },
+        { when: '2026-01-01T00:00:00Z', amount: '123' },
         { jobId: id },
       ),
     ).toBe(id);

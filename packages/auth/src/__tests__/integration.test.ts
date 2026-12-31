@@ -62,7 +62,7 @@ describe('auth integration', () => {
 
     const loginRes = await app.inject({
       method: 'GET',
-      url: '/auth/login/test?returnTo=/',
+      url: '/auth/login/test?returnTo=%2Fdashboard%3Ftab%3Dorders',
     });
     expect(loginRes.statusCode).toBe(302);
     const binding = loginRes.headers['set-cookie'] ?? '';
@@ -79,6 +79,9 @@ describe('auth integration', () => {
       headers: { cookie: binding },
     });
     expect(callbackRes.statusCode).toBe(303);
+    expect(new URL(callbackRes.headers.location ?? '', callbackLocation).href).toBe(
+      'http://127.0.0.1:5173/dashboard?tab=orders',
+    );
     const sessionCookie = String(callbackRes.headers['set-cookie'] ?? '').split(';')[0] ?? '';
 
     const sessionRes = await app.inject({
@@ -103,11 +106,21 @@ describe('auth integration', () => {
     expect(logoutRes.json().loggedOut).toBe(true);
   });
 
+  it('redirects callback errors to the application origin with the request id', async () => {
+    const res = await app.inject('/auth/callback/test?error=access_denied');
+    expect(res.statusCode).toBe(303);
+    const destination = new URL(res.headers.location ?? '', externalBaseUrl);
+    expect(destination.origin).toBe('http://127.0.0.1:5173');
+    expect(destination.pathname).toBe('/login/error');
+    expect(destination.searchParams.get('code')).toBe('login_cancelled');
+    expect(destination.searchParams.get('requestId')).toBeTruthy();
+  });
+
   it('authenticator captured before initialize() resolves live sessions after init', async () => {
     const runtime = createAuthRuntime({
       applicationId: 'app1',
       externalBaseUrl,
-      applicationBaseUrl: 'http://127.0.0.1:5173',
+      applicationBaseUrl: externalBaseUrl,
       defaultReturnPath: '/',
       errorPath: '/login/error',
       environment: 'development',
@@ -151,6 +164,9 @@ describe('auth integration', () => {
       url: `${callbackLocation.pathname}${callbackLocation.search}`,
       headers: { cookie: binding },
     });
+    expect(callbackRes.headers.location).toBe('/');
+    const failed = await preInitApp.inject('/auth/callback/test');
+    expect(failed.headers.location).toMatch(/^\/login\/error\?code=login_failed&requestId=/);
     const sessionCookie = String(callbackRes.headers['set-cookie'] ?? '').split(';')[0] ?? '';
 
     const cookieHeader = sessionCookie.split('=');

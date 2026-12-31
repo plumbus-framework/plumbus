@@ -1,3 +1,5 @@
+import { createTestContext, mockAI } from '@plumbus/core/testing';
+import { createMockTTSProvider } from '../../testing/index.js';
 import { describe, expect, it, vi } from 'vitest';
 import { defineVoice } from '../../define/defineVoice.js';
 import { recordDirectUtteranceCost, recordProviderUsage } from '../record-provider-usage.js';
@@ -16,16 +18,69 @@ describe('recordProviderUsage', () => {
     },
   });
 
+  it('tracks cumulative counters by model and provider instance, including resets', async () => {
+    const recordProviderCost = vi.fn(async () => {});
+    const ctx = createTestContext({ ai: { ...mockAI(), recordProviderCost } });
+    let quantities = [5, 8];
+    const makeProvider = () =>
+      createMockTTSProvider({
+        capabilities: { ...createMockTTSProvider().capabilities, usageMode: 'cumulative' },
+        usage: () =>
+          quantities.map((quantity, i) => ({
+            provider: 'custom',
+            kind: 'synthesize' as const,
+            model: `model-${i}`,
+            unit: 'seconds' as const,
+            quantity,
+          })),
+      });
+    const provider = makeProvider();
+    const args = { sessionId: 'one', turnId: 'first' };
+    await recordProviderUsage(ctx, provider, true, args);
+    quantities = [5, 10];
+    await recordProviderUsage(ctx, provider, true, { ...args, turnId: 'second' });
+    quantities = [1, 10];
+    await recordProviderUsage(ctx, provider, true, { ...args, turnId: 'third' });
+    await recordProviderUsage(ctx, makeProvider(), true, { ...args, sessionId: 'two' });
+    expect(recordProviderCost.mock.calls).toMatchObject([
+      [{ model: 'model-0', mediaUsage: { audioOutputSeconds: 5 } }, {}],
+      [{ model: 'model-1', mediaUsage: { audioOutputSeconds: 8 } }, {}],
+      [{ model: 'model-1', mediaUsage: { audioOutputSeconds: 2 } }, {}],
+      [{ model: 'model-0', mediaUsage: { audioOutputSeconds: 1 } }, {}],
+      [{ model: 'model-0', mediaUsage: { audioOutputSeconds: 1 } }, {}],
+      [{ model: 'model-1', mediaUsage: { audioOutputSeconds: 10 } }, {}],
+    ]);
+  });
+
+  it.each(['custom', 'openai'])('keeps equal incremental reports from %s', async (id) => {
+    const recordProviderCost = vi.fn(async () => {});
+    const ctx = createTestContext({ ai: { ...mockAI(), recordProviderCost } });
+    const provider = createMockTTSProvider({
+      capabilities: {
+        ...createMockTTSProvider().capabilities,
+        usageMode: id === 'openai' ? 'incremental' : undefined,
+      },
+      usage: () => [{ provider: id, kind: 'synthesize', quantity: 7, unit: 'characters' }],
+    });
+    for (const turnId of ['first', 'second']) {
+      await recordProviderUsage(ctx, provider, true, { sessionId: 'one', turnId });
+    }
+    expect(recordProviderCost.mock.calls).toMatchObject([
+      [{ mediaUsage: { characters: 7 } }, {}],
+      [{ mediaUsage: { characters: 7 } }, {}],
+    ]);
+  });
+
   it('charges each turn what it added to a running total, and per-turn usage as reported', async () => {
-    const run = async (usageIsCumulative: boolean | undefined, totals: number[]) => {
+    const run = async (usageIsCumulative: boolean | undefined, totals: number[], id = 'tts') => {
       const recordProviderCost = vi.fn(async (_entry: { mediaUsage?: unknown }) => {});
       let total = 0;
       const provider = {
         ...(usageIsCumulative !== undefined ? { usageIsCumulative } : {}),
-        capabilities: { id: 'tts' } as never,
+        capabilities: { ...createMockTTSProvider().capabilities, id },
         usage: () => [
           {
-            provider: 'tts',
+            provider: id,
             kind: 'synthesize' as const,
             quantity: total,
             unit: 'characters' as const,
@@ -49,6 +104,8 @@ describe('recordProviderUsage', () => {
     // 10, +15, (+5 not billable), +0.3, then the provider reconnects and starts again at 7.
     expect(await run(true, [10, 25, 30, 30.3, 7])).toEqual([10, 15, 0.3, 7]);
     expect(await run(undefined, [10, 10, 10, 12])).toEqual([10, 10, 12]);
+    expect(await run(undefined, [10, 25, 30, 31], 'openai')).toEqual([10, 15, 1]);
+    expect(await run(false, [10, 10, 10, 12], 'openai')).toEqual([10, 10, 12]);
   });
 
   it('maps usage models via provider knownModels and threads projectId', async () => {
@@ -179,9 +236,10 @@ describe('recordDirectUtteranceCost', () => {
       text: 'מהמ',
       projectId: 'proj-9',
       sessionId: 'session-9',
+      ttsProvider: createMockTTSProvider(),
+      completed: true,
       operationName: 'voice.hearing_repair',
       tts: { provider: 'openai', model: 'tts-1', voiceId: 'v1' },
-      provider: 'openai',
     });
 
     expect(recordProviderCost).toHaveBeenCalledWith(
@@ -208,9 +266,10 @@ describe('recordDirectUtteranceCost', () => {
       text: 'mm-hm',
       projectId: 'proj-9',
       sessionId: 'session-9',
+      ttsProvider: createMockTTSProvider(),
+      completed: true,
       operationName: 'voice.backchannel',
       tts: { provider: 'openai', model: 'tts-1', voiceId: 'v1' },
-      provider: 'openai',
     });
 
     expect(recordProviderCost).toHaveBeenCalledWith(

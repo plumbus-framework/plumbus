@@ -9,6 +9,7 @@ describe('OpenAI TTS via openai SDK', () => {
         model: 'tts-1',
         voice: 'alloy',
         input: 'Hello there',
+        response_format: 'mp3',
       });
       return new Response(Uint8Array.from([1, 2, 3]), {
         status: 200,
@@ -62,6 +63,42 @@ describe('OpenAI TTS via openai SDK', () => {
     expect(clientFactory).toHaveBeenCalledTimes(1);
     expect(create).toHaveBeenCalledTimes(1);
     expect(chunks.length).toBeGreaterThan(0);
+  });
+
+  it('keeps configured speech defaults on direct utterances and validates partial overrides', async () => {
+    const create = vi.fn(async () => new Response(new Uint8Array([1, 2])));
+    const provider = OPENAI_TTS_REGISTRATION.create(
+      {
+        apiKey: 'test',
+        options: { openaiClientFactory: () => ({ audio: { speech: { create } } }) },
+      },
+      {
+        provider: 'openai',
+        model: 'tts-1-hd',
+        voiceId: 'nova',
+        options: { responseFormat: 'pcm' },
+      },
+    );
+    for (const params of [{}, { speed: 1.2, model: undefined }]) {
+      for await (const _chunk of provider.synthesizeStream('Hello', params)) {
+        // Drain the response.
+      }
+    }
+    expect(create.mock.calls).toEqual(
+      [1, 1.2].map((speed) => [
+        {
+          input: 'Hello',
+          model: 'tts-1-hd',
+          voice: 'nova',
+          speed,
+          response_format: 'pcm',
+        },
+      ]),
+    );
+    await expect(provider.synthesizeStream('Hello', { speed: 'slow' }).next()).rejects.toThrow(
+      /parameters/,
+    );
+    expect(create).toHaveBeenCalledTimes(2);
   });
 
   it('forwards AbortSignal and cancels response body on early break or non-OK response', async () => {

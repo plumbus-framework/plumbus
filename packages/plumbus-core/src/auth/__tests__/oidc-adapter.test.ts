@@ -1,4 +1,4 @@
-import { generateKeyPairSync, sign, verify } from 'node:crypto';
+import { generateKeyPairSync, sign, verify, webcrypto } from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createOidcAdapter } from '../oidc-adapter.js';
 
@@ -45,21 +45,25 @@ function signRsaJwt(payload: Record<string, unknown>, kid = 'test-rsa-key'): str
   return `${header}.${body}.${signature.toString('base64url')}`;
 }
 
-/** Sign a JWT with the EC private key, as RFC 7518 requires unless `dsaEncoding` is 'der'. */
+function ecSigningInput(payload: Record<string, unknown>, kid = 'test-ec-key'): string {
+  const header = Buffer.from(JSON.stringify({ alg: 'ES256', typ: 'JWT', kid })).toString(
+    'base64url',
+  );
+  const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  return `${header}.${body}`;
+}
+
 function signEcJwt(
   payload: Record<string, unknown>,
   kid = 'test-ec-key',
   dsaEncoding: 'ieee-p1363' | 'der' = 'ieee-p1363',
 ): string {
-  const header = Buffer.from(JSON.stringify({ alg: 'ES256', typ: 'JWT', kid })).toString(
-    'base64url',
-  );
-  const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
-  const signature = sign('SHA256', Buffer.from(`${header}.${body}`), {
+  const input = ecSigningInput(payload, kid);
+  const signature = sign('SHA256', Buffer.from(input), {
     key: ecPrivateKey,
     dsaEncoding,
   });
-  return `${header}.${body}.${signature.toString('base64url')}`;
+  return `${input}.${signature.toString('base64url')}`;
 }
 
 /** Build a mock fetch that serves discovery + JWKS. */
@@ -145,7 +149,22 @@ describe('createOidcAdapter', () => {
   it('validates ES256-signed tokens', async () => {
     const adapter = createOidcAdapter({ issuer: ISSUER, audience: AUDIENCE, fetchFn: mockFetch() });
 
-    const token = signEcJwt(validPayload());
+    // Web Crypto emits the fixed-width JWS signature independently of Node's verify options.
+    const key = await webcrypto.subtle.importKey(
+      'jwk',
+      ecPrivateKey.export({ format: 'jwk' }),
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      false,
+      ['sign'],
+    );
+    const input = ecSigningInput(validPayload());
+    const signature = await webcrypto.subtle.sign(
+      { name: 'ECDSA', hash: 'SHA-256' },
+      key,
+      Buffer.from(input),
+    );
+    expect(signature.byteLength).toBe(64);
+    const token = `${input}.${Buffer.from(signature).toString('base64url')}`;
     const result = await adapter.authenticate(`Bearer ${token}`);
 
     expect(result).not.toBeNull();

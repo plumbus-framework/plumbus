@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
 
 // Mock discoverResources before importing start module
 vi.mock('../discover.js', () => ({
@@ -56,6 +57,8 @@ vi.mock('../../runtime/start-worker-pool.js', () => ({
 
 import { createServer } from '../../server/bootstrap.js';
 import { loadServerExtensions } from '../../runtime/load-extensions.js';
+import { createInMemoryIdempotencyStore } from '../../idempotency/index.js';
+import { startWorkerPool } from '../../runtime/start-worker-pool.js';
 import { startProductionServer } from '../commands/start.js';
 import { discoverResources } from '../discover.js';
 
@@ -80,6 +83,7 @@ describe('CLI start command', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.mocked(createServer).mockClear();
     vi.mocked(discoverResources).mockClear();
+    vi.mocked(startWorkerPool).mockClear();
     closeQueues.mockClear();
     delete process.env.PLUMBUS_RUNTIME_ROLE;
     // Production config requires these
@@ -149,6 +153,43 @@ describe('CLI start command', () => {
     await startProductionServer({ db: {} as never });
     const serverConfig = (createServer as any).mock.calls[0][0];
     expect(serverConfig.authenticationRuntime).toBe(authenticationRuntime);
+  });
+
+  it.each([
+    'all',
+    'api',
+  ])('runs a manual flow app with the configured store in role %s', async (role) => {
+    process.env.PLUMBUS_RUNTIME_ROLE = role;
+    vi.mocked(discoverResources).mockResolvedValueOnce({
+      capabilities: [],
+      entities: [],
+      events: [],
+      prompts: [],
+      translations: [],
+      schemas: {},
+      flows: [
+        {
+          name: 'manual',
+          domain: 'test',
+          steps: [{ name: 'pause', type: 'delay', duration: '1s' }],
+          input: z.object({}),
+        },
+      ],
+    });
+    const store = createInMemoryIdempotencyStore();
+    const factory = vi.fn(() => store);
+    vi.mocked(loadServerExtensions).mockResolvedValueOnce({ idempotencyStore: factory });
+    await startProductionServer({ db: {} as never });
+
+    expect(factory).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(createServer).mock.calls[0]?.[0].idempotencyStore).toBe(store);
+    if (role === 'api') {
+      expect(startWorkerPool).not.toHaveBeenCalled();
+    } else {
+      expect(vi.mocked(startWorkerPool).mock.calls[0]?.[0].extensions?.idempotencyStore).toBe(
+        store,
+      );
+    }
   });
 
   it('returns shutdown function', async () => {

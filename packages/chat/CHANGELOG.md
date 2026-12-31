@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- New confirmation proposals require durable server-owned message content. Client-managed conversations can complete earlier proposals without persisting new message text.
+
 ## 0.3.6 — 2026-12-30
 
 Query performance, concurrency, and fail-closed budget enforcement improvements. Three new composite tenant indexes make budget checks faster on large tables; everything works without them until you migrate.

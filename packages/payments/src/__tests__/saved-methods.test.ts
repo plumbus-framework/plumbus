@@ -128,6 +128,142 @@ describe('saving a payment method', () => {
 });
 
 describe('charging a saved method', () => {
+  it('serializes a second debit while the provider is still processing the first', async () => {
+    const env = await seller();
+    const { clientId } = await clientWithCard(env);
+    const input = {
+      clientId,
+      amount: 4000,
+      currency: 'usd',
+      description: 'Lesson',
+      requestId: 'lesson',
+    };
+    const send = env.fake.chargeSavedMethod?.bind(env.fake);
+    if (!send) throw env.ctx.errors.internal('Missing saved method support');
+    let second: Awaited<ReturnType<typeof env.tryRun>> | undefined;
+    let calls = 0;
+    env.fake.chargeSavedMethod = async (request) => {
+      if (++calls === 1) second = await env.tryRun('chargeSavedMethod', input);
+      return send(request);
+    };
+    const result = await env.run('chargeSavedMethod', input);
+    expect(second).toMatchObject({
+      success: false,
+      error: { metadata: { reason: 'payments_request_in_progress' } },
+    });
+    expect(calls).toBe(1);
+    expect((await env.run('chargeSavedMethod', input)).charge.id).toBe(result.charge.id);
+    expect(env.fake.charges.size).toBe(1);
+    expect(env.emitted(PaymentEventName.ChargePaid)).toHaveLength(1);
+  });
+
+  it.each(['response', 'write'])('replays the identical debit after a lost %s', async (lost) => {
+    const env = await seller();
+    const { clientId } = await clientWithCard(env);
+    const input = {
+      clientId,
+      amount: 4000,
+      currency: 'usd',
+      description: 'Lesson',
+      requestId: 'lesson',
+      statementDescriptorSuffix: 'LESSON',
+    };
+    const send = env.fake.chargeSavedMethod?.bind(env.fake);
+    if (!send) throw env.ctx.errors.internal('Missing saved method support');
+    const repo = env.data.PaymentCharge;
+    env.fake.chargeSavedMethod = async (request) => {
+      env.fake.chargeSavedMethod = send;
+      const paid = await send(request);
+      if (lost === 'response') throw env.ctx.errors.internal('socket closed');
+      const update = repo.updateWhere;
+      repo.updateWhere = async () => {
+        repo.updateWhere = update;
+        throw env.ctx.errors.internal('write failed');
+      };
+      return paid;
+    };
+    expect((await env.tryRun('chargeSavedMethod', input)).success).toBe(false);
+    const [pending] = await repo.findMany({});
+    expect(pending?.providerChargeId).toMatch(/^pending:/);
+    const original = env.lastInput('chargeSavedMethod');
+    expect(original.idempotencyKey).toBe(`plumbus-charge:${pending.id}`);
+    await clientWithCard(env);
+    const [other] = (await env.data.PaymentMethod.findMany({})).filter(
+      (m: any) => m.id !== pending.paymentMethodId,
+    );
+    await env.data.PaymentMethod.update(other.id, { createdAt: new Date('2099-01-01') });
+    for (const change of [
+      { statementDescriptorSuffix: 'CHANGED' },
+      { paymentMethodId: other.id },
+    ]) {
+      expect(await env.tryRun('chargeSavedMethod', { ...input, ...change })).toMatchObject({
+        success: false,
+        error: { code: 'conflict' },
+      });
+    }
+    const retry = await env.run('chargeSavedMethod', input);
+    expect(retry).toMatchObject({ created: false, charge: { id: pending.id, status: 'paid' } });
+    expect(
+      env.fake.calls.filter((c) => c.method === 'chargeSavedMethod').map((c) => c.input),
+    ).toEqual([original, original]);
+    expect(env.fake.charges.size).toBe(1);
+    expect(env.emitted(PaymentEventName.ChargePaid)).toHaveLength(1);
+  });
+
+  it('requires reconciliation for a legacy pending debit that could have used a random key', async () => {
+    const env = await seller();
+    const { clientId } = await clientWithCard(env);
+    const input = {
+      clientId,
+      amount: 4000,
+      currency: 'usd',
+      description: 'Lesson',
+      requestId: 'lesson',
+    };
+    const send = env.fake.chargeSavedMethod?.bind(env.fake);
+    if (!send) throw env.ctx.errors.internal('Missing saved method support');
+    env.fake.chargeSavedMethod = async (request) => {
+      env.fake.chargeSavedMethod = send;
+      await send({ ...request, idempotencyKey: `${request.idempotencyKey}:legacy-random-key` });
+      throw env.ctx.errors.internal('response lost');
+    };
+    expect((await env.tryRun('chargeSavedMethod', input)).success).toBe(false);
+    const [pending] = await env.data.PaymentCharge.findMany({});
+    await env.data.PaymentCharge.update(pending.id, { providerChargeId: `pending:${pending.id}` });
+
+    expect(await env.tryRun('chargeSavedMethod', input)).toMatchObject({
+      success: false,
+      error: { metadata: { reason: 'payments_reconciliation_required' } },
+    });
+    expect(env.fake.charges.size).toBe(1);
+    expect(env.fake.calls.filter((c) => c.method === 'chargeSavedMethod')).toHaveLength(1);
+    const [paid] = env.fake.charges.values();
+    if (!paid) throw env.ctx.errors.internal('Missing provider payment');
+    await env.deliver('charge', paid.id);
+    expect((await env.run('chargeSavedMethod', input)).charge).toMatchObject({
+      id: pending.id,
+      status: 'paid',
+    });
+  });
+
+  it('returns a declined debit as a failed charge and never retries it', async () => {
+    const env = await seller();
+    const { clientId } = await clientWithCard(env);
+    env.fake.setSavedMethodOutcome('failed');
+    const input = {
+      clientId,
+      amount: 4000,
+      currency: 'usd',
+      description: 'Lesson',
+      requestId: 'lesson',
+    };
+    const first = await env.run('chargeSavedMethod', input);
+    expect(first.charge).toMatchObject({ status: 'failed', failureCode: 'card_declined' });
+    expect((await env.run('chargeSavedMethod', input)).charge.id).toBe(first.charge.id);
+    expect(env.fake.calls.filter((c) => c.method === 'chargeSavedMethod')).toHaveLength(1);
+    expect(env.emitted(PaymentEventName.ChargeFailed)).toHaveLength(1);
+  });
+
   it('charges without the client and announces the payment once', async () => {
     const env = await seller();
     const { clientId } = await clientWithCard(env);

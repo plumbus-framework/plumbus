@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createTestContext } from '@plumbus/core/testing';
 import type { VoiceSessionBudget } from '../../cost/session-budget.js';
 import { defineVoice } from '../../define/defineVoice.js';
@@ -221,6 +221,9 @@ describe('VoiceSessionController in-flight speech re-queue', () => {
     await h.emit({ text: 'פתיחה', final: true });
     const firstTurn = h.endpoint();
 
+    // Barge in while the brain is actually blocked. Cancelling before admission
+    // skips the brain entirely, so there would be no turn gate to release.
+    await vi.waitFor(() => expect(h.brainTranscripts).toEqual(['פתיחה']));
     await h.emit({ text: 'נבלע', final: true });
     await h.endpoint();
 

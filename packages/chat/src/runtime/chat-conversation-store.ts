@@ -1,9 +1,5 @@
-import type {
-  AuthContext,
-  ConditionalUpdateResult,
-  ExecutionContext,
-  QueryOptions,
-} from '@plumbus/core';
+import type { AuthContext, ConditionalUpdateResult, ExecutionContext } from '@plumbus/core';
+import { chatPendingActionRepo, type ChatPendingActionRepo } from '../internal/chat-repos.js';
 import { runWithConcurrency } from '../internal/concurrency.js';
 import type { ChatPendingActionV2 } from '../session/pending-action-v2.js';
 import type { ChatSourceRef } from '../types/context.js';
@@ -215,24 +211,11 @@ type TurnRepo = {
   findMany(query?: Partial<ChatTurnRow>): Promise<ChatTurnRow[]>;
   count?(query?: Partial<ChatTurnRow>): Promise<number>;
 };
-type PendingRepo = {
-  create(data: ChatPendingActionV2): Promise<ChatPendingActionV2>;
-  findById(id: string): Promise<ChatPendingActionV2 | null>;
-  findMany(
-    query?: Partial<ChatPendingActionV2>,
-    options?: QueryOptions,
-  ): Promise<ChatPendingActionV2[]>;
-  updateWhere(
-    id: string,
-    predicate: Partial<ChatPendingActionV2>,
-    updates: Partial<ChatPendingActionV2>,
-  ): Promise<ConditionalUpdateResult<ChatPendingActionV2>>;
-};
 
 interface Repos {
   sessions: SessionRepo;
   turns: TurnRepo;
-  pending: PendingRepo;
+  pending: ChatPendingActionRepo;
 }
 
 function repos(data: ExecutionContext['data']): Repos {
@@ -240,7 +223,7 @@ function repos(data: ExecutionContext['data']): Repos {
   return {
     sessions: map.ChatSession as SessionRepo,
     turns: map.ChatTurn as TurnRepo,
-    pending: map.ChatPendingAction as PendingRepo,
+    pending: chatPendingActionRepo({ data }),
   };
 }
 

@@ -639,6 +639,7 @@ async function handleVoiceWebSocket(
   }
 
   let controller!: VoiceSessionController;
+  let activeTurn: Promise<void> | undefined;
   let tornDown = false;
   const teardown = async (reason?: string, closeCode?: number, closeReason?: string) => {
     if (tornDown) return;
@@ -657,6 +658,7 @@ async function handleVoiceWebSocket(
           // Ignore close errors on already-closed sockets
         }
       }
+      await activeTurn;
     }
   };
 
@@ -686,15 +688,30 @@ async function handleVoiceWebSocket(
     onActivity: () => {
       lifecycle.bumpActivity();
     },
+    onControlTurn(turn) {
+      activeTurn = turn.catch(() => {
+        void teardown('Voice turn failed', 1011, 'Voice turn failed');
+      });
+    },
   });
 
   transport.attachSocket({
     socket,
     onAudio: async (audio) => {
-      await controller.handleAudioChunk(audio, controller.session.audioFormat);
+      if (!tornDown) await controller.handleAudioChunk(audio, controller.session.audioFormat);
     },
     onControl: async (payload) => {
-      await controller.handleControlMessage(payload);
+      // Audio, transcript delivery and interrupts stay ordered on the bounded input
+      // queue. Only a second turn needs to wait for the first one's providers.
+      if (
+        payload.type === 'ptt.up' ||
+        (payload.type === 'stt.final' &&
+          controller.continuousMode &&
+          controller.sttMode === 'client')
+      ) {
+        await activeTurn;
+      }
+      if (!tornDown) await controller.handleControlMessage(payload);
     },
     onClose: () => teardown(),
   });

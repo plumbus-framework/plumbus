@@ -3,20 +3,23 @@
 
 import type { Command } from 'commander';
 import * as fs from 'node:fs';
+import { pathToFileURL } from 'node:url';
+import { z } from 'zod';
 import {
-  createInMemoryVectorStore,
+  createProviderAdapter,
   createRAGPipeline,
   type AIProviderAdapter,
   type VectorStore,
 } from '../../ai/index.js';
-import { createOpenAIAdapter } from '../../ai/provider.js';
 import { loadAppConfig } from '../../config/index.js';
-import { info, error as logError, resolvePath, success, warn } from '../utils.js';
+import { DataValidationError } from '../../errors/index.js';
+import { info, error as logError, resolvePath, success } from '../utils.js';
 
 export interface RagIngestOptions {
   source?: string;
   tenantId?: string;
   classification?: string;
+  corpus?: string;
   json?: boolean;
 }
 
@@ -30,96 +33,143 @@ export function validateFilePath(filePath: string): boolean {
   return fs.existsSync(filePath) && fs.statSync(filePath).isFile();
 }
 
+async function loadIngestProvider(): Promise<AIProviderAdapter> {
+  const { ai } = await loadAppConfig();
+  if (!ai?.apiKey?.trim()) {
+    throw new DataValidationError('RAG ingestion requires ai.provider and ai.apiKey.');
+  }
+  if (
+    ai.provider !== 'openai' ||
+    (process.env.AI_PROVIDER && process.env.AI_PROVIDER !== ai.provider)
+  ) {
+    throw new DataValidationError(
+      'RAG CLI ingestion requires ai.provider "openai". For other providers use createRAGPipeline().ingest().',
+    );
+  }
+  const baseUrl = ai.baseUrl;
+  if (process.env.AI_BASE_URL !== undefined && process.env.AI_BASE_URL !== baseUrl) {
+    throw new DataValidationError(
+      'Set AI_PROVIDER and AI_API_KEY alongside AI_BASE_URL, or configure ai.baseUrl in the app.',
+    );
+  }
+  if (
+    baseUrl !== undefined &&
+    !z
+      .string()
+      .url()
+      .regex(/^https?:\/\//i)
+      .safeParse(baseUrl).success
+  ) {
+    throw new DataValidationError('Invalid ai.baseUrl for RAG ingestion');
+  }
+  const provider = createProviderAdapter(ai.provider, {
+    ...ai,
+    baseUrl: baseUrl?.replace(/\/+$/, ''),
+  });
+
+  // The pipeline can otherwise skip individual chunks with missing embeddings.
+  return {
+    ...provider,
+    async embed(request) {
+      const response = await provider.embed(request);
+      if (
+        response.embeddings.length !== request.texts.length ||
+        response.embeddings.some((embedding) => !embedding?.length)
+      ) {
+        throw new DataValidationError('Incomplete embeddings received. No chunks were stored.');
+      }
+      return response;
+    },
+  };
+}
+
+const storeSchema = z.object({
+  durable: z.literal(true),
+  insert: z.function(),
+  search: z.function(),
+  deleteByDocumentId: z.function(),
+  close: z.function().optional(),
+});
+
+async function loadIngestStore(): Promise<VectorStore & { close?(): void | Promise<void> }> {
+  const entry = ['app/rag/index.ts', 'app/rag/index.js']
+    .map((file) => resolvePath(file))
+    .find(validateFilePath);
+  const module = entry
+    ? await (await import('tsx/esm/api')).tsImport(pathToFileURL(entry).href, import.meta.url)
+    : undefined;
+  const store = module?.vectorStore;
+  if (!storeSchema.safeParse(store).success) {
+    throw new DataValidationError(
+      'Export a persistent vectorStore with durable: true from app/rag/index.ts before ingesting documents.',
+    );
+  }
+  // Preserve the original store instance, including private fields and method receivers.
+  return store;
+}
+
 export function registerRagCommand(program: Command): void {
   const cmd = program.command('rag').description('RAG pipeline management');
 
   cmd
     .command('ingest <path>')
-    .description('Ingest documents into the RAG pipeline')
+    .description('Ingest a document into the app’s durable RAG vector store')
     .option('--source <source>', 'Source label for the document')
     .option('--tenant-id <tenantId>', 'Tenant ID for isolation')
     .option('--classification <level>', 'Data classification level')
+    .option('--corpus <name>', 'Corpus name for retrieval')
     .option('--json', 'Output as JSON')
     .action(async (docPath: string, opts: RagIngestOptions) => {
-      const resolved = resolvePath(docPath);
-
-      if (!validateFilePath(resolved)) {
-        logError(`File not found: ${resolved}`);
-        process.exit(1);
-      }
-
-      info(`Ingesting document: ${resolved}`);
-
-      const content = readDocumentContent(resolved);
-      const source = opts.source ?? docPath;
-      const documentId = crypto.randomUUID();
-
-      // Initialize RAG pipeline from config
       try {
-        const config = await loadAppConfig();
-        let provider: AIProviderAdapter | undefined;
-        let vectorStore: VectorStore | undefined;
-
-        if (config.ai?.apiKey) {
-          provider = createOpenAIAdapter({
-            apiKey: config.ai.apiKey,
-            model: config.ai.model ?? 'text-embedding-3-small',
-          });
-        }
-
-        // Use in-memory vector store as default; production would use pgvector
-        vectorStore = createInMemoryVectorStore();
-
-        if (provider && vectorStore) {
+        const resolved = resolvePath(docPath);
+        if (!validateFilePath(resolved))
+          throw new DataValidationError(`File not found: ${resolved}`);
+        const provider = await loadIngestProvider();
+        const content = readDocumentContent(resolved);
+        if (!content.trim()) throw new DataValidationError('Cannot ingest an empty document');
+        const source = opts.source ?? docPath;
+        const vectorStore = await loadIngestStore();
+        let result: { documentId: string; chunkCount: number };
+        try {
           const pipeline = createRAGPipeline({ provider, vectorStore });
-          const result = await pipeline.ingest({
-            documentId,
+          result = await pipeline.ingest({
+            documentId: crypto.randomUUID(),
             content,
             source,
             tenantId: opts.tenantId,
             classification: opts.classification,
+            metadata: opts.corpus ? { corpus: opts.corpus } : undefined,
           });
+          if (!result.chunkCount) throw new DataValidationError('No document chunks were stored');
+        } finally {
+          await vectorStore.close?.();
+        }
 
-          const output = {
-            documentId: result.documentId,
-            source,
-            contentLength: content.length,
-            chunkCount: result.chunkCount,
-            tenantId: opts.tenantId,
-            classification: opts.classification,
-            status: 'ingested',
-          };
-
-          if (opts.json) {
-            console.log(JSON.stringify(output, null, 2));
-          } else {
-            success(`Document ingested (${content.length} chars, ${result.chunkCount} chunks)`);
-            info(`Document ID: ${result.documentId}`);
-          }
-        } else {
-          warn(
-            'AI provider not configured (missing ai.apiKey in config). Falling back to queued mode.',
+        if (opts.json) {
+          console.log(
+            JSON.stringify(
+              {
+                ...result,
+                source,
+                contentLength: content.length,
+                tenantId: opts.tenantId,
+                classification: opts.classification,
+                corpus: opts.corpus,
+                status: 'ingested',
+              },
+              null,
+              2,
+            ),
           );
-          const output = {
-            documentId,
-            source,
-            contentLength: content.length,
-            tenantId: opts.tenantId,
-            classification: opts.classification,
-            status: 'queued',
-          };
-
-          if (opts.json) {
-            console.log(JSON.stringify(output, null, 2));
-          } else {
-            success(`Document queued for ingestion (${content.length} chars)`);
-            info(`Document ID: ${documentId}`);
-          }
+        } else {
+          success(`Document ingested (${content.length} chars, ${result.chunkCount} chunks)`);
+          info(`Document ID: ${result.documentId}`);
         }
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        logError(`Ingestion failed: ${msg}`);
-        process.exit(1);
+        const message = err instanceof Error ? err.message : String(err);
+        if (opts.json) console.log(JSON.stringify({ status: 'error', error: message }));
+        else logError(`Ingestion failed: ${message}`);
+        process.exitCode = 1;
       }
     });
 }

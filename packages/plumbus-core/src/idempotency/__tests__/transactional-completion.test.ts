@@ -296,6 +296,23 @@ describe('nested keyed calls', () => {
     expect(await keyRow()).toBeUndefined();
   });
 
+  it('rolls back a caught handler failure even with best-effort idempotency', async () => {
+    const store = createPostgresIdempotencyStore(pg.db, { logger: quiet });
+    const child = recordAmount({
+      onRun: async (ctx) => {
+        throw ctx.errors.validation('failed after ledger insert');
+      },
+    }) as unknown as CapabilityContract;
+    const { executeCapability } = await import('../../execution/index.js');
+    const result = await executeCapability(catchingParent, contextFor(store, [child]), {});
+    expect(result).toMatchObject({
+      success: false,
+      error: { message: 'failed after ledger insert' },
+    });
+    expect(await ledgerRows()).toBe(0);
+    expect(await keyRow()).toBeUndefined();
+  });
+
   it('refuses a strict call inside a transaction runner that cannot give its writes up', async () => {
     const store = createPostgresIdempotencyStore(pg.db, { maxResultBytes: 60, logger: quiet });
     const child = recordAmount({

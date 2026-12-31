@@ -35,6 +35,36 @@ function createHttpProvider(
 }
 
 describe('MiniMax TTS wire protocol', () => {
+  it('merges partial parameters over the configured HTTP voice and rejects bad fields', async () => {
+    const bodies: unknown[] = [];
+    const fetch = vi.fn(async (_url: string, init: { body: string }) => {
+      bodies.push(JSON.parse(init.body));
+      return new Response('');
+    });
+    const provider = MINIMAX_TTS_REGISTRATION.create(
+      { apiKey: 'test', options: { fetch } },
+      { provider: 'minimax', model: 'speech-2.8-hd', voiceId: 'hd-voice', locale: 'he-IL' },
+    );
+    for (const params of [{}, { pitch: 4, voiceId: undefined }]) {
+      for await (const _chunk of provider.synthesizeStream('Hello', params)) {
+        // Drain the response.
+      }
+    }
+    expect(bodies).toMatchObject(
+      [0, 4].map((pitch) => ({
+        model: 'speech-2.8-hd',
+        language_boost: 'Hebrew',
+        voice_setting: { voice_id: 'hd-voice', pitch, speed: 1, vol: 1 },
+      })),
+    );
+    for (const params of [{ pitch: 'high' }, { voiceId: 123 }, { speed: NaN }]) {
+      await expect(provider.synthesizeStream('Hello', params).next()).rejects.toMatchObject({
+        code: ErrorCode.Validation,
+      });
+    }
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
   it('streams audio over HTTP SSE', async () => {
     const fetcher = vi.fn(async (url: string, init?: { method?: string; body?: string }) => {
       expect(url).toContain('/v1/t2a_v2');
@@ -337,13 +367,13 @@ describe('MiniMax TTS wire protocol', () => {
       },
       voiceSlice: {
         provider: 'minimax',
-        model: 'speech-2.8-turbo',
+        model: 'speech-2.8-hd',
         voiceId: 'voice-1',
         options: { streamingMode: 'websocket' },
       },
     });
 
-    const tone = provider.mapDeliveryTone({});
+    const tone = { pitch: -3 };
     const chunks1: Uint8Array[] = [];
     for await (const chunk of provider.synthesizeStream('Shalom', tone)) {
       chunks1.push(chunk);
@@ -354,6 +384,11 @@ describe('MiniMax TTS wire protocol', () => {
       chunks2.push(chunk);
     }
 
+    expect(JSON.parse(sent[0] ?? '{}')).toMatchObject({
+      event: 'task_start',
+      model: 'speech-2.8-hd',
+      voice_setting: { voice_id: 'voice-1', pitch: -3, speed: 1, vol: 1 },
+    });
     // Reused one persistent socket and one task_start across both sentences.
     expect(webSocketFactory).toHaveBeenCalledTimes(1);
     expect(sent.filter((message) => message.includes('"task_start"'))).toHaveLength(1);

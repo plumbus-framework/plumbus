@@ -38,6 +38,7 @@ import {
   type ExecutionResult,
   executeCapability,
   recordAudit,
+  rejectCapabilityCall,
 } from './capability-executor.js';
 import { fastSafeParse } from './fast-validator.js';
 import { shouldUseTransactionalOutbox } from './transactional-outbox.js';
@@ -53,11 +54,9 @@ export interface ExecuteIdempotentOptions {
   /** Stored-result lifetime. Default: the capability policy `ttl`, else the store default. */
   ttlMs?: number;
   /**
-   * The input exactly as the transport received it, before any parsing, when `input` is not
-   * that (for example `@plumbus/api` hands the capability its already-parsed input, as it
-   * did in 0.3.1). The payload hash is computed from `capability.input.parse(hashInput)`, so
-   * a key sent over HTTP and retried over MCP hashes the same value even when the input
-   * schema transforms it. The capability still runs with `input`. Default: `input`.
+   * Compatibility option for custom transports with a separate raw payload. Both inputs
+   * must validate. The hash uses the parsed hashInput and the handler uses the parsed input.
+   * Built-in transports, including HTTP, pass the raw input and omit this option.
    */
   hashInput?: unknown;
 }
@@ -976,14 +975,14 @@ function tryIsolateValidatedInput(value: unknown): IsolateResult {
 
 /**
  * @internal Shared by {@link executeIdempotent} and nested `ctx.capabilities.invoke`.
- * `execute` runs the capability (with the context and options it is given) when the key is new.
+ * Custom invokers retain their raw-input contract. Core reuses the parse used for hashing.
  */
 export async function runIdempotent<T>(
   capability: CapabilityContract,
   ctx: ExecutionContext,
   rawInput: unknown,
   options: ExecuteIdempotentOptions,
-  execute: (
+  customExecute?: (
     execCtx: ExecutionContext,
     execOptions?: ExecuteCapabilityOptions,
   ) => Promise<CapabilityResult<T>>,
@@ -1000,38 +999,20 @@ export async function runIdempotent<T>(
     );
   }
 
-  // Invalid input and denied access never touch the store; the executor reports (and audits)
-  // them exactly as for a call without a key. A stored result is only replayed to a caller
-  // that is still allowed to run the capability.
+  // Never retry a failed parse through unkeyed execution. Even a valid execution input
+  // cannot authorize a mutation if the transport supplied an invalid hash input.
   const parsed = fastSafeParse(capability.input, rawInput);
-  if (!parsed.success) {
-    const result = await execute(
-      ctx,
-      attachInputValidation({}, { status: 'invalid', capability, issues: parsed.error.issues }),
-    );
-    return result.success ? { ...result, replayed: false } : result;
-  }
+  if (!parsed.success) return rejectCapabilityCall(capability, ctx, parsed);
+  const distinctHashInput = 'hashInput' in options && !Object.is(options.hashInput, rawInput);
+  const hashed = distinctHashInput ? fastSafeParse(capability.input, options.hashInput) : parsed;
+  if (!hashed.success) return rejectCapabilityCall(capability, ctx, hashed);
+  const auth = evaluateAccess(capability.access, ctx.auth);
+  if (!auth.allowed) return rejectCapabilityCall(capability, ctx, auth);
 
-  const executeWithoutClaim = async (): Promise<IdempotentCapabilityResult<T>> => {
-    // Non-idempotent paths (denied caller, anonymous optional-key caller) never claim or
-    // hash, so pass `parsed.data` directly without cloning or stripping hidden metadata.
-    const result = await execute(
-      ctx,
-      attachInputValidation(
-        {},
-        {
-          status: 'valid',
-          capability,
-          input: parsed.data,
-        },
-      ),
-    );
-    return result.success ? { ...result, replayed: false } : result;
-  };
-
-  if (!evaluateAccess(capability.access, ctx.auth).allowed) {
-    return executeWithoutClaim();
-  }
+  const execute =
+    customExecute ??
+    ((execCtx: ExecutionContext, execOptions?: ExecuteCapabilityOptions) =>
+      executeCapability(capability, execCtx, rawInput, execOptions));
 
   const principal: IdempotencyPrincipal = {
     userId: ctx.auth.userId,
@@ -1047,7 +1028,11 @@ export async function runIdempotent<T>(
         }),
       );
     }
-    return executeWithoutClaim();
+    const result = await execute(
+      ctx,
+      attachInputValidation({}, { capability, input: parsed.data }),
+    );
+    return result.success ? { ...result, replayed: false } : result;
   }
 
   // `commit: 'transactional'`: refuse before anything runs when the promise cannot be kept.
@@ -1064,21 +1049,7 @@ export async function runIdempotent<T>(
     }
   }
 
-  // The hash covers one parse of what the transport received, whatever `rawInput` is.
-  // Skip parsing `hashInput` separately when it is identical to `rawInput`.
-  const distinctHashInput = 'hashInput' in options && !Object.is(options.hashInput, rawInput);
-  let hashedData: unknown;
-  if (distinctHashInput) {
-    const hashed = fastSafeParse(capability.input, options.hashInput);
-    if (!hashed.success) {
-      const result = await execute(ctx);
-      return result.success ? { ...result, replayed: false } : result;
-    }
-    hashedData = hashed.data;
-  } else {
-    hashedData = parsed.data;
-  }
-
+  const hashedData = hashed.data;
   const storeKey = buildIdempotencyStoreKey(canonicalName, principal, key);
   // Version 2 is written by default. Version 1 is written only when the operator opts in for
   // a rolling upgrade (instances still on core 0.8.9 or earlier only recognise version 1).
@@ -1135,7 +1106,7 @@ export async function runIdempotent<T>(
     return hashErrorFailure(err);
   }
 
-  const verify = (_input?: unknown): void => {
+  const verify = (): void => {
     let current: string;
     try {
       current = computePayloadHash(parsed.data);
@@ -1150,8 +1121,8 @@ export async function runIdempotent<T>(
     attachInputValidation(
       opts,
       isolated.ok
-        ? { status: 'valid', capability, input: isolated.value }
-        : { status: 'valid', capability, input: parsed.data, verify },
+        ? { capability, input: isolated.value }
+        : { capability, input: parsed.data, verify },
     );
 
   // Centralized authorization recheck across every replay path (transaction-local pending,
@@ -1159,10 +1130,8 @@ export async function runIdempotent<T>(
   const replayAuthorized = async (
     record: Pick<IdempotencyRecord, 'result' | 'correlationId'>,
   ): Promise<IdempotentCapabilityResult<T>> => {
-    if (!evaluateAccess(capability.access, ctx.auth).allowed) {
-      const result = await execute(ctx, executionOptions({}));
-      return result.success ? { ...result, replayed: false } : result;
-    }
+    const access = evaluateAccess(capability.access, ctx.auth);
+    if (!access.allowed) return rejectCapabilityCall(capability, ctx, access);
     return replay(ctx, capability, canonicalName, record);
   };
   const ttlMs = options.ttlMs ?? capabilityIdempotencyTtlMs(capability);
@@ -1170,7 +1139,7 @@ export async function runIdempotent<T>(
   // Nested inside a transactional parent and sharing its transaction scope: the child's writes
   // only stand once the parent commits, so the result is stored on commit and the claim is
   // released on rollback. A child that does not share the scope (it declares external or AI
-  // effects, or is not an action/event handler) has already done its work for good, so its
+  // effects, opts out, or is not an action/event handler) has already done its work for good, so its
   // result is stored now: a parent rollback must not let a retry run those effects again.
   const sharedScope = ctx.__runtime?.transactionScope;
   const postCommit = sharedScope ? ctx.__runtime?.deferredPostCommit : undefined;
@@ -1363,7 +1332,7 @@ export async function runIdempotent<T>(
   // yield again, so the executor also re-verifies the handler input right before invocation.
   if (!isolated.ok) {
     try {
-      verify(parsed.data);
+      verify();
     } catch (err) {
       release({ status: 'failed' });
       await abort();
@@ -1453,7 +1422,5 @@ export async function executeIdempotent<TInput extends z.ZodTypeAny, TOutput ext
   options: ExecuteIdempotentOptions,
 ): Promise<IdempotentCapabilityResult<z.infer<TOutput>>> {
   const anyCap = capability as unknown as CapabilityContract;
-  return runIdempotent<z.infer<TOutput>>(anyCap, ctx, input, options, (execCtx, execOptions) =>
-    executeCapability(capability, execCtx, input, execOptions),
-  );
+  return runIdempotent<z.infer<TOutput>>(anyCap, ctx, input, options);
 }

@@ -12,7 +12,7 @@ import {
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function asCtx(repo: Record<string, unknown>): ExecutionContext {
-  return { data: { McpTask: repo } } as unknown as ExecutionContext;
+  return { auth: {}, data: { McpTask: repo } } as unknown as ExecutionContext;
 }
 
 describe('mcpTaskEntity & mcpTaskEntityWithSessionBinding indexes', () => {
@@ -51,6 +51,24 @@ describe('mcpTaskEntity & mcpTaskEntityWithSessionBinding indexes', () => {
 });
 
 describe('clearSessionBinding', () => {
+  it('only releases the exact tenantless owner even with unscoped reads', async () => {
+    const cleared: string[] = [];
+    const repo = {
+      async findMany() {
+        return [
+          { id: 'own', userId: 'u1', tenantId: null, sessionBinding: 'binding' },
+          { id: 'other-tenant', userId: 'u1', tenantId: 't1', sessionBinding: 'binding' },
+          { id: 'other-user', userId: 'u2', tenantId: null, sessionBinding: 'binding' },
+        ];
+      },
+      async update(id: string) {
+        cleared.push(id);
+      },
+    };
+    await clearSessionBinding(asCtx(repo), 'u1', 'binding');
+    expect(cleared).toEqual(['own']);
+  });
+
   it('clears a huge session (500 bound tasks) across pages with bounded concurrency <= 4', async () => {
     const rows = new Map<string, { id: string; userId: string; sessionBinding: string | null }>();
     for (let i = 0; i < 500; i++) {
@@ -509,33 +527,24 @@ describe('findLiveTaskIds', () => {
 });
 
 describe('markStatus', () => {
-  it('returns the updated McpTaskRow when repo.update returns a row', async () => {
-    const now = new Date();
+  it('returns the row from the atomic transition of a working tenantless task', async () => {
     const repo = {
-      async update(id: string, updates: Record<string, unknown>) {
-        return {
-          id,
-          userId: 'u1',
-          capabilityName: 'reports.run',
-          capabilityDomain: 'reports',
-          status: updates.status,
-          createdAt: now,
-          updatedAt: updates.updatedAt,
-        };
+      async updateWhere(id: string, predicate: unknown, updates: Partial<McpTaskRow>) {
+        expect(predicate).toEqual({ status: 'working', tenantId: null });
+        return { matched: true, row: { id, ...updates } };
       },
     };
-    const row = await markStatus(asCtx(repo), 't-1', 'cancelled');
-    expect(row?.id).toBe('t-1');
-    expect(row?.status).toBe('cancelled');
+    const result = await markStatus(asCtx(repo), 't-1', 'cancelled');
+    expect(result).toMatchObject({ matched: true, row: { id: 't-1', status: 'cancelled' } });
   });
 
-  it('returns undefined when a minimal mock repo.update returns void', async () => {
+  it('preserves a lost claim so cancellation can read the winning outcome', async () => {
     const repo = {
-      async update() {
-        return undefined;
+      async updateWhere() {
+        return { matched: false, row: null };
       },
     };
-    const row = await markStatus(asCtx(repo), 't-1', 'cancelled');
-    expect(row).toBeUndefined();
+    const result = await markStatus(asCtx(repo), 't-1', 'cancelled');
+    expect(result).toEqual({ matched: false, row: null });
   });
 });

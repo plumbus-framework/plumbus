@@ -155,14 +155,14 @@ await ctx.capabilities.invoke("billing.getInvoice", { invoiceId: "inv_1" });
 
 ### simulateFlow
 
-Simulate a flow execution step by step:
+Simulate a flow execution step by step. The simulator validates step names and parallel branches before executing effects. For the [order flow](../core-concepts/flows.md#defining-a-flow), key `conditionResults` by the expression and check the complete history to catch accidental fallthrough. Unspecified conditions default to true.
 
 ```typescript
 import { simulateFlow } from "@plumbus/core/testing";
 import { orderFulfillment } from "../flows/orders/order-fulfillment/flow.js";
 
 describe("orderFulfillment", () => {
-  it("completes all steps when payment succeeds", async () => {
+  it("ships the order when payment succeeds", async () => {
     const result = await simulateFlow(orderFulfillment, { orderId: "o-1" }, {
       auth: { roles: ["admin"], tenantId: "t-1" },
       capabilityResults: {
@@ -171,12 +171,15 @@ describe("orderFulfillment", () => {
         "shipping.createShipment": { success: true, data: { shipmentId: "s-1" } },
       },
       conditionResults: {
-        checkInventory: true,
+        "state.paymentStatus === 'success'": true,
       },
     });
 
     expect(result.status).toBe("completed");
-    expect(result.history).toHaveLength(5);
+    expect(result.history.map(h => h.step)).toEqual([
+      "validateOrder", "processPayment", "checkPayment", "createShipment", "skipCancellation",
+      "notifyAll", "sendEmail", "sendSms", "updateDashboard",
+    ]);
   });
 
   it("cancels order when payment fails", async () => {
@@ -187,13 +190,15 @@ describe("orderFulfillment", () => {
         "orders.cancelOrder": { success: true },
       },
       conditionResults: {
-        checkInventory: false,
+        "state.paymentStatus === 'success'": false,
       },
     });
 
     expect(result.status).toBe("completed");
-    const cancelStep = result.history.find(h => h.stepName === "cancelOrder");
-    expect(cancelStep?.status).toBe("completed");
+    expect(result.history.map(h => h.step)).toEqual([
+      "validateOrder", "processPayment", "checkPayment", "cancelOrder",
+      "notifyAll", "sendEmail", "sendSms", "updateDashboard",
+    ]);
   });
 });
 ```
@@ -356,6 +361,8 @@ const ctx = createTestContext({
   },
 });
 ```
+
+For an anonymous caller, pass `auth: { userId: undefined, tenantId: undefined, roles: [], scopes: [], provider: "anonymous" }`. Omitting either ID keeps its default (`test-user` or `test-tenant`). A tenant alone is enough to scope an idempotency key, even when the provider is `anonymous`.
 
 ### mockAI
 
@@ -589,5 +596,7 @@ redis-server --version
 `spawn redis-server ENOENT` means the Redis executable is missing from `PATH`; installing the npm `redis` client does not install that server executable. No shared database service needs to be started manually for core: fixtures start isolated processes. The `PLUMBUS_PG_TEST`-gated auth store suite needs a running server; CI starts one with `scripts/start-test-postgres.sh` (see [auth testing](../auth/testing.md#postgresql-store-integration-tests)). These integration tests remain required and are not silently skipped when a prerequisite is missing.
 
 The standalone voice/ledger declaration build uses strict TypeScript, matching the repository. This preserves discriminated-union narrowing when public SDK barrels pull in additional modules.
+
+The three compiled voice tests that launch Node allow 25 seconds each. The child process has a 20-second limit, leaving five seconds for the fixture build and assertions. The build-only tests keep Vitest's default timeout.
 
 The Turbo dry-run integration test allows 20 seconds around its independently bounded 15-second child process. Dependency-graph scans under concurrent test load can exceed Vitest's default five-second limit; its assertions and package/worker concurrency limits remain unchanged.

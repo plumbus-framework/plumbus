@@ -4,7 +4,7 @@ import { z } from '@plumbus/core/zod';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { createTurnTimeout } from '../budget/timeout.js';
 import { chatActionRejectedEvent } from '../events/chat-events.js';
-import type { ChatPendingActionV2 } from '../session/pending-action-v2.js';
+import { isToolProposal, type ChatPendingActionV2 } from '../session/pending-action-v2.js';
 import { assertChatStoresSupportChats, type ChatSessionStore } from '../session/session-store.js';
 import type { ChatDefinition } from '../types/chat.js';
 import type { ChatEvent } from '../types/event.js';
@@ -624,6 +624,18 @@ async function handleConfirm(
   const pendingRow: ChatPendingActionV2 = peek.pending;
   const kind = pendingRow.capabilityName.startsWith('flow__') ? 'flow' : 'capability';
 
+  // A previously enabled tool must still be in the chat's active binding set.
+  const tools = chat.policy?.toolCalling;
+  if (
+    isToolProposal(pendingRow.resumePayload) &&
+    (!tools?.enabled ||
+      !tools.capabilities?.slice(0, tools.maxTools ?? 32).includes(pendingRow.capabilityName))
+  ) {
+    reply
+      .status(409)
+      .send({ code: 'chat.binding_changed', actionId, expiresAt: pendingRow.expiresAt });
+    return;
+  }
   const binding = await resolveToolBinding(ctx, kind, pendingRow.capabilityName, {
     bypassCache: true,
   });
@@ -703,6 +715,7 @@ async function handleConfirm(
       await resumeAfterConfirm(ctx, {
         chat,
         store,
+        sessionStore: deps.opts?.sessionStore,
         pending: claimedPending,
         owner: auth,
         emit,
@@ -728,6 +741,7 @@ async function handleConfirm(
     await resumeAfterConfirm(ctx, {
       chat,
       store,
+      sessionStore: deps.opts?.sessionStore,
       pending: claimedPending,
       owner: auth,
       emit,

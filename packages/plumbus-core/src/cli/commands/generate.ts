@@ -214,12 +214,20 @@ export function generatePlumbusDeclaration(
 /** Generate a typed API client function for a capability */
 export function generateClientFunction(cap: CapabilityContract): string {
   const fnName = toCamelCase(cap.name);
+  const pascal = toPascalCase(cap.name);
   const kind = cap.kind as CapabilityKind;
+  // Jobs run inline without a queue. A queued job returns an HTTP 202 receipt instead.
+  const resultType =
+    kind === 'job' ? `${pascal}Output | { jobId: string; status: "accepted" }` : `${pascal}Output`;
   const method = kind === 'query' ? 'GET' : 'POST';
   const urlPath = `/api/${cap.domain}/${toKebabCase(cap.name)}`;
 
+  const decodeResponse = `  if (!response.ok) throw new Error(\`Request failed: \${response.status}\`);
+  const { data } = (await response.json()) as { data: ${resultType} };
+  return data;`;
+
   if (method === 'GET') {
-    return `export async function ${fnName}(input: ${toPascalCase(cap.name)}Input): Promise<${toPascalCase(cap.name)}Output> {
+    return `export async function ${fnName}(input: ${pascal}Input): Promise<${resultType}> {
   const params = new URLSearchParams();
   for (const [k, v] of Object.entries(input)) {
     if (v !== undefined && v !== null) params.set(k, String(v));
@@ -229,19 +237,17 @@ export function generateClientFunction(cap: CapabilityContract): string {
     method: "GET",
     headers: { "Content-Type": "application/json" },
   });
-  if (!response.ok) throw new Error(\`Request failed: \${response.status}\`);
-  return response.json() as Promise<${toPascalCase(cap.name)}Output>;
+${decodeResponse}
 }`;
   }
 
-  return `export async function ${fnName}(input: ${toPascalCase(cap.name)}Input): Promise<${toPascalCase(cap.name)}Output> {
+  return `export async function ${fnName}(input: ${pascal}Input): Promise<${resultType}> {
   const response = await fetch("${urlPath}", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
   });
-  if (!response.ok) throw new Error(\`Request failed: \${response.status}\`);
-  return response.json() as Promise<${toPascalCase(cap.name)}Output>;
+${decodeResponse}
 }`;
 }
 

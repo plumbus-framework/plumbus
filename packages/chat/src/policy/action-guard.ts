@@ -19,7 +19,7 @@ export const actionGuard: Guard = async (turnCtx, state) => {
   };
 
   const allowed = state.policy.action?.allowedCapabilities;
-  if (allowed && !allowed.includes(req.capabilityName)) {
+  if (!allowed?.includes(req.capabilityName)) {
     return { decision: 'block', reason: 'action_not_allowed' };
   }
 

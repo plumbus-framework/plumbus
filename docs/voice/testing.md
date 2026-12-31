@@ -50,7 +50,7 @@ In-process websocket tests for:
 
 ### Tier 4 — optional live vendor checks
 
-Behind `VOICE_LIVE_TEST=1` (skipped in default CI). Soniox and Deepdub live smokes live in their add-on packages (`@plumbus/voice-soniox`, `-deepdub`) and require vendor credentials. The optional Whisper test also requires credentials and an audio fixture. A gated test that returns early for missing configuration does not establish live provider coverage.
+Behind `VOICE_LIVE_TEST=1` (skipped in default CI). Soniox and Deepdub live smokes live in their add-on packages (`@plumbus/voice-soniox`, `-deepdub`) and require vendor credentials. The Whisper smoke in `@plumbus/voice-openai` also requires `OPENAI_API_KEY` and `VOICE_WHISPER_SPEECH_WAV` (an absolute path to a WAV containing speech you can send to OpenAI). Vitest skips the live case if any of these settings are absent. The offline test exercises the same registration and upload path with a mocked SDK and a silent WAV, where an empty transcript is valid.
 
 ## Where provider tests live
 

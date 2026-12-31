@@ -152,6 +152,10 @@ The generated client file starts with shared Plumbus API error helpers, then emi
 
 For a query capability named `getUser` in domain `users`, the generated client function is named `getUser` and sends a `GET` request to `/api/users/get-user`. Inputs are serialized through `URLSearchParams`. Action and job capabilities use `POST` and send `JSON.stringify(input)` in the request body.
 
+Capability clients unwrap the HTTP `{ data: ... }` envelope once. Queries, actions and jobs run inline return the handler output, including any `data` field in that output. When the server queues a job, HTTP 202 returns a receipt. The generated job function and mutation hook expose `JobNameOutput | { jobId: string; status: "accepted" }`. The `JobNameOutput` alias still describes the completed handler result. Use the receipt's `jobId` with `GET /api/jobs/:jobId` to check progress.
+
+After upgrading, rerun `plumbus ui generate` with your existing options. Remove any extra `.data` access added to work around older clients. The hook's own `data` property remains in place. The bearer client can also be type-checked in a Node-only project that includes the browser extension cache, where `Response.json()` returns `unknown`.
+
 Generated fetch helpers omit `Content-Type` on `GET` and `HEAD` requests and keep `Content-Type: application/json` on body-bearing requests such as `POST`. Omitting `Content-Type` on `GET`/`HEAD` avoids unnecessary cross-origin CORS preflights for session-transport and unauthenticated requests; note that bearer-transport requests still include `Authorization: Bearer ...`, which is not a CORS-safelisted header and still triggers cross-origin preflights.
 
 Each generated client function accepts optional request headers and an abort signal:
@@ -276,7 +280,15 @@ When the backend uses **`@plumbus/auth`**, browser clients should **not** use th
 2. Load identity from **`GET /auth/session`** with `credentials: 'include'`.
 3. Send **`X-CSRF-Token`** on mutating API calls alongside the session cookie.
 
-Adapt generated `lib/client.ts` fetch wrappers to use `credentials: 'include'` and CSRF headers rather than `Authorization: Bearer` from `getAuthHeaders()`.
+For a separate API origin, pass `--auth-transport session --base-url https://api.example.com` to both `plumbus ui nextjs` and subsequent `plumbus ui generate` runs. The generated client includes credentials and sends the CSRF token on mutations. The same base URL prefixes provider discovery, login, session probes and logout. Without `--base-url`, those routes stay relative to the frontend origin. The Next.js `--api-base-url` setting writes the environment template only. Configure the API to allow credentialed requests from the application origin.
+
+Programmatic callers can set `generateAuthModule({ provider: "oidc", transport: "session", baseUrl })`. Individual overrides (`providersEndpoint`, `loginEndpoint`, `sessionEndpoint`, `logoutEndpoint`) take precedence over the base URL. `startLogin` appends the encoded provider id to the login endpoint and passes the local `returnTo` path as a query parameter.
+
+Await `logout()` and handle rejections before showing a signed-out screen. Overlapping calls through the generated module and its hooks share one POST. The endpoint must return HTTP 204 or a successful JSON response containing `"loggedOut": true`. During the POST the module withholds the CSRF token. If the request fails, it restores the token for a retry.
+
+React mounts and refreshes wait for pending logout. A confirmed logout clears the user and token and discards older session reads. On failure, waiting hooks retry the session read and share the probe with `useAuth().logout()`, which also exposes the logout error. A confirmed identity refreshes the user and token. An explicit `authenticated: false` clears them. An inconclusive probe leaves the last known state intact. Standalone `loadSession()` calls during logout return `null` immediately without fetching. After a failed logout, standalone callers can use `loadSession()` to refresh a stale token before retrying. If the provider redirect throws after the server confirms logout, the hook reports the navigation error and stays signed out.
+
+The session scaffold shares one provider across `useAuthContext()`, `useAuth()` and `RouteGuard`. When upgrading an existing app, regenerate `lib/auth.ts` and update the protected `components/AuthProvider.tsx` scaffold manually. Keep its `"use client"` directive, re-export `AuthProvider` from `@/lib/auth` and have `useAuthContext()` call `useAuth()` from that module. Preserve any app-specific wrappers.
 
 See [docs/auth/sessions-and-csrf.md](../auth/sessions-and-csrf.md) and [docs/auth/migration.md](../auth/migration.md).
 
@@ -419,7 +431,7 @@ i18n/provider.tsx
 i18n/index.ts
 ```
 
-For client generation, `generateClientModule` / `generateSplitClientFiles` also accept `dedupeQueries: true` and `queryCacheTtlMs` (non-negative safe integer in milliseconds; default `0` disabled) to enable a 256-entry browser-only LRU GET cache that clones responses, bypasses SSR (`typeof window === "undefined"`) and `AbortSignal` calls, exports `clearQueryCache()` (with `queryCacheTtlMs` only), and invalidates automatically on POST mutations, flow triggers, and auth transitions (`registerQueryCacheInvalidator`).
+For client generation, `generateClientModule` / `generateSplitClientFiles` also accept `dedupeQueries: true` and `queryCacheTtlMs` (non-negative safe integer in milliseconds; default `0` disabled) to enable a 256-entry browser-only LRU GET cache that clones responses, bypasses SSR (`typeof window === "undefined"`) and `AbortSignal` calls, exports `clearQueryCache()` only with a positive TTL, and invalidates automatically on auth transitions (`registerQueryCacheInvalidator`). Actions, jobs and flow triggers clear shared GETs when the POST starts and again when it settles, including on failure. This prevents reads started during a mutation from populating the cache with outdated results.
 
 Dotted message keys are expanded into nested message objects because `next-intl` resolves nested paths. The generated provider persists the selected locale, updates `document.documentElement.lang`, and sets `document.documentElement.dir` to `rtl` for known RTL locales such as `ar`, `he`, `fa`, `ur`, `ps`, `sd`, and `yi`. Generated `i18n/index.ts` exports a catalog-typed `useTranslations` wrapper (prefer it over importing hooks from `@plumbus/ui/next-intl` directly). `t` / `markup` return branded `TranslatedText` (re-exported as a type from `i18n/index.ts`); the emit-only `brandTranslatedText` helper lives in `i18n/translated-text.ts` and is not part of the public app API. Catalog `Messages` / `AppConfig` stay plain nested strings — branding is on resolver returns only. Generated `request.ts` side-effect-imports `./global` so the `AppConfig` augmentation is always in the TypeScript graph. All namespaces must share the same `defaultLocale` or the generator throws.
 

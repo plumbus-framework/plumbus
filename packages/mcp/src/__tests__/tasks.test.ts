@@ -2,6 +2,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import {
   CancelTaskResultSchema,
+  CreateTaskResultSchema,
   GetTaskPayloadResultSchema,
   GetTaskResultSchema,
   ListTasksResultSchema,
@@ -148,7 +149,19 @@ describe('MCP tasks for kind:job', () => {
       }),
     };
     const { client, close } = await createTestMcpServer({
-      capabilities: [slowReport],
+      capabilities: [
+        {
+          ...slowReport,
+          input: z.preprocess(
+            (input) => {
+              const value = input as { items: number };
+              value.items += 1;
+              return value;
+            },
+            z.object({ items: z.number() }),
+          ),
+        },
+      ],
       entities: [mcpTaskEntity],
       auth: { userId: 'u1', roles: ['user'], scopes: [], provider: 'mcp' },
       jobQueue: jobQueue as any,
@@ -157,11 +170,22 @@ describe('MCP tasks for kind:job', () => {
     try {
       const created = (await client.callTool({
         name: 'reports.slowReport',
-        arguments: { items: 2 },
+        arguments: { items: 2, token: 'secret' },
         _meta: { taskMetadata: {} },
       } as any)) as any;
       expect(created.isError).not.toBe(true);
-      expect(published).toHaveLength(1);
+      expect(published).toMatchObject([{ payload: { input: { items: 2 } } }]);
+      expect(published[0]).not.toHaveProperty('payload.input.token');
+      const { task } = CreateTaskResultSchema.parse(created);
+      expect(JSON.parse(created.content[0].text)).toEqual(task);
+      expect(client.getServerCapabilities()?.tasks?.cancel).toBeUndefined();
+      const params = { taskId: task.taskId };
+      await expect(
+        client.request({ method: 'tasks/cancel', params }, CancelTaskResultSchema),
+      ).rejects.toThrow(/task.cancel_unsupported/);
+      expect(await client.request({ method: 'tasks/get', params }, GetTaskResultSchema)).toEqual(
+        task,
+      );
       expect(getMcpTaskRegistryStats().activeAbortControllers).toBe(before);
     } finally {
       await close();
@@ -272,132 +296,6 @@ describe('MCP tasks for kind:job', () => {
     } finally {
       await client.close();
       await server.close();
-    }
-  });
-
-  it('avoids redundant findById on tasks/cancel when update returns the updated row, and falls back for void-returning mocks', async () => {
-    const now = new Date();
-    const makeServer = (returnRowOnUpdate: boolean) => {
-      const store = new Map<string, Record<string, unknown>>([
-        [
-          't-working',
-          {
-            id: 't-working',
-            tenantId: 't1',
-            userId: 'u1',
-            capabilityName: 'reports.slowReport',
-            capabilityDomain: 'reports',
-            status: 'working',
-            createdAt: now,
-            updatedAt: now,
-          },
-        ],
-        [
-          't-done',
-          {
-            id: 't-done',
-            tenantId: 't1',
-            userId: 'u1',
-            capabilityName: 'reports.slowReport',
-            capabilityDomain: 'reports',
-            status: 'completed',
-            createdAt: now,
-            updatedAt: now,
-          },
-        ],
-      ]);
-      const counts = { findById: 0, update: 0 };
-      const repo = {
-        async findById(id: string) {
-          counts.findById++;
-          const r = store.get(id);
-          return r ? { ...r } : null;
-        },
-        async update(id: string, upd: Record<string, unknown>) {
-          counts.update++;
-          const r = store.get(id);
-          if (r) Object.assign(r, upd);
-          return returnRowOnUpdate && r ? { ...r } : undefined;
-        },
-        async findMany() {
-          return [];
-        },
-        async create() {
-          return {};
-        },
-      };
-      const baseCtx = createTestContext({ entities: [mcpTaskEntity] });
-      const server = createMcpServer({
-        registry: new CapabilityRegistry(),
-        db: {} as never,
-        authAdapter: {
-          async authenticate() {
-            return { userId: 'u1', tenantId: 't1', roles: ['user'], scopes: [], provider: 'mcp' };
-          },
-        },
-        createDependencies: (auth) => ({
-          auth,
-          data: { ...baseCtx.data, McpTask: repo } as never,
-          events: baseCtx.events,
-          flows: baseCtx.flows,
-          audit: baseCtx.audit,
-          logger: baseCtx.logger,
-          time: baseCtx.time,
-          config: baseCtx.config,
-          translations: baseCtx.translations,
-          ai: baseCtx.ai,
-        }),
-      });
-      return { server, counts };
-    };
-
-    // Standard repo: update() returns the updated row → 1 findById + 1 update for working, 1 findById + 0 update for terminal
-    {
-      const { server, counts } = makeServer(true);
-      const [ct, st] = InMemoryTransport.createLinkedPair();
-      await server.connect(st);
-      const client = new Client({ name: 'test-cancel-std', version: '0.0.0' });
-      await client.connect(ct);
-      try {
-        const resWorking = await client.request(
-          { method: 'tasks/cancel', params: { taskId: 't-working' } },
-          CancelTaskResultSchema,
-        );
-        expect(resWorking.status).toBe('cancelled');
-        expect(counts).toEqual({ findById: 1, update: 1 });
-
-        counts.findById = 0;
-        counts.update = 0;
-        const resDone = await client.request(
-          { method: 'tasks/cancel', params: { taskId: 't-done' } },
-          CancelTaskResultSchema,
-        );
-        expect(resDone.status).toBe('completed');
-        expect(counts).toEqual({ findById: 1, update: 0 });
-      } finally {
-        await client.close();
-        await server.close();
-      }
-    }
-
-    // Minimal void-returning mock repo: gracefully falls back to getByIdScoped
-    {
-      const { server, counts } = makeServer(false);
-      const [ct, st] = InMemoryTransport.createLinkedPair();
-      await server.connect(st);
-      const client = new Client({ name: 'test-cancel-void', version: '0.0.0' });
-      await client.connect(ct);
-      try {
-        const resWorking = await client.request(
-          { method: 'tasks/cancel', params: { taskId: 't-working' } },
-          CancelTaskResultSchema,
-        );
-        expect(resWorking.status).toBe('cancelled');
-        expect(counts).toEqual({ findById: 2, update: 1 });
-      } finally {
-        await client.close();
-        await server.close();
-      }
     }
   });
 });

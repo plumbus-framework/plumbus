@@ -265,6 +265,29 @@ describe('invoices', () => {
     idempotencyKey: 'plumbus-charge:inv',
   };
 
+  function line(index: number, item = input.items[index]) {
+    if (!item) throw new RangeError('Missing invoice fixture item');
+    return {
+      id: `il_${index}`,
+      amount: item.unitAmount * item.quantity,
+      currency: input.currency,
+      quantity: item.quantity,
+      description: item.description ? `${item.name} — ${item.description}` : item.name,
+      metadata: { ...input.metadata, plumbus_item_index: String(index) },
+    };
+  }
+
+  function stubReadback(stub: ReturnType<typeof createStripeHttpStub>, items = input.items) {
+    stub.on('GET /v1/invoices/*', (req) =>
+      invoice({
+        id: req.path.split('/').at(-1),
+        status: req.query.has('expand[0]') ? 'open' : 'draft',
+        lines: list(items.map((item, index) => line(index, item))),
+        subtotal: items.reduce((sum, i) => sum + i.unitAmount * i.quantity, 0),
+      }),
+    );
+  }
+
   it('creates, fills, finalizes, and sends an invoice on the seller account', async () => {
     const { stub, provider, one, sent } = setup();
     stub.on('GET /v1/invoices', () => list([]));
@@ -272,7 +295,7 @@ describe('invoices', () => {
     stub.on('POST /v1/invoiceitems', () => ({ id: 'ii_1', object: 'invoiceitem' }));
     stub.on('POST /v1/invoices/*/finalize', () => invoice());
     stub.on('POST /v1/invoices/*/send', () => invoice());
-    stub.on('GET /v1/invoices/*', () => invoice());
+    stubReadback(stub);
 
     const result = await provider.createInvoiceCharge?.(input);
     expect(one('POST', '/v1/invoices').body).toMatchObject({
@@ -290,6 +313,7 @@ describe('invoices', () => {
       ['Term fees', '1', '10000'],
       ['Books — Printed', '2', '1000'],
     ]);
+    expect(items.map((r) => r.body['metadata[plumbus_item_index]'])).toEqual(['0', '1']);
     expect(items.every((r) => r.body.invoice === 'in_1')).toBe(true);
     expect(items.every((r) => r.headers['stripe-account'] === 'acct_seller')).toBe(true);
     expect(sent('POST', '/v1/invoices/in_1/send')).toHaveLength(1);
@@ -320,13 +344,13 @@ describe('invoices', () => {
     });
     stub.on('POST /v1/invoices/*/finalize', () => invoice());
     stub.on('POST /v1/invoices/*/send', () => invoice());
-    stub.on('GET /v1/invoices/*', () => invoice());
 
     const manyItems = Array.from({ length: 6 }, (_, i) => ({
       name: `Item ${i}`,
       unitAmount: 100,
       quantity: 1,
     }));
+    stubReadback(stub, manyItems);
     await provider.createInvoiceCharge?.({ ...input, items: manyItems });
 
     expect(sent('POST', '/v1/invoiceitems')).toHaveLength(6);
@@ -334,25 +358,160 @@ describe('invoices', () => {
     expect(seenOrder).toEqual(['Item 0', 'Item 1', 'Item 2', 'Item 3', 'Item 4', 'Item 5']);
   });
 
-  it('finishes an invoice an earlier attempt left as a draft instead of making another', async () => {
-    const { stub, provider, sent } = setup();
+  it('fills a partial legacy draft and sends the recovered invoice', async () => {
+    const { stub, provider, sent, one } = setup();
     stub.on('GET /v1/invoices', () =>
       list([
         invoice({ id: 'in_other', metadata: { plumbus_charge_id: 'someone-else' } }),
         invoice({
           id: 'in_left',
           status: 'draft',
-          lines: { object: 'list', data: [{ id: 'il_1' }] },
+          subtotal: 10_000,
+          lines: list([{ ...line(0), metadata: input.metadata }]),
         }),
       ]),
     );
+    stub.on('POST /v1/invoiceitems', () => ({ id: 'ii_2', object: 'invoiceitem' }));
     stub.on('POST /v1/invoices/*/finalize', () => invoice({ id: 'in_left' }));
-    stub.on('GET /v1/invoices/*', () => invoice({ id: 'in_left' }));
+    stub.on('POST /v1/invoices/*/send', () => invoice({ id: 'in_left' }));
+    stubReadback(stub);
     const result = await provider.createInvoiceCharge?.(input);
     expect(sent('POST', '/v1/invoices')).toHaveLength(0);
-    // Its items were added before the crash.
-    expect(sent('POST', '/v1/invoiceitems')).toHaveLength(0);
+    expect(sent('POST', '/v1/invoiceitems')).toHaveLength(1);
+    expect(one('POST', '/v1/invoiceitems').body).toMatchObject({
+      invoice: 'in_left',
+      description: 'Books — Printed',
+      'metadata[plumbus_item_index]': '1',
+    });
+    expect(sent('POST', '/v1/invoices/in_left/send')).toHaveLength(1);
     expect(result?.id).toBe('in_left');
+  });
+
+  it('finds a complete draft outside the recent invoices without adding any items', async () => {
+    const { stub, provider, sent } = setup();
+    const draft = invoice({ status: 'draft', lines: list([line(1), line(0)]) });
+    stub.on('GET /v1/invoices', (req) =>
+      req.query.get('status') === 'draft'
+        ? list([draft])
+        : { ...list([invoice({ id: 'in_other', metadata: {} })]), has_more: true },
+    );
+    stub.on('POST /v1/invoices/*/finalize', () => invoice());
+    stub.on('POST /v1/invoices/*/send', () => invoice());
+    stub.on('GET /v1/invoices/*', () => invoice());
+    await provider.createInvoiceCharge?.(input);
+    expect(sent('POST', '/v1/invoices')).toHaveLength(0);
+    expect(sent('POST', '/v1/invoiceitems')).toHaveLength(0);
+    expect(sent('POST', '/v1/invoices/in_1/finalize')).toHaveLength(1);
+    expect(sent('POST', '/v1/invoices/in_1/send')).toHaveLength(1);
+  });
+
+  it('returns an already-open invoice without sending it again', async () => {
+    const { stub, provider } = setup();
+    stub.on('GET /v1/invoices', () => list([invoice()]));
+    stub.on('GET /v1/invoices/*', () => invoice());
+    const result = await provider.createInvoiceCharge?.(input);
+    expect(result?.status).toBe('open');
+    expect(stub.requests.filter((r) => r.method === 'POST')).toEqual([]);
+  });
+
+  it('checks all pages and distinguishes repeated items even when lines arrive out of order', async () => {
+    const { stub, provider, sent } = setup();
+    const book = { name: 'Books', description: 'Printed', unitAmount: 1000, quantity: 2 };
+    const items = [book, book, book];
+    const last = line(2, book);
+    stub.on('GET /v1/invoices', () =>
+      list([
+        invoice({ status: 'draft', subtotal: 4000, lines: { ...list([last]), has_more: true } }),
+      ]),
+    );
+    stub.on('GET /v1/invoices/in_1/lines', (req) =>
+      req.query.get('starting_after') === last.id
+        ? list([line(0, book)])
+        : { ...list([last]), has_more: true },
+    );
+    stub.on('POST /v1/invoiceitems', () => ({ id: 'ii_2', object: 'invoiceitem' }));
+    stub.on('POST /v1/invoices/*/finalize', () => invoice());
+    stub.on('POST /v1/invoices/*/send', () => invoice());
+    stubReadback(stub, items);
+    await provider.createInvoiceCharge?.({ ...input, items });
+    expect(sent('GET', '/v1/invoices/in_1/lines').map((r) => r.headers['stripe-account'])).toEqual([
+      'acct_seller',
+      'acct_seller',
+    ]);
+    expect(
+      sent('POST', '/v1/invoiceitems').map((r) => r.body['metadata[plumbus_item_index]']),
+    ).toEqual(['1']);
+  });
+
+  it.each([
+    ['foreign', [{ ...line(0), metadata: { plumbus_charge_id: 'other' } }]],
+    ['duplicate', [line(0), line(0)]],
+    ['modified', [{ ...line(0), amount: 9000 }]],
+    ['unknown', [{ id: 'il_1' }]],
+  ] as const)('leaves a draft with %s lines untouched', async (_, lines) => {
+    const { stub, provider } = setup();
+    stub.on('GET /v1/invoices', () =>
+      list([invoice({ status: 'draft', lines: list([...lines]) })]),
+    );
+    await expect(provider.createInvoiceCharge?.(input)).rejects.toMatchObject({
+      metadata: { reason: 'stripe_invoice_draft_mismatch' },
+    });
+    expect(stub.requests.filter((r) => r.method === 'POST')).toEqual([]);
+  });
+
+  it('does not finalize a complete set of lines with the wrong subtotal', async () => {
+    const { stub, provider } = setup();
+    stub.on('GET /v1/invoices', () =>
+      list([invoice({ status: 'draft', subtotal: 10_000, lines: list([line(0), line(1)]) })]),
+    );
+    await expect(provider.createInvoiceCharge?.(input)).rejects.toMatchObject({
+      metadata: { reason: 'stripe_invoice_draft_mismatch', invoiceId: 'in_1' },
+    });
+    expect(stub.requests.filter((r) => r.method === 'POST')).toEqual([]);
+  });
+
+  it('does not finalize when an acknowledged item is still missing on readback', async () => {
+    const { stub, provider, sent } = setup();
+    const partial = invoice({ status: 'draft', subtotal: 10_000, lines: list([line(0)]) });
+    stub.on('GET /v1/invoices', () => list([partial]));
+    stub.on('POST /v1/invoiceitems', () => ({ id: 'ii_replayed', object: 'invoiceitem' }));
+    stub.on('GET /v1/invoices/*', () => partial);
+    await expect(provider.createInvoiceCharge?.(input)).rejects.toMatchObject({
+      metadata: { reason: 'stripe_invoice_draft_mismatch' },
+    });
+    expect(sent('POST', '/v1/invoiceitems')).toHaveLength(1);
+    expect(sent('POST', '/v1/invoices/in_1/finalize')).toHaveLength(0);
+    expect(sent('POST', '/v1/invoices/in_1/send')).toHaveLength(0);
+  });
+
+  it('uses the same Stripe keys when two attempts see no invoice yet', async () => {
+    const { stub, provider, sent } = setup();
+    stub.on('GET /v1/invoices', () => list([]));
+    stub.on('POST /v1/invoices', () => invoice({ status: 'draft' }));
+    stub.on('POST /v1/invoiceitems', () => ({ id: 'ii_1', object: 'invoiceitem' }));
+    stub.on('POST /v1/invoices/*/finalize', () => invoice());
+    stub.on('POST /v1/invoices/*/send', () => invoice());
+    stubReadback(stub);
+    await Promise.all(
+      [input, { ...input, idempotencyKey: 'different-attempt' }].map((attempt) =>
+        provider.createInvoiceCharge?.(attempt),
+      ),
+    );
+    for (const path of ['/v1/invoices', '/v1/invoices/in_1/finalize', '/v1/invoices/in_1/send']) {
+      const keys = sent('POST', path).map((r) => r.headers['idempotency-key']);
+      expect(keys[0]).toBeTruthy();
+      expect(keys).toEqual([keys[0], keys[0]]);
+    }
+    const items = sent('POST', '/v1/invoiceitems');
+    const itemKeys = ['0', '1'].map((index) => {
+      const keys = items
+        .filter((r) => r.body['metadata[plumbus_item_index]'] === index)
+        .map((r) => r.headers['idempotency-key']);
+      expect(keys[0]).toBeTruthy();
+      expect(keys).toEqual([keys[0], keys[0]]);
+      return keys[0];
+    });
+    expect(itemKeys[0]).not.toEqual(itemKeys[1]);
   });
 
   it('bills destination invoices on the platform, paid on to the seller', async () => {
@@ -362,7 +521,7 @@ describe('invoices', () => {
     stub.on('POST /v1/invoiceitems', () => ({ id: 'ii_1', object: 'invoiceitem' }));
     stub.on('POST /v1/invoices/*/finalize', () => invoice());
     stub.on('POST /v1/invoices/*/send', () => invoice());
-    stub.on('GET /v1/invoices/*', () => invoice());
+    stubReadback(stub);
     await provider.createInvoiceCharge?.({ ...input, ...destination });
     const request = one('POST', '/v1/invoices');
     expect(request.headers['stripe-account']).toBeUndefined();
@@ -681,6 +840,22 @@ describe('subscriptions', () => {
       'subscription_data[metadata][plumbus_subscription_id]': 'sub-local-1',
     });
     expect(page).toMatchObject({ id: 'cs_sub' });
+  });
+
+  it('keeps the original subscription expiry when retrying after a lost response', async () => {
+    const { stub, provider, one } = setup();
+    stub.on('POST /v1/checkout/sessions', () => checkoutSession({ mode: 'subscription' }));
+    const requestedAt = new Date(Date.now() - 5 * 60_000);
+    const expiresAt = new Date(requestedAt.getTime() + 31 * 60_000);
+    await provider.createSubscriptionCheckout?.({
+      ...base,
+      items: [{ priceId: 'price_1', quantity: 1 }],
+      expiryPrepared: true,
+      expiresAt,
+    });
+    expect(one('POST', '/v1/checkout/sessions').body.expires_at).toBe(
+      String(Math.floor(expiresAt.getTime() / 1000)),
+    );
   });
 
   it('finds catalog prices by lookup key and bills metered ones without a quantity', async () => {

@@ -650,6 +650,9 @@ describe('runChatTurn — Path B tool calling', () => {
     }
 
     const offTopicEvents = await runWithAnswer(offTopicAnswer);
+    expect(offTopicEvents).not.toContainEqual(
+      expect.objectContaining({ code: 'chat.out_of_scope' }),
+    );
     const offTopicCompleted = offTopicEvents.find((e) => e.type === 'turn.completed');
     expect(offTopicCompleted?.type).toBe('turn.completed');
     if (offTopicCompleted?.type === 'turn.completed') {
@@ -792,6 +795,7 @@ describe('runChatTurn — Path B tool calling', () => {
     const pending = await ctx.data.ChatPendingAction?.findMany({ sessionId: session.id });
     expect(pending?.length).toBe(1);
     expect(pending?.[0]?.status).toBe('pending');
+    expect(pending?.[0]?.resumePayload).toMatchObject({ proposalKind: 'tool' });
   });
 
   it('emits a non-fatal chat.tool_round_limit notice and still completes', async () => {

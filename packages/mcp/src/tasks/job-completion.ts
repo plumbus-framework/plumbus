@@ -13,11 +13,11 @@ export function createMcpJobCompletionSync(
     error?: unknown,
     tenantId?: string | null,
   ): Promise<void> => {
-    const tenant = tenantId || undefined;
+    const tenant = tenantId ?? undefined;
     const deps = typeof dependencies === 'function' ? dependencies(tenant) : dependencies;
     const ctx = createExecutionContext({ ...deps, auth: { ...deps.auth, tenantId: tenant } });
     const task = await getByIdScoped(ctx, jobId);
-    if (!task || (task.tenantId ?? undefined) !== tenant) return;
+    if (task?.status !== 'working' || (task.tenantId ?? undefined) !== tenant) return;
     if (result === 'completed') {
       await markStatus(ctx, jobId, 'completed', { payloadJson: payload });
     } else {

@@ -57,7 +57,7 @@ import {
 } from '../runtime/startup-warnings.js';
 import { createTranslationService, TranslationRegistry } from '../translations/index.js';
 import type { AuditWriter } from '../types/audit.js';
-import type { PlumbusConfig } from '../types/config.js';
+import type { AIProvidersConfig, PlumbusConfig } from '../types/config.js';
 import type { AICostContext, AIService, LoggerService } from '../types/context.js';
 import type { AuthContext } from '../types/security.js';
 import type { TranslationDefinition } from '../types/translation.js';
@@ -186,8 +186,8 @@ export interface ServerConfig {
   /**
    * Optional TTL in milliseconds to cache results from `resolveAiOverrides` across
    * sequential AI calls and `withContext()` clones (default: `0`, no cross-call TTL cache).
-   * Concurrent in-flight calls always coalesce onto a single resolver invocation regardless
-   * of TTL, and errors are never cached.
+   * A positive TTL also shares concurrent lookups. Leave it at zero for
+   * caller-specific overrides. Errors are never cached.
    */
   aiOverridesCacheTtlMs?: number;
   /**
@@ -347,8 +347,7 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
       providerAdapters[name] = createProviderAdapter(name, provCfg);
     }
     const costTracker = createCostTracker({
-      maxTokensPerRequest: Object.values(config.aiProviders.providers)[0]?.maxTokensPerRequest,
-      dailyCostLimit: Object.values(config.aiProviders.providers)[0]?.dailyCostLimit,
+      ...sharedProviderBudget(config.aiProviders),
       ...serverConfig.decisions?.budget,
     });
     const aiServiceConfig: AIServiceConfig = {
@@ -399,9 +398,10 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
     aiService = createAIService(
       singleProviderConfig(adapter, {
         decisions: serverConfig.decisions,
-        security: serverConfig.decisions
-          ? buildAISecurityConfig(entities.getAllEntities(), {})
-          : undefined,
+        security: buildAISecurityConfig(
+          entities.getAllEntities(),
+          config.ai.security ?? (serverConfig.decisions ? {} : undefined),
+        ),
         costTracker,
         spendLimiter: serverConfig.aiSpendLimiter,
         promptRegistry: serverConfig.promptRegistry,
@@ -658,6 +658,19 @@ export function createServer(serverConfig: ServerConfig): PlumbusServer {
   };
 }
 
+/** The API and workers each share a tracker across providers. Honor every configured cap. */
+export function sharedProviderBudget(config: AIProvidersConfig) {
+  const providers = Object.values(config.providers);
+  function minimum(field: 'maxTokensPerRequest' | 'dailyCostLimit') {
+    const values = providers.map((provider) => provider[field]).filter((value) => value != null);
+    return values.length ? Math.min(...values) : undefined;
+  }
+  return {
+    maxTokensPerRequest: minimum('maxTokensPerRequest'),
+    dailyCostLimit: minimum('dailyCostLimit'),
+  };
+}
+
 // ── Dynamic Prompt Overrides Wrapper ──
 
 const dynamicOverridesOptionsSchema = z
@@ -669,8 +682,8 @@ const dynamicOverridesOptionsSchema = z
 export interface DynamicOverridesOptions {
   /**
    * Cache TTL in milliseconds for resolved dynamic overrides (default: `0`, disabled).
-   * Must be a non-negative finite number. Concurrent calls always coalesce onto a single
-   * in-flight resolver call, and errors are never cached.
+   * Must be a non-negative finite number. Only a positive TTL shares in-flight
+   * lookups. Errors are never cached.
    */
   cacheTtlMs?: number;
 }

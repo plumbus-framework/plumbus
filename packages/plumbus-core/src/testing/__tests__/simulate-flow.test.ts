@@ -135,10 +135,8 @@ describe('simulateFlow', () => {
       },
     );
     expect(result.status).toBe(FlowStatus.Completed);
-    // Should have navigated to "proceed" step
-    const stepNames = result.history.map((h) => h.step);
-    expect(stepNames).toContain('check');
-    expect(stepNames).toContain('proceed');
+    // Without an explicit jump the next step still runs after "proceed".
+    expect(result.history.map((h) => h.step)).toEqual(['check', 'proceed', 'fallback']);
   });
 
   it('handles conditional branching (else branch)', async () => {
@@ -150,9 +148,7 @@ describe('simulateFlow', () => {
       },
     );
     expect(result.status).toBe(FlowStatus.Completed);
-    const stepNames = result.history.map((h) => h.step);
-    expect(stepNames).toContain('check');
-    expect(stepNames).toContain('fallback');
+    expect(result.history.map((h) => h.step)).toEqual(['check', 'fallback']);
   });
 
   it('skips delays in simulation', async () => {

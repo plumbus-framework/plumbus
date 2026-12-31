@@ -51,7 +51,8 @@ export function validateReturnTo(
   }
 
   const resolved = new URL(path, applicationBaseUrl);
-  if (resolved.origin !== applicationBaseUrl.origin) {
+  // Dot-segment normalization can turn a local path into a network-path reference.
+  if (resolved.origin !== applicationBaseUrl.origin || resolved.pathname.startsWith('//')) {
     throw new Error('invalid returnTo');
   }
   const basePath = applicationBaseUrl.pathname.replace(/\/$/, '');

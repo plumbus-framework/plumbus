@@ -42,7 +42,12 @@ import {
 } from '../runtime/subscription-engine.js';
 import type { NormalizedPaymentsConfig } from '../types/config.js';
 import type { PaymentSubscriptionRow } from '../types/records.js';
-import { intervalSchema, invoiceViewSchema, subscriptionViewSchema } from './schemas.js';
+import {
+  intervalSchema,
+  invoiceViewSchema,
+  subscriptionCheckoutSchema,
+  subscriptionViewSchema,
+} from './schemas.js';
 
 const planChoice = z.object({
   plan: z.string().min(1).max(40),
@@ -155,7 +160,7 @@ export function createBillingCapabilities(runtime: PaymentsRuntime) {
       ui: z.enum(['hosted', 'embedded']).optional(),
       requestId: z.string().min(1).max(100).optional(),
     }),
-    output: z.object({ subscription: subscriptionViewSchema, created: z.boolean() }),
+    output: subscriptionCheckoutSchema,
     access: config.access.billing,
     effects: {
       data: [PaymentEntityName.Subscription, PaymentEntityName.BillingCustomer],
@@ -180,10 +185,8 @@ export function createBillingCapabilities(runtime: PaymentsRuntime) {
         owner,
         routing: PLATFORM_ROUTING,
       };
-      if (input.requestId) {
-        const existing = await subscriptionForRequest(ctx, party, input.requestId);
-        if (existing) return { subscription: subscriptionView(existing), created: false };
-      }
+      const request = await subscriptionForRequest(ctx, runtime, party, input);
+      if (request.result) return request.result;
       const current = await currentPlanSubscription(ctx, customer);
       if (isLive(current)) {
         throw ctx.errors.conflict('Already subscribed; use changePlan to switch plans', {
@@ -194,8 +197,8 @@ export function createBillingCapabilities(runtime: PaymentsRuntime) {
       const ui = input.ui ?? config.checkout.ui;
       const success = requireUrl(ctx, runtime, 'billingSuccess');
       // A provider that lost the saved customer gets a new one, and the page is tried once more.
-      const row = await withBillingCustomer(ctx, runtime, owner, customer, input.email, (current) =>
-        startSubscription(ctx, runtime, party, {
+      return withBillingCustomer(ctx, runtime, owner, customer, input.email, (current) =>
+        startSubscription(ctx, runtime, party, request, {
           client: null,
           providerCustomerId: current.providerCustomerId,
           currency: price.currency,
@@ -233,7 +236,6 @@ export function createBillingCapabilities(runtime: PaymentsRuntime) {
             automaticTax: billing.automaticTax,
             ...(config.checkout.locale ? { locale: config.checkout.locale } : {}),
           },
-          requestId: input.requestId ?? null,
           metadata: null,
           providerMetadata: ownerMetadata(runtime, owner, {
             plumbus_billing_customer_id: customer.id,
@@ -241,7 +243,6 @@ export function createBillingCapabilities(runtime: PaymentsRuntime) {
           createdBy: ctx.auth.userId ?? null,
         }),
       );
-      return { subscription: subscriptionView(row), created: true };
     },
   });
 

@@ -187,6 +187,16 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthRouteDeps): v
   const { config } = deps;
   const nowFn = deps.clock ?? (() => new Date());
   const base = config.basePath;
+
+  function applicationRedirect(path: string): string {
+    const { origin } = config.applicationBaseUrl;
+    // Prefix the validated path directly. Even a legacy transaction whose normalized
+    // path starts with // must never supply the destination host.
+    return origin === config.externalBaseUrl.origin && !path.startsWith('//')
+      ? path
+      : `${origin}${path}`;
+  }
+
   // One limiter per registered runtime; never shared across applications.
   // Absent (a hand-built normalized config) means the defaults, like an absent raw option.
   const limitSettings =
@@ -356,7 +366,7 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthRouteDeps): v
       });
       reply.header('Set-Cookie', result.setCookie);
       deps.emitAudit?.('auth.login.succeeded', { providerId, requestId });
-      return reply.redirect(result.returnTo, 303);
+      return reply.redirect(applicationRedirect(result.returnTo), 303);
     } catch (error) {
       const code = mapCallbackError(error);
       if (error instanceof Error && error.message === 'login_cancelled') {
@@ -372,7 +382,8 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthRouteDeps): v
       } else {
         deps.emitAudit?.('auth.login.failed', { providerId, requestId });
       }
-      return reply.redirect(errorRedirectUrl(config.errorPath, code, requestId), 303);
+      const path = errorRedirectUrl(config.errorPath, code, requestId);
+      return reply.redirect(applicationRedirect(path), 303);
     }
   });
 

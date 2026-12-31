@@ -215,6 +215,77 @@ describe('SCIM Service', () => {
     });
   });
 
+  describe('write validation', () => {
+    const user = {
+      externalId: 'ext-1',
+      userName: 'alice@example.com',
+      displayName: 'Alice',
+      emails: [],
+      active: false,
+    };
+
+    it.each(['false', 'False', 0, null])('rejects active=%j on POST and PUT', async (active) => {
+      const { service, repo } = createService([user]);
+      const body = { externalId: 'ext-2', userName: 'bob@example.com', active };
+      expect((await service.createUser(AUTH, body)).status).toBe(400);
+      expect((await service.replaceUser(AUTH, '1', body)).status).toBe(400);
+      expect(repo.create).not.toHaveBeenCalled();
+      expect(repo.update).not.toHaveBeenCalled();
+    });
+
+    it('keeps false on creation and when active is omitted on replacement', async () => {
+      const { service } = createService();
+      expect((await service.createUser(AUTH, user)).body).toMatchObject({ active: false });
+      expect((await service.replaceUser(AUTH, '1', { displayName: 'Al' })).body).toMatchObject({
+        active: false,
+      });
+    });
+
+    it.each([
+      { Operations: [] },
+      { Operations: [null] },
+      { Operations: [{}] },
+      { Operations: [{ op: 'remove', path: 'active' }] },
+      { Operations: [{ op: 'replace', path: 'active' }] },
+      { Operations: [{ op: 'replace', path: 'active', value: 'false' }] },
+      { Operations: [{ op: 'replace', value: { active: 'False' } }] },
+      { Operations: [{ op: 'replace', value: {} }] },
+      { Operations: [{ op: 'replace', path: 'userName', value: 42 }] },
+      { Operations: [{ op: 'replace', path: 'displayName', value: null }] },
+      { Operations: [{ op: 'replace', path: 'unknown', value: true }] },
+      {
+        Operations: [
+          { op: 'replace', path: 'active', value: false },
+          { op: 'replace', path: 'displayName' },
+        ],
+      },
+    ])('rejects invalid PATCH %j before any write', async (body) => {
+      const { service, repo } = createService([user]);
+      expect(await service.patchUser(AUTH, '1', body)).toMatchObject({
+        status: 400,
+        body: { status: '400', schemas: ['urn:ietf:params:scim:api:messages:2.0:Error'] },
+      });
+      expect(repo.update).not.toHaveBeenCalled();
+      expect(repo.deactivate).not.toHaveBeenCalled();
+    });
+
+    it('accepts mixed-case replace and boolean activation with and without a path', async () => {
+      const { service, repo } = createService([user]);
+      const enabled = await service.patchUser(AUTH, '1', {
+        Operations: [
+          { op: 'REPLACE', path: 'active', value: true },
+          { op: 'replace', path: 'userName', value: 'new@example.com' },
+        ],
+      });
+      expect(enabled.body).toMatchObject({ active: true, userName: 'new@example.com' });
+      const disabled = await service.patchUser(AUTH, '1', {
+        Operations: [{ op: 'Replace', value: { active: false } }],
+      });
+      expect(disabled.body).toMatchObject({ active: false });
+      expect(repo.deactivate).toHaveBeenCalledWith('1');
+    });
+  });
+
   describe('patchUser', () => {
     it('deactivates user via SCIM PATCH replace', async () => {
       const { service } = createService([

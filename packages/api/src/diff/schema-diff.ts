@@ -1,98 +1,57 @@
 import type { DiffEntry } from '../openapi/types.js';
 
-type JsonSchema = Record<string, unknown>;
-
-interface ObjectSchemaView {
-  properties: Record<string, JsonSchema>;
-  required: Set<string>;
+interface JsonSchema {
+  type?: string;
+  format?: string;
+  enum?: unknown[];
+  properties?: Record<string, JsonSchema>;
+  required?: string[];
+  items?: JsonSchema;
+  allOf?: JsonSchema[];
 }
 
-function asObjectSchema(schema: unknown): ObjectSchemaView | undefined {
-  if (!schema || typeof schema !== 'object') {
-    return undefined;
-  }
-  const s = schema as JsonSchema;
-  if (s.type === 'object' && s.properties && typeof s.properties === 'object') {
-    const required = new Set(
-      Array.isArray(s.required)
-        ? (s.required as string[]).filter((r) => typeof r === 'string')
-        : [],
-    );
-    return { properties: s.properties as Record<string, JsonSchema>, required };
-  }
-  if (Array.isArray(s.allOf)) {
-    for (const part of s.allOf) {
-      const partSchema = part as JsonSchema;
-      const data = partSchema.properties
-        ? (partSchema.properties as Record<string, JsonSchema>).data
-        : undefined;
-      const fromData = asObjectSchema(data);
-      if (fromData) {
-        return fromData;
-      }
-      const direct = asObjectSchema(part);
-      if (direct) {
-        return direct;
-      }
-    }
-  }
-  return undefined;
-}
-
-function extractRequestSchema(op: Record<string, unknown>): ObjectSchemaView | undefined {
+function extractRequestSchema(op: Record<string, unknown>): JsonSchema | undefined {
   const requestBody = op.requestBody as
-    | { content?: { 'application/json'?: { schema?: unknown } } }
+    | { content?: { 'application/json'?: { schema?: JsonSchema } } }
     | undefined;
-  const bodySchema = requestBody?.content?.['application/json']?.schema;
-  const fromBody = asObjectSchema(bodySchema);
-  if (fromBody) {
-    return fromBody;
+  if (requestBody) {
+    return requestBody.content?.['application/json']?.schema;
   }
 
+  // A GET without query fields may omit parameters or have only path parameters.
+  // Keep the empty object so adding the first required query field is compared.
   const parameters = op.parameters as
-    | { in?: string; name?: string; required?: boolean; schema?: unknown }[]
+    | { in?: string; name?: string; required?: boolean; schema?: JsonSchema }[]
     | undefined;
-  if (!parameters?.length) {
-    return undefined;
-  }
-
-  const properties: Record<string, JsonSchema> = {};
-  const required = new Set<string>();
-  for (const param of parameters) {
+  const properties: Record<string, JsonSchema> = Object.create(null);
+  const required: string[] = [];
+  for (const param of parameters ?? []) {
     if (param.in !== 'query' || !param.name) {
       continue;
     }
-    properties[param.name] = (param.schema ?? { type: 'string' }) as JsonSchema;
+    properties[param.name] = param.schema ?? { type: 'string' };
     if (param.required) {
-      required.add(param.name);
+      required.push(param.name);
     }
   }
-
-  if (Object.keys(properties).length === 0) {
-    return undefined;
-  }
-  return { properties, required };
+  return { type: 'object', properties, required };
 }
 
-function extractResponseDataSchema(op: Record<string, unknown>): ObjectSchemaView | undefined {
+function extractResponseDataSchema(op: Record<string, unknown>): JsonSchema | undefined {
   const responses = op.responses as
-    | Record<string, { content?: { 'application/json'?: { schema?: unknown } } }>
+    | Record<string, { content?: { 'application/json'?: { schema?: JsonSchema } } }>
     | undefined;
   const schema = responses?.['200']?.content?.['application/json']?.schema;
-  const top = asObjectSchema(schema);
-  if (!top) {
-    return undefined;
-  }
+  // Generated operations use allOf with an envelope reference and an inline data schema.
+  // Unwrap only the envelope, even when the payload has its own field named data.
+  const envelope = schema?.allOf?.find((part) => part.properties?.data) ?? schema;
+  return envelope?.properties?.data ?? envelope;
+}
 
-  const dataField = top.properties.data;
-  if (dataField) {
-    const dataSchema = asObjectSchema(dataField);
-    if (dataSchema) {
-      return dataSchema;
-    }
-  }
-
-  return top;
+// Preserve comparison of an inline object wrapped in allOf alongside a reference.
+function inlineSchema(schema: JsonSchema): JsonSchema {
+  if (schema.properties) return schema;
+  return schema.allOf?.find((part) => part.properties) ?? schema;
 }
 
 function schemaTypeKey(schema: JsonSchema): string {
@@ -136,23 +95,62 @@ function sameSchemaType(prevField: JsonSchema, nextField: JsonSchema): boolean {
   return schemaTypeKey(prevField) === schemaTypeKey(nextField);
 }
 
-function compareObjectSchemas(
-  prev: ObjectSchemaView,
-  next: ObjectSchemaView,
-  operationId: string,
-  direction: 'request' | 'response',
-): { breaking: DiffEntry[]; nonBreaking: DiffEntry[] } {
-  const breaking: DiffEntry[] = [];
-  const nonBreaking: DiffEntry[] = [];
+interface SchemaComparison {
+  operationId: string;
+  direction: 'request' | 'response';
+  breaking: DiffEntry[];
+  nonBreaking: DiffEntry[];
+}
+
+function compareSchemas(
+  previousSchema: JsonSchema,
+  currentSchema: JsonSchema,
+  ctx: SchemaComparison,
+  path = '',
+): void {
+  const { operationId, direction, breaking, nonBreaking } = ctx;
+  const prev = inlineSchema(previousSchema);
+  const next = inlineSchema(currentSchema);
+  const location = path || (direction === 'request' ? 'body' : 'data');
+  if (!sameSchemaType(prev, next)) {
+    breaking.push({
+      kind: direction === 'response' ? 'changed-response-type' : 'changed-request-type',
+      message: `${direction} field "${location}" type changed in ${operationId}`,
+      operationId,
+    });
+  }
+
+  const prevEnum = Array.isArray(prev.enum) ? prev.enum : undefined;
+  const nextEnum = Array.isArray(next.enum) ? next.enum : undefined;
+  if (prevEnum && nextEnum && prevEnum !== nextEnum) {
+    const nextEnumSet = new Set(nextEnum);
+    const removed = prevEnum.filter((v) => !nextEnumSet.has(v));
+    if (removed.length > 0) {
+      breaking.push({
+        kind: 'enum-value-removed',
+        message: `Enum values removed from "${location}" in ${operationId}: ${removed.join(', ')}`,
+        operationId,
+      });
+    }
+  }
+
+  if (prev.type === 'array' && next.type === 'array' && prev.items && next.items) {
+    compareSchemas(prev.items, next.items, ctx, `${path}[]`);
+  }
+  if (!prev.properties || !next.properties) return;
+
+  const fieldPath = (name: string) => (path ? `${path}.${name}` : name);
+  const prevRequired = new Set(Array.isArray(prev.required) ? prev.required : []);
+  const nextRequired = new Set(Array.isArray(next.required) ? next.required : []);
 
   for (const [name, prevField] of Object.entries(prev.properties)) {
     const nextField = next.properties[name];
-    if (!nextField) {
+    if (!nextField || !Object.hasOwn(next.properties, name)) {
       const kind = direction === 'response' ? 'removed-response-field' : 'removed-request-field';
       const severity = direction === 'response' ? 'breaking' : 'non-breaking';
       const entry: DiffEntry = {
         kind,
-        message: `${direction} field "${name}" removed from ${operationId}`,
+        message: `${direction} field "${fieldPath(name)}" removed from ${operationId}`,
         operationId,
       };
       if (severity === 'breaking') {
@@ -163,34 +161,14 @@ function compareObjectSchemas(
       continue;
     }
 
-    if (!sameSchemaType(prevField, nextField)) {
-      breaking.push({
-        kind: direction === 'response' ? 'changed-response-type' : 'changed-request-type',
-        message: `${direction} field "${name}" type changed in ${operationId}`,
-        operationId,
-      });
-    }
-
-    const prevEnum = Array.isArray(prevField.enum) ? (prevField.enum as unknown[]) : undefined;
-    const nextEnum = Array.isArray(nextField.enum) ? (nextField.enum as unknown[]) : undefined;
-    if (prevEnum && nextEnum && prevEnum !== nextEnum) {
-      const nextEnumSet = new Set(nextEnum);
-      const removed = prevEnum.filter((v) => !nextEnumSet.has(v));
-      if (removed.length > 0) {
-        breaking.push({
-          kind: 'enum-value-removed',
-          message: `Enum values removed from "${name}" in ${operationId}: ${removed.join(', ')}`,
-          operationId,
-        });
-      }
-    }
+    compareSchemas(prevField, nextField, ctx, fieldPath(name));
   }
 
   for (const name of Object.keys(next.properties)) {
-    if (prev.properties[name]) {
+    if (Object.hasOwn(prev.properties, name)) {
       continue;
     }
-    const isRequired = next.required.has(name);
+    const isRequired = nextRequired.has(name);
     const kind =
       direction === 'response'
         ? isRequired
@@ -201,7 +179,7 @@ function compareObjectSchemas(
           : 'added-optional-input';
     const entry: DiffEntry = {
       kind,
-      message: `${direction} field "${name}" added to ${operationId}${isRequired ? ' (required)' : ''}`,
+      message: `${direction} field "${fieldPath(name)}" added to ${operationId}${isRequired ? ' (required)' : ''}`,
       operationId,
     };
     if (direction === 'request' && isRequired) {
@@ -211,14 +189,14 @@ function compareObjectSchemas(
     }
   }
 
-  for (const name of next.required) {
-    if (!prev.required.has(name) && prev.properties[name]) {
+  for (const name of nextRequired) {
+    if (!prevRequired.has(name) && Object.hasOwn(prev.properties, name)) {
       const entry: DiffEntry = {
         kind:
           direction === 'response'
             ? 'response-field-became-required'
             : 'request-field-became-required',
-        message: `${direction} field "${name}" became required in ${operationId}`,
+        message: `${direction} field "${fieldPath(name)}" became required in ${operationId}`,
         operationId,
       };
       if (direction === 'request') {
@@ -228,11 +206,9 @@ function compareObjectSchemas(
       }
     }
   }
-
-  return { breaking, nonBreaking };
 }
 
-function extractRequiredScopes(op: Record<string, unknown>): Set<string> {
+function extractRequiredScopes(op: Record<string, unknown>): string[] {
   const scopes = new Set<string>();
   const security = op.security as Record<string, string[]>[] | undefined;
   if (security) {
@@ -250,7 +226,7 @@ function extractRequiredScopes(op: Record<string, unknown>): Set<string> {
       scopes.add(scope);
     }
   }
-  return scopes;
+  return [...scopes];
 }
 
 function errorResponseShape(op: Record<string, unknown>): string {
@@ -270,23 +246,29 @@ export function diffOperationSchemas(
   const prevRequest = extractRequestSchema(prevOp);
   const nextRequest = extractRequestSchema(nextOp);
   if (prevRequest && nextRequest) {
-    const requestDiff = compareObjectSchemas(prevRequest, nextRequest, operationId, 'request');
-    breaking.push(...requestDiff.breaking);
-    nonBreaking.push(...requestDiff.nonBreaking);
+    compareSchemas(prevRequest, nextRequest, {
+      operationId,
+      direction: 'request',
+      breaking,
+      nonBreaking,
+    });
   }
 
   const prevResponse = extractResponseDataSchema(prevOp);
   const nextResponse = extractResponseDataSchema(nextOp);
   if (prevResponse && nextResponse) {
-    const responseDiff = compareObjectSchemas(prevResponse, nextResponse, operationId, 'response');
-    breaking.push(...responseDiff.breaking);
-    nonBreaking.push(...responseDiff.nonBreaking);
+    compareSchemas(prevResponse, nextResponse, {
+      operationId,
+      direction: 'response',
+      breaking,
+      nonBreaking,
+    });
   }
 
   const prevScopes = extractRequiredScopes(prevOp);
   const nextScopes = extractRequiredScopes(nextOp);
   for (const scope of nextScopes) {
-    if (!prevScopes.has(scope)) {
+    if (!prevScopes.includes(scope)) {
       breaking.push({
         kind: 'tightened-scopes',
         message: `Scope "${scope}" added to ${operationId}`,

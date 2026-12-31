@@ -116,6 +116,7 @@ export class LiveKitTransportProvider implements LiveKitTransportProviderContrac
   private activeConnection?: {
     room: Room;
     audioSource: AudioSource;
+    outputAudioFormat: string;
     localTrack: LocalAudioTrack;
     dataTopic: string;
     onAudio?: (audio: Uint8Array) => Promise<void> | void;
@@ -131,13 +132,22 @@ export class LiveKitTransportProvider implements LiveKitTransportProviderContrac
     const sessionId =
       args.sessionId ?? `livekit:${args.voiceName}:${args.userId ?? 'anonymous'}:${randomUUID()}`;
     const serializedMetadata = serializeMetadata(args.metadata);
+    // Match the worker's metadata-first lookup without shadowing app mappings.
+    const attributes = sanitizeAttributes(args.attributes) ?? {};
+    const defaults = { sessionId, userId: args.userId, tenantId: args.tenantId };
+    for (const [key, value] of Object.entries(defaults)) {
+      const mapped = args.metadata?.[key];
+      if (value && !attributes[key] && !(typeof mapped === 'string' && mapped.length > 0)) {
+        attributes[key] = value;
+      }
+    }
     const metadata = await this.createSessionMetadata(args.voiceName, args.userId, {
       room: args.roomName,
       tenantId: args.tenantId,
       identity: args.identity,
       ttlSeconds: args.tokenTtlSeconds,
       metadata: serializedMetadata,
-      attributes: args.attributes,
+      attributes,
       sessionId,
       agentName: args.voiceName,
       agentMetadata: serializedMetadata,
@@ -168,12 +178,13 @@ export class LiveKitTransportProvider implements LiveKitTransportProviderContrac
       attributes: args.attributes,
     });
 
+    const outputAudioFormat = args.outputAudioFormat ?? metadata.audioFormat;
     const room = new Room();
     let audioSource: AudioSource | undefined;
     let localTrack: LocalAudioTrack | undefined;
     try {
       await room.connect(metadata.url, metadata.token);
-      audioSource = createAudioSource(metadata.audioFormat);
+      audioSource = createAudioSource(outputAudioFormat);
       localTrack = LocalAudioTrack.createAudioTrack(metadata.audioTrackName, audioSource);
       const publishOptions = new TrackPublishOptions();
       await room.localParticipant?.publishTrack(localTrack, publishOptions);
@@ -185,6 +196,7 @@ export class LiveKitTransportProvider implements LiveKitTransportProviderContrac
     const activeConnection = {
       room,
       audioSource,
+      outputAudioFormat,
       localTrack,
       dataTopic: args.dataTopic ?? DEFAULT_DATA_TOPIC,
       onAudio: args.onAudio,
@@ -267,7 +279,7 @@ export class LiveKitTransportProvider implements LiveKitTransportProviderContrac
       this.pcmPublisher?.reset();
       this.pcmConnection = connection;
       this.pcmPublisher = createPcmAudioPublisher(
-        parsePcmFormat(this.voiceSlice.audioFormat),
+        parsePcmFormat(connection.outputAudioFormat ?? this.voiceSlice.audioFormat),
         (frame) => connection.audioSource.captureFrame(frame),
       );
     }

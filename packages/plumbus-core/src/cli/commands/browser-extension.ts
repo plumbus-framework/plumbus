@@ -291,7 +291,9 @@ export function registerBrowserExtensionCommand(program: Command): void {
 
       const plumbusCache = resolvePath('.plumbus/generated/browser-extension');
       if (path.resolve(plumbusCache) !== path.resolve(outputRoot)) {
-        writeGeneratedFiles(plumbusCache, [clientFile]);
+        // The cache is also type-checked in apps that include .plumbus/generated.
+        const clientAuth = shellFiles.find((file) => file.path === 'src/client/auth.ts');
+        writeGeneratedFiles(plumbusCache, clientAuth ? [clientFile, clientAuth] : [clientFile]);
       }
 
       const warnings: string[] = [];

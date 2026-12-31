@@ -95,7 +95,7 @@ Plumbus implements a subset of the MCP spec. The matrix documents what is suppor
 | Tools — `tools/call` | Supported | Runs through the standard `executeCapability` pipeline; keyed calls to idempotent tools go through `executeIdempotent` (key in `_meta["dev.plumbus/idempotency-key"]` or the injected `idempotencyKey` argument). |
 | Observability — `onMcpToolCall` | Supported | Optional `McpServerConfig` hook after each `tools/call` (inline and task paths). See [transports.md → Per-tool-call observability](./transports.md#per-tool-call-observability--onmcptoolcall). |
 | Tasks — `tools/call` with task metadata | Supported | No separate `tasks/call` RPC — same `tools/call` with `_meta.taskMetadata` ({} is enough). `kind: 'job'` capabilities return a task instead of an inline result. |
-| Tasks — `tasks/get` / `tasks/result` / `tasks/cancel` / `tasks/list` | Supported | Persisted in the `mcp_task` entity. |
+| Tasks — `tasks/get` / `tasks/result` / `tasks/cancel` / `tasks/list` | Supported | Persisted in the `mcp_task` entity. [Cancellation](./tasks-and-jobs.md#cancellation) requires a local handler. |
 | `notifications/progress` | Supported (in-process path) | Emitted when a job handler calls `ctx.progress.report(...)` on the **in-process** task path. On the queued-worker path (`jobQueue`/Redis + `plumbus worker`), `ctx.progress` is undefined and no progress notifications are emitted — clients poll `tasks/get`. |
 | `notifications/tasks/status` | Supported (in-process path) | Emitted on task state transitions for in-process tasks. **Not emitted** for queued-worker jobs — poll `tasks/get` instead. |
 | Resources — `resources/list` / `resources/read` | Deferred | Plumbus entities and translations would map here. |

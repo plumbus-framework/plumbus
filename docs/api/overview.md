@@ -176,7 +176,7 @@ sequenceDiagram
   participant C as Partner or browser client
   participant R as registerApiRoutes
   participant A as requestAuthenticator / authAdapter
-  participant E as executeCapability
+  participant E as Core execution
 
   C->>R: HTTP request (cookie and/or Bearer)
   R->>A: authenticate (session composite or JWT adapter)
@@ -199,18 +199,24 @@ sequenceDiagram
   alt access denied
     R-->>C: 403 forbidden
   end
-  R->>R: merge path params + body/query
-  alt test intent requested
-    R->>R: Zod parse (400 validation_failed on error)
+  R->>R: Merge path params with body or query and parse once
+  alt invalid input
+    R-->>C: 400 validation_failed (no capability audit)
+  else unsupported test intent
+    R-->>C: 400 test_intent_not_supported or 401 unauthenticated
+  else supported test intent
     R->>R: validate-only or safe-reply fixture
     R-->>C: 200 test envelope (no handler)
-  else idempotency key sent (or required)
-    R->>E: executeIdempotent: Zod parse → claim / replay / wait
-    R->>E: executeCapability (first claim only; invalid input records failure audit)
-    R-->>C: 200 success envelope or mapped error (400 validation_failed on invalid input)
-  else normal path
-    R->>E: executeCapability (Zod parse → handler → audit)
-    R-->>C: 200 { ok, data } or mapped error (400 validation_failed on invalid input)
+  else required key missing
+    R-->>C: 400 validation_failed
+  else required key from anonymous caller
+    R-->>C: 401 unauthenticated
+  else live request with an applicable key
+    R->>E: executeIdempotent with parsed input (claim, replay or wait)
+    R-->>C: 200 success envelope or mapped error
+  else other live request
+    R->>E: executeCapability with parsed input
+    R-->>C: 200 success envelope or mapped error
   end
 ```
 
@@ -220,7 +226,7 @@ Key points:
 - **Scopes before access** — OAuth-style scope checks run before `evaluateAccess` (roles, tenant).
 - **Test intent short-circuits** — when `X-Plumbus-Intent: test` is present and the endpoint supports it, the handler never runs.
 - **Idempotency wraps execution** — keyed requests run through core `executeIdempotent` (shared with MCP and `ctx.capabilities.invoke`); a key demands an identifiable principal: on a route that requires a key, anonymous callers get `401` before the store is consulted; where the key is optional, an anonymous caller's key is ignored and the call runs normally. A `required: false` route ignores keys entirely unless the capability declares an `idempotency` policy. See [Idempotency](../core-concepts/idempotency.md).
-- **Same handler and validation pipeline** — live partner API routes delegate input validation to `executeCapability` / `executeIdempotent` with a fresh `ExecutionContext`, so transforming schemas run once and malformed live requests follow the standard core execution pipeline (including recording a `failure` audit row, matching MCP and in-process calls).
+- **Input validation** — after access checks, the partner route parses the merged input with the capability's schema. Invalid input never reaches core execution or the idempotency store. For valid live requests, core reuses the parsed result so transforms and defaults run once.
 
 Full details: [exposure-model](./exposure-model.md) (auth, idempotency), [test-intent](./test-intent.md), [structure-policy](./structure-policy.md) (tenant routing).
 

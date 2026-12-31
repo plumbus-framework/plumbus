@@ -19,6 +19,14 @@ const CALLER_FACING_CODES = new Set<string>([
   'unauthorized',
 ]);
 
+/** Keep auto, confirmed and directly invoked tool events on the same public vocabulary. */
+export function clientToolFailure(ctx: ExecutionContext, error: { code: string }, where: string) {
+  return {
+    code: error.code === 'forbidden' ? 'chat.tool_access_denied' : 'chat.tool_failed',
+    message: clientSafeErrorMessage(ctx, error, where),
+  };
+}
+
 /**
  * Turn an error caught inside the turn pipeline into the message a client may
  * see. Raw `err.message` from providers, databases or app code can carry vendor

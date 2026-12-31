@@ -10,7 +10,7 @@ export function generateInvoke(): GeneratedFile {
 export const INVOKE_MESSAGE_TYPE = '${INVOKE_MESSAGE_TYPE}';
 
 export type InvokeResponse<T = unknown> =
-  | { ok: true; data: T }
+  | { ok: true; data: T extends void ? null : T }
   | {
       ok: false;
       error: { code: string; message: string; status?: number };

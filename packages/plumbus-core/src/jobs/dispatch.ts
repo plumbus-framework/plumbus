@@ -4,6 +4,7 @@ import { evaluateAccess } from '../execution/authorization.js';
 import type { CapabilityContract } from '../types/capability.js';
 import type { EventQueue } from '../events/queue.js';
 import type { AuthContext } from '../types/security.js';
+import { prepareJobInput } from './job-input.js';
 import { createJobService } from './service.js';
 import { JobExecutionSource } from './schema.js';
 import { jobEventType, type JobQueuePayload } from './types.js';
@@ -25,7 +26,6 @@ export async function dispatchQueuedJob(options: DispatchJobOptions): Promise<st
     db,
     jobQueue,
     capability,
-    input,
     auth,
     jobId = crypto.randomUUID(),
     source = JobExecutionSource.Http,
@@ -46,6 +46,7 @@ export async function dispatchQueuedJob(options: DispatchJobOptions): Promise<st
     });
   }
 
+  const { inputJson: input } = prepareJobInput(capability.input, options.input);
   const jobs = createJobService(db);
   await jobs.create({
     id: jobId,

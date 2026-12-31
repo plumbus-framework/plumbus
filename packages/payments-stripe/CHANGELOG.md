@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Checkout retries reuse the saved deadline. Retried invoices reconcile existing draft items before finalization and report `stripe_invoice_draft_mismatch` when the draft differs from the request.
+
 ## 0.3.3 — 2026-12-30
 
 ### Changed

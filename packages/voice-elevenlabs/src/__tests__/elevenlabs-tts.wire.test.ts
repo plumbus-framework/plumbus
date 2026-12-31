@@ -69,6 +69,7 @@ function createElevenProvider(
     model: string;
     voiceId: string;
     locale: string;
+    options?: Record<string, unknown>;
   },
 ) {
   const registry = createProviderRegistry({
@@ -123,6 +124,7 @@ describe('ElevenLabs TTS via @elevenlabs/elevenlabs-js SDK', () => {
     expect(captured.streams[0]?.request.modelId).toBe('eleven_v3');
     expect(captured.streams[0]?.request.languageCode).toBe('heb');
     expect(captured.streams[0]?.request.voiceSettings).toBeUndefined();
+    expect(captured.streams[0]?.request.outputFormat).toBe('mp3_44100_128');
   });
 
   it('streams flash with voiceSettings from mapDeliveryTone', async () => {
@@ -131,6 +133,7 @@ describe('ElevenLabs TTS via @elevenlabs/elevenlabs-js SDK', () => {
       model: 'eleven_flash_v2_5',
       voiceId: 'voice-flash',
       locale: 'en-US',
+      options: { outputFormat: 'pcm_24000' },
     });
 
     const tone = provider.mapDeliveryTone({
@@ -146,6 +149,7 @@ describe('ElevenLabs TTS via @elevenlabs/elevenlabs-js SDK', () => {
     expect(captured.streams[0]?.request).toMatchObject({
       text: 'Hello',
       modelId: 'eleven_flash_v2_5',
+      outputFormat: 'pcm_24000',
       languageCode: 'eng',
       voiceSettings: {
         speed: 1.15,

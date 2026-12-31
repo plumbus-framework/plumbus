@@ -457,7 +457,34 @@ describe('runToolPhase', () => {
     expect(failed?.type).toBe('tool.failed');
     if (failed?.type === 'tool.failed') {
       expect(failed.code).toBe('chat.tool_access_denied');
+      expect(failed.message).toBe('Access denied');
     }
+  });
+
+  it('masks internal capability errors in auto tool failures', async () => {
+    const cap = makeCap('readThing', {
+      handler: async (ctx) => {
+        throw ctx.errors.internal('private database details');
+      },
+    });
+    const { ai } = createScriptedAI([toolCallsResult([parsedCall('tc-1', 'readThing', {})])]);
+    const ctx = ctxWithCaps([cap], { ai, auth: { roles: ['user'] } });
+    const events: ChatEvent[] = [];
+    const result = await runToolPhase({
+      ctx,
+      chatName: 'test',
+      boundTools: bindChatCapabilityTools(ctx, ['readThing'], { maxTools: 32 }),
+      systemPrompt: 'sys',
+      userMessage: 'hello',
+      history: [],
+      maxToolRounds: 1,
+      emit: (evt) => events.push(evt),
+    });
+    expect(events.find((evt) => evt.type === 'tool.failed')).toMatchObject({
+      code: 'chat.tool_failed',
+      message: 'The chat turn could not be completed',
+    });
+    expect(JSON.stringify([events, result])).not.toContain('private database details');
   });
 
   it('sets roundLimitReached true when the model keeps calling tools past maxToolRounds', async () => {

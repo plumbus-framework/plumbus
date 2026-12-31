@@ -407,6 +407,11 @@ describe('chat bounded DB queries', () => {
       'expiresAt',
     ]);
     expect(updateWhereSpy).toHaveBeenCalledTimes(50);
+    expect(updateWhereSpy).toHaveBeenCalledWith(
+      'expired-0',
+      { status: 'pending' },
+      { status: 'expired' },
+    );
     expect(updateSpy).not.toHaveBeenCalled();
     // Bounded concurrency runs multiple conditional updates concurrently (up to 16), never 1-by-1 serially.
     expect(maxConcurrent).toBeGreaterThan(1);

@@ -1,5 +1,5 @@
 import type { ExecutionContext } from '@plumbus/core';
-import { chatPendingActionRepo, chatTurnRepo } from '../internal/chat-repos.js';
+import { storedPendingActionRepo, chatTurnRepo } from '../internal/chat-repos.js';
 import { runWithConcurrency } from '../internal/concurrency.js';
 import type { ChatBudget } from '../types/budget.js';
 import type { ChatSessionRow, ChatTurnRow } from '../types/session.js';
@@ -281,7 +281,7 @@ export const dbChatSessionStore: ChatSessionStore = Object.freeze({
     ctx: ExecutionContext,
     args: { sessionId: string; now: Date },
   ): Promise<number> {
-    const repo = chatPendingActionRepo(ctx);
+    const repo = storedPendingActionRepo(ctx);
     const rows =
       typeof repo.findManyFields === 'function'
         ? await repo.findManyFields({ sessionId: args.sessionId, status: 'pending' }, [

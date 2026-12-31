@@ -2,6 +2,8 @@ import { PgDialect } from 'drizzle-orm/pg-core';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { defineFlow } from '../../define/defineFlow.js';
+import { simulateFlow } from '../../testing/index.js';
+import { evaluateFlowCondition } from '../evaluate-condition.js';
 import { FlowStepAbandonedError, LeaseLostError } from '../../errors/index.js';
 import { FlowStepType } from '../../types/enums.js';
 import { createFlowEngine } from '../engine.js';
@@ -148,6 +150,70 @@ function makeStepDeps(succeeds = true) {
 }
 
 describe('FlowEngine', () => {
+  it.each([
+    ['success', ['createShipment', 'skipCancellation']],
+    ['failed', ['cancelOrder']],
+  ] as const)('routes %s to exactly one order action in the engine and simulator', async (paymentStatus, actions) => {
+    const expected = [
+      'validateOrder',
+      'processPayment',
+      'checkPayment',
+      ...actions,
+      'notifyAll',
+      'sendEmail',
+      'sendSms',
+      'updateDashboard',
+    ];
+    const flow = defineFlow({
+      name: 'order',
+      domain: 'orders',
+      input: z.object({}),
+      steps: [
+        { name: 'validateOrder', type: 'capability' },
+        { name: 'processPayment', type: 'capability' },
+        {
+          name: 'checkPayment',
+          type: 'conditional',
+          if: "state.paymentStatus === 'success'",
+          then: 'createShipment',
+          else: 'cancelOrder',
+        },
+        { name: 'createShipment', type: 'capability' },
+        { name: 'skipCancellation', type: 'conditional', if: 'true', then: 'notifyAll' },
+        { name: 'cancelOrder', type: 'capability' },
+        {
+          name: 'notifyAll',
+          type: 'parallel',
+          branches: ['sendEmail', 'sendSms', 'updateDashboard'],
+        },
+        { name: 'sendEmail', type: 'capability' },
+        { name: 'sendSms', type: 'eventEmit', event: 'order.sms' },
+        { name: 'updateDashboard', type: 'capability' },
+      ],
+    });
+    const registry = new FlowRegistry();
+    registry.register(flow);
+    const db = mockDb();
+    const stepDeps = {
+      async executeCapability(name: string) {
+        return { success: true, data: name === 'processPayment' ? { paymentStatus } : {} };
+      },
+      evaluateCondition: evaluateFlowCondition,
+    };
+    const engine = createFlowEngine({ db, registry, stepDeps });
+    const { id } = await engine.start(flow.name, {}, makeAuth());
+    for (let i = 0; i < flow.steps.length; i++) {
+      if ((await engine.runNext(id, makeCtx())).status !== 'running') break;
+    }
+    expect(db._rows.get(id).status).toBe('completed');
+    expect(db._rows.get(id).stepHistory.map((entry: { step: string }) => entry.step)).toEqual(
+      expected,
+    );
+    const result = await simulateFlow(flow, {}, { stepDeps });
+    expect(result.status).toBe('completed');
+    expect(result.history.map((entry) => entry.step)).toEqual(expected);
+  });
+
   it('starts a flow and creates execution record', async () => {
     const registry = new FlowRegistry();
     registry.register(makeTestFlow());

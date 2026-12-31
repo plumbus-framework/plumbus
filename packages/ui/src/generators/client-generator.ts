@@ -407,6 +407,17 @@ export type ${pascal}Output = ${outputType};`;
 
 // ── Client Function Generator ──
 
+// Node's fetch types return unknown for response.json(), including failed requests.
+const readErrorBody = `type ErrorBody = { message?: string; code?: string; metadata?: Record<string, unknown> };
+    const body = (await response.json().catch(() => ({}))) as ErrorBody & { error?: ErrorBody };
+    const err = body.error ?? body;`;
+
+// A job can run inline (200) or be queued (202). Its Output alias describes the handler only.
+function clientResultType(cap: CapabilityContract): string {
+  const output = `${toPascalCase(cap.name)}Output`;
+  return cap.kind === 'job' ? `${output} | { jobId: string; status: "accepted" }` : output;
+}
+
 // A GET can start before a POST or while it is running. Invalidate both groups,
 // including when the POST fails or its response body cannot be read.
 function mutationRequest(request: string, config?: ClientGeneratorConfig): string {
@@ -427,6 +438,7 @@ export function generateTypedClient(
   const fnName = toCamelCase(cap.name);
   const pascal = toPascalCase(cap.name);
   const method = httpMethod(cap.kind);
+  const resultType = clientResultType(cap);
   const urlPath = capabilityPath(cap.domain, cap.name);
   const base = config?.baseUrl ?? '';
 
@@ -452,22 +464,22 @@ export function generateTypedClient(
     signal: options?.signal,
   });
   if (!response.ok) {
-    const body = await response.json().catch(() => ({}));
-    const err = body.error ?? body;
+    ${readErrorBody}
     throw Object.assign(new Error(err.message ?? \`Request failed: \${response.status}\`), {
       status: response.status,
       code: err.code,
       metadata: err.metadata,
     });
   }
-  return await response.json() as ${pascal}Output;`;
+  const { data } = (await response.json()) as { data: ${resultType} };
+  return data;`;
 
   if (method === 'GET' && hasSharedQueries(config)) {
     return `${jsdoc}export async function ${fnName}(
   input: ${pascal}Input,
   options?: { headers?: Record<string, string>; signal?: AbortSignal },
-): Promise<${pascal}Output> {${queryParams}
-  const run = async (): Promise<${pascal}Output> => {
+): Promise<${resultType}> {${queryParams}
+  const run = async (): Promise<${resultType}> => {
     ${request.replace(/\n/g, '\n  ')}
   };
   // A call with its own AbortSignal is never shared: aborting it must not abort others.
@@ -479,7 +491,7 @@ export function generateTypedClient(
   return `${jsdoc}export async function ${fnName}(
   input: ${pascal}Input,
   options?: { headers?: Record<string, string>; signal?: AbortSignal },
-): Promise<${pascal}Output> {${queryParams}
+): Promise<${resultType}> {${queryParams}
   ${method === 'GET' ? request : mutationRequest(request, config)}
 }`;
 }
@@ -542,7 +554,7 @@ export function generateMutationHook(
   return `${jsdoc}export function ${hookName}(options?: { onError?: (err: Error) => void }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<Error | null>(null);
-  const [data, setData] = useState<${pascal}Output | null>(null);
+  const [data, setData] = useState<${clientResultType(cap)} | null>(null);
   const onErrorRef = useRef(options?.onError);
   onErrorRef.current = options?.onError;
 
@@ -602,8 +614,7 @@ export function generateFlowTrigger(
     body: JSON.stringify(input),
   });
   if (!response.ok) {
-    const body = await response.json().catch(() => ({}));
-    const err = body.error ?? body;
+    ${readErrorBody}
     throw Object.assign(new Error(err.message ?? \`Flow start failed: \${response.status}\`), {
       status: response.status,
       code: err.code,
@@ -649,9 +660,10 @@ export function generateClientModule(
     '',
     generateErrorTypes(),
     '',
-    ...(capabilities.length || flows.length ? [generateClientFetchHelpers(config)] : []),
-    '',
   ];
+  if (capabilities.length || flows.length) {
+    lines.push(generateClientFetchHelpers(config), '');
+  }
 
   // Type definitions
   for (const cap of capabilities) {

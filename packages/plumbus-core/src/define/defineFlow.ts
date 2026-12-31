@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { resolveRetryPolicy } from '../config/index.js';
-import { validateSchedule } from '../flows/index.js';
+import { validateFlowSteps, validateSchedule } from '../flows/index.js';
 import { deepFreeze } from '../types/deep-freeze.js';
 import type {
   FlowDefinition,
@@ -58,6 +58,7 @@ export function defineFlow<TInput extends z.ZodTypeAny, TState extends z.ZodType
     });
   }
 
+  validateFlowSteps(config);
   if (config.schedule) validateSchedule(config.schedule, config.name);
   if (config.retry) {
     if (config.retry.attempts !== undefined && config.retry.maxAttempts !== undefined)

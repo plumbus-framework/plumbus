@@ -84,6 +84,7 @@ import { EventRegistry } from '../../events/registry.js';
 import { CapabilityRegistry } from '../../execution/capability-registry.js';
 import { createFlowEngine } from '../../flows/engine.js';
 import { FlowRegistry } from '../../flows/registry.js';
+import { createInMemoryIdempotencyStore } from '../../idempotency/index.js';
 import { buildStepDeps } from '../../runtime/bootstrap.js';
 import { registerCapabilityConsumers } from '../../runtime/register-consumers.js';
 import { createTestContext } from '../../testing/context.js';
@@ -389,6 +390,32 @@ describe('Worker Bootstrap', () => {
     });
   });
 
+  it.each([
+    true,
+    false,
+  ])('wires the store into flow contexts (full wiring %s) and consumers', (full) => {
+    const idempotencyStore = createInMemoryIdempotencyStore();
+    createWorkerPool(
+      makePoolConfig({
+        capabilities: new CapabilityRegistry(),
+        ...(full ? { entities: new EntityRegistry(), eventRegistry: new EventRegistry() } : {}),
+        idempotencyStore,
+      }),
+    );
+    const context = vi
+      .mocked(createFlowEngine)
+      .mock.calls[0]?.[0].createContext?.(
+        { userId: 'u1', roles: [], scopes: [], provider: 'test' },
+        { correlationId: 'c1', flowId: 'f1' },
+      );
+    expect(context?.__runtime?.idempotencyStore).toBe(idempotencyStore);
+    if (full) {
+      expect(vi.mocked(registerCapabilityConsumers).mock.calls[0]?.[0].idempotencyStore).toBe(
+        idempotencyStore,
+      );
+    }
+  });
+
   describe('lease-column preflight', () => {
     it('rethrows a friendly error when flow_executions is missing lease columns', async () => {
       const undefinedColumnError = Object.assign(
@@ -447,7 +474,42 @@ describe('Worker Bootstrap', () => {
       expect(matched[0]?.id).toBe('plumbus:flow-trigger');
     });
 
-    it('does not register a trigger consumer when no flows have event triggers', () => {
+    it('routes a wait-only event once to tenant-scoped resume without starting a flow', async () => {
+      const consumers = new ConsumerRegistry();
+      const flows = new FlowRegistry();
+      flows.register({
+        name: 'approval',
+        domain: 'test',
+        input: z.object({}),
+        steps: [
+          { name: 'first', type: 'wait', event: 'test.approved' },
+          { name: 'second', type: 'wait', event: 'test.approved' },
+          { name: 'notify', type: 'eventEmit', event: 'test.done' },
+        ],
+      });
+      createWorkerPool(makePoolConfig({ consumers, flows }));
+      expect(consumers.getConsumers('test.done')).toHaveLength(0);
+      const matched = consumers.getConsumers('test.approved');
+      expect(matched).toHaveLength(1);
+      await matched[0]?.handler({
+        id: 'e1',
+        eventType: 'test.approved',
+        version: '1',
+        actor: 'u1',
+        tenantId: 't1',
+        correlationId: 'c1',
+        occurredAt: new Date(),
+        payload: { approved: true },
+      });
+      expect(mockFlowEngine.resumeWaitingByEvent).toHaveBeenCalledExactlyOnceWith(
+        'test.approved',
+        { approved: true },
+        { tenantId: 't1' },
+      );
+      expect(mockFlowEngine.start).not.toHaveBeenCalled();
+    });
+
+    it('skips the flow consumer when there are no triggers or waits', () => {
       const consumers = new ConsumerRegistry();
       const flows = new FlowRegistry();
 

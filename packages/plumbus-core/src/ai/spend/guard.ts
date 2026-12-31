@@ -1,6 +1,7 @@
 import type { DecisionProviderAdapter } from '@plumbus/ai-decision/types';
 import { AIBudgetExceededError } from '../../errors/index.js';
 import { normalizeCost, validateTokenUsage } from '../usage-validation.js';
+import { firstModel } from '../model-name.js';
 import { estimateModelCost } from '../model-pricing.js';
 import {
   type AIProviderAdapter,
@@ -216,11 +217,12 @@ export function withSpendLimits(
   const callFor = (model: string | undefined): AISpendCall => ({
     ...identity,
     provider: adapter.name,
-    model: model ?? defaultModel ?? '',
+    model: firstModel(model, defaultModel, adapter.defaultModel) ?? '',
   });
 
   function prepare(request: ProviderRequest): { guarded: GuardedCall; request: ProviderRequest } {
     const call = callFor(request.model);
+    if (!call.model) refuse('hard spending limits require a model with a known price', call);
     // An adapter treats 0 as "no limit".
     const maxTokens = request.maxTokens || limiter.defaultMaxOutputTokens;
     if (!maxTokens) {
@@ -293,7 +295,7 @@ export function withSpendLimits(
         ...identity,
         operation: 'embed',
         provider: adapter.name,
-        model: original.model ?? adapter.defaultEmbeddingModel ?? '',
+        model: firstModel(original.model, adapter.defaultEmbeddingModel) ?? '',
       };
       const inputTokens = utf8Bytes(original.texts) + INPUT_OVERHEAD_TOKENS;
       const guarded = new GuardedCall(
@@ -305,7 +307,7 @@ export function withSpendLimits(
       try {
         const response = await adapter.embed({
           ...original,
-          model: call.model,
+          model: call.model || undefined,
           onRetry: guarded.onRetry,
         });
         const { totalTokens } = response.usage;

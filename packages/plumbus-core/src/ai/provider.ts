@@ -2,6 +2,7 @@
 // Abstract interface for AI provider adapters (OpenAI, Anthropic, etc.)
 
 import { createRequire } from 'node:module';
+import { z } from 'zod';
 import type { AIProviderSlotConfig } from '../types/config.js';
 import type { AIReasoningConfig, ReasoningEffort, ReasoningLevel } from '../types/prompt.js';
 import {
@@ -406,13 +407,20 @@ export interface AIProviderAdapter {
    */
   readonly reportsRetries?: boolean;
 
+  /** Model used for completions and streams when the request names none. */
+  readonly defaultModel?: string;
+
   /** The model `embed` uses when the request names none. Hard spending limits price it. */
   readonly defaultEmbeddingModel?: string;
 
   /** Send a completion request */
   complete(request: ProviderRequest): Promise<ProviderResponse>;
 
-  /** Stream a completion request, yielding incremental events */
+  /**
+   * Yield { type: 'done' } on confirmed completion, even for plain text.
+   * Usage can follow it. Ending without a completion or error event causes
+   * streamGenerate() to throw AIIncompleteOutputError.
+   */
   stream(request: ProviderRequest): AsyncIterable<ProviderStreamEvent>;
 
   /** Generate embeddings for texts */
@@ -1377,7 +1385,7 @@ async function completeOpenAIResponses(args: {
   const output = data.output ?? [];
   const extracted = extractOpenAIResponsesContent(output);
   const content = extracted.content || data.output_text || '';
-  const responseModel = data.model ?? model;
+  const responseModel = data.model?.trim() || model;
 
   if (data.status === 'failed' || data.error) {
     throw new ProviderAPIError({
@@ -1497,14 +1505,15 @@ export interface OpenAIAdapterConfig {
 }
 
 export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdapter {
-  const defaultModel = config.model ?? 'gpt-4o';
-  const defaultEmbeddingModel = config.embeddingModel ?? 'text-embedding-3-small';
+  const defaultModel = config.model?.trim() || 'gpt-4o';
+  const defaultEmbeddingModel = config.embeddingModel?.trim() || 'text-embedding-3-small';
   const baseUrl = config.baseUrl ?? 'https://api.openai.com/v1';
   const defaultTimeout = config.requestTimeout ?? 120_000;
 
   return {
     name: 'openai',
     reportsRetries: true,
+    defaultModel,
     defaultEmbeddingModel,
     capabilities: {
       tools: true,
@@ -1519,7 +1528,7 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
     },
 
     async complete(request: ProviderRequest): Promise<ProviderResponse> {
-      const model = request.model ?? defaultModel;
+      const model = request.model?.trim() || defaultModel;
       if (shouldUseOpenAIResponses(request, model)) {
         return completeOpenAIResponses({
           request,
@@ -1615,11 +1624,12 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
       const choice = data.choices[0];
       if (!choice) throw new Error('OpenAI returned no choices');
       const usage = openAIUsageToTokenUsage(data.usage, model);
+      const responseModel = data.model?.trim() || model;
       const content = extractOpenAIMessageContent(choice.message);
       if (choice.message.refusal) {
         throw new AIRefusalError({
           provider: 'openai',
-          model: data.model,
+          model: responseModel,
           refusalText: choice.message.refusal,
           usage,
         });
@@ -1627,7 +1637,7 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
       if (request.tools && request.tools.length > 0 && choice.finish_reason === 'tool_calls') {
         return {
           content,
-          model: data.model,
+          model: responseModel,
           usage,
           finishReason: 'tool_calls',
           toolCalls: parseOpenAIToolCalls(choice.message.tool_calls),
@@ -1643,7 +1653,7 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
       ) {
         throw new AIIncompleteOutputError({
           provider: 'openai',
-          model: data.model,
+          model: responseModel,
           partialText: content,
           usage,
           finishReason: choice.finish_reason,
@@ -1654,14 +1664,14 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
       }
       return {
         content,
-        model: data.model,
+        model: responseModel,
         usage,
         finishReason: choice.finish_reason,
       };
     },
 
     async *stream(request: ProviderRequest): AsyncIterable<ProviderStreamEvent> {
-      const model = request.model ?? defaultModel;
+      const model = request.model?.trim() || defaultModel;
       const messages: Array<{ role: string; content: string }> = [];
       if (request.system) {
         messages.push({ role: 'system', content: request.system });
@@ -1725,7 +1735,7 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
 
     async embed(request: EmbeddingRequest): Promise<EmbeddingResponse> {
       const body = {
-        model: request.model ?? defaultEmbeddingModel,
+        model: request.model?.trim() || defaultEmbeddingModel,
         input: request.texts,
       };
 
@@ -1753,11 +1763,12 @@ export function createOpenAIAdapter(config: OpenAIAdapterConfig): AIProviderAdap
       };
 
       const totalTokens = data.usage.total_tokens;
+      const responseModel = data.model?.trim() || body.model;
       return {
         embeddings: data.data.map((d) => d.embedding),
-        model: data.model,
+        model: responseModel,
         usage: { totalTokens },
-        cost: calculateModelCost(totalTokens, 0, data.model),
+        cost: calculateModelCost(totalTokens, 0, responseModel),
       };
     },
 
@@ -1817,13 +1828,14 @@ export interface AnthropicAdapterConfig {
 }
 
 export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProviderAdapter {
-  const defaultModel = config.model ?? 'claude-sonnet-4-20250514';
+  const defaultModel = config.model?.trim() || 'claude-sonnet-4-20250514';
   const baseUrl = config.baseUrl ?? 'https://api.anthropic.com/v1';
   const defaultTimeout = config.requestTimeout ?? 120_000;
 
   return {
     name: 'anthropic',
     reportsRetries: true,
+    defaultModel,
     capabilities: {
       tools: true,
       streamingTools: false,
@@ -1839,7 +1851,7 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
     async complete(request: ProviderRequest): Promise<ProviderResponse> {
       const messages = toAnthropicMessages(request);
       const body: Record<string, unknown> = {
-        model: request.model ?? defaultModel,
+        model: request.model?.trim() || defaultModel,
         messages,
         max_tokens: request.maxTokens ?? 4096,
         temperature: request.temperature ?? 0.7,
@@ -1908,6 +1920,7 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
       };
 
       const usage = anthropicUsageToTokenUsage(data.usage);
+      const responseModel = data.model?.trim() || request.model?.trim() || defaultModel;
       const text = data.content
         .filter((c) => c.type === 'text')
         .map((c) => c.text ?? '')
@@ -1916,7 +1929,7 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
       if (data.stop_reason === 'refusal') {
         throw new AIRefusalError({
           provider: 'anthropic',
-          model: data.model,
+          model: responseModel,
           refusalText: text || 'Request refused by Anthropic',
           usage,
         });
@@ -1924,7 +1937,7 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
       if (request.tools && request.tools.length > 0 && data.stop_reason === 'tool_use') {
         const response: ProviderResponse = {
           content: text,
-          model: data.model,
+          model: responseModel,
           usage,
           finishReason: 'tool_use',
           toolCalls: parseAnthropicToolUse(data.content),
@@ -1947,7 +1960,7 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
       ) {
         throw new AIIncompleteOutputError({
           provider: 'anthropic',
-          model: data.model,
+          model: responseModel,
           partialText: text,
           usage,
           finishReason: data.stop_reason,
@@ -1956,7 +1969,7 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
 
       return {
         content: text,
-        model: data.model,
+        model: responseModel,
         usage,
         finishReason: data.stop_reason,
       };
@@ -1965,7 +1978,7 @@ export function createAnthropicAdapter(config: AnthropicAdapterConfig): AIProvid
     async *stream(request: ProviderRequest): AsyncIterable<ProviderStreamEvent> {
       const messages = toAnthropicMessages(request);
       const body: Record<string, unknown> = {
-        model: request.model ?? defaultModel,
+        model: request.model?.trim() || defaultModel,
         messages,
         max_tokens: request.maxTokens ?? 4096,
         temperature: request.temperature ?? 0.7,
@@ -2152,10 +2165,12 @@ async function* parseSSEStream(
           line = text.slice(start, nl);
         }
 
-        if (line.startsWith('event: ')) {
-          currentEvent = line.slice(7).trim();
-        } else if (line.startsWith('data: ')) {
-          const data = line.slice(6);
+        if (!line.trim()) {
+          currentEvent = '';
+        } else if (line.startsWith('event:')) {
+          currentEvent = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          const data = line.slice(5).trim();
           if (data === '[DONE]') {
             yield { type: 'done' };
             return;
@@ -2164,9 +2179,13 @@ async function* parseSSEStream(
           const event = parseChunk(currentEvent, data);
           if (event) {
             if (Array.isArray(event)) {
-              for (const e of event) yield e;
+              for (const part of event) {
+                yield part;
+                if (part.type === 'error') return;
+              }
             } else {
               yield event;
+              if (event.type === 'error') return;
             }
           }
         }
@@ -2187,13 +2206,26 @@ async function* parseSSEStream(
   }
 }
 
+const streamError = z.union([z.string(), z.object({ message: z.string() })]);
+
+function providerStreamError(error: unknown, fallback: string): ProviderStreamEvent {
+  const parsed = streamError.safeParse(error);
+  const message = parsed.success
+    ? typeof parsed.data === 'string'
+      ? parsed.data
+      : parsed.data.message
+    : undefined;
+  return { type: 'error', error: message || fallback };
+}
+
 function parseOpenAISSEChunk(
-  _eventType: string,
+  eventType: string,
   data: string,
   model: string,
 ): ProviderStreamEvent | ProviderStreamEvent[] | null {
   try {
     const parsed = JSON.parse(data) as {
+      error?: unknown;
       choices?: Array<{ delta?: { content?: string }; finish_reason?: string | null }>;
       usage?: {
         prompt_tokens: number;
@@ -2203,25 +2235,23 @@ function parseOpenAISSEChunk(
       };
     };
 
-    // Usage-only chunk (sent when stream_options.include_usage is true)
-    if (
-      parsed.usage &&
-      (!parsed.choices || parsed.choices.length === 0 || !parsed.choices[0]?.delta?.content)
-    ) {
-      return { type: 'usage', usage: openAIUsageToTokenUsage(parsed.usage, model) };
+    if (parsed.error != null || eventType === 'error') {
+      return providerStreamError(parsed.error ?? parsed, 'OpenAI stream error');
     }
 
     const choice = parsed.choices?.[0];
-    if (!choice) return null;
-
     const events: ProviderStreamEvent[] = [];
     // Bedrock Mantle (and some gateways) put the last text delta on the same
     // chunk as finish_reason. Emit content first so callers still see deltas.
-    if (choice.delta?.content) {
+    if (choice?.delta?.content) {
       events.push({ type: 'content_delta', delta: choice.delta.content });
     }
-    if (choice.finish_reason) {
+    if (choice?.finish_reason) {
       events.push({ type: 'done', finishReason: choice.finish_reason });
+    }
+    // Gateways may combine usage with the final choice or send it afterwards.
+    if (parsed.usage) {
+      events.push({ type: 'usage', usage: openAIUsageToTokenUsage(parsed.usage, model) });
     }
 
     if (events.length === 0) return null;
@@ -2236,6 +2266,9 @@ function parseAnthropicSSEChunk(eventType: string, data: string): ProviderStream
   try {
     const parsed = JSON.parse(data) as Record<string, unknown>;
 
+    if (eventType === 'error' || parsed.type === 'error') {
+      return providerStreamError(parsed.error ?? parsed, 'Anthropic stream error');
+    }
     switch (eventType) {
       case 'content_block_delta': {
         const delta = parsed.delta as { type?: string; text?: string } | undefined;
