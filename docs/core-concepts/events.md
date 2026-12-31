@@ -110,6 +110,8 @@ Events are guaranteed to be delivered through the **outbox pattern**:
 
 This guarantees **at-least-once delivery** — events are never lost even if the application crashes.
 
+With Redis, the dispatcher publishes in batches. If the process is killed between publishing a batch and marking it, up to one batch of new events and one of due retries (100 each by default) are published again; with the in-memory queue, which publishes one event at a time, it is one event. Consumers skip events they have already handled.
+
 ## Event Envelope
 
 Every event is wrapped in an envelope with metadata:

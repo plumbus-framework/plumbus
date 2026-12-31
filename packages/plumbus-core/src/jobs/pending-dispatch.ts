@@ -256,7 +256,8 @@ export async function publishPendingJobs(
       unattemptedIds.push(item.id);
     }
     remainingItems = [];
-  } else if (items.length > 1 && queue.publishMany) {
+  } else if (items.length > 1 && queue.publishMany && queue.durable !== false) {
+    // Not for an in-memory queue: it would start every job at once and use up the database pool.
     try {
       await queue.publishMany(
         items.map((item) => item.envelope),

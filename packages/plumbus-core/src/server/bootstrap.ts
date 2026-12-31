@@ -799,12 +799,16 @@ function createDynamicOverridesWrapper(
     return state.inFlight;
   }
 
-  async function refreshOverrides(): Promise<void> {
+  /** Apply this call's overrides and return a service that only this call uses. */
+  async function resolveCallService(): Promise<AIService> {
     const dynamic = await resolveDynamicOverrides();
     // Apply to this scope's private config, so `state.baseSnapshot`, the caller's root config
     // and sibling `withContext()` scopes are never mutated. `extract()` and `classify()` do not
     // look overrides up themselves but use the ones a generation in this scope applied.
     applyDynamicOverrides(generateConfig, state.baseSnapshot, dynamic);
+    // The call itself runs on a copy: another call in this scope may apply different overrides
+    // while this one is still running, and must not move it to another provider or model.
+    return createAIService({ ...generateConfig });
   }
 
   return {
@@ -834,16 +838,16 @@ function createDynamicOverridesWrapper(
       return base.checkProviderCostBudget(config);
     },
     async generate(params) {
-      await refreshOverrides();
-      return generateService.generate(params);
+      const service = await resolveCallService();
+      return service.generate(params);
     },
     generateWithUsage: (async (config: Parameters<AIService['generateWithUsage']>[0]) => {
-      await refreshOverrides();
-      return generateService.generateWithUsage(config);
+      const service = await resolveCallService();
+      return service.generateWithUsage(config);
     }) as AIService['generateWithUsage'],
     async *streamGenerate(params) {
-      await refreshOverrides();
-      yield* generateService.streamGenerate(params);
+      const service = await resolveCallService();
+      yield* service.streamGenerate(params);
     },
     extract(params) {
       return generateService.extract(params);

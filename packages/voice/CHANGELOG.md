@@ -10,6 +10,10 @@
 - `parseAudioFormat()` caches frozen `AudioFormatInfo` descriptors in a bounded 64-entry FIFO cache, and `decodeBase64Audio()` / `decodeHexAudio()` decode into a single unpooled buffer to avoid intermediate copies.
 - **Opt-in lookahead TTS prefetching & zero-copy PCM16 hot paths.** Added `maxConcurrentSynthesis` on `TTSProvider` / `TTSProviderCapabilities` (default `1` = strictly serial synthesis; providers proven concurrency-safe may opt in to `2` for bounded 1-sentence lookahead prefetching with strict playback order, 256 KiB per-stream backpressure, defensive chunk snapshotting, and fast barge-in/error teardown). Replaced per-sample `DataView` loops in `audio-resampler.ts` and `pcm-input-gain.ts` with direct little-endian `Int16Array` fast paths and removed redundant WebSocket transport buffer copies.
 
+### Changed
+
+- **Voice discovery** shares one `tsx` registration with `@plumbus/core`, removed once the voices are loaded, as in 0.6.4. On Node before 22.22.3 and on 24.0–24.11.0, Node itself loads the voices of apps without `"type": "module"`, as in 0.6.4.
+
 ### Fixed
 
 - **Voice usage is no longer charged again on every turn.** Providers that report a running total set `usageIsCumulative`, and each turn records only what it added. Before, turn 3 of a session was recorded with the usage of turns 1 to 3. Update the provider packages together with `@plumbus/voice`: `voice-deepdub`, `voice-elevenlabs`, `voice-minimax`, `voice-openai` and `voice-soniox` 0.3.3+.

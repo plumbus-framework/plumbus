@@ -492,7 +492,7 @@ interface ServerConfig {
   onCapabilityError?: (info) => void | Promise<void>;
   onProcessError?: (info) => void | Promise<void>;
   resolveAiOverrides?: (db) => Promise<{ defaultModel?; defaultProvider?; promptOverrides? }>;
-  aiOverridesCacheTtlMs?: number; // Default: 0 (every generation runs the resolver itself)
+  aiOverridesCacheTtlMs?: number; // Default: 0 (every generation runs the resolver itself and keeps its own result)
   onAICostRecorded?: (record, costContext, db) => void | Promise<void>;
   enableStrictStructuredOutputs?: boolean;
   idempotencyStore?: IdempotencyStore; // for ctx.capabilities.invoke(name, input, { idempotencyKey })

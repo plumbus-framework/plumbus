@@ -59,12 +59,16 @@ function runBuiltLoadAppConfig(
 }
 
 describe('app.config.js loading', () => {
-  it('loads plain app.config.js natively without registering tsx', async () => {
-    const root = await jsConfigApp();
-    expect(runBuiltLoadAppConfig(root, {}, true).prefix).toBe('native');
+  it('goes through tsx in ordinary mode, as before 0.8.3', async () => {
+    // Node's own loader rejects an extensionless relative import.
+    const root = await jsConfigApp(
+      `import { prefix } from './helper';\nexport const config = { queue: { prefix } };`,
+    );
+    await writeFile(join(root, 'config/helper.js'), `export const prefix = 'via-tsx';`);
+    expect(runBuiltLoadAppConfig(root).prefix).toBe('via-tsx');
   });
 
-  it('falls back lazily to tsx in ordinary mode when app.config.js imports a .ts sibling', async () => {
+  it('loads an app.config.js that imports a .ts sibling', async () => {
     const root = await jsConfigApp(
       `import { prefix } from './helper.js';\nexport const config = { queue: { prefix } };`,
     );

@@ -116,4 +116,59 @@ describe('flow runner and the PostgreSQL pool', () => {
     },
     30_000,
   );
+
+  // The in-memory queue starts a handler as soon as its event is published. Publishing a whole
+  // batch at once started more transactions than the pool has connections, and none could finish.
+  it('handles a burst of events on the in-memory queue', async () => {
+    const total = 60;
+    await pg.sql`
+      INSERT INTO event_outbox (event_type, payload, actor, tenant_id, correlation_id)
+      SELECT 'note.created', '{}'::jsonb, 'u1', 't1', 'c' || g FROM generate_series(1, ${total}) g`;
+    const capabilities = new CapabilityRegistry();
+    capabilities.register(
+      defineCapability({
+        name: 'onNoteCreated',
+        domain: 'notes',
+        kind: 'eventHandler',
+        description: 'Writes a note for each event',
+        trigger: { event: 'note.created' },
+        access: { public: true },
+        input: z.object({}).passthrough(),
+        output: z.object({}),
+        effects: { data: ['Note'], events: [], external: [], ai: false },
+        handler: async (ctx) => {
+          await ctx.data.Note?.create({ title: 'from event' });
+          return {};
+        },
+      }),
+    );
+    const entities = new EntityRegistry();
+    entities.register(note);
+    const config = loadConfig({ env: {} });
+    const workerConnection = pg.connect({ max: 10 });
+    const pool = await startWorkerPool({
+      config,
+      db: workerConnection.db,
+      queues: await resolveRuntimeQueues(config, { preferInMemory: true }),
+      capabilities,
+      entities,
+      events: new EventRegistry(),
+      flows: new FlowRegistry(),
+      consumers: new ConsumerRegistry(),
+      promptRegistry: new PromptRegistry(),
+      logger: { info() {}, debug() {}, warn() {}, error() {} },
+    });
+    try {
+      await vi.waitFor(
+        async () => {
+          const [row] = await pg.sql<{ n: number }[]>`SELECT count(*)::int AS n FROM note`;
+          expect(row?.n).toBe(total);
+        },
+        { timeout: 12_000, interval: 50 },
+      );
+    } finally {
+      await workerConnection.sql.end({ timeout: 0 });
+      await pool.stop();
+    }
+  }, 30_000);
 });
