@@ -39,11 +39,23 @@ export function translationCatalog(opts: {
   /** Explicit keys per namespace when `definitions` are not available (tests / custom catalogs). */
   keysByNamespace?: Record<string, string[]>;
 }): KnowledgeProvider {
-  const namespaces = [...opts.namespaces];
   const customGetCatalog = opts.getCatalog;
   const hasDefinitions = opts.definitions !== undefined;
   const staticResolver = opts.definitions ? createTranslationResolver(opts.definitions) : null;
-  const plan = customGetCatalog ? null : buildPrecomputedPlan(namespaces, opts);
+  const definitions = opts.definitions ? [...opts.definitions] : undefined;
+  let cached: { source: readonly unknown[]; plan: PrecomputedPlan } | null = null;
+  // Key lists are read on every request: an application may change them in place.
+  const currentPlan = (): PrecomputedPlan => {
+    const source = planSource(opts);
+    if (source === null) return buildPrecomputedPlan(opts.namespaces, opts, definitions);
+    if (
+      cached?.source.length !== source.length ||
+      source.some((item, i) => item !== cached?.source[i])
+    ) {
+      cached = { source, plan: buildPrecomputedPlan(opts.namespaces, opts, definitions) };
+    }
+    return cached.plan;
+  };
 
   return {
     async getBlock(ctx, scope, { maxTokens } = {}) {
@@ -52,6 +64,7 @@ export function translationCatalog(opts: {
 
       if (customGetCatalog) {
         const catalog = customGetCatalog(locale, ctx);
+        const namespaces = opts.namespaces;
         for (const ns of namespaces) {
           if (!catalog[ns]) {
             throw new KnowledgeError(
@@ -91,7 +104,7 @@ export function translationCatalog(opts: {
         return parts.join('\n\n');
       }
 
-      if (!plan) return '';
+      const plan = currentPlan();
 
       const useLive = ctx.translations.locale === locale;
 
@@ -143,6 +156,33 @@ export function translationCatalog(opts: {
   };
 }
 
+/**
+ * Everything a plan is built from, to compare by identity, or null when a definition is not
+ * frozen (`defineTranslation` freezes) and its messages may therefore change unnoticed.
+ */
+function planSource(opts: {
+  namespaces: string[];
+  definitions?: TranslationDefinition[];
+  keysByNamespace?: Record<string, string[]>;
+}): unknown[] | null {
+  const source: unknown[] = [...opts.namespaces, null];
+  for (const def of opts.definitions ?? []) {
+    if (!Object.isFrozen(def) || !Object.isFrozen(def.messages)) return null;
+    for (const locale of Object.keys(def.messages)) {
+      if (!Object.isFrozen(def.messages[locale])) return null;
+    }
+    source.push(def);
+  }
+  if (opts.keysByNamespace) {
+    for (const ns of opts.namespaces) {
+      const keys = opts.keysByNamespace[ns];
+      source.push(keys);
+      for (const key of keys ?? []) source.push(key);
+    }
+  }
+  return source;
+}
+
 function hasFilteredKeysBeforeMissing(
   namespaces: readonly PrecomputedNamespace[],
   opts: { keyFilter?: (key: string) => boolean },
@@ -169,6 +209,8 @@ function buildPrecomputedPlan(
     definitions?: TranslationDefinition[];
     keysByNamespace?: Record<string, string[]>;
   },
+  /** The definitions the static resolver was created with. */
+  resolverDefinitions: readonly TranslationDefinition[] | undefined,
 ): PrecomputedPlan {
   const firstDefByName = new Map<string, TranslationDefinition>();
   const lastDefByName = new Map<string, TranslationDefinition>();
@@ -177,9 +219,9 @@ function buildPrecomputedPlan(
       if (!firstDefByName.has(def.name)) {
         firstDefByName.set(def.name, def);
       }
-      lastDefByName.set(def.name, def);
     }
   }
+  for (const def of resolverDefinitions ?? []) lastDefByName.set(def.name, def);
 
   const precomputedNamespaces: PrecomputedNamespace[] = [];
   let missingNamespace: string | null = null;

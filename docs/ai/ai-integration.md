@@ -489,6 +489,11 @@ individual prompt entries or change either default for that invocation. Returnin
 `{}` uses the original configuration, even after earlier or concurrent overrides.
 All calls continue to use the same cost tracker within the service.
 
+Concurrent generations resolve overrides independently by default. Set
+`aiOverridesCacheTtlMs` above zero only if every caller of the service can share
+the same overrides. A positive TTL shares in-flight lookups and caches successful
+results across calls and context clones until expiry.
+
 Hardcoding `model.provider` and `model.name` in `definePrompt()` is valid when you want the contract to pin a model; omit them when you prefer env-driven resolution.
 
 ### Amazon Bedrock (`@plumbus/ai-bedrock`)
@@ -776,7 +781,7 @@ const { schema, warnings } = zodToProviderJsonSchema(myZodSchema, {
 
 Returns a `ProviderJsonSchemaResult` with the converted JSON Schema and any constraint warnings. Throws `ProviderJsonSchemaError` if the input schema cannot be safely converted (e.g. unsupported union shapes, Anthropic complexity limits exceeded).
 
-For static Zod schemas (including eager combinators such as `.partial()`, `.required()`, `.pick()`, `.omit()`, `.strict()`, `.passthrough()`, and `.describe()`), `zodToProviderJsonSchema` caches results by schema identity and `keepConstraints` mode, validates `ZodObject` shapes (including `_def.shape` replacement) and the backing collections of enums, native enums, unions (including all-enum union members), and tuples (including in-place edits and `_def.values`/`_def.options`/`_def.items` replacement) on cache hits so mutated shapes or collections recompute cleanly, and returns deeply frozen read-only schema objects; callers must clone before mutating (e.g. `structuredClone(result.schema)`). Other in-place `_def` mutations (such as `checks.push(...)`, `description`, `unknownKeys`, or inner wrapper targets) are not tracked and require constructing a new schema. Schemas containing `z.late.object()`, `.extend()`, `.merge()`, `ZodDefault`, `ZodLazy`, `ZodEffects`, `ZodCatch`, Proxy-backed shapes or collections, or accessor-backed object shapes or collections bypass caching and freezing (with object/array/class-instance default values cloned) so dynamic getters, defaults, effects, catches, and lazy definitions are evaluated fresh on each call without freezing or aliasing application-owned default values.
+For static Zod schemas (including eager combinators such as `.partial()`, `.required()`, `.pick()`, `.omit()`, `.strict()`, `.passthrough()`, and `.describe()`), `zodToProviderJsonSchema` caches results by schema identity and `keepConstraints` mode, validates `ZodObject` shapes (including `_def.shape` replacement) and the backing collections of enums, native enums, unions (including all-enum union members), and tuples (including in-place edits and `_def.values`/`_def.options`/`_def.items` replacement) on cache hits so mutated shapes or collections recompute cleanly, and returns each caller its own copy, which it may change. Other in-place `_def` mutations (such as `checks.push(...)`, `description`, `unknownKeys`, or inner wrapper targets) are not tracked and require constructing a new schema. Schemas containing `z.late.object()`, `.extend()`, `.merge()`, `ZodDefault`, `ZodLazy`, `ZodEffects`, `ZodCatch`, Proxy-backed shapes or collections, or accessor-backed object shapes or collections bypass caching and freezing (with object/array/class-instance default values cloned) so dynamic getters, defaults, effects, catches, and lazy definitions are evaluated fresh on each call without freezing or aliasing application-owned default values.
 
 The converter enforces provider-safe schema rules before a request is sent: every object gets `additionalProperties: false`, unsupported numeric and string constraints are moved into field descriptions, `minItems` is clamped to `0` or `1`, and Anthropic's complexity counters are checked locally. If a model refuses a structured request, Plumbus throws `AIRefusalError`.
 

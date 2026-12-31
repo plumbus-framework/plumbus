@@ -37,6 +37,12 @@ export interface STTProvider {
     | Promise<STTProviderTranscriptEvent | undefined>
     | STTProviderTranscriptEvent
     | undefined;
+  /**
+   * `true` when `usage()` returns a running total for the provider instance: each turn is then
+   * charged only what was added since the previous one. Leave unset when `usage()` returns the
+   * usage of the last turn.
+   */
+  readonly usageIsCumulative?: boolean;
   usage?(): VoiceUsageRecord[];
   disconnect?(): Promise<void> | void;
 }

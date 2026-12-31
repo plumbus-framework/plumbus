@@ -1913,7 +1913,7 @@ describe('AI Service (ctx.ai)', () => {
       });
     });
 
-    it('classify() with strictStructuredOutputs passes deep-frozen array schema across repeated calls', async () => {
+    it('classify() with strictStructuredOutputs passes a separate array schema to each call', async () => {
       const complete = vi.fn(async (_request: ProviderRequest) => ({
         content: '["billing","unknown"]',
         model: 'mock-model',
@@ -1937,18 +1937,13 @@ describe('AI Service (ctx.ai)', () => {
       const schema1 = complete.mock.calls[0]?.[0]?.responseSchema;
       const schema2 = complete.mock.calls[1]?.[0]?.responseSchema;
       expect(schema1).toBeDefined();
-      expect(schema1).toBe(schema2);
-      expect(Object.isFrozen(schema1)).toBe(true);
-      expect(Object.isFrozen(schema1?.items)).toBe(true);
-      expect(() => {
-        if (schema1) schema1.type = 'object';
-      }).toThrow(TypeError);
-      expect(() => {
-        const items = schema1?.items as Record<string, unknown> | undefined;
-        if (items) items.type = 'number';
-      }).toThrow(TypeError);
-      expect(schema1?.type).toBe('array');
-      expect((schema1?.items as Record<string, unknown> | undefined)?.type).toBe('string');
+      expect(schema1).toEqual(schema2);
+      // Each request has its own copy: changing it does not reach the next one.
+      if (schema1) schema1.type = 'object';
+      await service.classify({ text: 'again', labels: ['billing', 'support'] });
+      const schema3 = complete.mock.calls[2]?.[0]?.responseSchema;
+      expect(schema3?.type).toBe('array');
+      expect((schema3?.items as Record<string, unknown> | undefined)?.type).toBe('string');
     });
   });
 

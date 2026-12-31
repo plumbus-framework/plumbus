@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Session tokens carry the server-supplied identity and session ID. Use PCM output for OpenAI and ElevenLabs playback.
+
+## 0.3.3 — 2026-12-30
+
 ### Performance
 
 - Wrap inbound LiveKit `AudioFrame.data` with zero-copy `Uint8Array` views in `forwardRemoteAudio` and `LiveKitTransportProvider`, eliminating per-frame `ArrayBuffer.slice` copies (views share the frame buffer and are non-transferable via `structuredClone(..., { transfer })`).
@@ -12,7 +16,7 @@
 ### Fixed
 
 - **Isolated Node `Buffer` snapshots in `createPcmAudioPublisher`.** Uses `new Uint8Array(audio)` instead of `audio.slice()` so mutating a caller-supplied Node `Buffer` immediately after `publish()` cannot corrupt queued frames or carried remainder bytes.
-- **Implemented `resetAudioOutput()` on the LiveKit room worker transport.** `createRoomTransport` now bumps an output generation counter, resets its PCM publisher, and clears the native `AudioSource` queue on barge-in or turn failure so stale frames stop immediately, including while `publishTrack` is still pending.
+- **Implemented `resetAudioOutput()` on the LiveKit room worker transport.** `createRoomTransport` now bumps an output generation counter, resets its PCM publisher, and clears the native `AudioSource` queue on barge-in or brain failure so stale frames stop immediately, including while `publishTrack` is still pending.
 
 ## 0.3.2 — 2026-12-11
 

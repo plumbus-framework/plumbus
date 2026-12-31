@@ -2,7 +2,7 @@
 // Simulate flow execution in-memory without requiring a database or queue.
 // Walks through steps sequentially, tracking state and step history.
 
-import { CapabilityRegistry } from '../execution/capability-registry.js';
+import type { CapabilityRegistry } from '../execution/capability-registry.js';
 import {
   FlowStatus,
   type StepHistoryEntry,
@@ -16,7 +16,22 @@ import {
 import { buildStepDeps } from '../runtime/bootstrap.js';
 import type { ExecutionContext } from '../types/context.js';
 import type { FlowDefinition, ParallelStep } from '../types/flow.js';
-import { createTestContext, type TestContextOptions } from './context.js';
+import {
+  createTestContext,
+  getCachedCapabilityRegistry,
+  type TestContextOptions,
+} from './context.js';
+
+const stepDepsCache = new WeakMap<CapabilityRegistry, StepExecutorDeps>();
+
+function getCachedStepDeps(registry: CapabilityRegistry): StepExecutorDeps {
+  let deps = stepDepsCache.get(registry);
+  if (!deps) {
+    deps = buildStepDeps(registry);
+    stepDepsCache.set(registry, deps);
+  }
+  return deps;
+}
 
 // ── Simulation Result ──
 
@@ -75,12 +90,11 @@ export async function simulateFlow(
     }
   }
 
-  // When capabilities are registered, use the same job-blocking step deps as production
+  // When capabilities are registered, reuse the cached registry and step deps
   let registryStepDeps: StepExecutorDeps | undefined;
   if (options?.capabilities && options.capabilities.length > 0) {
-    const registry = new CapabilityRegistry();
-    registry.registerAll(options.capabilities);
-    registryStepDeps = buildStepDeps(registry);
+    const { registry } = getCachedCapabilityRegistry(options.capabilities);
+    registryStepDeps = getCachedStepDeps(registry);
   }
 
   // Build step deps with configurable results

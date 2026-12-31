@@ -1,5 +1,5 @@
 import { zodToJsonSchema } from 'zod-to-json-schema';
-import { ProviderJsonSchemaError, zodToProviderJsonSchema } from '../ai/zod-to-provider-schema.js';
+import { ProviderJsonSchemaError, sharedProviderJsonSchema } from '../ai/zod-to-provider-schema.js';
 import { hasAuthRole } from '../execution/index.js';
 import { createStructuredLogger } from '../observability/metrics.js';
 import {
@@ -55,7 +55,7 @@ function buildFlowDescription(flow: FlowDefinition): FlowDescription {
   // schema cannot be represented as a structured-output tool schema.
   let parameters: Record<string, unknown> | undefined;
   try {
-    parameters = cloneJsonValue(zodToProviderJsonSchema(flow.input).schema);
+    parameters = cloneJsonValue(sharedProviderJsonSchema(flow.input).schema);
   } catch (err) {
     if (err instanceof ProviderJsonSchemaError) {
       parameters = undefined;

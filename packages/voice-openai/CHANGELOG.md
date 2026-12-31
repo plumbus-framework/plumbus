@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Partial synthesis settings preserve the configured model and voice when a direct utterance omits tone settings.
+
+## 0.3.3 — 2026-12-30
+
+### Fixed
+
+- Declares `usageIsCumulative`, so `@plumbus/voice` charges each turn only its own usage.
+
 ## 0.3.2 — 2026-12-11
 
 Memory-safety and connection lifecycle fixes. No peer range changes.

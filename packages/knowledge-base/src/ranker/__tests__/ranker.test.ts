@@ -144,7 +144,7 @@ describe('createScopeIndex', () => {
     expect(index.getPacked(tenantBScope)).toBe('shared-doc\n\nglobal-doc');
   });
 
-  it('fails closed on visited buckets when a block scope is narrowed or reassigned, without tracking unvisited buckets', () => {
+  it('follows a block scope that is narrowed or reassigned after indexing', () => {
     const mutableScope: { tenantId?: string; locale?: string; audience?: string } = {};
     const blocks: ScoredBlock[] = [
       { text: 'initially-global', score: 2, scope: mutableScope },
@@ -160,11 +160,10 @@ describe('createScopeIndex', () => {
     expect(index.filter({ tenantId: 'tenant-b' }).map((b) => b.text)).toEqual(['always-global']);
     expect(index.getPacked({ tenantId: 'tenant-a' })).toBe('initially-global\n\nalways-global');
 
-    // Reassign tenant-a -> tenant-c and query the NEW scope (tenant-c) FIRST:
-    // tenant-c does not visit tenant-a's bucket, so it fails closed rather than seeing the moved block.
+    // Reassign tenant-a -> tenant-c: the new tenant sees it at once.
     mutableScope.tenantId = 'tenant-c';
-    expect(index.getPacked({ tenantId: 'tenant-c' })).toBe('always-global');
-    expect(index.filter({ tenantId: 'tenant-c' }).map((b) => b.text)).toEqual(['always-global']);
+    expect(index.getPacked({ tenantId: 'tenant-c' })).toBe('initially-global\n\nalways-global');
+    expect(index.filter({ tenantId: 'tenant-c' })).toHaveLength(2);
 
     // Querying the OLD scope (tenant-a) fails closed immediately with zero leak.
     expect(index.getPacked({ tenantId: 'tenant-a' })).toBe('always-global');

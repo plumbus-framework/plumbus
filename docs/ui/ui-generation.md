@@ -417,7 +417,7 @@ i18n/provider.tsx
 i18n/index.ts
 ```
 
-With `splitLocaleBundles: true`, the generator also emits one bundle per locale, makes `i18n/messages.ts` aggregate those bundles, and generates a lazy `TranslationProvider` that imports only `defaultLocale` synchronously and loads other locale chunks on demand (pass `initialMessages={messages[locale]}` alongside `initialLocale` for localized SSR first paint):
+With `splitLocaleBundles: true`, the generator also emits one bundle per locale and makes `i18n/messages.ts` aggregate those bundles. `lazyLocales: true` does the same and generates a `TranslationProvider` that imports only `defaultLocale` synchronously and loads other locale chunks on demand (pass `initialMessages={messages[locale]}` alongside `initialLocale` for localized SSR first paint):
 
 ```text
 i18n/locales/{locale}.ts
@@ -431,7 +431,7 @@ i18n/provider.tsx
 i18n/index.ts
 ```
 
-For client generation, `generateClientModule` / `generateSplitClientFiles` also accept `dedupeQueries: true` and `queryCacheTtlMs` (non-negative safe integer in milliseconds; default `0` disabled) to enable a 256-entry browser-only LRU GET cache that clones responses, bypasses SSR (`typeof window === "undefined"`) and `AbortSignal` calls, exports `clearQueryCache()`, and invalidates automatically on auth transitions (`registerQueryCacheInvalidator`). Actions, jobs and flow triggers clear shared GETs when the POST starts and again when it settles, including on failure. This prevents reads started during a mutation from populating the cache with outdated results.
+For client generation, `generateClientModule` / `generateSplitClientFiles` also accept `dedupeQueries: true` and `queryCacheTtlMs` (non-negative safe integer in milliseconds; default `0` disabled) to enable a 256-entry browser-only LRU GET cache that clones responses, bypasses SSR (`typeof window === "undefined"`) and `AbortSignal` calls, exports `clearQueryCache()` only with a positive TTL, and invalidates automatically on auth transitions (`registerQueryCacheInvalidator`). Actions, jobs and flow triggers clear shared GETs when the POST starts and again when it settles, including on failure. This prevents reads started during a mutation from populating the cache with outdated results.
 
 Dotted message keys are expanded into nested message objects because `next-intl` resolves nested paths. The generated provider persists the selected locale, updates `document.documentElement.lang`, and sets `document.documentElement.dir` to `rtl` for known RTL locales such as `ar`, `he`, `fa`, `ur`, `ps`, `sd`, and `yi`. Generated `i18n/index.ts` exports a catalog-typed `useTranslations` wrapper (prefer it over importing hooks from `@plumbus/ui/next-intl` directly). `t` / `markup` return branded `TranslatedText` (re-exported as a type from `i18n/index.ts`); the emit-only `brandTranslatedText` helper lives in `i18n/translated-text.ts` and is not part of the public app API. Catalog `Messages` / `AppConfig` stay plain nested strings — branding is on resolver returns only. Generated `request.ts` side-effect-imports `./global` so the `AppConfig` augmentation is always in the TypeScript graph. All namespaces must share the same `defaultLocale` or the generator throws.
 

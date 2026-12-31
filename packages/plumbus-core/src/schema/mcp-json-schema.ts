@@ -1,11 +1,11 @@
 import type { z } from 'zod';
 import { ignoreOverride, zodToJsonSchema } from 'zod-to-json-schema';
-import { zodToProviderJsonSchema } from '../ai/zod-to-provider-schema.js';
+import { sharedProviderJsonSchema } from '../ai/zod-to-provider-schema.js';
 import { describeJsonContents } from './json-outcome.js';
 import {
   areStaticZodSchemaGuardsValid,
-  canCacheZodSchemas,
   cloneJsonValue,
+  guardsForReuse,
   type StaticZodSchemaGuards,
 } from './static-schema-cache.js';
 
@@ -26,7 +26,7 @@ const outputCache = new WeakMap<z.ZodTypeAny, CachedOutputEntry>();
 
 /** @internal Direct uncached input schema conversion used by `buildMcpToolDefinition`. */
 export function convertMcpInputSchemaUncached(schema: z.ZodTypeAny): JsonSchema {
-  return cloneJsonValue(zodToProviderJsonSchema(schema, { keepConstraints: true }).schema);
+  return cloneJsonValue(sharedProviderJsonSchema(schema, { keepConstraints: true }).schema);
 }
 
 /**
@@ -43,13 +43,11 @@ export function zodToMcpInputSchema(schema: z.ZodTypeAny): JsonSchema {
   if (cached) {
     inputCache.delete(schema);
   }
-  const guards = canCacheZodSchemas([schema]);
+  const guards = guardsForReuse([schema]);
   const converted = convertMcpInputSchemaUncached(schema);
-  if (guards !== null) {
-    inputCache.set(schema, { schema: converted, guards });
-    return cloneJsonValue(converted);
-  }
-  return converted;
+  if (guards === null) return converted;
+  inputCache.set(schema, { schema: converted, guards });
+  return cloneJsonValue(converted);
 }
 
 function isRecord(value: unknown): value is JsonSchema {
@@ -152,11 +150,9 @@ export function zodToMcpOutputSchema(schema: z.ZodTypeAny): JsonSchema | undefin
   if (cached) {
     outputCache.delete(schema);
   }
-  const guards = canCacheZodSchemas([schema]);
+  const guards = guardsForReuse([schema]);
   const converted = convertMcpOutputSchemaUncached(schema);
-  if (guards !== null) {
-    outputCache.set(schema, { schema: converted, guards });
-    return converted !== undefined ? cloneJsonValue(converted) : undefined;
-  }
-  return converted;
+  if (guards === null) return converted;
+  outputCache.set(schema, { schema: converted, guards });
+  return converted !== undefined ? cloneJsonValue(converted) : undefined;
 }

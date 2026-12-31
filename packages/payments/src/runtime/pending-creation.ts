@@ -141,7 +141,12 @@ export async function runPendingCreation<
       !err.metadata?.retryable &&
       (args.kind !== 'invoice' || err.metadata?.reason === 'payments_provider_customer_missing');
     if (!rejected) {
-      await repo.updateWhere(row.id, basis, args.setId(pending));
+      try {
+        await repo.updateWhere(row.id, basis, args.setId(pending));
+      } catch {
+        // Leave the original error intact. The sender's lease expires on its own.
+        ctx.logger?.warn('Could not release pending payment claim', { id: row.id });
+      }
       throw err;
     }
 

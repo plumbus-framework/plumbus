@@ -252,8 +252,8 @@ paragraphs, approximately 200-character word-boundary fallback) and synthesized
 serially by default (`maxConcurrentSynthesis = 1`), protecting stateful
 single-socket providers such as Deepdub. Concurrency-safe providers can opt in
 to bounded 1-sentence lookahead prefetching by declaring
-`maxConcurrentSynthesis: 2` (for example, `@plumbus/voice-minimax` when
-`tts.options.streamingMode: 'websocket'` is enabled); playback order remains
+`maxConcurrentSynthesis: 2` (for example, `@plumbus/voice-minimax` with
+`tts.options.streamingMode: 'websocket'` and `lookahead: true`); playback order remains
 strictly ordered and buffered audio is bounded at 256 KiB per stream. Opt-in
 lookahead counts against vendor concurrency limits and may bill a prefetched
 sentence if barge-in cancels playback before that sentence is heard. When using

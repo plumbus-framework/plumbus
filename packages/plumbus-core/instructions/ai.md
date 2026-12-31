@@ -364,9 +364,9 @@ export const resolveAiOverrides: NonNullable<ServerConfig['resolveAiOverrides']>
 };
 ```
 
-The framework calls this hook before each `generate()`, `generateWithUsage()`, and `streamGenerate()` call (leaving `extract()` and `classify()` on the base config). Dynamic overrides merge with and take priority over env-based config.
+The framework calls this hook before each `generate()`, `generateWithUsage()`, and `streamGenerate()` call (`extract()` and `classify()` do not call it, but use the overrides an earlier generation in the same `ctx` applied). Dynamic overrides merge with and take priority over env-based config.
 
-**Caching**: Set `aiOverridesCacheTtlMs` on `ServerConfig` / runtime startup options (e.g. `60_000` for a 60-second TTL; default `0` disables caching while still coalescing concurrent in-flight lookups) so the framework caches resolved overrides without querying the database on every AI call. API credentials (API keys) always come from environment variables — only model selection, temperature, and maxTokens should be stored in the database.
+**Caching**: Set `aiOverridesCacheTtlMs` on `ServerConfig` / runtime startup options (e.g. `60_000` for a 60-second TTL; default `0`: every generation runs the hook itself) so the framework caches resolved overrides without querying the database on every AI call. API credentials (API keys) always come from environment variables — only model selection, temperature, and maxTokens should be stored in the database.
 
 ## Security
 

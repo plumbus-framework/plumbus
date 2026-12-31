@@ -204,6 +204,22 @@ describe('createTranslationService', () => {
     expect(heService.t('common.items', { count: 2 })).toBe('common.items');
   });
 
+  it('follows messages changed in a definition that was not frozen by defineTranslation', () => {
+    const messages: Record<string, string> = { refund: '{days} days: 30' };
+    const registry = new TranslationRegistry();
+    registry.register({
+      name: 'policy',
+      defaultLocale: 'en',
+      locales: ['en'],
+      messages: { en: messages },
+    } as never);
+    const service = createTranslationService(registry, 'en');
+    expect(service.t('policy.refund', { days: 'x' })).toBe('x days: 30');
+    messages.refund = '{days} days: 14';
+    expect(service.t('policy.refund', { days: 'x' })).toBe('x days: 14');
+    expect(registry.t('en', 'policy.refund')).toBe('{days} days: 14');
+  });
+
   it('handles plural edge cases: negative, zero, float, numeric/non-numeric strings, multiple #, exact match, missing param', () => {
     const edgeDef = defineTranslation({
       name: 'edge',
@@ -348,6 +364,25 @@ describe('createTranslationService', () => {
     const spyAfter = vi.spyOn(registryAfter, 't');
     expect(serviceAfter.t('common.greeting', { name: 'Ada' })).toBe('Hello Ada');
     expect(spyAfter).toHaveBeenCalledWith('en', 'common.greeting', { name: 'Ada' });
+  });
+
+  it('reads parameters a class instance inherits', () => {
+    class Person {
+      get name() {
+        return 'Ann';
+      }
+    }
+    const registry = new TranslationRegistry();
+    registry.register(
+      defineTranslation({
+        name: 'greet',
+        defaultLocale: 'en',
+        locales: ['en'],
+        messages: { en: { hi: 'Hi {name}' } },
+      }),
+    );
+    const svc = createTranslationService(registry, 'en');
+    expect(svc.t('greet.hi', new Person() as never)).toBe('Hi Ann');
   });
 
   it('never leaks Object.prototype properties for prototype placeholder names', () => {

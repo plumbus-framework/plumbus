@@ -162,7 +162,7 @@ Timing environment variables are `QUEUE_VISIBILITY_TIMEOUT_SEC`, `QUEUE_POLL_INT
 workers: {
   enableScheduler: true, // PLUMBUS_ENABLE_SCHEDULER=false disables it during cutover
   scheduleMaxCatchUp: 3, // PLUMBUS_SCHEDULE_MAX_CATCH_UP; runs a catch-up schedule starts per poll
-  flowConcurrency: 16, // Max claimed flow executions processed concurrently per worker
+  flowConcurrency: 8, // Opt-in: flow executions processed at once per worker (default: one per poll cycle)
   eventDelivery: {
     retry: { maxAttempts: 3, backoff: "exponential", baseDelayMs: 1000, maxDelayMs: 30000 },
     unrouted: "deadLetter", // default; "acknowledge" is explicit legacy behavior
@@ -511,7 +511,7 @@ interface ServerConfig {
   onCapabilityError?: (info) => void | Promise<void>;
   onProcessError?: (info) => void | Promise<void>;
   resolveAiOverrides?: (db) => Promise<{ defaultModel?; defaultProvider?; promptOverrides? }>;
-  aiOverridesCacheTtlMs?: number; // Default: 0 (no cross-call TTL; concurrent calls still coalesce)
+  aiOverridesCacheTtlMs?: number; // Default: 0 (every generation runs the resolver itself and keeps its own result)
   onAICostRecorded?: (record, costContext, db) => void | Promise<void>;
   enableStrictStructuredOutputs?: boolean;
   idempotencyStore?: IdempotencyStore; // for ctx.capabilities.invoke(name, input, { idempotencyKey })
@@ -632,8 +632,8 @@ interface WorkerPoolConfig {
   flowLeaseDurationMs?: number;       // Default: 300000 (5 min)
   flowHeartbeatIntervalMs?: number;   // Default: flowLeaseDurationMs / 3
   flowClaimBatchSize?: number;        // Default: 50
-  flowConcurrency?: number;           // Default: config.workers.flowConcurrency, else 16
-  deadLetterSweepIntervalMs?: number; // Default: 60000 (1 min) — throttles empty/partial failed-flow dead-letter sweeps; full 100-row backlog batches drain on consecutive cycles
+  flowConcurrency?: number;           // Default: config.workers.flowConcurrency, else unset
+  deadLetterSweepIntervalMs?: number; // Default: 0 (every flow poll) — set it to throttle empty/partial failed-flow dead-letter sweeps; full 100-row batches still drain on consecutive cycles
   flowStopTimeoutMs?: number;         // 0.8.9+: max ms to wait for in-flight flow steps during stop() (default: queue.shutdownTimeoutMs or 10000); steps still running are then abandoned and fenced (see workers-and-queues.md#worker-shutdown-and-abandoned-flow-steps)
 }
 ```
@@ -648,8 +648,8 @@ The flow runner uses lease-based row claiming (`FOR UPDATE SKIP LOCKED`) so mult
 
 - **`flowLeaseDurationMs`** (default `300_000` = 5 min) — Upper bound on how long a worker can hold a claim without heartbeating. If a worker crashes, another worker can reclaim the row after this window elapses. Raise it if you run steps longer than the heartbeat interval can reliably cover (e.g. suspended VMs, long GC pauses); lower it to reduce crash-recovery latency.
 - **`flowHeartbeatIntervalMs`** (default `flowLeaseDurationMs / 3`) — How often a running worker automatically extends its lease. The 3× safety margin tolerates two missed ticks before the lease is considered expired.
-- **`flowClaimBatchSize`** (default `50`) — Max executions a single `claimNext()` poll cycle will lock (further bounded by remaining `flowConcurrency` capacity in the worker). Larger batches amortize the poll cost; smaller batches spread work more evenly across workers.
-- **`flowConcurrency`** (default `16`, also configurable via `workers.flowConcurrency`) — Maximum number of claimed flow executions this worker processes concurrently across poll cycles. The runner caps each poll's claim size to the remaining available slots so in-flight concurrency never exceeds `flowConcurrency`.
+- **`flowClaimBatchSize`** (default `50`) — Max executions a single `claimNext()` poll cycle will lock (and never more than the free `flowConcurrency` slots, when that is set). Larger batches amortize the poll cost; smaller batches spread work more evenly across workers.
+- **`flowConcurrency`** (default unset, also configurable via `workers.flowConcurrency`) — Opt-in cap on flow executions this worker processes at once, across poll cycles and queue wakes. Unset, each poll cycle drains its claimed executions one at a time and cycles may overlap. Set, claimed executions run concurrently up to the cap and freed slots are refilled at once; while every slot is busy with long flows, new flows on this worker wait. A transactional step holds one connection while its audit row is written on another, so the worker lowers the value to half the PostgreSQL pool and logs a warning. The pool is 10 connections unless `database.poolEnforce` is `true`; to run more, enforce a `database.poolSize` of at least twice `flowConcurrency`.
 - **Worker identity** — Each worker auto-generates a unique `workerId` of the form `<hostname>:<pid>:<short-uuid>` via `generateWorkerId()`. The pool does not expose a `workerId` knob on `WorkerPoolConfig`; if you need stable identity for observability, pass a `workerId` directly when constructing the engine with `createFlowEngine()`.
 
 

@@ -58,8 +58,16 @@ const DEFAULT_WS_CONNECT_TIMEOUT_MS = 15_000;
 const DEFAULT_WS_RESPONSE_TIMEOUT_MS = 30_000;
 /** Maximum idle WebSocket sessions retained per provider instance (matches concurrency-2 prefetch). */
 const MAX_IDLE_WS_SESSIONS = 2;
-/** Hard byte ceiling for buffered incoming WS frames while playback is blocked (1 MiB). */
-const MAX_WS_QUEUE_BYTES = 1024 * 1024;
+/**
+ * How long a reused socket may stay silent after it is sent text. A connection the network
+ * dropped without closing never answers; past this the text is sent again on a new socket.
+ */
+const REUSED_WS_FIRST_RESPONSE_TIMEOUT_MS = 3_000;
+/**
+ * Hard byte ceiling for buffered incoming WS frames while playback is blocked. Reading is
+ * paused long before; this only stops a server that never pauses (over a minute of audio).
+ */
+const MAX_WS_QUEUE_BYTES = 32 * 1024 * 1024;
 /** High-water mark (256 KiB) to pause the underlying WebSocket when supported. */
 const WS_QUEUE_PAUSE_HIGH_WATER_BYTES = 256 * 1024;
 /** Low-water mark (128 KiB) to resume the underlying WebSocket once drained. */
@@ -71,6 +79,7 @@ class MiniMaxTTSProvider implements TTSProvider {
   readonly capabilities: TTSProviderCapabilities;
   readonly maxConcurrentSynthesis: number;
   #characters = 0;
+  readonly usageIsCumulative = true;
   readonly #idleSessions: MiniMaxWsSession[] = [];
   readonly #activeRetires = new Set<() => void>();
   readonly #apiKey: string;
@@ -109,11 +118,13 @@ class MiniMaxTTSProvider implements TTSProvider {
     this.#wsFactory = resolveTtsWebSocketFactory(credentials);
     this.#voiceSlice = snapshotVoiceSlice(voiceSlice);
     this.#streamingMode = resolveStreamingMode(this.#voiceSlice.options);
-    this.maxConcurrentSynthesis = this.#streamingMode === 'websocket' ? 2 : 1;
-    this.capabilities =
-      this.#streamingMode === 'websocket'
-        ? { ...MINIMAX_TTS_DESCRIPTOR, maxConcurrentSynthesis: 2 }
-        : MINIMAX_TTS_DESCRIPTOR;
+    // Opt-in: it uses a second vendor connection and may bill a sentence that is never heard.
+    const lookahead =
+      this.#streamingMode === 'websocket' && this.#voiceSlice.options?.lookahead === true;
+    this.maxConcurrentSynthesis = lookahead ? 2 : 1;
+    this.capabilities = lookahead
+      ? { ...MINIMAX_TTS_DESCRIPTOR, maxConcurrentSynthesis: 2 }
+      : MINIMAX_TTS_DESCRIPTOR;
   }
 
   mapDeliveryTone(tone: DeliveryTone) {
@@ -223,8 +234,12 @@ class MiniMaxTTSProvider implements TTSProvider {
 
         session.socket.send(JSON.stringify({ event: 'task_continue', text }));
 
+        let responseTimeoutMs = reused
+          ? Math.min(this.#responseTimeoutMs, REUSED_WS_FIRST_RESPONSE_TIMEOUT_MS)
+          : this.#responseTimeoutMs;
         while (!signal?.aborted && !retired) {
-          const message = await session.nextMessage(signal, this.#responseTimeoutMs);
+          const message = await session.nextMessage(signal, responseTimeoutMs);
+          responseTimeoutMs = this.#responseTimeoutMs;
           if (!message) {
             if (signal?.aborted || retired) return;
             throw new Error('MiniMax TTS websocket closed unexpectedly before synthesis completed');
@@ -334,6 +349,7 @@ class MiniMaxTTSProvider implements TTSProvider {
       if (!reusable) {
         this.#idleSessions.splice(index, 1);
         candidate.clearIdleTimer();
+        candidate.keepProcessAlive(true);
         reusable = candidate;
       }
     }
@@ -1003,7 +1019,7 @@ class MiniMaxWsSession {
     socket.on('message', (data) => {
       if (this.#closed) return;
       const frameBytes = rawMessageByteLength(data);
-      if (this.#queuedBytes + frameBytes > MAX_WS_QUEUE_BYTES) {
+      if (this.#queue.length > 0 && this.#queuedBytes + frameBytes > MAX_WS_QUEUE_BYTES) {
         const overflowError = new PlumbusError(
           ErrorCode.Internal,
           'MiniMax TTS websocket incoming frame buffer exceeded limit',
@@ -1119,6 +1135,14 @@ class MiniMaxWsSession {
     }, timeoutMs);
     timer.unref?.();
     this.#idleTimer = timer;
+    this.keepProcessAlive(false);
+  }
+
+  /** An idle pooled socket must not hold a finished process open (`ws` sockets only). */
+  keepProcessAlive(keep: boolean): void {
+    const raw = (this.socket as { _socket?: { ref?(): void; unref?(): void } | null })._socket;
+    if (keep) raw?.ref?.();
+    else raw?.unref?.();
   }
 
   clearIdleTimer(): void {

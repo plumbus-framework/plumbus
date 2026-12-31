@@ -107,6 +107,34 @@ function getCachedTableColumns(table: PgTableWithColumns<any>): CachedTableColum
   return cached;
 }
 
+const timestampColumnsCache = new WeakMap<PgTableWithColumns<any>, readonly string[]>();
+
+/** Columns whose driver mapping takes a `Date` and fails on a string. */
+function getTimestampColumns(table: PgTableWithColumns<any>): readonly string[] {
+  let names = timestampColumnsCache.get(table);
+  if (!names) {
+    const columns = (getTableColumns(table) ?? {}) as Record<string, { columnType?: string }>;
+    names = Object.keys(columns).filter((name) => columns[name]?.columnType === 'PgTimestamp');
+    timestampColumnsCache.set(table, names);
+  }
+  return names;
+}
+
+/** A date and time with a time zone, so the instant does not depend on the server's zone. */
+const ISO_INSTANT = /^(\d{4}-\d{2}-\d{2})T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/;
+
+/** The instant of an ISO string, or `undefined`: a day that does not exist must not roll over. */
+function parseIsoInstant(value: string): Date | undefined {
+  const day = ISO_INSTANT.exec(value)?.[1];
+  if (day === undefined) return undefined;
+  const midnight = new Date(`${day}T00:00:00Z`);
+  if (Number.isNaN(midnight.getTime()) || midnight.toISOString().slice(0, 10) !== day) {
+    return undefined;
+  }
+  const instant = new Date(value);
+  return Number.isNaN(instant.getTime()) ? undefined : instant;
+}
+
 /**
  * Creates a Repository<T> for an entity that automatically enforces
  * tenant isolation, emits audit records on mutations, and masks
@@ -277,6 +305,7 @@ export function createRepository<
   /**
    * Encrypt and normalize a private copy of the input. Snapshot plaintexts before
    * awaiting the write so later caller mutations cannot affect the returned row.
+   * Convert ISO timestamps to the Date values expected by the driver.
    */
   function toStoredFields(stored: Record<string, unknown>): {
     stored: Record<string, unknown>;
@@ -303,6 +332,12 @@ export function createRepository<
         if (stored[field] == null) continue;
         stored[field] = requireDecimal(stored[field], size, { entity: entity.name, field });
       }
+    }
+    for (const field of getTimestampColumns(table)) {
+      const value = stored[field];
+      if (typeof value !== 'string') continue;
+      const instant = parseIsoInstant(value);
+      if (instant) stored[field] = instant;
     }
     return { stored, plaintexts };
   }
@@ -1404,9 +1439,10 @@ function buildBulkInsertPlan(
     const info = meta.allColumns[i] as BulkColumnInfo;
     const count = presentCounts[i] ?? 0;
     if (count === 0) continue;
-    // If some rows omit a column that has a DB DEFAULT while other rows supply it,
-    // fall back to Drizzle's multi-row VALUES(..., DEFAULT, ...) so DB defaults are preserved.
-    if (count < prepared.length && info.hasDefault) return null;
+    // If some rows omit a column that other rows supply, fall back to Drizzle's multi-row
+    // VALUES(..., DEFAULT, ...). The database may have a default the entity does not declare
+    // (a hand-edited migration), and jsonb_to_recordset would write NULL instead.
+    if (count < prepared.length) return null;
     includedColumns.push(info);
   }
 
@@ -1440,7 +1476,8 @@ function buildBulkInsertPlan(
         rowJson = JSON.stringify(dst);
       }
 
-      if (hasLoneSurrogateJsonEscape(rowJson)) {
+      // NUL cannot be stored either way; let the regular insert report it as it always has.
+      if (hasLoneSurrogateJsonEscape(rowJson) || rowJson.includes('\\u0000')) {
         return null;
       }
 

@@ -672,41 +672,74 @@ describe('Server Bootstrap', () => {
       expect(resolver).toHaveBeenCalledWith(db);
     });
 
-    it('coalesces 50 concurrent withContext().generate() calls into 1 DB query via singleflight', async () => {
-      const db = { execute: vi.fn(async () => []) } as any;
-      let releaseResolver!: () => void;
-      const gate = new Promise<void>((resolve) => {
-        releaseResolver = resolve;
-      });
-      const resolver = vi.fn(async () => {
-        await gate;
-        return {
-          defaultModel: 'gpt-4o',
-          promptOverrides: { summarize: { model: 'gpt-4o' } },
+    it('shares one lookup between concurrent calls only when a cache TTL is set', async () => {
+      const run = async (options?: { cacheTtlMs: number }) => {
+        let releaseResolver!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          releaseResolver = resolve;
+        });
+        const resolver = vi.fn(async () => {
+          await gate;
+          return { defaultModel: 'gpt-4o' };
+        });
+        const baseConfig: any = {
+          providers: {},
+          defaultProvider: 'openai',
+          defaultModel: 'gpt-4o-mini',
         };
-      });
-
-      const baseConfig: any = {
-        providers: {},
-        defaultProvider: 'openai',
-        defaultModel: 'gpt-4o-mini',
+        const wrapped = wrapAIServiceWithDynamicOverrides(
+          { ...mockAIService } as any,
+          baseConfig,
+          resolver,
+          {} as any,
+          options,
+        );
+        const calls = Array.from({ length: 50 }, (_, i) =>
+          wrapped
+            .withContext({ tenantId: 't1', actor: `u-${i}` })
+            .generate({ prompt: 'summarize', input: {} }),
+        );
+        releaseResolver();
+        await Promise.all(calls);
+        expect(baseConfig.defaultModel).toBe('gpt-4o-mini');
+        return resolver.mock.calls.length;
       };
-      const base = { ...mockAIService } as any;
-      const wrapped = wrapAIServiceWithDynamicOverrides(base, baseConfig, resolver, db);
+      expect(await run({ cacheTtlMs: 60_000 })).toBe(1);
+      expect(await run()).toBe(50);
+    });
 
-      // Fire 50 concurrent calls across distinct withContext() clones (default TTL = 0)
-      const calls = Array.from({ length: 50 }, (_, i) =>
-        wrapped
-          .withContext({ tenantId: 't1', actor: `u-${i}` })
-          .generate({ prompt: 'summarize', input: {} }),
-      );
+    it('lets a hung override lookup block only its own call, and by default only the caller of it', async () => {
+      const wrap = (resolver: any, options?: { cacheTtlMs: number }) =>
+        wrapAIServiceWithDynamicOverrides(
+          { ...mockAIService } as any,
+          { providers: {}, defaultProvider: 'openai', defaultModel: 'm' } as any,
+          resolver,
+          {} as any,
+          options,
+        );
+      const hangsOnce = () => {
+        let first = true;
+        return vi.fn(() => {
+          if (!first) return Promise.resolve({});
+          first = false;
+          return new Promise(() => {});
+        });
+      };
+      const direct = wrap(hangsOnce());
+      void direct.generate({ prompt: 'p', input: {} });
+      await direct.generate({ prompt: 'p', input: {} });
 
-      releaseResolver();
-      await Promise.all(calls);
-
-      expect(resolver).toHaveBeenCalledTimes(1);
-      // Root baseConfig is never mutated in place
-      expect(baseConfig.defaultModel).toBe('gpt-4o-mini');
+      vi.useFakeTimers();
+      try {
+        const resolver = hangsOnce();
+        const cached = wrap(resolver, { cacheTtlMs: 60_000 });
+        void cached.generate({ prompt: 'p', input: {} });
+        await vi.advanceTimersByTimeAsync(1_000);
+        await cached.generate({ prompt: 'p', input: {} });
+        expect(resolver).toHaveBeenCalledTimes(2);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('resolves fresh on sequential calls when aiOverridesCacheTtlMs is 0 (default)', async () => {

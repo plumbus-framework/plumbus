@@ -335,7 +335,28 @@ describe('checkBudgetPreflight', () => {
     }
   });
 
-  it('isolates perUser hourly and daily limits by tenantId when bypassTenantScope is active', async () => {
+  it('passes a custom store no tenant for perUser limits', async () => {
+    const aggregateForBudget = vi.fn(async (_ctx: unknown, _query: Record<string, unknown>) => ({
+      turns: 0,
+      tokens: 0,
+      costUsd: 0,
+      userMessages: 0,
+    }));
+    await checkBudgetPreflight(createTestContext(), {
+      chatName: 'help',
+      userId: 'u1',
+      tenantId: 't1',
+      sessionId: 's1',
+      budget: { perUser: { turnsPerHour: 5, turnsPerDay: 5 } },
+      sessionStore: { ...createInMemoryChatSessionStore(), aggregateForBudget },
+    });
+    expect(aggregateForBudget.mock.calls.map(([, query]) => query)).toEqual([
+      { userId: 'u1', since: expect.any(Date) },
+      { userId: 'u1', since: expect.any(Date) },
+    ]);
+  });
+
+  it('counts a user in every tenant for perUser limits when bypassTenantScope is active', async () => {
     const ctx = createTestContext({
       auth: {
         userId: 'shared-user',
@@ -408,20 +429,25 @@ describe('checkBudgetPreflight', () => {
       );
     }
 
-    // Tenant A's identical userId must NOT be blocked by tenant B's hourly or daily usage.
+    // The same user is over the limit in tenant A too, as in 0.3.5.
     await expect(
       checkBudgetPreflight(ctx, {
         chatName: 'help',
         userId: 'shared-user',
         tenantId: 'tenant-a',
         sessionId: sessionA.id,
-        budget: {
-          perUser: {
-            turnsPerHour: 3,
-            turnsPerDay: 3,
-            costUsdPerDay: 1,
-          },
-        },
+        budget: { perUser: { turnsPerHour: 3 } },
+      }),
+    ).rejects.toThrow('User hourly turn limit exceeded');
+
+    // The tenant and session limits of tenant A do not count tenant B.
+    await expect(
+      checkBudgetPreflight(ctx, {
+        chatName: 'help',
+        userId: 'shared-user',
+        tenantId: 'tenant-a',
+        sessionId: sessionA.id,
+        budget: { perSession: { turns: 3 }, perTenant: { costUsdPerDay: 1 } },
       }),
     ).resolves.toBeUndefined();
 

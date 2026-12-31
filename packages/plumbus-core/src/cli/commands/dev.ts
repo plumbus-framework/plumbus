@@ -151,25 +151,50 @@ export async function startDevServer(
     promptRegistry.register(prompt);
   }
 
-  // Connect to database (caller can override via options.db or options.connection)
-  let dbConnection: DatabaseConnection;
-  try {
-    dbConnection = await resolveDatabaseConnection(config.database, options);
-    if (dbConnection.sql) {
-      info('Database connected');
+  // Connect to database, load server extensions, and initialize queues concurrently
+  // while preserving error-reporting priority and deterministic log order.
+  const queueWarnings: string[] = [];
+  const [dbResult, extensionsResult, queuesResult] = await Promise.allSettled([
+    resolveDatabaseConnection(config.database, options),
+    loadServerExtensions(undefined, resources.decisions),
+    resolveRuntimeQueues(config, {
+      preferInMemory: true,
+      onWarning: (message) => queueWarnings.push(message),
+    }),
+  ]);
+
+  if (dbResult.status === 'rejected') {
+    if (queuesResult.status === 'fulfilled') {
+      await queuesResult.value.close().catch(() => {});
     }
-  } catch (err) {
+    const err = dbResult.reason;
     throw new Error(
       `Database connection failed: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
+  const dbConnection = dbResult.value;
+  if (dbConnection.sql) {
+    info('Database connected');
+  }
   const db = dbConnection.db;
 
-  const extensions = await loadServerExtensions(undefined, resources.decisions);
-  const queues = await resolveRuntimeQueues(config, {
-    preferInMemory: true,
-    onWarning: (message) => warn(message),
-  });
+  if (extensionsResult.status === 'rejected') {
+    if (queuesResult.status === 'fulfilled') {
+      await queuesResult.value.close().catch(() => {});
+    }
+    await closeDatabaseConnection(dbConnection).catch(() => {});
+    throw extensionsResult.reason;
+  }
+  const extensions = extensionsResult.value;
+
+  if (queuesResult.status === 'rejected') {
+    await closeDatabaseConnection(dbConnection).catch(() => {});
+    throw queuesResult.reason;
+  }
+  for (const message of queueWarnings) {
+    warn(message);
+  }
+  const queues = queuesResult.value;
   const workerNeeded = needsWorkerPool(resources) && shouldStartWorkerPool(runtimeRole);
   const jobQueueNeeded = needsJobQueuePublish(resources);
   const metrics = workerNeeded ? createPlumbusMetrics() : undefined;

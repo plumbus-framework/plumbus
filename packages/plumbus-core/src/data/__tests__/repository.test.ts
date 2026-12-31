@@ -1678,8 +1678,7 @@ describe('createRepository', () => {
       const rows = Array.from({ length: 25 }, (_, i) => ({
         cents: 9_223_372_036_854_775_700n + BigInt(i),
         status: i % 2 === 0 ? 'draft' : 'paid',
-        // Heterogeneous on nullable column WITHOUT DB default (note): allowed!
-        ...(i % 2 === 0 ? { note: `Note ${i}` } : {}),
+        note: i % 2 === 0 ? `Note ${i}` : null,
       }));
 
       const created = (await repo.createMany(rows as any)) as Record<string, unknown>[];
@@ -2077,7 +2076,7 @@ describe('createRepository', () => {
         repoTs.createMany(
           Array.from({ length: 25 }, (_, i) => ({
             title: `ok-${i}`,
-            happenedAt: '2026-01-01T00:00:00Z',
+            happenedAt: '2026-01-01',
           })) as any,
         ),
       ).rejects.toThrow(/toISOString/);

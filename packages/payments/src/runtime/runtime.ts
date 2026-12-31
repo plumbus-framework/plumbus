@@ -51,9 +51,6 @@ export interface UsageBridgeCacheHandle {
   onUsageRejected(providerCustomerId: string | null): void;
 }
 
-/** Short TTL for per-context memoized entitlements (5 seconds). */
-export const ENTITLEMENT_CACHE_TTL_MS = 5_000;
-
 export interface CachedEntitlementSet {
   readonly features: ReadonlySet<string>;
   readonly sorted: readonly string[];
@@ -117,7 +114,7 @@ export function canMemoizeEntitlements(ctx: ExecutionContext): boolean {
  * writes after rollback. Without `deferredRollback` (core 0.8.3-0.8.7), reads in
  * the transaction are never memoized; see `canMemoizeEntitlements()`. Long-lived
  * contexts and cross-process updates are further bounded by
- * `ENTITLEMENT_CACHE_TTL_MS` (5 seconds).
+ * `billing.entitlementCacheMs`.
  */
 export function invalidateEntitlementCache(runtime: PaymentsRuntime, ctx?: ExecutionContext): void {
   bumpEntitlementCacheVersion(runtime, ctx);

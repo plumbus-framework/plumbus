@@ -53,7 +53,10 @@ speech advances the same counters so the next reply excludes that usage.
 Custom adapters return increments by default. Set `capabilities.usageMode`
 to `'cumulative'` for lifetime counters, or explicitly to `'incremental'`
 when replacing a shipped adapter with one that drains usage on each read.
-Keep the counters independent across concurrent sessions.
+An explicit mode takes precedence over `usageIsCumulative`. If neither is set,
+the runtime recognizes legacy providers by ID. Non-billable turns advance
+the counters without charging later turns. Keep counters independent across
+concurrent sessions.
 
 ## Model pricing keys
 

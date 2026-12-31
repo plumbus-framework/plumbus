@@ -21,12 +21,55 @@ export function readJson<T = unknown>(filePath: string): T {
   return JSON.parse(raw) as T;
 }
 
+export interface WriteFileOptions {
+  exclusive?: boolean;
+  /**
+   * Scoped cache of ancestor directories already verified not to be symlinks
+   * during the current operation. Never share across unrelated operations.
+   */
+  verifiedDirs?: Set<string>;
+  /**
+   * Skip redundant `assertNoSymlinkPath` when the caller just validated the exact
+   * target path via `resolveGeneratedPath`. `O_NOFOLLOW` is still always enforced.
+   */
+  skipSymlinkCheck?: boolean;
+}
+
+function recordCreatedDirs(dir: string, verifiedDirs: Set<string>): void {
+  let current = path.resolve(dir);
+  const root = path.parse(current).root;
+  while (current !== root && !verifiedDirs.has(current)) {
+    verifiedDirs.add(current);
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+}
+
 /** Write content to a file, creating directories if needed */
-export function writeFile(filePath: string, content: string, exclusive = false): void {
-  assertNoSymlinkPath(filePath);
-  const dir = path.dirname(filePath);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
+export function writeFile(
+  filePath: string,
+  content: string,
+  exclusiveOrOptions: boolean | WriteFileOptions = false,
+): void {
+  const options: WriteFileOptions =
+    typeof exclusiveOrOptions === 'boolean'
+      ? { exclusive: exclusiveOrOptions }
+      : exclusiveOrOptions;
+  const exclusive = options.exclusive ?? false;
+  const verifiedDirs = options.verifiedDirs;
+
+  if (!options.skipSymlinkCheck) {
+    assertNoSymlinkPath(filePath, verifiedDirs);
+  }
+  const dir = path.dirname(path.resolve(filePath));
+  if (!verifiedDirs?.has(dir)) {
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    if (verifiedDirs) {
+      recordCreatedDirs(dir, verifiedDirs);
+    }
   }
   const descriptor = fs.openSync(
     filePath,
@@ -218,6 +261,14 @@ const IMPORT_REWRITES: Record<string, string> = {
   '../generated/form-hints': '../lib/form-hints',
 };
 
+/** Precomputed quoted search/replace pairs for legacy import rewriting. */
+const IMPORT_REWRITE_PAIRS: ReadonlyArray<readonly [string, string]> = Object.entries(
+  IMPORT_REWRITES,
+).flatMap(([oldImport, newImport]) => [
+  [`"${oldImport}"`, `"${newImport}"`] as const,
+  [`'${oldImport}'`, `'${newImport}'`] as const,
+]);
+
 /**
  * Detect and auto-migrate legacy UI generation artifacts inside `frontendDir`.
  *
@@ -234,23 +285,30 @@ export function migrateUiLegacyStructure(frontendDir: string): MigrationResult {
 
   if (!fs.existsSync(frontendDir)) return result;
 
-  // 1. Move generated/ files
-  for (const [oldRel, newRel] of Object.entries(LEGACY_FILE_MOVES)) {
-    const oldPath = path.join(frontendDir, oldRel);
-    if (fs.existsSync(oldPath)) {
-      const newPath = path.join(frontendDir, newRel);
-      const newDir = path.dirname(newPath);
-      if (!fs.existsSync(newDir)) {
-        fs.mkdirSync(newDir, { recursive: true });
-      }
-      fs.renameSync(oldPath, newPath);
-      result.movedFiles.push(`${oldRel} → ${newRel}`);
-    }
-  }
-
-  // Remove generated/ if now empty
   const generatedDir = path.join(frontendDir, 'generated');
-  if (fs.existsSync(generatedDir)) {
+  const middlewarePath = path.join(frontendDir, 'middleware.ts');
+  const proxyRoute = path.join(frontendDir, 'app', 'api', 'plumbus', '[...path]', 'route.ts');
+
+  const hasGeneratedDir = fs.existsSync(generatedDir);
+  const hasMiddleware = fs.existsSync(middlewarePath);
+  const hasProxyRoute = fs.existsSync(proxyRoute);
+
+  // 1. Move generated/ files
+  if (hasGeneratedDir) {
+    for (const [oldRel, newRel] of Object.entries(LEGACY_FILE_MOVES)) {
+      const oldPath = path.join(frontendDir, oldRel);
+      if (fs.existsSync(oldPath)) {
+        const newPath = path.join(frontendDir, newRel);
+        const newDir = path.dirname(newPath);
+        if (!fs.existsSync(newDir)) {
+          fs.mkdirSync(newDir, { recursive: true });
+        }
+        fs.renameSync(oldPath, newPath);
+        result.movedFiles.push(`${oldRel} → ${newRel}`);
+      }
+    }
+
+    // Remove generated/ if now empty
     const remaining = fs.readdirSync(generatedDir);
     if (remaining.length === 0) {
       fs.rmdirSync(generatedDir);
@@ -259,8 +317,7 @@ export function migrateUiLegacyStructure(frontendDir: string): MigrationResult {
   }
 
   // 2. Rename middleware.ts → proxy.ts
-  const middlewarePath = path.join(frontendDir, 'middleware.ts');
-  if (fs.existsSync(middlewarePath)) {
+  if (hasMiddleware) {
     let content = fs.readFileSync(middlewarePath, 'utf-8');
     content = content.replace(/export\s+function\s+middleware\b/g, 'export function proxy');
     const proxyPath = path.join(frontendDir, 'proxy.ts');
@@ -270,8 +327,7 @@ export function migrateUiLegacyStructure(frontendDir: string): MigrationResult {
   }
 
   // 3. Delete legacy API proxy route
-  const proxyRoute = path.join(frontendDir, 'app', 'api', 'plumbus', '[...path]', 'route.ts');
-  if (fs.existsSync(proxyRoute)) {
+  if (hasProxyRoute) {
     fs.unlinkSync(proxyRoute);
     result.deletedPaths.push('app/api/plumbus/[...path]/route.ts');
     // Clean up empty parent dirs
@@ -302,12 +358,12 @@ function rewriteImportsRecursive(dir: string, result: MigrationResult): void {
         continue;
       }
       rewriteImportsRecursive(fullPath, result);
-    } else if (/\.tsx?$/.test(entry.name)) {
+    } else if (entry.name.endsWith('.ts') || entry.name.endsWith('.tsx')) {
       const original = fs.readFileSync(fullPath, 'utf-8');
+      if (!original.includes('generated/')) continue;
       let content = original;
-      for (const [oldImport, newImport] of Object.entries(IMPORT_REWRITES)) {
-        content = content.replaceAll(`"${oldImport}"`, `"${newImport}"`);
-        content = content.replaceAll(`'${oldImport}'`, `'${newImport}'`);
+      for (const [oldSpec, newSpec] of IMPORT_REWRITE_PAIRS) {
+        content = content.replaceAll(oldSpec, newSpec);
       }
       if (content !== original) {
         fs.writeFileSync(fullPath, content, 'utf-8');

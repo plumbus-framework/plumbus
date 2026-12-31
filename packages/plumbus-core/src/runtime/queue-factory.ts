@@ -177,7 +177,6 @@ export async function tryCreateRedisClient(
         ),
       ),
     zrem: (key, member) => call(client.zRem(key, member)),
-    zcard: (key) => call(client.zCard(key)),
     zscore: (key, member) => call(client.zScore(key, member)),
     ping: () => {
       if (!client.isReady) return Promise.reject(new DataInternalError('Redis is not ready'));
@@ -211,17 +210,6 @@ function memoryQueues(): RuntimeQueues {
       await Promise.all([events.close(), flows.close(), jobs.close()]);
     },
   };
-}
-
-/** Compute total queued + in-flight depth across pending, legacy list, and ZSET processing keys. */
-export async function readRedisQueueDepth(client: RedisClient, prefix: string): Promise<number> {
-  if (!client.llen) return 0;
-  const [pending, legacyProcessing, activeProcessing] = await Promise.all([
-    client.llen(`${prefix}:pending`),
-    client.llen(`${prefix}:processing`),
-    client.zcard ? client.zcard(`${prefix}:processing:exp`) : Promise.resolve(0),
-  ]);
-  return pending + legacyProcessing + activeProcessing;
 }
 
 /**
@@ -271,7 +259,12 @@ export async function resolveRuntimeQueues(
   const flows = createRedisQueue(client, { prefix: flowsPrefix, ...queueOpts });
   const jobs = createRedisQueue(client, { prefix: jobsPrefix, ...queueOpts });
 
-  const depthFor = (prefix: string): Promise<number> => readRedisQueueDepth(client, prefix);
+  async function depthFor(prefix: string): Promise<number> {
+    if (!client.llen) return 0;
+    const pending = await client.llen(`${prefix}:pending`);
+    const processing = await client.llen(`${prefix}:processing`);
+    return pending + processing;
+  }
 
   return {
     events,

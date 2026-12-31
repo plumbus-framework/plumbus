@@ -1,5 +1,5 @@
 import type { ExecutionContext } from '@plumbus/core';
-import { chatPendingActionRepo, chatTurnRepo } from '../internal/chat-repos.js';
+import { storedPendingActionRepo, chatTurnRepo } from '../internal/chat-repos.js';
 import { runWithConcurrency } from '../internal/concurrency.js';
 import type { ChatBudget } from '../types/budget.js';
 import type { ChatSessionRow, ChatTurnRow } from '../types/session.js';
@@ -281,7 +281,7 @@ export const dbChatSessionStore: ChatSessionStore = Object.freeze({
     ctx: ExecutionContext,
     args: { sessionId: string; now: Date },
   ): Promise<number> {
-    const repo = chatPendingActionRepo(ctx);
+    const repo = storedPendingActionRepo(ctx);
     const rows =
       typeof repo.findManyFields === 'function'
         ? await repo.findManyFields({ sessionId: args.sessionId, status: 'pending' }, [
@@ -290,7 +290,6 @@ export const dbChatSessionStore: ChatSessionStore = Object.freeze({
           ])
         : await repo.findMany({ sessionId: args.sessionId, status: 'pending' });
     const now = args.now.getTime();
-    const nowIso = args.now.toISOString();
     const expiredIds: string[] = [];
     let active = 0;
     for (const row of rows) {
@@ -302,17 +301,13 @@ export const dbChatSessionStore: ChatSessionStore = Object.freeze({
       active += 1;
     }
     if (expiredIds.length > 0) {
-      if (typeof ctx.data.ChatPendingAction?.updateWhere !== 'function') {
-        throw ctx.errors.internal('Chat storage adapter lacks a conditional-write path', {
-          code: 'chat.storage_unsupported',
-        });
-      }
       await runWithConcurrency(expiredIds, 16, async (id) => {
-        await repo.updateWhere(
-          id,
-          { status: 'pending' },
-          { status: 'expired', completedAt: nowIso },
-        );
+        // Only while still pending, so a confirmation that claimed it meanwhile is kept.
+        if (typeof repo.updateWhere === 'function') {
+          await repo.updateWhere(id, { status: 'pending' }, { status: 'expired' });
+        } else {
+          await repo.update(id, { status: 'expired' });
+        }
       });
     }
     return active;

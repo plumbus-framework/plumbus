@@ -193,7 +193,10 @@ export interface PlumbusConfig {
      */
     scheduleMaxCatchUp?: number;
     /**
-     * Max claimed flow executions processed concurrently per worker across poll cycles and queue wakes (default: 16).
+     * Opt-in cap on flow executions processed concurrently per worker, across poll cycles and
+     * queue wakes. Unset (default): each poll cycle drains its executions one at a time.
+     * Lowered to half the PostgreSQL pool when it is larger; set `database.poolEnforce: true`
+     * and size `database.poolSize` to at least 2x this value.
      */
     flowConcurrency?: number;
   };

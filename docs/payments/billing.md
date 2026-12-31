@@ -82,15 +82,16 @@ export const onAICostRecorded = payments.billing.aiUsageBridge({
 
 It meters each call onto the tenant's (or, with `billing.customer: 'user'`, the acting user's) billing customer, with the AI record id as the identifier. Calls without a billing customer are skipped, and a failure never reaches the AI call. It is not for `billing.customer: 'seller'`.
 
-The bridge caches each owner's provider customer id **and** genuine cold misses (unsubscribed free-tier owners) in separate bounded LRU maps scoped per database handle, and coalesces concurrent cold lookups for the same `(db, owner)` into one query. Create it once at startup: each bridge registers its cache with the payments runtime (held weakly, so a bridge created per call is still garbage-collected as in 0.3.2, it just caches nothing useful).
+The bridge caches each owner's provider customer id (and, when `missingCustomerCacheTtlMs` is set, owners without a customer) in separate bounded LRU maps scoped per database handle, and coalesces concurrent cold lookups for the same `(db, owner)` into one query. Create it once at startup: each bridge registers its cache with the payments runtime (held weakly, so a bridge created per call is still garbage-collected as in 0.3.2, it just caches nothing useful).
 
 | Option | Default | Effect |
 |--------|---------|--------|
-| `customerCacheMaxEntries` | 1000 | Most cached paid owners (and separately, most cached negative misses; least recently used is dropped, so free-tier traffic cannot evict paying owners). `0` turns the cache off. |
-| `customerCacheTtlMs` | 30 seconds | Lifetime of a cached customer id. Negative misses are capped at `min(customerCacheTtlMs, 30s)` even when `customerCacheTtlMs` is `Infinity`. `0` turns the cache off. |
+| `customerCacheMaxEntries` | 1000 | Most cached paid owners (and separately, most cached owners without a customer; least recently used is dropped, so free-tier traffic cannot evict paying owners). `0` turns the cache off. |
+| `customerCacheTtlMs` | 30 seconds | Lifetime of a cached customer id. `0` turns the cache off. |
+| `missingCustomerCacheTtlMs` | 0 (off) | Opt-in: how long to remember that an owner has no billing customer (at most `min(customerCacheTtlMs, 30s)`). Saves a query on every AI call of owners without a plan. When another process creates the customer, usage until the next change check (`customerRevalidateMs`) or expiry is **not metered**. |
 | `customerRevalidateMs` | 5 seconds | How often, at most, the bridge checks for billing customers created or replaced by another process. `0` turns the check off (TTL only). |
 
-No value throws, so options that worked in 0.3.2 keep working. A negative value (including `-Infinity`) means `0`, as in 0.3.2, and a fractional `customerCacheMaxEntries` is rounded down. `NaN` uses the default (0.3.2 read it as an unbounded, never-expiring cache). `Infinity` is kept as an explicit "no bound" for paid ids (negative misses still expire within 30 seconds). Each fixed-up value logs one warning.
+No value throws, so options that worked in 0.3.2 keep working. A negative value (including `-Infinity`) means `0`, as in 0.3.2, and a fractional `customerCacheMaxEntries` is rounded down. `NaN` uses the default (0.3.2 read it as an unbounded, never-expiring cache). `Infinity` is kept as an explicit "no bound" for paid ids (owners without a customer are still looked up again within 30 seconds). Each fixed-up value logs one warning.
 
 How a created or replaced provider customer reaches the cache:
 

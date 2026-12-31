@@ -2,7 +2,7 @@
 
 import { memo } from 'react';
 
-export const ChatInput = memo(function ChatInput({
+export function ChatInput({
   pending,
   onSend,
   className,
@@ -29,4 +29,7 @@ export const ChatInput = memo(function ChatInput({
       </button>
     </form>
   );
-});
+}
+
+/** For `ChatPanel`, whose props only change with its state. */
+export const MemoChatInput = memo(ChatInput);

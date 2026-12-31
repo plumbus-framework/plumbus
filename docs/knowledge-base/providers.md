@@ -49,7 +49,7 @@ await registry.get('help-kb').getBlock(ctx, { audience: 'user' }, { maxTokens: 5
 ```
 
 - Unscoped blocks match any request (wildcard).
-- Blocks are indexed in an in-memory 3-dimension scope index (`tenantId`, `locale`, `audience`) for O(1) bucket lookup and direct packing under the default `scopeSpecificityRanker`. Block scopes are treated as immutable after registration: narrowing or revoking a block's scope in place fails closed immediately on visited buckets, while widening or reassigning a block to a different tenant/locale/audience requires creating a new provider.
+- Blocks are indexed in an in-memory 3-dimension scope index (`tenantId`, `locale`, `audience`) for O(1) bucket lookup and direct packing under the default `scopeSpecificityRanker`. A block scope changed in place is followed on the next lookup.
 - Order matters as tie-breaker after specificity ranking. `documentCollection` loads files depth-first in byte order of their names within each directory (as in 0.3.1), so a numeric prefix such as `01-` controls which documents come first and survive `maxTokens`, `maxFiles` and `maxTotalBytes`.
 - Optional `ranker` on the provider factory replaces default `scopeSpecificityRanker` and receives request-local shallow copies of matching blocks and the request `scope` (including cloned `scope.custom`).
 - Optional `ranker` on `defineKnowledgeSource` applies when the registry calls `getBlock` and the provider does not pass a per-call override (provider ranker wins).
@@ -82,11 +82,11 @@ const helpKb = defineKnowledgeSource({
 | `keysByNamespace` only | Tests or minimal catalogs without full `TranslationDefinition` objects — you must list keys explicitly |
 | `getCatalog: (locale, ctx) => …` | Catalog comes from DB, CMS, or another service; you own the full namespace → key → string map per call |
 
-`namespaces`, `definitions`, `keysByNamespace`, and `getCatalog` are captured at provider creation, while `keyFilter` is evaluated dynamically on each request.
+`namespaces`, `definitions`, `keysByNamespace` and `keyFilter` are read on each request, so changes to them take effect; `getCatalog` is captured at provider creation.
 
 **Default resolution (no `getCatalog`):**
 
-1. Precompute normalized namespace/key entries once at factory time from `definitions` or `keysByNamespace` (preserving JavaScript object key enumeration order, including ascending integer keys).
+1. List the namespace/key entries, reused between requests until they change, from `definitions` or `keysByNamespace` (preserving JavaScript object key enumeration order, including ascending integer keys).
 2. Stream entries per request, reading `opts.keyFilter` dynamically on every call (preserving `this === opts` for method-based filters) so dynamic or replaced filters take effect immediately without rebuilding the provider, and stop resolving once `maxTokens` is filled.
 3. If `scope.locale === ctx.translations.locale` → resolve via `ctx.translations.t(key)`.
 4. Else → resolve from `definitions` (falling back to `defaultLocale`, or `createTranslationResolver(definitions).t(locale, key)` when a namespace contains `.`).
@@ -172,7 +172,7 @@ The **built-in** frontmatter parser recognizes only `audience`, `locale`, and `t
 - **Lazy** first read; cached in an indexed scope cache for provider instance lifetime (or until `ttlMs` expires).
 - Concurrent first load is promise-memoized.
 - Failed first load clears memo so retry works; TTL reload errors keep the loader unblocked for subsequent retries.
-- Block scopes are treated as immutable after load: narrowing or revoking a block's scope in place fails closed immediately on visited buckets, while widening or reassigning a block to a different tenant/locale/audience requires creating a new provider or reloading the document collection on `ttlMs` expiry.
+- A block scope changed in place is followed on the next lookup.
 - Custom rankers receive request-local shallow copies of matching blocks and the request `scope` (including cloned `scope.custom`), preventing cross-request contamination.
 - **No file watching** — redeploy or recreate registry to pick up edits (or configure `ttlMs`).
 

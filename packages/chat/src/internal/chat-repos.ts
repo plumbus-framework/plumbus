@@ -110,11 +110,13 @@ export function chatTurnRepo(ctx: ExecutionContext): ChatTurnRepo {
   return dataMap(ctx).ChatTurn as ChatTurnRepo;
 }
 
-export function chatPendingActionRepo({
-  data,
-}: Pick<ExecutionContext, 'data'>): ChatPendingActionRepo {
-  const repo = (data as Record<string, unknown>)
+export function storedPendingActionRepo({ data }: Pick<ExecutionContext, 'data'>) {
+  return (data as Record<string, unknown>)
     .ChatPendingAction as ChatPendingActionRepo<StoredPendingAction>;
+}
+
+export function chatPendingActionRepo(ctx: Pick<ExecutionContext, 'data'>): ChatPendingActionRepo {
+  const repo = storedPendingActionRepo(ctx);
   const findFields = repo.findManyFields?.bind(repo);
   return {
     async create(row) {

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Regenerate the scaffold to include the client auth helper. Successful calls return the unwrapped result, and void results serialize as null.
+
+## 0.3.1 — 2026-12-30
+
 ### Changed
 
 - **Token-only `storage.local.get` in `authHeaders()`.** Generated `src/auth-store.ts` reads only `[TOKEN_STORAGE_KEY]` in `authHeaders()`, avoiding deserializing the stored user profile on every API request without introducing an in-memory token cache that could go stale across extension contexts.

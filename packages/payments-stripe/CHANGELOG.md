@@ -2,9 +2,13 @@
 
 ## Unreleased
 
+- Checkout retries reuse the saved deadline. Retried invoices reconcile existing draft items before finalization and report `stripe_invoice_draft_mismatch` when the draft differs from the request.
+
+## 0.3.3 — 2026-12-30
+
 ### Changed
 
-- **Bounded, rate-paced catalog sync and price lookups.** `syncCatalog`, `checkCatalog`, and `findPricesByLookupKey` now run Stripe requests with bounded parallelism (at most 5 concurrent requests), a shared request-rate pacer (20 req/s across all phases, staying below Stripe's 25 req/s sandbox and per-endpoint limits), and bounded HTTP `429` retries (up to 3 retries with exponential backoff, jitter, and `Retry-After` support).
+- **Bounded, rate-paced catalog sync and price lookups.** `syncCatalog`, `checkCatalog`, and `findPricesByLookupKey` now run Stripe requests with bounded parallelism (at most 5 concurrent requests), a shared request-rate pacer (overlapping requests start at most 20 times a second; one that would run alone never waits, so a sync is never slower than before; a given `maxRequestsPerSecond` is a hard limit), and bounded HTTP `429` retries (up to 3 retries with exponential backoff, jitter, and `Retry-After` support).
 - **Per-product feature mutation serialization.** Entitlement feature detach/attach mutations are grouped by product ID and executed sequentially in revoke-before-grant order per product (avoiding Stripe `lock_timeout` errors), while distinct products still run concurrently.
 - **Upfront meter aggregation validation.** `syncCatalog` validates configured meter aggregations against Stripe's active meters before Phase 2 product and meter writes; failed syncs remain idempotent and safe to re-run.
 

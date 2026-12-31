@@ -3,9 +3,9 @@
 import { memo, useCallback } from 'react';
 import { useChat } from '../hooks/useChat.js';
 import type { ChatUiNotice } from '../hooks/useChat-helpers.js';
-import { ChatInput } from './ChatInput.js';
-import { ChatMessages } from './ChatMessages.js';
-import { ConfirmationDialog } from './ConfirmationDialog.js';
+import { MemoChatInput } from './ChatInput.js';
+import { MemoChatMessages } from './ChatMessages.js';
+import { MemoConfirmationDialog } from './ConfirmationDialog.js';
 
 // The hook exposes failures through status as well as rejected promises.
 function handleRequest(request: Promise<void>) {
@@ -67,14 +67,14 @@ export function ChatPanel({
     <div className={className}>
       <ChatNotices notices={chat.notices} />
       {chat.status === 'error' && <div role="alert">Chat request failed.</div>}
-      <ChatMessages messages={chat.committedMessages} streamingMessage={chat.streamingMessage} />
-      <ConfirmationDialog
+      <MemoChatMessages messages={chat.committedMessages} streamingMessage={chat.streamingMessage} />
+      <MemoConfirmationDialog
         pendingConfirmation={chat.pendingConfirmation}
         onConfirm={handleConfirm}
         onReject={handleReject}
         busy={isStreaming}
       />
-      <ChatInput pending={isStreaming} onSend={handleSend} />
+      <MemoChatInput pending={isStreaming} onSend={handleSend} />
     </div>
   );
 }

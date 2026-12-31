@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Blank model names use the adapter defaults for chat, streaming and embeddings.
+
+## 0.3.3 — 2026-12-30
+
 ### Fixed
 
 - Hoisted the `parsePricingFile` Zod rate schema to module scope (eliminating per-model schema allocation across large pricing files) and consume `parsed.data` directly while rejecting malformed entries (`null`, arrays, non-finite or negative rates).

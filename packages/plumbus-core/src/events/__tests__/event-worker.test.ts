@@ -387,9 +387,37 @@ describe('EventWorker', () => {
       queue: createInMemoryQueue(),
       consumers,
       idempotency: mockIdempotency(),
+      consumerConcurrency: 2,
     });
 
     await expect(worker.deliver(makeEnvelope())).rejects.toBeInstanceOf(AggregateError);
+  });
+
+  it('one at a time, leaves later consumers for the redelivery when one cannot settle', async () => {
+    const consumers = new ConsumerRegistry();
+    const second = vi.fn(async () => {});
+    consumers.register({
+      id: 'c1',
+      eventTypes: ['order.created'],
+      maxRetries: 1,
+      handler: async () => {
+        throw new Error('fail-1');
+      },
+    });
+    consumers.register({ id: 'c2', eventTypes: ['order.created'], handler: second });
+    const worker = createEventWorker({
+      db: {
+        insert: vi.fn().mockReturnValue({
+          values: vi.fn().mockRejectedValue(new Error('db write down')),
+        }),
+      } as any,
+      queue: createInMemoryQueue(),
+      consumers,
+      idempotency: mockIdempotency(),
+    });
+
+    await expect(worker.deliver(makeEnvelope())).rejects.toThrow('db write down');
+    expect(second).not.toHaveBeenCalled();
   });
 });
 

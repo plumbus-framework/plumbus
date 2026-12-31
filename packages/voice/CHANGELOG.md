@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Record measured usage on interrupted or failed speech and empty transcripts. Custom providers can declare incremental or cumulative usage. Backchannels and hearing repairs respect the session budget.
+
+## 0.6.5 — 2026-12-30
+
 ### Performance
 
 - `ConsumedVoiceTokenStore` (`singleUseSessionTokens`) and the provider options cache skip the full expiry sweep at capacity when no entry can have expired (tracking the earliest expiry lower bound). Replay rejection and eviction order are unchanged.
@@ -10,9 +14,14 @@
 - `parseAudioFormat()` caches frozen `AudioFormatInfo` descriptors in a bounded 64-entry FIFO cache, and `decodeBase64Audio()` / `decodeHexAudio()` decode into a single unpooled buffer to avoid intermediate copies.
 - **Opt-in lookahead TTS prefetching & zero-copy PCM16 hot paths.** Added `maxConcurrentSynthesis` on `TTSProvider` / `TTSProviderCapabilities` (default `1` = strictly serial synthesis; providers proven concurrency-safe may opt in to `2` for bounded 1-sentence lookahead prefetching with strict playback order, 256 KiB per-stream backpressure, defensive chunk snapshotting, and fast barge-in/error teardown). Replaced per-sample `DataView` loops in `audio-resampler.ts` and `pcm-input-gain.ts` with direct little-endian `Int16Array` fast paths and removed redundant WebSocket transport buffer copies.
 
+### Changed
+
+- **Voice discovery** shares one `tsx` registration with `@plumbus/core`, removed once the voices are loaded, as in 0.6.4. On Node before 22.22.3 and on 24.0–24.11.0, Node itself loads the voices of apps without `"type": "module"`, as in 0.6.4.
+
 ### Fixed
 
-- **Streaming turn teardown & barge-in audio reset.** `runStreamingTurnPipeline` resets outbound transport audio on turn failure or external abort, tracks rejection errors with a private sentinel so `undefined` rejection reasons (`Promise.reject()`) still reject the turn, and bounds synthesis-pump and audio-reset teardown under a single shared 500 ms deadline. `VoiceSessionController.bargeIn()` initiates `resetAudioOutput()` synchronously per turn before awaiting `ttsProvider.abortAll()` (deduplicated against the streaming pipeline's abort handler) and guards post-abort state updates by turn generation so a delayed barge-in cannot truncate a subsequent turn's audio.
+- **Voice usage is no longer charged again on every turn.** Providers that report a running total set `usageIsCumulative`, and each turn records only what it added. Before, turn 3 of a session was recorded with the usage of turns 1 to 3. Update the provider packages together with `@plumbus/voice`: `voice-deepdub`, `voice-elevenlabs`, `voice-minimax`, `voice-openai` and `voice-soniox` 0.3.3+.
+- **Streaming turn teardown & barge-in audio reset.** `runStreamingTurnPipeline` resets outbound transport audio on external abort or brain failure, tracks rejection errors with a private sentinel so `undefined` rejection reasons (`Promise.reject()`) still reject the turn, and bounds synthesis-pump and audio-reset teardown under a single shared 500 ms deadline. When a sentence fails to synthesize, the sentences before it are still played in full before the turn fails, with and without lookahead. `VoiceSessionController.bargeIn()` initiates `resetAudioOutput()` synchronously per turn before awaiting `ttsProvider.abortAll()` (deduplicated against the streaming pipeline's abort handler) and guards post-abort state updates by turn generation so a delayed barge-in cannot truncate a subsequent turn's audio.
 
 ## 0.6.4 — 2026-12-13
 

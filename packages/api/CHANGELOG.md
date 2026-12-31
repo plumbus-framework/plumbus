@@ -2,12 +2,16 @@
 
 ## Unreleased
 
+- Compatibility checks now report changes in nested request fields, query parameters and required idempotency headers.
+
+## 0.3.5 — 2026-12-30
+
 ### Performance
 
 - **Cached `runSafeReply` fixture JSON.** `runSafeReply` now caches parsed raw fixture JSON in a bounded 64-entry LRU cache keyed by resolved fixture path, validated asynchronously with `stat(..., { bigint: true })` (`mtimeNs`, `ctimeNs`, `size`, `ino`, `dev`) and a 10 ms racy-mtime guard (requiring matching pre/post-read `stat` metadata before caching). Cached JSON is deep-cloned and passed through `cap.output.safeParse()` fresh on every request so transforms, class instances with `toJSON()`, `Buffer`, dynamic `.default()` factories, and dynamic `.refine()` checks behave identically across cold and warm calls.
 - **O(E) OpenAPI enum and scope diffs.** `diffOpenApi` indexes enum values and security scopes into `Set`s instead of scanning arrays linearly.
 - **Bounded-concurrency fixture validation.** `validateTestFixtures` indexes manifest exposures in a `Map` and reads/validates fixture files concurrently with a bounded worker pool while preserving deterministic finding order.
-- **Single-pass input validation on live partner API routes.** `registerApiRoutes` now forwards the merged raw route input directly to `executeIdempotent` / `executeCapability` (parsing in the route handler only for test-intent requests), avoiding duplicate `input.safeParse` calls on both idempotent and non-idempotent routes. Transforming schemas (such as `.transform(...)`) now execute once per request, and malformed live partner requests now run through the standard core capability execution pipeline (including recording a `failure` audit row), matching MCP and in-process calls.
+- **Input is parsed once per request on live partner API routes.** `registerApiRoutes` hands its own parse of the request to `executeIdempotent` / `executeCapability`, so transforms and generated defaults run once and a transforming schema (`.transform(...)`) is no longer applied to its own output: a string-to-number transform, refused with 400 before, now works, and `x => x + 1` adds one instead of two. Invalid input is still refused first, without an audit row.
 - **Single-pass per-operation OpenAPI input conversion and O(1) manifest indexing.** `generateOpenApi` converts each capability's input schema once per operation (sharing the disjoint path, query, and body views without re-converting) and precomputes path parameter names; `generateOpenApi` and `generateApiDocs` index `manifest.expose` once in O(1).
 
 ## 0.3.4 — 2026-12-28

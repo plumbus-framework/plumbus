@@ -194,7 +194,7 @@ interface EventService {
 
 All events in a single `emitMany` call must share the same event name so TypeScript can enforce the payload shape. Empty arrays short-circuit without touching the database.
 
-At the queue layer, `EventQueue` also exposes an optional `publishMany?(envelopes: EventEnvelope[], options?: { shouldContinue?: () => boolean }): Promise<void>` method used by the outbox dispatcher and pending-job recovery to enqueue batches while preserving FIFO order. `RedisQueue` splits the batch into `LPUSH` chunks of 500 envelopes.
+At the queue layer, `EventQueue` also exposes an optional `publishMany?(envelopes: EventEnvelope[], options?: { shouldContinue?: () => boolean }): Promise<void>` method used by the outbox dispatcher and pending-job recovery to enqueue batches while preserving FIFO order (not with queues that set `durable: false`, such as the in-memory one). `RedisQueue` splits the batch into `LPUSH` chunks of 500 envelopes.
 
 When a batch stops partway, `publishMany` throws `QueueBatchPublishError` with two counts of leading envelopes:
 
@@ -471,7 +471,7 @@ const audit = createAuditService({ db, auth, writer: auditWriter });
 await auditWriter.close();
 ```
 
-`flush()` forces an immediate multi-row insert of buffered rows, and `close()` stops the background timer and drains all remaining batches (attempting subsequent batches even if an earlier batch fails). Keep the default synchronous `createDatabaseAuditWriter(db)` for endpoints that require strict synchronous audit durability before responding.
+`flush()` forces an immediate multi-row insert of buffered rows, and `close()` stops the background timer and drains all remaining batches (attempting subsequent batches even if an earlier batch fails). A batch is retried through a short database outage, and a batch the database rejects is saved record by record, so only the offending record is lost. `onError(error, lostCount)` reports lost records; a writer owned by `createServer` logs them by default. Keep the default synchronous `createDatabaseAuditWriter(db)` for endpoints that require strict synchronous audit durability before responding.
 
 When using `createServer(...)` directly, you can wire batching via `createServer({ audit: { batched: true } })` (or pass `BatchedAuditWriterOptions`), or inject a shared writer via `createServer({ auditWriter })`. By default, `createServer()` reuses a single synchronous `createDatabaseAuditWriter(db)` across requests. During `server.stop()`, a server-owned batched writer is closed automatically, while a caller-supplied `auditWriter` exposing `flush()` (or `close()`) is drained before shutdown completes. Note that CLI entrypoints (`plumbus start`, `plumbus dev`) and background workers continue to use the synchronous database audit writer by default.
 
@@ -694,4 +694,4 @@ const ctx = createTestContext({
 See the [Testing Guide](../testing/testing-guide.md) for full details.
 
 
-Queued job input must survive a JSON round trip. The dispatcher prefers the normalized JSON representation (dates as ISO strings, big integers as decimal strings, sets as arrays). Use coercing schemas such as `z.coerce.date()` and `z.coerce.bigint()` so workers can validate the stored payload. The dispatcher can restore a submitted number for an increment transform or numeric text for a string-to-number transform. It rejects inputs that require a removed field or hidden text to reproduce the validated value. The worker applies the input schema once per execution attempt. Reusing a job ID compares parsed values directly, so equivalent coercions match and distinct sets remain distinct. See [job dispatch](../architecture/workers-and-queues.md#kind-job).
+Queued job input must survive a JSON round trip. Each parse must produce the same value. A transform that creates a fresh ID or reads the clock can cause dispatch to fail before enqueueing (HTTP 400). Supply the ID or timestamp in the input, or generate it in the handler if it should vary per execution attempt. The dispatcher prefers the normalized JSON representation (dates as ISO strings, big integers as decimal strings, sets as arrays). Use coercing schemas such as `z.coerce.date()` and `z.coerce.bigint()` so workers can validate the stored payload. The dispatcher can restore a submitted number for an increment transform or numeric text for a string-to-number transform. It rejects inputs that require a removed field or hidden text to reproduce the validated value. The worker applies the input schema once per execution attempt. Reusing a job ID compares parsed values directly, so equivalent coercions match and distinct sets remain distinct. See [job dispatch](../architecture/workers-and-queues.md#kind-job).

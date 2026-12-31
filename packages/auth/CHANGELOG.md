@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Login callbacks redirect success and failure to the configured application origin, including its port, when it differs from the API origin.
+
+## 0.3.4 — 2026-12-30
+
 ### Performance, Reliability & Security
 
 - **PostgreSQL login-transaction cap — exact baseline headroom & one-way catalog upper bound.** For large caps (`maxOutstandingTransactions > 256`), every `createPostgresLoginTransactionStore` instance runs an exact bounded baseline count (`countUpTo`) before granting any headroom, then skips scans for at most `min(512, floor((cap - lastExactCount) / 8))` local creates or 2 seconds before re-anchoring via an exact `countUpTo`. Within that window, an O(1) catalog probe (`greatest(pg_stat_get_live_tuples, reltuples)`, gated on `track_counts = 'on'` and `pg_stat_get_live_tuples > 0`) runs every 64 local creates strictly as a one-way upper bound (`max(lastExactCount + localInserts, catalogEstimate)`) to trigger earlier exact recounts when other instances insert heavily — stale-low statistics can never grant initial headroom, lower the local count, or bypass the cap, and catalog estimates never authorize deleting live rows. The cap remains soft under concurrent creates while an eviction lock is held and bounded multi-instance headroom far below the cap.

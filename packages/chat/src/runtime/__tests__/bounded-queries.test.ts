@@ -1,3 +1,4 @@
+import type { ExecutionContext } from '@plumbus/core';
 import { createTestContext } from '@plumbus/core/testing';
 import { describe, expect, it, vi } from 'vitest';
 import { checkBudgetPreflight } from '../../budget/enforcer.js';
@@ -409,12 +410,43 @@ describe('chat bounded DB queries', () => {
     expect(updateWhereSpy).toHaveBeenCalledWith(
       'expired-0',
       { status: 'pending' },
-      { status: 'expired', completedAt: now },
+      { status: 'expired' },
     );
     expect(updateSpy).not.toHaveBeenCalled();
     // Bounded concurrency runs multiple conditional updates concurrently (up to 16), never 1-by-1 serially.
     expect(maxConcurrent).toBeGreaterThan(1);
     expect(maxConcurrent).toBeLessThanOrEqual(16);
+  });
+
+  it('retires a lapsed action without timestamps, and without updateWhere when a repository lacks it', async () => {
+    // PostgreSQL timestamp columns refuse ISO strings, so the write sets only the status.
+    const now = new Date();
+    const lapsed = { id: 'a1', expiresAt: new Date(now.getTime() - 1000) };
+    for (const conditional of [true, false]) {
+      const update = vi.fn(async () => ({}));
+      const updateWhere = vi.fn(async () => ({}));
+      const repo = {
+        findMany: vi.fn(async () => [lapsed]),
+        update,
+        ...(conditional ? { updateWhere } : {}),
+      };
+      const ctx = { data: { ChatPendingAction: repo } } as unknown as ExecutionContext;
+      const active = await dbChatSessionStore.countActivePendingActions?.(ctx, {
+        sessionId: 's1',
+        now,
+      });
+      expect(active).toBe(0);
+      if (conditional) {
+        expect(updateWhere).toHaveBeenCalledWith(
+          'a1',
+          { status: 'pending' },
+          { status: 'expired' },
+        );
+        expect(update).not.toHaveBeenCalled();
+      } else {
+        expect(update).toHaveBeenCalledWith('a1', { status: 'expired' });
+      }
+    }
   });
 
   it('does not overwrite a concurrently claimed confirming row during countActivePendingActions expiry', async () => {

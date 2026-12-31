@@ -183,7 +183,7 @@ Verified Bearer tokens are cached in memory by SHA-256 token hash for up to `tok
 The adapter:
 - Fetches the OIDC discovery document from `{issuer}/.well-known/openid-configuration`
 - Retrieves JWKS public keys from the provider's `jwks_uri`
-- Verifies RS256/ES256 token signatures using the matching `kid`. ES256 requires a P-256 key and a 64-byte JWS signature (`R || S`). Issuers that previously sent DER signatures must switch to JWS encoding.
+- Verifies RS256/ES256 token signatures using the matching `kid`. ES256 requires a P-256 key. Use the standard 64-byte JWS signature (`R || S`). Existing issuers using DER signatures remain supported.
 - Validates `iss`, `aud`, and `exp` claims
 - Rejects tokens whose `nbf` or `iat` lies more than `clockSkewSeconds` (default 60) in the future (0.8.5+)
 - Accepts tokens without a numeric `exp` by default (0.8 compatibility) and logs a one-time warning; set `requireExp: true` to reject them

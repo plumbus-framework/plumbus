@@ -7,6 +7,7 @@ import {
   type Seen,
   zodToJsonSchema,
 } from 'zod-to-json-schema';
+import { cloneJsonValue } from '../schema/static-schema-cache.js';
 
 const allowedStringFormats = new Set([
   'date-time',
@@ -502,9 +503,21 @@ function validateCachedEntry(entry: CachedProviderSchemaEntry): boolean {
 
 /**
  * Convert a Zod schema into provider-safe JSON Schema (Anthropic / OpenAI structured output),
- * enforcing complexity limits and caching static schemas with O(N) live guard validation.
+ * enforcing complexity limits. The result belongs to the caller, who may change it.
  */
 export function zodToProviderJsonSchema(
+  zodSchema: z.ZodTypeAny,
+  options: ProviderJsonSchemaOptions = {},
+): ProviderJsonSchemaResult {
+  const result = sharedProviderJsonSchema(zodSchema, options);
+  return Object.isFrozen(result) ? { ...result, schema: cloneJsonValue(result.schema) } : result;
+}
+
+/**
+ * @internal As `zodToProviderJsonSchema`, but static schemas (cached with O(N) live guard
+ * validation) return one shared, deeply frozen result.
+ */
+export function sharedProviderJsonSchema(
   zodSchema: z.ZodTypeAny,
   options: ProviderJsonSchemaOptions = {},
 ): ProviderJsonSchemaResult {

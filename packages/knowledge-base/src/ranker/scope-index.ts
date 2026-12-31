@@ -17,12 +17,8 @@ type BucketRoot = Map<DimKey, Map<DimKey, Map<DimKey, ScoredBlock[]>>>;
  * 3-dimension inverted bucket index over `(tenantId, locale, audience)` with wildcard slots.
  * Every lookup probes at most 2 × 2 × 2 = 8 buckets in O(1) Map lookups.
  *
- * Block scopes are treated as immutable after registration/load. As a fail-closed safeguard,
- * indexed dimensions on every candidate in visited buckets are revalidated against live
- * `block.scope` values so narrowing or revoking a block's scope in place fails closed
- * immediately and never leaks to the old tenant, locale, or audience. Widening or reassigning
- * a block to a different tenant/locale/audience is not tracked across unvisited buckets and
- * requires creating a new provider (or reloading the document collection on TTL expiry).
+ * An application may change a block's scope in place. Each lookup first compares the live
+ * scopes with the indexed ones and rebuilds the index when they differ.
  *
  * Precondition: `blocks` are inserted in descending `score` order with unique scores
  * (as produced by `staticBlocks` and `documentCollection`, where `score = total - index`).
@@ -85,10 +81,34 @@ function buildBuckets(blocks: readonly ScoredBlock[]): BucketRoot {
   return root;
 }
 
+type IndexedDimensions = Pick<KnowledgeScope, 'tenantId' | 'locale' | 'audience'>;
+
+function dimensionsOf(block: ScoredBlock): IndexedDimensions {
+  const { tenantId, locale, audience } = block.scope ?? {};
+  return { tenantId, locale, audience };
+}
+
 export function createScopeIndex(blocks: readonly ScoredBlock[]): ScopeIndex {
   if (blocks.length === 0) return EMPTY_INDEX;
 
   let root = buildBuckets(blocks);
+  let indexed = blocks.map(dimensionsOf);
+
+  function refreshIndex(): void {
+    for (let i = 0; i < blocks.length; i++) {
+      const was = indexed[i];
+      const scope = blocks[i]?.scope;
+      if (
+        was?.tenantId !== scope?.tenantId ||
+        was?.locale !== scope?.locale ||
+        was?.audience !== scope?.audience
+      ) {
+        root = buildBuckets(blocks);
+        indexed = blocks.map(dimensionsOf);
+        return;
+      }
+    }
+  }
 
   function filterImpl(scope: KnowledgeScope, rebuilt: boolean): ScoredBlock[] {
     const tenantId = scope.tenantId;
@@ -249,10 +269,12 @@ export function createScopeIndex(blocks: readonly ScoredBlock[]): ScopeIndex {
 
   return {
     filter(scope: KnowledgeScope): ScoredBlock[] {
+      refreshIndex();
       return filterImpl(scope, false);
     },
 
     getPacked(scope: KnowledgeScope, maxTokens?: number): string {
+      refreshIndex();
       return getPackedImpl(scope, maxTokens, false);
     },
   };

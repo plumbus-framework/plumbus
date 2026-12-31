@@ -1,11 +1,11 @@
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { DataValidationError } from '../errors/index.js';
-import { loadConfig, loadEnvironmentConfig, type ConfigLoadOptions } from './loader.js';
-import { mergeConfig, parseConfigOverrides, type ConfigOverrides } from './overrides.js';
+import { importAppConfigModule } from '../runtime/ts-loader.js';
 import type { PlumbusConfig } from '../types/config.js';
+import { type ConfigLoadOptions, loadConfig, loadEnvironmentConfig } from './loader.js';
+import { type ConfigOverrides, mergeConfig, parseConfigOverrides } from './overrides.js';
 
 /** File < environment < explicit options. CLI environment remains authoritative. */
 export async function loadAppConfig(
@@ -22,11 +22,11 @@ export async function loadAppConfig(
   for (const extension of moduleOptions.javascriptOnly ? ['js', 'mjs'] : ['ts', 'js', 'mjs']) {
     const path = resolve(root, `config/app.config.${extension}`);
     if (!existsSync(path)) continue;
-    // Compiled voice workers load JavaScript natively (no tsx). Everywhere else every
-    // extension goes through tsx, as before 0.8.3, so a .js config may import .ts siblings.
-    const module = moduleOptions.javascriptOnly
-      ? await import(pathToFileURL(path).href)
-      : await (await import('tsx/esm/api')).tsImport(pathToFileURL(path).href, import.meta.url);
+    // Compiled voice workers load JavaScript natively (never loading tsx). Everywhere else
+    // every extension goes through tsx, so a .js config may import .ts siblings.
+    const module = await importAppConfigModule(path, {
+      javascriptOnly: moduleOptions.javascriptOnly,
+    });
     const exports = z
       .object({ config: z.unknown().optional(), default: z.unknown().optional() })
       .passthrough()
