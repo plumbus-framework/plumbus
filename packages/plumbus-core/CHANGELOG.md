@@ -76,6 +76,7 @@ Performance work across the runtime, CLI and workers, plus fixes. A patch releas
 ### Fixed
 
 - **ES256 tokens in the core OIDC adapter.** Signatures in the standard JWT form (raw `r||s`, RFC 7518) are accepted; until now only DER ones were, so tokens from standard issuers were refused.
+- **Flows that end with a `wait` or `delay` step complete.** They went back to that step every time it was over, and waited again.
 - **ISO strings in timestamp fields.** Repository writes accept an ISO string with a time zone; until now the PostgreSQL driver failed with `value.toISOString is not a function`. That error also broke every step of confirming a chat action on PostgreSQL (`@plumbus/chat`): proposing, claiming, completing, rejecting and expiring it.
 - **`defaultProvider` in dynamic AI overrides.** An override returned by `resolveAiOverrides` now switches the default provider when the app has configured that provider; until now it had no effect. A provider the app has not configured is still ignored.
 - **AI runtime, RAG, SSE, and governance hot-path optimizations and correctness:**

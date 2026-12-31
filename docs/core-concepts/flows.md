@@ -151,6 +151,8 @@ Pauses until a specific event is received:
 }
 ```
 
+When a wait or delay is the last step, the flow completes once it is over.
+
 The event resumes only executions in the **same tenant** as the event (the
 tenant of the caller that emitted it). A tenantless event (emitted with no
 tenant in its auth context) resumes only tenantless executions; it never

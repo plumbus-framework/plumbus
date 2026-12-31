@@ -188,6 +188,37 @@ describe('flow persistence invariants', () => {
     expect(current?.status).toBe('waiting');
     expect(current?.state).toEqual({ first: true });
   });
+  it.each(['resume', 'event'])('completes a flow whose last step waits (%s)', async (how) => {
+    const { engine } = setup({ steps: [{ name: 'hold', type: 'wait', event: 'go' }] });
+    const { id } = await engine.start('test', {}, auth);
+    expect((await engine.runNext(id, context())).status).toBe('waiting');
+    if (how === 'resume') await engine.resume(id, { ok: true });
+    else await engine.resumeWaitingByEvent('go', { ok: true }, { tenantId: 'tenant' });
+    expect((await engine.runNext(id, context())).status).toBe('completed');
+    expect((await engine.status(id)).status).toBe('completed');
+  });
+  it('completes a flow whose last step is a delay', async () => {
+    const { engine } = setup({ steps: [{ name: 'nap', type: 'delay', duration: '1s' }] });
+    const { id } = await engine.start('test', {}, auth);
+    expect((await engine.runNext(id, context())).status).toBe('waiting');
+    await pg.db.update(flowExecutionsTable).set({ wakeAt: new Date(Date.now() - 1000) });
+    expect((await engine.runNext(id, context())).status).toBe('completed');
+  });
+  it('runs a claimed flow with the stored input when the caller changes the claimed row', async () => {
+    const seen: unknown[] = [];
+    const { engine } = setup(
+      { input: z.object({ item: z.object({ amount: z.number() }) }) },
+      async (_name: string, _ctx: unknown, input: { item: unknown }) => {
+        seen.push(input.item);
+        return { success: true, data: {} };
+      },
+    );
+    const { id } = await engine.start('test', { item: { amount: 20 } }, auth);
+    const [row] = await engine.claimNext(1);
+    (row?.input as { item: { amount: number } }).item.amount = 10;
+    await engine.runNext(id, context(), row?.leaseToken ?? undefined);
+    expect(seen).toEqual([{ amount: 20 }]);
+  });
   it('event-driven resume stays inside the event tenant (two tenants + tenantless)', async () => {
     const { engine, registry } = setup({
       steps: [
