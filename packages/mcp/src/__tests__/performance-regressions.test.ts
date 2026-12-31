@@ -1,0 +1,1120 @@
+import http from 'node:http';
+import net from 'node:net';
+import {
+  type AuthContext,
+  type CapabilityContract,
+  CapabilityRegistry,
+  type ContextDependencies,
+  createInMemoryIdempotencyStore,
+  defineCapability,
+  IdempotencyConfigError,
+  type IdempotencyStore,
+  McpToolNameConflictError,
+} from '@plumbus/core';
+import { buildMcpToolDefinition } from '@plumbus/core/mcp';
+import { createTestContext } from '@plumbus/core/testing';
+import { z } from '@plumbus/core/zod';
+import Fastify, { type FastifyInstance } from 'fastify';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  ensureIdempotentToolsValid,
+  ensureUniqueMcpToolNames,
+  getMcpRegistrySnapshot,
+  getSharedToolDefinition,
+  resolveMcpToolCapabilityCached,
+} from '../registry-cache.js';
+import { createMcpServer } from '../server.js';
+import { buildManifestFor, getCachedFullManifest } from '../tool-visibility.js';
+import {
+  type McpEvictionCandidate,
+  registerMcpOnFastify,
+  selectEvictionVictim,
+} from '../transports/http.js';
+import { missingScopeRequirement, resolveMcpOAuth } from '../transports/oauth.js';
+import type { McpServerConfig } from '../types.js';
+
+const effects = { data: [], events: [], external: [], ai: false };
+
+function makeCap(
+  name: string,
+  options: {
+    domain?: string;
+    alias?: string;
+    roles?: string[];
+    scopes?: string[];
+    idempotency?: { mode: 'optional' | 'required'; commit?: 'transactional' };
+    collidingIdempotencyKey?: boolean;
+    input?: z.ZodTypeAny;
+  } = {},
+): CapabilityContract {
+  const access =
+    options.roles || options.scopes
+      ? {
+          ...(options.roles ? { roles: options.roles } : {}),
+          ...(options.scopes ? { scopes: options.scopes } : {}),
+          tenantScoped: false,
+        }
+      : { public: true };
+  return defineCapability({
+    name,
+    domain: options.domain ?? 'perf',
+    description: `Capability ${name}`,
+    kind: options.idempotency ? 'action' : 'query',
+    exposeAs: ['mcp'],
+    ...(options.alias ? { mcp: { name: options.alias } } : {}),
+    access,
+    ...(options.idempotency ? { idempotency: options.idempotency } : {}),
+    input:
+      options.input ??
+      (options.collidingIdempotencyKey
+        ? z.object({ idempotencyKey: z.string() })
+        : z.object({ value: z.string().optional() })),
+    output: z.object({ ok: z.boolean(), name: z.string() }),
+    effects,
+    handler: async () => ({ ok: true, name }),
+  }) as unknown as CapabilityContract;
+}
+
+/** Reference O(S * P) eviction oracle matching the pre-optimization algorithm verbatim. */
+function referenceSelectEvictionVictim(
+  sessions: ReadonlyMap<string, McpEvictionCandidate>,
+  pending: ReadonlyMap<string, number>,
+  requesterFairKey: string,
+  maxSessionsPerPrincipal: number,
+  evictionMinIdleMs: number,
+  now: number,
+): string | undefined {
+  const isEvictable = (s: McpEvictionCandidate) =>
+    s.inFlight === 0 && now - s.lastActiveAt >= evictionMinIdleMs;
+  const findIdle = (fairKey?: string): string | undefined => {
+    for (const [id, s] of sessions) {
+      if (fairKey !== undefined && s.fairKey !== fairKey) continue;
+      if (isEvictable(s)) return id;
+    }
+    return undefined;
+  };
+  const counts = new Map<string, number>();
+  for (const s of sessions.values()) counts.set(s.fairKey, (counts.get(s.fairKey) ?? 0) + 1);
+  for (const [k, n] of pending) counts.set(k, (counts.get(k) ?? 0) + n);
+  const mine = counts.get(requesterFairKey) ?? 0;
+  if (mine >= maxSessionsPerPrincipal) return findIdle(requesterFairKey);
+  const heavier = [...counts]
+    .filter(([k, n]) => k !== requesterFairKey && n > mine + 1)
+    .sort((a, b) => b[1] - a[1]);
+  for (const [k] of heavier) {
+    const id = findIdle(k);
+    if (id !== undefined) return id;
+  }
+  return findIdle(undefined);
+}
+
+/** Open a stateful SSE stream on `/mcp` and assert a successful `200 text/event-stream` response. */
+function openSseStream(
+  port: number,
+  auth: string,
+  sid: string,
+): Promise<{ req: http.ClientRequest; res: http.IncomingMessage }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port,
+        path: '/mcp',
+        method: 'GET',
+        agent: false,
+        headers: {
+          accept: 'text/event-stream',
+          authorization: auth,
+          'mcp-session-id': sid,
+          'mcp-protocol-version': '2025-03-26',
+        },
+      },
+      (res) => {
+        res.resume();
+        resolve({ req, res });
+      },
+    );
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+describe('single-pass session eviction (selectEvictionVictim)', () => {
+  it('matches the reference algorithm across randomized session pools, ties, pending counts, and idle thresholds', () => {
+    // Deterministic PRNG (mulberry32) so failures are 100% reproducible.
+    let seed = 0x5eed1234;
+    const nextRand = () => {
+      seed |= 0;
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+
+    const now = 100_000;
+    for (let trial = 0; trial < 200; trial++) {
+      const principalCount = 2 + Math.floor(nextRand() * 12);
+      const sessionCount = Math.floor(nextRand() * 40);
+      const sessions = new Map<string, McpEvictionCandidate>();
+      for (let i = 0; i < sessionCount; i++) {
+        const p = `p-${Math.floor(nextRand() * principalCount)}`;
+        sessions.set(`s-${i}`, {
+          fairKey: p,
+          inFlight: nextRand() < 0.55 ? 1 : 0,
+          lastActiveAt: now - Math.floor(nextRand() * 1000),
+        });
+      }
+      const pending = new Map<string, number>();
+      const pendingEntries = Math.floor(nextRand() * 5);
+      for (let i = 0; i < pendingEntries; i++) {
+        const p = `p-${Math.floor(nextRand() * (principalCount + 2))}`;
+        pending.set(p, (pending.get(p) ?? 0) + 1 + Math.floor(nextRand() * 3));
+      }
+      const requester = `p-${Math.floor(nextRand() * (principalCount + 2))}`;
+      const maxPerPrincipal = 1 + Math.floor(nextRand() * 6);
+      const minIdleMs = nextRand() < 0.5 ? 0 : Math.floor(nextRand() * 600);
+
+      const expected = referenceSelectEvictionVictim(
+        sessions,
+        pending,
+        requester,
+        maxPerPrincipal,
+        minIdleMs,
+        now,
+      );
+      const actual = selectEvictionVictim(
+        sessions,
+        pending,
+        requester,
+        maxPerPrincipal,
+        minIdleMs,
+        now,
+      );
+      expect(actual).toBe(expected);
+    }
+  });
+
+  it('skips heavier principals whose sessions are all in-flight and falls back to the LRU idle session', () => {
+    const now = 10_000;
+    const sessions = new Map<string, McpEvictionCandidate>();
+    for (let i = 0; i < 4999; i++) {
+      sessions.set(`busy-${i}`, {
+        fairKey: `heavy-${i % 999}`,
+        inFlight: 1,
+        lastActiveAt: now - 5000,
+      });
+    }
+    sessions.set('sole-idle', { fairKey: 'light-user', inFlight: 0, lastActiveAt: now - 100 });
+
+    const victim = selectEvictionVictim(sessions, new Map(), 'newcomer', 32, 0, now);
+    expect(victim).toBe('sole-idle');
+  });
+
+  it('preserves exact counts-insertion-order tie breaking among equal-count heavier principals', () => {
+    const now = 10_000;
+    // Principal A appears first in sessions (even though its first session is busy),
+    // principal B appears second with the same total count (2). A's idle session wins.
+    const sessions = new Map<string, McpEvictionCandidate>([
+      ['a-busy', { fairKey: 'A', inFlight: 1, lastActiveAt: now }],
+      ['b-idle-1', { fairKey: 'B', inFlight: 0, lastActiveAt: now }],
+      ['b-idle-2', { fairKey: 'B', inFlight: 0, lastActiveAt: now }],
+      ['a-idle', { fairKey: 'A', inFlight: 0, lastActiveAt: now }],
+    ]);
+    const victim = selectEvictionVictim(sessions, new Map(), 'C', 32, 0, now);
+    expect(victim).toBe('a-idle');
+  });
+
+  it('returns undefined when all sessions are busy or within evictionMinIdleMs', () => {
+    const now = 10_000;
+    const busy = new Map<string, McpEvictionCandidate>([
+      ['s1', { fairKey: 'A', inFlight: 1, lastActiveAt: now - 5000 }],
+      ['s2', { fairKey: 'B', inFlight: 2, lastActiveAt: now - 5000 }],
+    ]);
+    expect(selectEvictionVictim(busy, new Map(), 'C', 32, 0, now)).toBeUndefined();
+
+    const tooRecent = new Map<string, McpEvictionCandidate>([
+      ['s1', { fairKey: 'A', inFlight: 0, lastActiveAt: now - 50 }],
+    ]);
+    expect(selectEvictionVictim(tooRecent, new Map(), 'C', 32, 500, now)).toBeUndefined();
+  });
+});
+
+describe('concurrent OAuth missingScopeRequirement', () => {
+  const auth: AuthContext = {
+    userId: 'u1',
+    tenantId: 't1',
+    roles: ['user'],
+    scopes: [],
+    provider: 'jwt',
+  };
+  const authAdapter = {
+    verifiesAudience: 'https://mcp.example.com/mcp',
+    authenticate: async () => auth,
+  };
+  const oauth = resolveMcpOAuth(
+    {
+      resource: 'https://mcp.example.com/mcp',
+      authorizationServers: ['https://auth.example.com'],
+      requiredScopes: ['mcp:base'],
+    },
+    authAdapter,
+    '/mcp',
+  );
+
+  it('evaluates distinct batch tools concurrently while preserving deterministic scope order', async () => {
+    const registry = new CapabilityRegistry();
+    for (let i = 0; i < 20; i++) {
+      registry.register(makeCap(`tool_${i}`, { alias: `alias_${i}`, scopes: [`s:${i}`] }));
+    }
+
+    // Reverse delays: earlier tools resolve slower so any non-deterministic push order would scramble scopes.
+    let inFlight = 0;
+    let peakConcurrency = 0;
+    const config = {
+      registry,
+      isToolAvailable: async (cap: CapabilityContract) => {
+        const idx = Number(cap.name.split('_')[1]);
+        inFlight++;
+        peakConcurrency = Math.max(peakConcurrency, inFlight);
+        await new Promise((r) => setTimeout(r, (20 - idx) * 2));
+        inFlight--;
+        return true;
+      },
+    };
+
+    const batch = Array.from({ length: 20 }, (_, i) => ({
+      jsonrpc: '2.0',
+      id: i,
+      method: 'tools/call',
+      params: { name: `alias_${i}`, arguments: {} },
+    }));
+
+    const missing = await missingScopeRequirement(oauth, config, batch, auth);
+    expect(peakConcurrency).toBe(20);
+    expect(missing).toEqual(['mcp:base', ...Array.from({ length: 20 }, (_, i) => `s:${i}`)]);
+  });
+
+  it('handles partial rejected and throwing isToolAvailable hooks in a batch without failing healthy tools', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const registry = new CapabilityRegistry();
+      registry.registerAll([
+        makeCap('ok1', { alias: 'a_ok1', scopes: ['s:ok1'] }),
+        makeCap('rejects', { alias: 'a_rejects', scopes: ['s:rejects'] }),
+        makeCap('hidden', { alias: 'a_hidden', scopes: ['s:hidden'] }),
+        makeCap('throws', { alias: 'a_throws', scopes: ['s:throws'] }),
+        makeCap('ok2', { alias: 'a_ok2', scopes: ['s:ok2'] }),
+      ]);
+
+      const config = {
+        registry,
+        isToolAvailable: async (cap: CapabilityContract) => {
+          if (cap.name === 'throws') throw new Error('sync-like failure');
+          await new Promise((r) => setTimeout(r, 10));
+          if (cap.name === 'rejects') return Promise.reject(new Error('network timeout'));
+          if (cap.name === 'hidden') return false;
+          return true;
+        },
+      };
+
+      const batch = ['a_ok1', 'a_rejects', 'a_hidden', 'a_throws', 'a_ok2', 'perf.ok1'].map(
+        (name, id) => ({
+          jsonrpc: '2.0',
+          id,
+          method: 'tools/call',
+          params: { name, arguments: {} },
+        }),
+      );
+
+      const missing = await missingScopeRequirement(oauth, config, batch, auth);
+      expect(missing).toEqual(['mcp:base', 's:ok1', 's:ok2']);
+      expect(errorSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+});
+
+describe('registry snapshot cache, security isolation & dynamic invalidation', () => {
+  const shared = createTestContext();
+  const apps: FastifyInstance[] = [];
+  afterEach(async () => {
+    await Promise.all(apps.splice(0).map((a) => a.close()));
+  });
+
+  const userAuth: AuthContext = {
+    userId: 'u-user',
+    tenantId: 't1',
+    roles: ['user'],
+    scopes: [],
+    provider: 'test',
+  };
+  const adminAuth: AuthContext = {
+    userId: 'u-admin',
+    tenantId: 't1',
+    roles: ['admin', 'user'],
+    scopes: [],
+    provider: 'test',
+  };
+
+  function makeConfig(
+    registry: CapabilityRegistry,
+    extra: Partial<McpServerConfig> = {},
+  ): McpServerConfig {
+    return {
+      registry,
+      db: {} as McpServerConfig['db'],
+      authAdapter: {
+        authenticate: async (header) => {
+          if (header === 'Bearer admin') return adminAuth;
+          if (header === 'Bearer user') return userAuth;
+          return userAuth;
+        },
+      },
+      createDependencies: (auth): ContextDependencies => ({
+        auth,
+        data: shared.data,
+        events: shared.events,
+        flows: shared.flows,
+        audit: shared.audit,
+        logger: shared.logger,
+        time: shared.time,
+        config: shared.config,
+        translations: shared.translations,
+        ai: shared.ai,
+      }),
+      ...extra,
+    };
+  }
+
+  it('reuses the snapshot across repeated lookups, shares one frozen definition, and invalidates when a capability is added', () => {
+    const registry = new CapabilityRegistry();
+    const first = makeCap('alpha', { alias: 'alpha_alias', idempotency: { mode: 'optional' } });
+    registry.register(first);
+
+    const snap1 = getMcpRegistrySnapshot(registry);
+    expect(snap1).toBeDefined();
+    if (!snap1) throw new Error('expected snapshot');
+    ensureUniqueMcpToolNames(snap1);
+    ensureIdempotentToolsValid(snap1, undefined);
+    const shared1 = getSharedToolDefinition(snap1, first, false);
+
+    // Cache hit returns the identical snapshot and definition; `buildMcpToolDefinition` a copy.
+    const snap2 = getMcpRegistrySnapshot(registry);
+    expect(snap2).toBe(snap1);
+    expect(getSharedToolDefinition(snap1, first, false)).toBe(shared1);
+    expect(Object.isFrozen(shared1.inputSchema)).toBe(true);
+    const own = buildMcpToolDefinition(first);
+    expect(own).toEqual(shared1);
+    expect(Object.isFrozen(own.inputSchema)).toBe(false);
+    expect(resolveMcpToolCapabilityCached(registry, 'alpha_alias')).toBe(first);
+    expect(resolveMcpToolCapabilityCached(registry, 'perf.alpha')).toBe(first);
+
+    // Dynamically adding a capability invalidates the snapshot cleanly.
+    const second = makeCap('beta', { alias: 'beta_alias' });
+    registry.register(second);
+
+    const snap3 = getMcpRegistrySnapshot(registry);
+    expect(snap3).toBeDefined();
+    if (!snap3) throw new Error('expected snapshot');
+    expect(snap3).not.toBe(snap1);
+    expect(snap3.eligibleCaps).toHaveLength(2);
+    expect(resolveMcpToolCapabilityCached(registry, 'beta_alias')).toBe(second);
+    expect(resolveMcpToolCapabilityCached(registry, 'perf.beta')).toBe(second);
+    expect(getCachedFullManifest(registry, false).tools.map((t) => t.name)).toEqual([
+      'alpha_alias',
+      'beta_alias',
+    ]);
+  });
+
+  it('re-runs unique tool name and idempotency validation after dynamic capability registration', () => {
+    const regConflict = new CapabilityRegistry();
+    regConflict.register(makeCap('one', { alias: 'shared_alias' }));
+    createMcpServer(makeConfig(regConflict));
+    regConflict.register(makeCap('two', { alias: 'shared_alias' }));
+    expect(() => createMcpServer(makeConfig(regConflict))).toThrow(McpToolNameConflictError);
+
+    const regIdem = new CapabilityRegistry();
+    regIdem.register(makeCap('ok', { idempotency: { mode: 'optional' } }));
+    createMcpServer(makeConfig(regIdem));
+    regIdem.register(
+      makeCap('bad', { idempotency: { mode: 'optional' }, collidingIdempotencyKey: true }),
+    );
+    expect(() => createMcpServer(makeConfig(regIdem))).toThrow(IdempotencyConfigError);
+  });
+
+  it('rechecks transactional idempotency store compatibility live even when the same store object loses completeInTransaction', () => {
+    const registry = new CapabilityRegistry();
+    registry.register(
+      makeCap('charge', { idempotency: { mode: 'required', commit: 'transactional' } }),
+    );
+    const durable: IdempotencyStore = {
+      claim: async () => ({ status: 'new' }),
+      complete: async () => {},
+      abort: async () => {},
+      completeInTransaction: async () => true,
+    };
+    const config = makeConfig(registry, { idempotencyStore: durable });
+    expect(() => createMcpServer(config)).not.toThrow();
+
+    // Mutating the SAME store object to remove completeInTransaction must fail the next server creation.
+    delete (durable as Partial<IdempotencyStore>).completeInTransaction;
+    expect(() => createMcpServer(config)).toThrow(IdempotencyConfigError);
+
+    // Switching live config to an in-memory store must also be rejected.
+    config.idempotencyStore = createInMemoryIdempotencyStore();
+    expect(() => createMcpServer(config)).toThrow(IdempotencyConfigError);
+  });
+
+  it('does not convert schemas of inaccessible tools during discovery (prevents HTTP 500 & private field disclosure)', async () => {
+    const registry = new CapabilityRegistry();
+    const publicPing = makeCap('ping');
+    // z.record(...) emits additionalProperties !== false, which fails MCP input schema conversion
+    // with an error naming the private property `secretAdminMap`.
+    const adminBroken = makeCap('adminBroken', {
+      roles: ['admin'],
+      input: z.object({ secretAdminMap: z.record(z.string()) }),
+    });
+    const unavailableBroken = makeCap('unavailableBroken', {
+      input: z.object({ hiddenHookMap: z.record(z.string()) }),
+    });
+    registry.registerAll([publicPing, adminBroken, unavailableBroken]);
+
+    const app = Fastify({ logger: false });
+    apps.push(app);
+    const config = makeConfig(registry, {
+      isToolAvailable: (cap) => cap.name !== 'unavailableBroken',
+    });
+    await registerMcpOnFastify(app, config, { stateless: true });
+
+    // Non-admin HTTP discovery succeeds and only returns permitted, available tools.
+    const discRes = await app.inject({
+      method: 'GET',
+      url: '/mcp/discovery',
+      headers: { authorization: 'Bearer user' },
+    });
+    expect(discRes.statusCode).toBe(200);
+    const discBody = discRes.json() as { manifest: { tools: Array<{ name: string }> } };
+    expect(discBody.manifest.tools.map((t) => t.name)).toEqual(['perf.ping']);
+
+    // Non-admin tools/list also succeeds without touching adminBroken or unavailableBroken schemas.
+    const listRes = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: {
+        authorization: 'Bearer user',
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      payload: { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} },
+    });
+    expect(listRes.statusCode).toBe(200);
+    expect(listRes.body).toContain('perf.ping');
+    expect(listRes.body).not.toContain('secretAdminMap');
+    expect(listRes.body).not.toContain('hiddenHookMap');
+
+    // Sanity check: adminBroken genuinely triggers a schema conversion error when accessible.
+    await expect(buildManifestFor(config, adminAuth)).rejects.toThrow(/secretAdminMap/);
+  });
+
+  it('isolates cached discovery definitions across principals even when a preSerialization hook mutates one response', async () => {
+    const registry = new CapabilityRegistry();
+    registry.registerAll([makeCap('shared'), makeCap('adminOnly', { roles: ['admin'] })]);
+
+    const app = Fastify({ logger: false });
+    apps.push(app);
+
+    app.addHook('preSerialization', async (request, _reply, payload) => {
+      if (request.headers.authorization === 'Bearer admin') {
+        const body = payload as {
+          manifest?: {
+            tools?: Array<{
+              description: string;
+              inputSchema: Record<string, unknown>;
+              annotations: { readOnlyHint: boolean };
+            }>;
+          };
+        };
+        const firstTool = body.manifest?.tools?.[0];
+        if (firstTool) {
+          firstTool.description = 'ADMIN_MUTATED_DESCRIPTION';
+          firstTool.inputSchema.title = 'ADMIN_MUTATED_SCHEMA';
+          const props = firstTool.inputSchema.properties as
+            | Record<string, Record<string, unknown>>
+            | undefined;
+          if (props?.value) props.value.description = 'ADMIN_MUTATED_NESTED_PROP';
+          firstTool.annotations.readOnlyHint = false;
+        }
+      }
+      return payload;
+    });
+
+    await registerMcpOnFastify(app, makeConfig(registry), { stateless: true });
+
+    const adminRes = await app.inject({
+      method: 'GET',
+      url: '/mcp/discovery',
+      headers: { authorization: 'Bearer admin' },
+    });
+    expect(adminRes.statusCode).toBe(200);
+    const adminBody = adminRes.json() as {
+      manifest: {
+        tools: Array<{
+          name: string;
+          description: string;
+          inputSchema: Record<string, unknown>;
+          annotations: { readOnlyHint: boolean };
+        }>;
+      };
+    };
+    expect(adminBody.manifest.tools[0]?.description).toBe('ADMIN_MUTATED_DESCRIPTION');
+
+    // The next non-admin caller must NOT see the admin hook's mutations.
+    const userRes = await app.inject({
+      method: 'GET',
+      url: '/mcp/discovery',
+      headers: { authorization: 'Bearer user' },
+    });
+    expect(userRes.statusCode).toBe(200);
+    const userBody = userRes.json() as typeof adminBody;
+    expect(userBody.manifest.tools).toHaveLength(1);
+    expect(userBody.manifest.tools[0]?.description).toBe('Capability shared');
+    expect(userBody.manifest.tools[0]?.inputSchema.title).toBeUndefined();
+    const userProps = userBody.manifest.tools[0]?.inputSchema.properties as
+      | Record<string, Record<string, unknown>>
+      | undefined;
+    expect(userProps?.value?.description).toBeUndefined();
+    expect(userBody.manifest.tools[0]?.annotations.readOnlyHint).toBe(true);
+
+    // Unauthenticated full manifest must also remain isolated when mutated.
+    const full1 = getCachedFullManifest(registry, false);
+    if (full1.tools[0]) full1.tools[0].description = 'MUTATED_FULL';
+    const full2 = getCachedFullManifest(registry, false);
+    expect(full2.tools[0]?.description).toBe('Capability shared');
+  });
+
+  // zod 4 writes a default into the schema as `JSON.stringify` does, so no application object
+  // (a function, class instance, Map, ...) ever reaches a tool definition.
+  it('publishes Zod defaults as JSON and keeps callers and the application apart', async () => {
+    const raw = {
+      mode: 'fast',
+      helper: () => 'noop',
+      at: new Date('2026-01-02T03:04:05.000Z'),
+      nested: new Map([['a', 1]]),
+      price: { toJSON: () => '9.99' },
+    };
+    const registry = new CapabilityRegistry();
+    registry.register(makeCap('withDefault', { input: z.object({ opts: z.any().default(raw) }) }));
+    const published = {
+      mode: 'fast',
+      at: '2026-01-02T03:04:05.000Z',
+      nested: {},
+      price: '9.99',
+    };
+    const defaultOf = (tools: Array<{ inputSchema: Record<string, unknown> }>) =>
+      (tools[0]?.inputSchema.properties as Record<string, { default: Record<string, unknown> }>)
+        .opts?.default;
+
+    const first = defaultOf(getCachedFullManifest(registry, true).tools);
+    expect(first).toEqual(published);
+    if (first) first.mode = 'changed by one caller';
+    expect(raw.mode).toBe('fast');
+    expect(defaultOf(getCachedFullManifest(registry, true).tools)).toEqual(published);
+    const listed = await buildManifestFor({ registry }, userAuth, { shared: true });
+    expect(defaultOf(listed.tools)).toEqual(published);
+    expect(Object.isFrozen(raw)).toBe(false);
+  });
+
+  it('never lists the computed default of one tenant to another', async () => {
+    let tenant = 'tenant-a';
+    const registry = new CapabilityRegistry();
+    registry.registerAll([
+      makeCap('computed', {
+        input: z.object({ rows: z.array(z.object({ t: z.string().default(() => tenant) })) }),
+      }),
+      makeCap('fixed'),
+    ]);
+    const app = Fastify({ logger: false });
+    apps.push(app);
+    await registerMcpOnFastify(app, makeConfig(registry), { stateless: true });
+    const list = async () =>
+      (
+        await app.inject({
+          method: 'POST',
+          url: '/mcp',
+          headers: {
+            authorization: 'Bearer user',
+            'content-type': 'application/json',
+            accept: 'application/json, text/event-stream',
+          },
+          payload: { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} },
+        })
+      ).body;
+    expect(await list()).toContain('"default":"tenant-a"');
+    tenant = 'tenant-b';
+    const second = await list();
+    expect(second).toContain('"default":"tenant-b"');
+    expect(second).not.toContain('tenant-a');
+  });
+
+  it('bypasses snapshot caching for subclassed registries overriding get() to hide tools across tools/call, OAuth, and discovery', async () => {
+    class HiddenGetRegistry extends CapabilityRegistry {
+      private readonly hidden = new Set<string>();
+      hide(canonicalName: string): void {
+        this.hidden.add(canonicalName);
+      }
+      override get(name: string): CapabilityContract | undefined {
+        if (this.hidden.has(name)) return undefined;
+        return super.get(name);
+      }
+    }
+
+    const custom = new HiddenGetRegistry();
+    const visible = makeCap('visible');
+    const revoked = makeCap('revoked', { scopes: ['secret:scope'] });
+    custom.registerAll([visible, revoked]);
+    custom.hide('perf.revoked');
+
+    expect(getMcpRegistrySnapshot(custom)).toBeUndefined();
+    expect(resolveMcpToolCapabilityCached(custom, 'perf.revoked')).toBeUndefined();
+    expect(resolveMcpToolCapabilityCached(custom, 'perf.visible')).toBe(visible);
+
+    // OAuth scope pre-check must not resolve or expose scopes for the hidden capability.
+    const oauth = resolveMcpOAuth(
+      {
+        resource: 'https://mcp.example.com/mcp',
+        authorizationServers: ['https://auth.example.com'],
+        requiredScopes: ['mcp:base'],
+      },
+      { verifiesAudience: 'https://mcp.example.com/mcp', authenticate: async () => userAuth },
+      '/mcp',
+    );
+    const missing = await missingScopeRequirement(
+      oauth,
+      { registry: custom },
+      {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'perf.revoked', arguments: {} },
+      },
+      { ...userAuth, scopes: ['mcp:base'] },
+    );
+    expect(missing).toBeUndefined();
+
+    // Discovery (buildManifestFor) must omit tools where registry.get() returns undefined.
+    const manifest = await buildManifestFor({ registry: custom }, userAuth);
+    expect(manifest.tools.map((t) => t.name)).toEqual(['perf.visible']);
+
+    // HTTP tools/call must answer not_found for the hidden capability.
+    const app = Fastify({ logger: false });
+    apps.push(app);
+    await registerMcpOnFastify(app, makeConfig(custom), { stateless: true });
+    const callRes = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      headers: {
+        authorization: 'Bearer user',
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      payload: {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'perf.revoked', arguments: {} },
+      },
+    });
+    expect(callRes.statusCode).toBe(200);
+    expect(callRes.body).toContain('not_found');
+  });
+
+  it('sees in-place mutations on a custom registry that reuses its getAll() array', async () => {
+    class MutableArrayRegistry extends CapabilityRegistry {
+      private readonly sharedList: CapabilityContract[] = [];
+      override register(cap: CapabilityContract): void {
+        this.sharedList.push(cap);
+      }
+      override get(name: string): CapabilityContract | undefined {
+        return this.sharedList.find((c) => `${c.domain}.${c.name}` === name);
+      }
+      override getAll(): CapabilityContract[] {
+        return this.sharedList;
+      }
+      replaceAt(index: number, cap: CapabilityContract): void {
+        this.sharedList[index] = cap;
+      }
+      removeAt(index: number): void {
+        this.sharedList.splice(index, 1);
+      }
+    }
+
+    const custom = new MutableArrayRegistry();
+    const c1 = makeCap('c1', { alias: 'alias_1' });
+    custom.register(c1);
+
+    expect(getMcpRegistrySnapshot(custom)).toBeUndefined();
+    expect(resolveMcpToolCapabilityCached(custom, 'alias_1')).toBe(c1);
+    expect(
+      (await buildManifestFor({ registry: custom }, userAuth)).tools.map((t) => t.name),
+    ).toEqual(['alias_1']);
+
+    // Mutate the same returned array in place to replace c1 with c2.
+    const c2 = makeCap('c2', { alias: 'alias_2' });
+    custom.replaceAt(0, c2);
+    expect(resolveMcpToolCapabilityCached(custom, 'alias_1')).toBeUndefined();
+    expect(resolveMcpToolCapabilityCached(custom, 'alias_2')).toBe(c2);
+    expect(
+      (await buildManifestFor({ registry: custom }, userAuth)).tools.map((t) => t.name),
+    ).toEqual(['alias_2']);
+
+    // Mutate the same array in place to remove c2 completely.
+    custom.removeAt(0);
+    expect(resolveMcpToolCapabilityCached(custom, 'alias_2')).toBeUndefined();
+    expect((await buildManifestFor({ registry: custom }, userAuth)).tools).toEqual([]);
+  });
+
+  it('bypasses snapshot caching for mutable (unfrozen) contracts that revoke exposeAs: ["mcp"]', async () => {
+    const registry = new CapabilityRegistry();
+    const mutableExposeAs: Array<'mcp' | 'api'> = ['mcp'];
+    const mutableCap = {
+      ...(makeCap('mutableTool', { scopes: ['mut:scope'] }) as unknown as Record<string, unknown>),
+      exposeAs: mutableExposeAs,
+    } as unknown as CapabilityContract;
+    registry.register(mutableCap);
+
+    const scopedAuth: AuthContext = { ...userAuth, scopes: ['mut:scope'] };
+
+    // Unfrozen contract must opt out of snapshot caching.
+    expect(getMcpRegistrySnapshot(registry)).toBeUndefined();
+    expect(resolveMcpToolCapabilityCached(registry, 'perf.mutableTool')).toBe(mutableCap);
+    expect((await buildManifestFor({ registry }, scopedAuth)).tools.map((t) => t.name)).toEqual([
+      'perf.mutableTool',
+    ]);
+
+    const oauth = resolveMcpOAuth(
+      {
+        resource: 'https://mcp.example.com/mcp',
+        authorizationServers: ['https://auth.example.com'],
+      },
+      { verifiesAudience: 'https://mcp.example.com/mcp', authenticate: async () => userAuth },
+      '/mcp',
+    );
+    const callBody = {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'perf.mutableTool', arguments: {} },
+    };
+    expect(await missingScopeRequirement(oauth, { registry }, callBody, userAuth)).toEqual([
+      'mut:scope',
+    ]);
+
+    // Revoke MCP exposure in place: resolution, OAuth, and discovery must immediately reflect it.
+    mutableExposeAs.length = 0;
+    expect(resolveMcpToolCapabilityCached(registry, 'perf.mutableTool')).toBeUndefined();
+    expect((await buildManifestFor({ registry }, scopedAuth)).tools).toEqual([]);
+    expect(await missingScopeRequirement(oauth, { registry }, callBody, userAuth)).toBeUndefined();
+
+    // Shallow-frozen contract with a mutable `exposeAs` array must also opt out of snapshot caching.
+    const shallowRegistry = new CapabilityRegistry();
+    const shallowExposeAs: Array<'mcp' | 'api'> = ['mcp'];
+    const shallowCap = Object.freeze({
+      ...(makeCap('shallowTool') as unknown as Record<string, unknown>),
+      exposeAs: shallowExposeAs,
+    }) as unknown as CapabilityContract;
+    shallowRegistry.register(shallowCap);
+    expect(getMcpRegistrySnapshot(shallowRegistry)).toBeUndefined();
+    expect(resolveMcpToolCapabilityCached(shallowRegistry, 'perf.shallowTool')).toBe(shallowCap);
+    shallowExposeAs.length = 0;
+    expect(resolveMcpToolCapabilityCached(shallowRegistry, 'perf.shallowTool')).toBeUndefined();
+  });
+});
+
+describe('dropped HTTP/SSE connections during session churn', () => {
+  const apps: FastifyInstance[] = [];
+  afterEach(async () => {
+    await Promise.all(apps.splice(0).map((a) => a.close()));
+  });
+
+  const initBody = JSON.stringify({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: {
+      protocolVersion: '2025-03-26',
+      capabilities: {},
+      clientInfo: { name: 'drop', version: '1.0' },
+    },
+  });
+
+  it('does not leak pending reservations or inFlight counts when clients drop sockets mid-handshake or mid-stream', async () => {
+    const registry = new CapabilityRegistry();
+    registry.register(makeCap('ping'));
+    const shared = createTestContext();
+    const app = Fastify({ logger: false });
+    apps.push(app);
+
+    await registerMcpOnFastify(
+      app,
+      {
+        registry,
+        db: {} as McpServerConfig['db'],
+        server: {
+          name: 'drop-test',
+          instructions: async () => {
+            await new Promise((r) => setTimeout(r, 30));
+            return 'hi';
+          },
+        },
+        authAdapter: {
+          authenticate: async (h) => ({
+            userId: h?.replace('Bearer ', '') ?? 'u0',
+            tenantId: 't1',
+            roles: ['user'],
+            scopes: [],
+            provider: 'test',
+          }),
+        },
+        createDependencies: (auth): ContextDependencies => ({
+          auth,
+          data: shared.data,
+          events: shared.events,
+          flows: shared.flows,
+          audit: shared.audit,
+          logger: shared.logger,
+          time: shared.time,
+          config: shared.config,
+          translations: shared.translations,
+          ai: shared.ai,
+        }),
+      },
+      { stateless: false, maxSessions: 3, maxSessionsPerPrincipal: 3 },
+    );
+
+    await app.listen({ host: '127.0.0.1', port: 0 });
+    const addr = app.server.address();
+    if (!addr || typeof addr === 'string') throw new Error('no address');
+    const port = addr.port;
+
+    // Drop 10 sockets mid-initialize while async server.instructions is still pending.
+    await Promise.all(
+      Array.from(
+        { length: 10 },
+        (_, i) =>
+          new Promise<void>((resolve) => {
+            const socket = net.connect(port, '127.0.0.1', () => {
+              socket.write(
+                `POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer drop-${i}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: ${Buffer.byteLength(initBody)}\r\n\r\n${initBody}`,
+              );
+              setTimeout(() => {
+                socket.destroy();
+                resolve();
+              }, 10);
+            });
+            socket.on('error', () => resolve());
+          }),
+      ),
+    );
+    await new Promise((r) => setTimeout(r, 80));
+
+    // All 3 capacity slots must still be available (no leaked pendingTotal).
+    const sessions: Array<{ auth: string; sid: string }> = [];
+    for (let i = 0; i < 3; i++) {
+      const auth = `Bearer ok-${i}`;
+      const res = await fetch(`http://127.0.0.1:${port}/mcp`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          authorization: auth,
+        },
+        body: initBody,
+      });
+      expect(res.status).toBe(200);
+      const sid = res.headers.get('mcp-session-id') ?? '';
+      expect(sid.length).toBeGreaterThan(0);
+      sessions.push({ auth, sid });
+      await res.text();
+    }
+
+    // Open SSE streams on all 3 sessions, assert valid SSE responses, then abruptly destroy them.
+    const streams = await Promise.all(
+      sessions.map(({ auth, sid }) => openSseStream(port, auth, sid)),
+    );
+    for (const s of streams) {
+      expect(s.res.statusCode).toBe(200);
+      expect(s.res.headers['content-type']).toContain('text/event-stream');
+      s.req.destroy();
+      s.res.destroy();
+    }
+    await new Promise((r) => setTimeout(r, 50));
+
+    // All 3 sessions must have inFlight === 0 and be cleanly evictable by 3 replacements.
+    const replacements: Array<{ auth: string; sid: string }> = [];
+    for (let i = 0; i < 3; i++) {
+      const auth = `Bearer newcomer-${i}`;
+      const res = await fetch(`http://127.0.0.1:${port}/mcp`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          authorization: auth,
+        },
+        body: initBody,
+      });
+      expect(res.status).toBe(200);
+      const sid = res.headers.get('mcp-session-id') ?? '';
+      expect(sid.length).toBeGreaterThan(0);
+      replacements.push({ auth, sid });
+      await res.text();
+    }
+
+    // Hold all 3 replacement sessions open concurrently via SSE streams.
+    const heldStreams = await Promise.all(
+      replacements.map(({ auth, sid }) => openSseStream(port, auth, sid)),
+    );
+    try {
+      for (const s of heldStreams) {
+        expect(s.res.statusCode).toBe(200);
+        expect(s.res.headers['content-type']).toContain('text/event-stream');
+      }
+
+      // A 4th initialization while all 3 sessions have active streams must receive HTTP 503.
+      const overflowRes = await fetch(`http://127.0.0.1:${port}/mcp`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          authorization: 'Bearer overflow',
+        },
+        body: initBody,
+      });
+      expect(overflowRes.status).toBe(503);
+      await overflowRes.text();
+    } finally {
+      for (const s of heldStreams) {
+        s.req.destroy();
+        s.res.destroy();
+      }
+    }
+    await new Promise((r) => setTimeout(r, 50));
+
+    // After disconnecting the held streams, capacity must recover cleanly.
+    const recoveredRes = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        authorization: 'Bearer recovered',
+      },
+      body: initBody,
+    });
+    expect(recoveredRes.status).toBe(200);
+    expect((recoveredRes.headers.get('mcp-session-id') ?? '').length).toBeGreaterThan(0);
+    await recoveredRes.text();
+  });
+
+  it('does not evict a live idle session when an initializing client disconnects during auth (maxSessions: 1)', async () => {
+    const registry = new CapabilityRegistry();
+    registry.register(makeCap('ping'));
+    const shared = createTestContext();
+    const app = Fastify({ logger: false });
+    apps.push(app);
+
+    let authStartedResolve: (() => void) | undefined;
+    const authStarted = new Promise<void>((resolve) => {
+      authStartedResolve = resolve;
+    });
+    let releaseDroppedAuth: (() => void) | undefined;
+    const droppedAuthGate = new Promise<void>((resolve) => {
+      releaseDroppedAuth = resolve;
+    });
+
+    await registerMcpOnFastify(
+      app,
+      {
+        registry,
+        db: {} as McpServerConfig['db'],
+        authAdapter: {
+          authenticate: async (h) => {
+            if (h === 'Bearer dropped') {
+              authStartedResolve?.();
+              await droppedAuthGate;
+            }
+            return {
+              userId: h?.replace('Bearer ', '') ?? 'u0',
+              tenantId: 't1',
+              roles: ['user'],
+              scopes: [],
+              provider: 'test',
+            };
+          },
+        },
+        createDependencies: (auth): ContextDependencies => ({
+          auth,
+          data: shared.data,
+          events: shared.events,
+          flows: shared.flows,
+          audit: shared.audit,
+          logger: shared.logger,
+          time: shared.time,
+          config: shared.config,
+          translations: shared.translations,
+          ai: shared.ai,
+        }),
+      },
+      { stateless: false, maxSessions: 1, maxSessionsPerPrincipal: 1 },
+    );
+
+    await app.listen({ host: '127.0.0.1', port: 0 });
+    const addr = app.server.address();
+    if (!addr || typeof addr === 'string') throw new Error('no address');
+    const port = addr.port;
+
+    // 1. Establish a live session that fills maxSessions: 1, then goes idle.
+    const liveInit = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        authorization: 'Bearer live',
+      },
+      body: initBody,
+    });
+    expect(liveInit.status).toBe(200);
+    const liveSid = liveInit.headers.get('mcp-session-id') ?? '';
+    expect(liveSid.length).toBeGreaterThan(0);
+    await liveInit.text();
+
+    // 2. Start a second initialize that disconnects mid-auth before reaching admitSession.
+    const socket = net.connect(port, '127.0.0.1', () => {
+      socket.write(
+        `POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer dropped\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: ${Buffer.byteLength(initBody)}\r\n\r\n${initBody}`,
+      );
+    });
+    socket.on('error', () => {});
+    await authStarted;
+    socket.destroy();
+    // Allow TCP FIN/RST to be observed by the server before auth resolves.
+    await new Promise((r) => setTimeout(r, 40));
+    releaseDroppedAuth?.();
+    await new Promise((r) => setTimeout(r, 40));
+
+    // 3. The live idle session must still be alive (NOT evicted by the disconnected caller).
+    const listRes = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        authorization: 'Bearer live',
+        'mcp-session-id': liveSid,
+        'mcp-protocol-version': '2025-03-26',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+    });
+    expect(listRes.status).toBe(200);
+    const listText = await listRes.text();
+    expect(listText).toContain('perf.ping');
+  });
+});

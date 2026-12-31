@@ -1,13 +1,17 @@
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import {
   CancelTaskResultSchema,
   GetTaskPayloadResultSchema,
   GetTaskResultSchema,
+  ListTasksResultSchema,
 } from '@modelcontextprotocol/sdk/types.js';
-import { defineCapability } from '@plumbus/core';
+import { CapabilityRegistry, defineCapability } from '@plumbus/core';
+import { createTestContext } from '@plumbus/core/testing';
 import { z } from '@plumbus/core/zod';
 import { describe, expect, it } from 'vitest';
-import { getMcpTaskRegistryStats } from '../server.js';
-import { mcpTaskEntity } from '../tasks/mcp-task-entity.js';
+import { createMcpServer, getMcpTaskRegistryStats, mcpSessionBinding } from '../server.js';
+import { mcpTaskEntity, mcpTaskEntityWithSessionBinding } from '../tasks/mcp-task-entity.js';
 import { createTestMcpServer } from '../testing/create-test-mcp-server.js';
 
 const slowReport = defineCapability({
@@ -215,6 +219,239 @@ describe('MCP tasks for kind:job', () => {
       expect(getMcpTaskRegistryStats().activeAbortControllers).toBe(before);
     } finally {
       await close();
+    }
+  });
+
+  it('runs durable tasks/list queries concurrently and deduplicates with own rows first', async () => {
+    const sessionId = 'sess-parallel-list';
+    const binding = mcpSessionBinding(sessionId);
+    const now = new Date();
+    const rows = [
+      {
+        id: 't-unbound',
+        tenantId: 't1',
+        userId: 'u1',
+        capabilityName: 'reports.slowReport',
+        capabilityDomain: 'reports',
+        status: 'completed' as const,
+        sessionBinding: null,
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: 't-own',
+        tenantId: 't1',
+        userId: 'u1',
+        capabilityName: 'reports.slowReport',
+        capabilityDomain: 'reports',
+        status: 'working' as const,
+        sessionBinding: binding,
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: 't-other',
+        tenantId: 't1',
+        userId: 'u1',
+        capabilityName: 'reports.slowReport',
+        capabilityDomain: 'reports',
+        status: 'working' as const,
+        sessionBinding: mcpSessionBinding('other-session'),
+        createdAt: now,
+        updatedAt: now,
+      },
+    ];
+
+    let inFlight = 0;
+    let peakConcurrency = 0;
+    const repo = {
+      async findMany(q?: Record<string, unknown>) {
+        inFlight++;
+        if (inFlight > peakConcurrency) peakConcurrency = inFlight;
+        try {
+          await new Promise((r) => setTimeout(r, 10));
+          return rows.filter((row) =>
+            Object.entries(q ?? {}).every(([k, v]) => (row as Record<string, unknown>)[k] === v),
+          );
+        } finally {
+          inFlight--;
+        }
+      },
+      async findById() {
+        return null;
+      },
+      async create() {
+        return {};
+      },
+      async update() {
+        return {};
+      },
+    };
+
+    const baseCtx = createTestContext({ entities: [mcpTaskEntityWithSessionBinding] });
+    const server = createMcpServer({
+      registry: new CapabilityRegistry(),
+      db: {} as never,
+      durableTaskSessionBinding: true,
+      authAdapter: {
+        async authenticate() {
+          return { userId: 'u1', tenantId: 't1', roles: ['user'], scopes: [], provider: 'mcp' };
+        },
+      },
+      createDependencies: (auth) => ({
+        auth,
+        data: { ...baseCtx.data, McpTask: repo } as never,
+        events: baseCtx.events,
+        flows: baseCtx.flows,
+        audit: baseCtx.audit,
+        logger: baseCtx.logger,
+        time: baseCtx.time,
+        config: baseCtx.config,
+        translations: baseCtx.translations,
+        ai: baseCtx.ai,
+      }),
+    });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    serverTransport.sessionId = sessionId;
+    await server.connect(serverTransport);
+    const client = new Client({ name: 'test-parallel-list', version: '0.0.0' });
+    await client.connect(clientTransport);
+    try {
+      const listed = await client.request(
+        { method: 'tasks/list', params: {} },
+        ListTasksResultSchema,
+      );
+      expect(peakConcurrency).toBe(2);
+      expect(listed.tasks.map((t) => t.taskId)).toEqual(['t-own', 't-unbound']);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it('avoids redundant findById on tasks/cancel when update returns the updated row, and falls back for void-returning mocks', async () => {
+    const now = new Date();
+    const makeServer = (returnRowOnUpdate: boolean) => {
+      const store = new Map<string, Record<string, unknown>>([
+        [
+          't-working',
+          {
+            id: 't-working',
+            tenantId: 't1',
+            userId: 'u1',
+            capabilityName: 'reports.slowReport',
+            capabilityDomain: 'reports',
+            status: 'working',
+            createdAt: now,
+            updatedAt: now,
+          },
+        ],
+        [
+          't-done',
+          {
+            id: 't-done',
+            tenantId: 't1',
+            userId: 'u1',
+            capabilityName: 'reports.slowReport',
+            capabilityDomain: 'reports',
+            status: 'completed',
+            createdAt: now,
+            updatedAt: now,
+          },
+        ],
+      ]);
+      const counts = { findById: 0, update: 0 };
+      const repo = {
+        async findById(id: string) {
+          counts.findById++;
+          const r = store.get(id);
+          return r ? { ...r } : null;
+        },
+        async update(id: string, upd: Record<string, unknown>) {
+          counts.update++;
+          const r = store.get(id);
+          if (r) Object.assign(r, upd);
+          return returnRowOnUpdate && r ? { ...r } : undefined;
+        },
+        async findMany() {
+          return [];
+        },
+        async create() {
+          return {};
+        },
+      };
+      const baseCtx = createTestContext({ entities: [mcpTaskEntity] });
+      const server = createMcpServer({
+        registry: new CapabilityRegistry(),
+        db: {} as never,
+        authAdapter: {
+          async authenticate() {
+            return { userId: 'u1', tenantId: 't1', roles: ['user'], scopes: [], provider: 'mcp' };
+          },
+        },
+        createDependencies: (auth) => ({
+          auth,
+          data: { ...baseCtx.data, McpTask: repo } as never,
+          events: baseCtx.events,
+          flows: baseCtx.flows,
+          audit: baseCtx.audit,
+          logger: baseCtx.logger,
+          time: baseCtx.time,
+          config: baseCtx.config,
+          translations: baseCtx.translations,
+          ai: baseCtx.ai,
+        }),
+      });
+      return { server, counts };
+    };
+
+    // Standard repo: update() returns the updated row → 1 findById + 1 update for working, 1 findById + 0 update for terminal
+    {
+      const { server, counts } = makeServer(true);
+      const [ct, st] = InMemoryTransport.createLinkedPair();
+      await server.connect(st);
+      const client = new Client({ name: 'test-cancel-std', version: '0.0.0' });
+      await client.connect(ct);
+      try {
+        const resWorking = await client.request(
+          { method: 'tasks/cancel', params: { taskId: 't-working' } },
+          CancelTaskResultSchema,
+        );
+        expect(resWorking.status).toBe('cancelled');
+        expect(counts).toEqual({ findById: 1, update: 1 });
+
+        counts.findById = 0;
+        counts.update = 0;
+        const resDone = await client.request(
+          { method: 'tasks/cancel', params: { taskId: 't-done' } },
+          CancelTaskResultSchema,
+        );
+        expect(resDone.status).toBe('completed');
+        expect(counts).toEqual({ findById: 1, update: 0 });
+      } finally {
+        await client.close();
+        await server.close();
+      }
+    }
+
+    // Minimal void-returning mock repo: gracefully falls back to getByIdScoped
+    {
+      const { server, counts } = makeServer(false);
+      const [ct, st] = InMemoryTransport.createLinkedPair();
+      await server.connect(st);
+      const client = new Client({ name: 'test-cancel-void', version: '0.0.0' });
+      await client.connect(ct);
+      try {
+        const resWorking = await client.request(
+          { method: 'tasks/cancel', params: { taskId: 't-working' } },
+          CancelTaskResultSchema,
+        );
+        expect(resWorking.status).toBe('cancelled');
+        expect(counts).toEqual({ findById: 2, update: 1 });
+      } finally {
+        await client.close();
+        await server.close();
+      }
     }
   });
 });

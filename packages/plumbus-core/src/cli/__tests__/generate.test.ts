@@ -329,6 +329,18 @@ describe('plumbus generate', () => {
     });
   });
 
+  describe('generateEntityInterface', () => {
+    it('writes the same types with and without search vectors', () => {
+      const plain = mockEntity();
+      const withSearch = mockEntity({
+        searchVectors: {
+          profile: { config: 'english', columns: [{ field: 'name', weight: 'A' }, 'email'] },
+        },
+      });
+      expect(generateEntityInterface(withSearch)).toBe(generateEntityInterface(plain));
+    });
+  });
+
   describe('generateAll', () => {
     it('generates all artifacts for empty capability list', () => {
       const tmpDir = path.join(os.tmpdir(), `plumbus-test-gen-${Date.now()}`);

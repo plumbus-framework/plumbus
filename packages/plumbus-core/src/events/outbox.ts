@@ -76,6 +76,7 @@ export const deadLetterTable = pgTable(
     metadata: jsonb('metadata'),
   },
   (table) => [
+    index('event_dead_letter_failed_at_idx').on(table.failedAt),
     // Unresolved dead letters by event: the idempotency retention keeps an event's rows while
     // one of them is unresolved, and reads only those.
     index('event_dead_letter_unresolved_idx')

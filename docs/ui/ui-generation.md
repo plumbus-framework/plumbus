@@ -152,6 +152,8 @@ The generated client file starts with shared Plumbus API error helpers, then emi
 
 For a query capability named `getUser` in domain `users`, the generated client function is named `getUser` and sends a `GET` request to `/api/users/get-user`. Inputs are serialized through `URLSearchParams`. Action and job capabilities use `POST` and send `JSON.stringify(input)` in the request body.
 
+Generated fetch helpers omit `Content-Type` on `GET` and `HEAD` requests and keep `Content-Type: application/json` on body-bearing requests such as `POST`. Omitting `Content-Type` on `GET`/`HEAD` avoids unnecessary cross-origin CORS preflights for session-transport and unauthenticated requests; note that bearer-transport requests still include `Authorization: Bearer ...`, which is not a CORS-safelisted header and still triggers cross-origin preflights.
+
 Each generated client function accepts optional request headers, an abort signal and `keepalive`:
 
 ```ts
@@ -249,7 +251,9 @@ const source = generateAuthModule({
 function generateAuthModule(config?: AuthHelperConfig): string;
 ```
 
-The generated module contains auth types, token utilities, login/logout/session-refresh functions, `getAuthHeaders()`, `useAuth()`, `useCurrentUser()`, a client-side `RouteGuard`, and tenant helpers when `multiTenant: true`.
+The generated module contains auth types, token utilities, login/logout/session-refresh functions, `getAuthHeaders()`, `AuthProvider`, `useAuth()`, `useCurrentUser()`, a client-side `RouteGuard`, and tenant helpers when `multiTenant: true`.
+
+Concurrent `refreshSession()` calls on bearer transport coalesce into a single in-flight request only when the stored token and auth generation match. Monotonic generation guards (and token-identity checks on bearer transport) invalidate in-flight refresh and session loads across `login()`, `logout()`, and token writes/clears so a delayed response never restores a logged-out user, stale CSRF token, or previous user's credentials or React auth state. When the hook's `refreshSession()` action rejects, it clears `isLoading`, sets `error`, preserves the existing `user`, and rethrows.
 
 The `provider` field is part of the config shape, but the current generator does not branch on provider type. Endpoint configuration, token key configuration, and the `multiTenant` flag are the parts that change generated behavior.
 
@@ -370,6 +374,8 @@ lib/
 
 The generated `package.json` contains scripts and empty `dependencies` / `devDependencies` objects. Dependency installation is the responsibility of the consuming app, workspace, or CLI wrapper.
 
+When `auth !== false`, `components/AuthProvider.tsx` delegates to the unified `AuthProvider` from `@/lib/auth` (and exposes `useAuthContext()` backed by `useAuth()`), so `useAuth()`, `useCurrentUser()`, `useTenant()`, `RouteGuard`, and `useAuthContext()` share one React context and session fetch. Existing apps whose `components/AuthProvider.tsx` is protected from overwrite can adopt the unified provider by regenerating with `--force` or updating the wrapper manually.
+
 `generateCapabilityPage(capability)` exists as a separate helper. It returns a single `GeneratedFile` for `app/{kebab-capability-name}/page.tsx`. Query pages call the corresponding generated query hook with `{}`. Action/job pages render a minimal form and call the corresponding mutation hook. These pages are best treated as examples or starting points.
 
 ## Translation generation
@@ -407,7 +413,7 @@ i18n/provider.tsx
 i18n/index.ts
 ```
 
-With `splitLocaleBundles: true`, the generator also emits one bundle per locale and makes `i18n/messages.ts` aggregate those bundles:
+With `splitLocaleBundles: true`, the generator also emits one bundle per locale and makes `i18n/messages.ts` aggregate those bundles. `lazyLocales: true` does the same and generates a `TranslationProvider` that imports only `defaultLocale` synchronously and loads other locale chunks on demand (pass `initialMessages={messages[locale]}` alongside `initialLocale` for localized SSR first paint):
 
 ```text
 i18n/locales/{locale}.ts
@@ -420,6 +426,8 @@ i18n/request.ts
 i18n/provider.tsx
 i18n/index.ts
 ```
+
+For client generation, `generateClientModule` / `generateSplitClientFiles` also accept `dedupeQueries: true` and `queryCacheTtlMs` (non-negative safe integer in milliseconds; default `0` disabled) to share and cache answers in the browser (never during server rendering). The cache holds at most 256 answers of `kind: 'query'` capabilities, GET and POST alike, copies them when stored and read, keeps them per credentials, and works for calls with an `AbortSignal` too. Every mutation, flow start and change of credentials clears it, and an answer requested before or during a change is never kept. `clearQueryCache()` is exported only with `queryCacheTtlMs`.
 
 Dotted message keys are expanded into nested message objects because `next-intl` resolves nested paths. The generated provider persists the selected locale, updates `document.documentElement.lang`, and sets `document.documentElement.dir` to `rtl` for known RTL locales such as `ar`, `he`, `fa`, `ur`, `ps`, `sd`, and `yi`. Generated `i18n/index.ts` exports a catalog-typed `useTranslations` wrapper (prefer it over importing hooks from `@plumbus/ui/next-intl` directly). `t` / `markup` return branded `TranslatedText` (re-exported as a type from `i18n/index.ts`); the emit-only `brandTranslatedText` helper lives in `i18n/translated-text.ts` and is not part of the public app API. Catalog `Messages` / `AppConfig` stay plain nested strings — branding is on resolver returns only. Generated `request.ts` side-effect-imports `./global` so the `AppConfig` augmentation is always in the TypeScript graph. All namespaces must share the same `defaultLocale` or the generator throws.
 

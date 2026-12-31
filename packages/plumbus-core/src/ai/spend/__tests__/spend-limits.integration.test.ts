@@ -1,11 +1,11 @@
-import { generateDrizzleJson, generateMigration } from 'drizzle-kit/api';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { z } from 'zod';
 import {
   createDecisionHttpTransport,
   parseDecisionResponse,
   validateDecisionRequest,
 } from '@plumbus/ai-decision';
+import { generateDrizzleJson, generateMigration } from 'drizzle-kit/api';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
 import { definePrompt } from '../../../define/definePrompt.js';
 import { AIBudgetExceededError } from '../../../errors/index.js';
 import { startPostgres } from '../../../flows/__tests__/postgres-fixture.js';
@@ -45,9 +45,12 @@ afterAll(async () => {
 beforeEach(async () => {
   await pg.sql.unsafe('TRUNCATE plumbus_ai_spend, plumbus_ai_spend_reservation');
 });
-afterEach(() => {
+const trackedClients: ReturnType<typeof pg.connect>[] = [];
+afterEach(async () => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  const toClose = trackedClients.splice(0);
+  await Promise.all(toClose.map((c) => c.sql.end()));
 });
 
 const call: AISpendCall = { provider: 'scripted', model: 'm', operation: 'generate' };
@@ -59,7 +62,9 @@ const total = (usd: number | string, extra: Partial<AISpendLimit> = {}): AISpend
 });
 /** A limiter of its own connection and memory, like another process or a restart. */
 function limiterWith(limits: AISpendLimit[], options: Partial<PostgresSpendLimiterOptions> = {}) {
-  return createPostgresSpendLimiter(pg.connect({ max: 4 }).db, { limits, ...options });
+  const conn = pg.connect({ max: 4 });
+  trackedClients.push(conn);
+  return createPostgresSpendLimiter(conn.db, { limits, ...options });
 }
 const usd = (value: string | undefined) => Number(value);
 async function held() {
@@ -119,6 +124,61 @@ describe('createPostgresSpendLimiter', () => {
       ),
     ).toBe(true);
     expect((await summary([total(1)]))[0]?.[2]).toBeCloseTo(0.98, 10);
+  });
+
+  it('never deadlocks under concurrent reserve() and record() across fresh tenant and shared limits', async () => {
+    const limits = [
+      total(100),
+      total('100', { name: 'tenant', scope: 'tenant', window: 'day' }),
+      total('100', { name: 'month', window: 'month', timezone: 'Asia/Jerusalem' }),
+    ];
+    const clients: ReturnType<typeof pg.connect>[] = [];
+    const makeOwnedLimiter = (l: AISpendLimit[]) => {
+      const conn = pg.connect({ max: 2 });
+      clients.push(conn);
+      return createPostgresSpendLimiter(conn.db, { limits: l });
+    };
+    try {
+      // Pre-seed only the shared month limit so concurrent workers race on missing tenant/total rows
+      await makeOwnedLimiter([limits[2] as AISpendLimit]).record(call, '0.01');
+
+      const workers = Array.from({ length: 6 }, (_, i) =>
+        makeOwnedLimiter(i % 2 === 0 ? limits : [...limits].reverse()),
+      );
+      const results = await Promise.allSettled(
+        Array.from({ length: 36 }, (_, i) => {
+          const w = workers[i % workers.length] as ReturnType<typeof makeOwnedLimiter>;
+          const ctx = { ...call, tenantId: `fresh-${i % 3}` };
+          return i % 2 === 0 ? w.reserve(ctx, '0.05') : w.record(ctx, '0.02');
+        }),
+      );
+
+      expect(results.filter((r) => r.status === 'rejected')).toEqual([]);
+      const finalStatus = await summary([limits[0] as AISpendLimit]);
+      expect(finalStatus[0]?.[1]).toBeCloseTo(0.36, 10);
+      expect(finalStatus[0]?.[2]).toBeCloseTo(0.9, 10);
+    } finally {
+      await Promise.all(clients.map((c) => c.sql.end()));
+    }
+  });
+
+  it('re-ensures truncated known keys even when another limit key in the same call is unknown', async () => {
+    const tightLimits = [total(1), total(10, { name: 'tenant', scope: 'tenant', window: 'day' })];
+    const reused = limiterWith(tightLimits);
+    await reused.reserve({ ...call, tenantId: 'warm-a' }, '0.10');
+    await pg.sql.unsafe('TRUNCATE plumbus_ai_spend, plumbus_ai_spend_reservation');
+
+    const afterTruncate = await Promise.allSettled([
+      reused.reserve({ ...call, tenantId: 'fresh-b' }, '0.75'),
+      reused.reserve({ ...call, tenantId: 'fresh-c' }, '0.75'),
+    ]);
+    expect(afterTruncate.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    expect(
+      afterTruncate.filter(
+        (r) => r.status === 'rejected' && r.reason instanceof AIBudgetExceededError,
+      ),
+    ).toHaveLength(1);
+    expect((await summary([total(1)]))[0]?.[2]).toBeCloseTo(0.75, 10);
   });
 
   it('changes no limit when one refuses', async () => {

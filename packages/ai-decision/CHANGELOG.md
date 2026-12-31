@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0-beta.4 — 2026-12-30 — faster checks
+
+Peer range unchanged. No migration.
+
+- Requests and answers are validated and copied in one pass, and the registry built from unchanged definitions is reused.
+
 ## 0.4.0-beta.3 — 2026-12-28 — retries reported
 
 Peer ranges unchanged. No migration.

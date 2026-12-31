@@ -1,9 +1,8 @@
 import * as fs from 'node:fs';
-import { createRequire } from 'node:module';
 import * as path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import type { DecisionDefinition } from '@plumbus/ai-decision/types';
 import type { ServerExtensions } from './bootstrap.js';
+import { importModuleWithTsxFallback } from './ts-loader.js';
 
 /** Load optional hooks from app/server.ts or app/server.js. */
 export async function loadServerExtensions(
@@ -20,24 +19,17 @@ export async function loadServerExtensions(
     }
   }
 
-  let unregisterTsx: (() => void) | undefined;
-  if (targetPath?.endsWith('.ts')) {
-    try {
-      const req = createRequire(import.meta.url);
-      const tsxPath = req.resolve('tsx/esm/api');
-      const tsx = await import(pathToFileURL(tsxPath).href);
-      unregisterTsx = tsx.register();
-    } catch {
-      // tsx not available
-    }
-  }
-
   const extensions: ServerExtensions = {};
   for (const extPath of targetPath ? [targetPath] : []) {
     try {
-      const mod = await import(pathToFileURL(extPath).href);
+      // A compiled app/server.js loads natively: no tsx for deployments without TypeScript files.
+      const mod = (await importModuleWithTsxFallback(extPath, cwd, {
+        javascriptOnly: !extPath.endsWith('.ts'),
+      })) as Record<string, any>;
       extensions.onRoutesRegistered = mod.onRoutesRegistered ?? mod.default?.onRoutesRegistered;
       extensions.resolveAiOverrides = mod.resolveAiOverrides ?? mod.default?.resolveAiOverrides;
+      extensions.aiOverridesCacheTtlMs =
+        mod.aiOverridesCacheTtlMs ?? mod.default?.aiOverridesCacheTtlMs;
       extensions.onCapabilityError = mod.onCapabilityError ?? mod.default?.onCapabilityError;
       extensions.onProcessError = mod.onProcessError ?? mod.default?.onProcessError;
       const classifyProcessError = mod.classifyProcessError ?? mod.default?.classifyProcessError;
@@ -163,7 +155,6 @@ export async function loadServerExtensions(
       }
     } catch (error) {
       // Without this file's hooks the app would run without its access checks, data planes and AI limits.
-      unregisterTsx?.();
       throw new Error(
         `${path.relative(cwd, extPath).split(path.sep).join('/')} could not be loaded: ${error instanceof Error ? error.message : String(error)}`,
         { cause: error },
@@ -179,6 +170,5 @@ export async function loadServerExtensions(
     };
   }
 
-  unregisterTsx?.();
   return extensions;
 }

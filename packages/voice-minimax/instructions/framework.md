@@ -75,6 +75,7 @@ Pass `registry` into `registerVoiceRoutes()` / worker bootstrap as documented in
 - **API errors:** MiniMax often returns HTTP 200 with failures in `base_resp.status_code`. The adapter throws `PlumbusError` when `status_code !== 0`, mapping auth → `Unauthorized`, validation → `Validation`, rate-limit → `Internal` + `metadata.category: 'rateLimit'`, and includes `trace_id` when present. HTTP SSE is parsed with `eventsource-parser`.
 - **HTTP stream audio:** only `data.status === 1` chunks are played; status `2` is treated as final/metadata (may carry aggregated audio and `extra_info.usage_characters`).
 - **Billing:** usage falls back to input text length, then prefers vendor `usage_characters` when MiniMax returns it.
+- **WebSocket backpressure:** in `streamingMode: 'websocket'`, custom `webSocketFactory` sockets should implement `pause()`/`resume()` so slow consumers apply backpressure instead of hitting the 1 MiB incoming frame buffer cap.
 
 ## CLI commands
 

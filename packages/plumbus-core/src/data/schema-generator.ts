@@ -19,6 +19,17 @@ import {
 import { sql } from 'drizzle-orm';
 import type { EntityDefinition, EntityIndexDefinition } from '../types/entity.js';
 import type { FieldDescriptor } from '../types/fields.js';
+import {
+  buildIndexWhereSql,
+  isCore08IndexForm,
+  normalizeEntityIndex,
+  resolveEntityIndexName,
+} from './entity-index.js';
+import {
+  buildSearchVectorExpression,
+  buildSearchVectorIndexName,
+  camelToSnake,
+} from './search-vector.js';
 
 /**
  * Table constructor signature shared by the unqualified `pgTable` and by
@@ -242,6 +253,16 @@ export function generateDrizzleSchema(
       }
     }
 
+    // Full-text search vectors: GIN expression indexes, no column of their own.
+    for (const [vectorName, vector] of Object.entries(entity.searchVectors ?? {})) {
+      indexes.push(
+        index(buildSearchVectorIndexName(tableName, vectorName, vector)).using(
+          'gin',
+          sql.raw(buildSearchVectorExpression(vector)),
+        ),
+      );
+    }
+
     // Auto-index tenantId for tenant-scoped entities
     if (entity.tenantScoped) {
       const tenantCol = (table as any).tenantId;
@@ -269,12 +290,15 @@ function buildIndex(
   table: Record<string, any>,
   entry: string[] | EntityIndexDefinition,
 ): any {
+  if (isCore08IndexForm(entry)) return buildCore08Index(tableName, table, entry);
   const def: EntityIndexDefinition = Array.isArray(entry) ? { columns: entry } : entry;
-  const keys = def.columns.map((column) => ({ column, ...def.columnOptions?.[column] }));
+  const keys = (def.columns as string[]).map((column) => ({
+    column,
+    ...def.columnOptions?.[column],
+  }));
   const expressions = def.expressions ?? [];
   if (keys.length === 0 && expressions.length === 0) return undefined;
-  const name =
-    def.name ?? `${tableName}_${keys.map((key) => camelToSnake(key.column)).join('_')}_idx`;
+  const name = resolveEntityIndexName(tableName, entry, entity.fields);
   const method = def.using ?? 'btree';
   // Historic form: `gin` on one json field without an operator class serves `contains`.
   const jsonGin =
@@ -302,16 +326,35 @@ function buildIndex(
     ...expressions.map((expression) => sql.raw(expression)),
   ];
   if (columns.length === 0) return undefined;
-  const builder =
-    def.unique === true
-      ? uniqueIndex(jsonGin ? `${name}_gin` : name)
-      : index(jsonGin ? `${name}_gin` : name);
+  const builder = def.unique === true ? uniqueIndex(name) : index(name);
   let built =
     method === 'btree'
       ? builder.on(...(columns as [any, ...any[]]))
       : builder.using(method, ...(columns as [any, ...any[]]));
-  if (def.where) built = built.where(sql.raw(def.where));
+  if (typeof def.where === 'string' && def.where) built = built.where(sql.raw(def.where));
   return built;
+}
+
+/** An index in the core 0.8 form, built the way core 0.8 builds it. */
+function buildCore08Index(
+  tableName: string,
+  table: Record<string, any>,
+  entry: EntityIndexDefinition,
+): any {
+  const def = normalizeEntityIndex(entry);
+  const columns = def.columns
+    .map((spec) => {
+      const column = table[spec.column];
+      return column && spec.opclass ? column.op(spec.opclass) : column;
+    })
+    .filter(Boolean) as [any, ...any[]];
+  if (columns.length === 0) return undefined;
+  const name = resolveEntityIndexName(tableName, entry);
+  const builder = def.unique ? uniqueIndex(name) : index(name);
+  const built =
+    def.method === 'btree' ? builder.on(...columns) : builder.using(def.method, ...columns);
+  const where = def.where ? buildIndexWhereSql(def.where) : '';
+  return where ? built.where(sql.raw(where)) : built;
 }
 
 function mapFieldToColumn(colName: string, descriptor: FieldDescriptor): any {
@@ -389,14 +432,4 @@ export function generateSchemas(
     schemas.set(entity.name, generateDrizzleSchema(entity, options));
   }
   return schemas;
-}
-
-/**
- * Convert camelCase to snake_case for database naming.
- */
-function camelToSnake(str: string): string {
-  return str
-    .replace(/([A-Z])/g, '_$1')
-    .toLowerCase()
-    .replace(/^_/, '');
 }

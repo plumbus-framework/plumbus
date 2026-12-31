@@ -3,6 +3,7 @@
 // from capability contracts and flow definitions.
 
 import { capabilityHttpMethod, isApiExposed, type CapabilityContract } from '@plumbus/core';
+import { z } from '@plumbus/core/zod';
 import { zod3Def } from './zod3-def.js';
 
 /** Fetch/hook wrappers target HTTP routes. Operator-only capabilities are not `exposeAs: ['api']`. */
@@ -36,6 +37,15 @@ export interface ClientGeneratorConfig {
    * Default off.
    */
   dedupeQueries?: boolean;
+  /**
+   * Opt-in browser cache for query answers, in milliseconds. When > 0, queries are shared as
+   * with `dedupeQueries` and a successful answer is reused for up to `queryCacheTtlMs` ms
+   * (at most 256 entries, each caller gets its own copy). Any change sent through this client,
+   * a flow start, a change of credentials and `clearQueryCache()` empty it, so a re-read after
+   * a change is always answered by the server. Streamed answers are never cached.
+   * Default: 0 (off).
+   */
+  queryCacheTtlMs?: number;
   /**
    * Suffix for relative imports between split modules (`generateSplitClientFiles`,
    * `generateSplitHooksFiles`): "" (default, bundler resolution) or ".js" (node16/nodenext).
@@ -167,20 +177,104 @@ ${exp}function unwrapEnvelope<T>(body: unknown): T {
   return body as T;
 }`;
 
+/** Capability marker read by `plumbus ui generate --query-cache-ttl` to verify `@plumbus/ui` supports TTL query caching. */
+export const supportsQueryCacheTtl = true;
+
+const QueryCacheTtlMs = z.number().int().min(0).catch(0);
+
+function resolveQueryCacheTtlMs(config?: ClientGeneratorConfig): number {
+  return QueryCacheTtlMs.parse(config?.queryCacheTtlMs ?? 0);
+}
+
+function hasSharedQueries(config?: ClientGeneratorConfig): boolean {
+  return Boolean(config?.dedupeQueries) || resolveQueryCacheTtlMs(config) > 0;
+}
+
+// Only with the opt-in TTL cache: the name could be that of an application's own capability.
+function exportsClearQueryCache(config?: ClientGeneratorConfig): boolean {
+  return resolveQueryCacheTtlMs(config) > 0;
+}
+
+/**
+ * Whether callers of a capability can share one answer. A streamed answer is a Response, which can
+ * be read once, and an upload sends its own file.
+ */
+function isShareableQuery(cap: CapabilityContract): boolean {
+  return cap.kind === 'query' && !isStreamedOutput(cap) && uploadFieldOf(cap) === undefined;
+}
+
+/** A client without a query to share has no query state for its changes to forget. */
+function clientConfigFor(
+  capabilities: CapabilityContract[],
+  config?: ClientGeneratorConfig,
+): ClientGeneratorConfig | undefined {
+  return capabilities.some(isShareableQuery)
+    ? config
+    : { ...config, dedupeQueries: false, queryCacheTtlMs: 0 };
+}
+
+/** The parts of the shared-query helper that only the opt-in TTL cache needs. */
+const queryCacheParts = (cacheTtlMs: number) =>
+  cacheTtlMs <= 0
+    ? { state: '', read: '', epoch: '', store: '', forget: '' }
+    : {
+        state: `
+const QUERY_CACHE_TTL_MS = ${cacheTtlMs};
+const QUERY_CACHE_MAX_ENTRIES = 256;
+const queryCache = new Map<string, { value: unknown; expiresAt: number }>();
+let queryCacheEpoch = 0;
+
+function rememberQuery(key: string, value: unknown): void {
+  queryCache.delete(key);
+  while (queryCache.size >= QUERY_CACHE_MAX_ENTRIES) {
+    const oldest = queryCache.keys().next().value;
+    if (oldest === undefined) break;
+    queryCache.delete(oldest);
+  }
+  queryCache.set(key, {
+    value: structuredClone(value),
+    expiresAt: Date.now() + QUERY_CACHE_TTL_MS,
+  });
+}
+`,
+        read: `
+  const cached = queryCache.get(partitioned);
+  if (cached !== undefined) {
+    queryCache.delete(partitioned);
+    if (cached.expiresAt > Date.now()) {
+      queryCache.set(partitioned, cached);
+      return Promise.resolve(structuredClone(cached.value) as T);
+    }
+  }`,
+        epoch: `
+    const epoch = queryCacheEpoch;`,
+        store: `
+      .then((value) => {
+        // Sent before a change: its answer may be from before it, so it is not kept.
+        if (epoch === queryCacheEpoch) rememberQuery(partitioned, value);
+        return value;
+      })`,
+        forget: `
+  queryCacheEpoch += 1;
+  queryCache.clear();`,
+      };
+
 /**
  * `identity` is an expression, evaluated on every shared call, that changes whenever the
  * caller's credentials do: the bearer header, or (session transport) the session-bound CSRF
  * token that `loadSession()` sets. It partitions the shared requests, so a call made after
  * an account switch never joins a request sent as the previous account.
  */
-const sharedQueryHelper = (exp: string, identity: string) => `type InFlightQuery<T> = {
+const sharedQueryHelper = (exp: string, identity: string, cacheTtlMs: number) => {
+  const cache = queryCacheParts(cacheTtlMs);
+  return `type InFlightQuery<T> = {
   promise: Promise<T>;
   controller: AbortController;
   callers: number;
 };
 const inFlightQueries = new Map<string, InFlightQuery<unknown>>();
 let sharedQueriesIdentity: string | undefined;
-
+${cache.state}
 function sharedQueryAbortError(signal: AbortSignal): unknown {
   if (signal.reason !== undefined) return signal.reason;
   const err = new Error("The operation was aborted.");
@@ -198,24 +292,27 @@ ${exp}function sharedQuery<T>(
   signal?: AbortSignal,
 ): Promise<T> {
   if (signal?.aborted) return Promise.reject(sharedQueryAbortError(signal));
+  // A server module can outlive the request and serve multiple users.
+  if (typeof window === "undefined") return run(signal ?? new AbortController().signal);
   const identity = JSON.stringify(${identity});
   if (identity !== sharedQueriesIdentity) {
-    inFlightQueries.clear();
+    forgetSharedQueries();
     sharedQueriesIdentity = identity;
   }
-  const partitioned = \`\${identity} \${key}\`;
+  const partitioned = \`\${identity} \${key}\`;${cache.read}
   let entry = inFlightQueries.get(partitioned) as InFlightQuery<T> | undefined;
   const joining = entry !== undefined;
   if (!entry) {
-    const controller = new AbortController();
+    const controller = new AbortController();${cache.epoch}
     const request: InFlightQuery<T> = {
       controller,
       callers: 0,
       promise: undefined as unknown as Promise<T>,
     };
-    request.promise = run(controller.signal).finally(() => {
-      if (inFlightQueries.get(partitioned) === request) inFlightQueries.delete(partitioned);
-    });
+    request.promise = run(controller.signal)${cache.store}
+      .finally(() => {
+        if (inFlightQueries.get(partitioned) === request) inFlightQueries.delete(partitioned);
+      });
     inFlightQueries.set(partitioned, request);
     entry = request;
   }
@@ -263,8 +360,9 @@ ${exp}function sharedQuery<T>(
 // Called when a change is sent and again when it has ended: a query sent in between may have
 // been answered from before the change, and a re-read after it must not join that one.
 ${exp}function forgetSharedQueries(): void {
-  inFlightQueries.clear();
+  inFlightQueries.clear();${cache.forget}
 }`;
+};
 
 function generateClientFetchHelpers(
   config?: ClientGeneratorConfig,
@@ -274,18 +372,33 @@ function generateClientFetchHelpers(
   const transport = config?.authTransport ?? 'session';
   const exp = exportHelpers ? 'export ' : '';
   const identity = transport === 'session' ? 'csrfHeaders("POST")' : 'getAuthHeaders()';
-  const shared = config?.dedupeQueries ? `\n\n${sharedQueryHelper(exp, identity)}` : '';
+  const share = hasSharedQueries(config);
+  // An application's own auth module may not have this export, which came later. The leading
+  // underscore keeps the name apart from those of capabilities in the same file.
+  const authExtras = share ? `import * as _authModule from "${authImport}";\n` : '';
+  const shared = share
+    ? `\n\n${sharedQueryHelper(exp, identity, resolveQueryCacheTtlMs(config))}
+
+(
+  _authModule as unknown as {
+    registerQueryCacheInvalidator?: (clear: () => void) => unknown;
+  }
+).registerQueryCacheInvalidator?.(forgetSharedQueries);${
+        exportsClearQueryCache(config) ? '\nexport { forgetSharedQueries as clearQueryCache };' : ''
+      }`
+    : '';
   if (transport === 'session') {
     return `import { csrfHeaders } from "${authImport}";
-
+${authExtras}
 ${exp}function clientFetchInit(
   method: string,
   headers?: Record<string, string>,
 ): { credentials: RequestCredentials; headers: Record<string, string> } {
+  const hasBody = method !== "GET" && method !== "HEAD";
   return {
     credentials: "include",
     headers: {
-      "Content-Type": "application/json",
+      ...(hasBody ? { "Content-Type": "application/json" } : {}),
       ...csrfHeaders(method),
       ...headers,
     },
@@ -297,14 +410,15 @@ ${idempotencyHelpers(exp)}${shared}`;
   }
 
   return `import { getAuthHeaders } from "${authImport}";
-
+${authExtras}
 ${exp}function clientFetchInit(
   method: string,
   headers?: Record<string, string>,
 ): { headers: Record<string, string> } {
+  const hasBody = method !== "GET" && method !== "HEAD";
   return {
     headers: {
-      "Content-Type": "application/json",
+      ...(hasBody ? { "Content-Type": "application/json" } : {}),
       ...getAuthHeaders(),
       ...headers,
     },
@@ -315,7 +429,7 @@ ${unwrapEnvelopeHelper(exp)}
 ${idempotencyHelpers(exp)}${shared}`;
 }
 
-const idempotencyHelpers = (exp: string) => `
+const idempotencyKeyHelper = `
 /**
  * A caller-generated idempotency key for a state-changing call (one per invocation). The
  * platform demands one on every declared-idempotent operation and replays the first answer
@@ -335,7 +449,9 @@ export function clientIdempotencyKey(): string {
   if (c && typeof c.getRandomValues === "function") c.getRandomValues(bytes);
   else for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-}
+}`;
+
+const idempotencyHelpers = (exp: string) => `${idempotencyKeyHelper}
 
 /** Adds a fresh Idempotency-Key unless the caller supplied one. */
 ${exp}function withIdempotencyKey(headers?: Record<string, string>): Record<string, string> {
@@ -564,7 +680,7 @@ export function generateTypedClient(
     method === 'GET' ? 'options?.headers' : 'withIdempotencyKey(options?.headers)';
 
   const isQuery = cap.kind === 'query';
-  const forgets = !isQuery && config?.dedupeQueries;
+  const forgets = !isQuery && hasSharedQueries(config);
   const request = `const response = await fetch(${fetchUrl}, {
     method: "${method}",
     ...clientFetchInit("${method}", ${fetchHeaders}),${fetchBody}
@@ -586,7 +702,7 @@ export function generateTypedClient(
   // A Response can be read once, so a streamed answer is never shared between callers.
   // Any read-only query capability (GET or POST-with-body) shares concurrent identical calls
   // and never clears in-flight shared queries; only mutations (action/job) call forgetSharedQueries().
-  if (isQuery && config?.dedupeQueries && !streamed) {
+  if (hasSharedQueries(config) && isShareableQuery(cap)) {
     const sharedRequest = request.replace('signal: options?.signal,', 'signal,');
     const cacheKey =
       method === 'GET'
@@ -671,7 +787,7 @@ function generateUploadClient(
     signal?: AbortSignal;
   },
 ): Promise<${pascal}Output> {
-  ${cap.kind !== 'query' && config?.dedupeQueries ? forgettingSharedQueries(request) : request}
+  ${cap.kind !== 'query' && hasSharedQueries(config) ? forgettingSharedQueries(request) : request}
 }`;
 }
 
@@ -814,7 +930,7 @@ export function generateFlowTrigger(
   input: ${pascal}FlowInput,
   options?: { headers?: Record<string, string>; keepalive?: boolean },
 ): Promise<{ executionId: string; status: string }> {
-  ${config?.dedupeQueries ? forgettingSharedQueries(request) : request}
+  ${hasSharedQueries(config) ? forgettingSharedQueries(request) : request}
 }`;
 }
 
@@ -860,16 +976,20 @@ export function plumbusRequestIdOf(body: unknown, response: Response): string | 
 export function generateClientModule(
   capabilities: CapabilityContract[],
   flows: FlowTriggerInput[],
-  config?: ClientGeneratorConfig,
+  options?: ClientGeneratorConfig,
 ): string {
   const httpCapabilities = httpApiCapabilities(capabilities);
+  const config = clientConfigFor(httpCapabilities, options);
   const routedFlows = flows.filter((flow) => flow.startPath);
   const lines: string[] = [
     '// Auto-generated by @plumbus/ui — do not edit',
     '',
     generateErrorTypes(),
     '',
-    generateClientFetchHelpers(config),
+    // Without an endpoint only the public helper is left: the others would be unused.
+    httpCapabilities.length || routedFlows.length
+      ? generateClientFetchHelpers(config)
+      : idempotencyKeyHelper.trimStart(),
     '',
   ];
 
@@ -908,9 +1028,16 @@ export function generateHooksModule(
 ): string {
   const httpCapabilities = httpApiCapabilities(capabilities);
   const toastPkg = config?.toastImport ?? 'sonner';
+  if (!httpCapabilities.length) return `${GENERATED_HEADER}\nexport {};\n`;
+  const reactImports = [
+    'useState',
+    ...(httpCapabilities.some(runsOnMount) ? ['useEffect'] : []),
+    ...(httpCapabilities.every(runsOnMount) ? [] : ['useCallback']),
+    'useRef',
+  ];
   const lines: string[] = [
-    '// Auto-generated by @plumbus/ui — do not edit',
-    'import { useState, useEffect, useCallback, useRef } from "react";',
+    GENERATED_HEADER,
+    `import { ${reactImports.join(', ')} } from "react";`,
     `import { toast } from "${toastPkg}";`,
     '',
   ];
@@ -964,11 +1091,12 @@ function capabilityTypeNames(cap: CapabilityContract): string[] {
 export function generateSplitClientFiles(
   allCapabilities: CapabilityContract[],
   allFlows: FlowTriggerInput[],
-  config?: ClientGeneratorConfig,
+  options?: ClientGeneratorConfig,
 ): GeneratedModuleFile[] {
   // Same surface as `generateClientModule`: API-exposed capabilities, flows with a start route.
   const capabilities = httpApiCapabilities(allCapabilities);
   const flows = allFlows.filter((flow) => flow.startPath);
+  const config = clientConfigFor(capabilities, options);
   const ext = config?.importExtension ?? '';
   const helpers = generateClientFetchHelpers(config, nestedImport(authImportPath(config)), true);
   const typeBlocks = [
@@ -1007,6 +1135,10 @@ export function generateSplitClientFiles(
     );
   }
 
+  const sharedQueries = hasSharedQueries(config);
+  if (exportsClearQueryCache(config)) {
+    barrel.push(`export { clearQueryCache } from "./client/_runtime${ext}";`);
+  }
   for (const cap of capabilities) {
     const fnName = capabilityClientFnName(cap);
     const code = generateTypedClient(cap, config);
@@ -1020,7 +1152,7 @@ export function generateSplitClientFiles(
       'plumbusRequestIdOf',
       'unwrapEnvelope',
       'withIdempotencyKey',
-      ...(config?.dedupeQueries ? ['sharedQuery', 'forgetSharedQueries'] : []),
+      ...(sharedQueries ? ['sharedQuery', 'forgetSharedQueries'] : []),
     ].filter((name) => new RegExp(`\\b${name}\\s*[<(]`).test(body));
     files.push({
       path: `lib/client/${fnName}.ts`,
@@ -1042,7 +1174,7 @@ export function generateSplitClientFiles(
       content: [
         GENERATED_HEADER,
         `import type { ${toPascalCase(flow.name)}FlowInput } from "./_types${ext}";`,
-        `import { clientFetchInit, plumbusRequestIdOf, unwrapEnvelope, withIdempotencyKey${config?.dedupeQueries ? ', forgetSharedQueries' : ''} } from "./_runtime${ext}";`,
+        `import { clientFetchInit, plumbusRequestIdOf, unwrapEnvelope, withIdempotencyKey${sharedQueries ? ', forgetSharedQueries' : ''} } from "./_runtime${ext}";`,
         '',
         generateFlowTrigger(flow, config),
         '',

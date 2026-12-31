@@ -1,11 +1,12 @@
 // ── plumbus ui ──
 // Generate frontend-facing source files and scaffolds via @plumbus/ui.
 
-import { checkUiProvidedPackages } from '../ui-provided-packages.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import type { Command } from 'commander';
+import { type Command, InvalidArgumentError } from 'commander';
+import { z } from 'zod';
+import { isApiExposed } from '../../api/exposure.js';
 import {
   type E2EActionDescriptor,
   type E2EPageDescriptor,
@@ -13,12 +14,12 @@ import {
   generateE2ETest,
 } from '../../testing/scaffolding.js';
 import { computeStatus, formatTranslationStatus } from '../../translations/status.js';
-import { isApiExposed } from '../../api/exposure.js';
 import type { CapabilityContract } from '../../types/capability.js';
 import type { FlowDefinition } from '../../types/flow.js';
 import type { TranslationDefinition } from '../../types/translation.js';
 import { discoverResources } from '../discover.js';
 import { type GeneratedFile, writeGeneratedFiles, writeScaffoldFiles } from '../scaffold-write.js';
+import { checkUiProvidedPackages } from '../ui-provided-packages.js';
 import {
   detectMonorepoLayout,
   info,
@@ -30,6 +31,16 @@ import {
 } from '../utils.js';
 
 // ── Helpers ──
+
+const QueryCacheTtl = z.string().regex(/^\d+$/).pipe(z.coerce.number<string>().int().min(0));
+
+function parseQueryCacheTtl(value: string): number {
+  const result = QueryCacheTtl.safeParse(value);
+  if (!result.success) {
+    throw new InvalidArgumentError('Expected a non-negative integer in milliseconds.');
+  }
+  return result.data;
+}
 
 export function resolveAuthTransport(value: string | undefined): 'session' | 'bearer' | undefined {
   if (value === undefined) {
@@ -108,6 +119,7 @@ interface ClientGeneratorConfig {
   authTransport?: 'session' | 'bearer';
   /** @plumbus/ui 0.9.1+; older versions ignore it. */
   dedupeQueries?: boolean;
+  queryCacheTtlMs?: number;
 }
 
 interface AuthHelperConfig {
@@ -138,10 +150,12 @@ interface UiGenerateOptions {
   multiTenant?: boolean;
   includeJsDoc?: boolean;
   splitLocaleBundles?: boolean;
+  lazyLocales?: boolean;
   serverLocaleCookie?: boolean;
   serverMessages?: boolean;
   splitClient?: boolean;
   dedupeQueries?: boolean;
+  queryCacheTtl?: number;
   skipLocaleParity?: boolean;
   json?: boolean;
 }
@@ -154,6 +168,8 @@ interface UiNextjsOptions extends UiGenerateOptions {
 }
 
 export interface UiGeneratorModule {
+  /** Marker exported by `@plumbus/ui` versions that support `queryCacheTtlMs` and `lazyLocales`. */
+  supportsQueryCacheTtl?: boolean;
   generateClientModule(
     capabilities: CapabilityContract[],
     flows: FlowTriggerInput[],
@@ -177,6 +193,7 @@ export interface UiGeneratorModule {
     definitions: TranslationDefinition[],
     options?: {
       splitLocaleBundles?: boolean;
+      lazyLocales?: boolean;
       serverLocaleCookie?: boolean;
       serverMessages?: boolean;
     },
@@ -330,6 +347,7 @@ export function generateUiModuleFiles(
     includeJsDoc: options.includeJsDoc,
     authTransport,
     ...(options.dedupeQueries ? { dedupeQueries: true } : {}),
+    ...(options.queryCacheTtl ? { queryCacheTtlMs: options.queryCacheTtl } : {}),
   } satisfies ClientGeneratorConfig;
   const authConfig = {
     provider: options.authProvider ?? 'jwt',
@@ -341,6 +359,14 @@ export function generateUiModuleFiles(
   const files: GeneratedFile[] = [];
   if ((options.splitClient || options.dedupeQueries) && !generators.generateSplitClientFiles) {
     throw new Error('--split-client and --dedupe-queries need @plumbus/ui 0.10.0-beta.5 or later');
+  }
+  if (options.queryCacheTtl && generators.supportsQueryCacheTtl !== true) {
+    throw new Error(
+      '--query-cache-ttl needs a newer @plumbus/ui version with queryCacheTtlMs support',
+    );
+  }
+  if (options.lazyLocales && generators.supportsQueryCacheTtl !== true) {
+    throw new Error('--lazy-locales needs a newer @plumbus/ui version');
   }
   if (options.splitClient) {
     if (!generators.generateSplitClientFiles || !generators.generateSplitHooksFiles) {
@@ -384,6 +410,7 @@ export function generateUiModuleFiles(
     const i18nFiles = generators.generateTranslationModule(translations, {
       splitLocaleBundles: options.splitLocaleBundles,
       serverLocaleCookie: options.serverLocaleCookie,
+      ...(options.lazyLocales ? { lazyLocales: true } : {}),
       ...(options.serverMessages ? { serverMessages: true } : {}),
     });
     for (const file of i18nFiles) {
@@ -570,6 +597,10 @@ export function registerUiCommand(program: Command): void {
       'Resolve locale from the plumbus-ui-locale cookie in the request config (dynamic rendering; not compatible with output: export)',
     )
     .option(
+      '--lazy-locales',
+      'Bundle only the default locale with the client and load others when shown; pass initialMessages with a non-default initialLocale (implies --split-locale-bundles)',
+    )
+    .option(
       '--server-messages',
       'Keep message catalogs out of the browser bundle: the root layout passes initialMessages, other locales load on switch (implies --split-locale-bundles)',
     )
@@ -580,6 +611,12 @@ export function registerUiCommand(program: Command): void {
     .option(
       '--dedupe-queries',
       'Share concurrent identical GET calls in the generated client (each caller gets its own copy)',
+    )
+    .option(
+      '--query-cache-ttl <ms>',
+      'Cache successful browser GETs for this many milliseconds and share concurrent requests',
+      parseQueryCacheTtl,
+      0,
     )
     .option(
       '--skip-locale-parity',

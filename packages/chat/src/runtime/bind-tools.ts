@@ -2,7 +2,8 @@
 import { createHash } from 'node:crypto';
 import type { AITool, CapabilityContract, ExecutionContext } from '@plumbus/core';
 import { zodToProviderJsonSchema } from '@plumbus/core/sdk';
-import type { z } from '@plumbus/core/zod';
+import { z } from '@plumbus/core/zod';
+import { deepFreeze } from '../internal/deep-freeze.js';
 import { capabilityInputSchemaHashV2 } from '../policy/action-schema-hash.js';
 import { isConfirmCapability } from './tool-effects.js';
 
@@ -98,28 +99,6 @@ function buildAnnotations(cap: CapabilityContract, mode: BoundToolMode): ChatToo
   };
 }
 
-interface CompiledCapabilitySchema {
-  schema: Record<string, unknown>;
-  inputSchemaHash: string;
-}
-
-const capabilitySchemaCache = new WeakMap<object, CompiledCapabilitySchema>();
-
-function getCompiledCapabilitySchema(
-  inputSchema: z.ZodTypeAny,
-  promptName: string,
-): CompiledCapabilitySchema {
-  const cached = capabilitySchemaCache.get(inputSchema);
-  if (cached) return cached;
-  const { schema } = zodToProviderJsonSchema(inputSchema, { promptName });
-  const compiled: CompiledCapabilitySchema = {
-    schema,
-    inputSchemaHash: capabilityInputSchemaHashV2(schema),
-  };
-  capabilitySchemaCache.set(inputSchema, compiled);
-  return compiled;
-}
-
 function computeBindingHash(parts: {
   kind: BoundToolKind;
   targetName: string;
@@ -135,6 +114,259 @@ function computeBindingHash(parts: {
     )
     .digest('hex');
   return `tb1:${body}`;
+}
+
+const MAX_SNAPSHOT_DEPTH = 32;
+
+type ZodSnapshotNode =
+  | { kind: 'primitive'; value: unknown }
+  | { kind: 'function'; ref: unknown }
+  | { kind: 'regexp'; source: string; flags: string }
+  | { kind: 'date'; time: number }
+  | { kind: 'cycle'; refId: number }
+  | { kind: 'array'; items: ZodSnapshotNode[] }
+  | { kind: 'object'; keys: string[]; values: ZodSnapshotNode[] }
+  | { kind: 'zod'; ref: object; def: ZodSnapshotNode; meta: ZodSnapshotNode };
+
+/** zod kinds whose JSON Schema comes from an app function, so it can change without the schema changing. */
+const UNCACHEABLE_ZOD_TYPES = new Set(['catch', 'lazy', 'transform', 'promise', 'function']);
+
+/** Accessors zod itself puts on a definition: the lazy object shape and a copy of the default value. */
+const ZOD_DEF_ACCESSORS = new Set(['shape', 'defaultValue']);
+
+type ZodInternals = { def: Record<string, unknown>; traits: unknown; toJSONSchema?: unknown };
+
+/** zod 4 schemas and checks keep their definition in an own, non-enumerable `_zod` property. */
+function zodInternalsOf(value: object): ZodInternals | undefined {
+  const internals: unknown = Reflect.getOwnPropertyDescriptor(value, '_zod')?.value;
+  if (typeof internals !== 'object' || internals === null) return undefined;
+  const { def, traits } = internals as Partial<ZodInternals>;
+  // An object shape may have a field named `_zod`; only zod's own internals carry a trait set.
+  if (typeof def !== 'object' || def === null || !(traits instanceof Set)) return undefined;
+  return internals as ZodInternals;
+}
+
+function isPlainRecord(value: object): value is Record<string, unknown> {
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function hasAccessor(obj: object, allowed?: ReadonlySet<string>): boolean {
+  return Object.entries(Object.getOwnPropertyDescriptors(obj)).some(
+    ([key, desc]) => desc.get !== undefined && allowed?.has(key) !== true,
+  );
+}
+
+/**
+ * Structural snapshot of a zod schema graph, so a cached tool binding notices a
+ * schema changed in place (`deepFreeze` skips zod schemas). Covers each schema's
+ * definition and its `.describe()` / `.meta()` metadata, which zod keeps in a
+ * registry. Returns `null` for what cannot be compared safely (app functions that
+ * produce the schema, custom JSON Schema hooks, accessors, class instances,
+ * excessive depth); those are compiled on every call.
+ */
+function captureZodSnapshot(
+  value: unknown,
+  seen: Map<object, number>,
+  depth: number,
+): ZodSnapshotNode | null {
+  if (depth > MAX_SNAPSHOT_DEPTH) return null;
+  if (typeof value === 'function') return { kind: 'function', ref: value };
+  if (value === null || typeof value !== 'object') return { kind: 'primitive', value };
+  if (value instanceof RegExp) {
+    return { kind: 'regexp', source: value.source, flags: value.flags };
+  }
+  if (value instanceof Date) return { kind: 'date', time: value.getTime() };
+
+  const existingId = seen.get(value);
+  if (existingId !== undefined) return { kind: 'cycle', refId: existingId };
+  seen.set(value, seen.size);
+
+  if (Array.isArray(value)) {
+    const items: ZodSnapshotNode[] = [];
+    for (const item of value) {
+      const child = captureZodSnapshot(item, seen, depth + 1);
+      if (!child) return null;
+      items.push(child);
+    }
+    return { kind: 'array', items };
+  }
+
+  const internals = zodInternalsOf(value);
+  if (internals) {
+    const type = internals.def.type;
+    if (
+      (typeof type === 'string' && UNCACHEABLE_ZOD_TYPES.has(type)) ||
+      internals.toJSONSchema !== undefined
+    ) {
+      return null;
+    }
+    const def = captureRecordSnapshot(internals.def, seen, depth, ZOD_DEF_ACCESSORS);
+    const meta =
+      def && captureZodSnapshot(z.globalRegistry.get(value as z.ZodType), seen, depth + 1);
+    return def && meta ? { kind: 'zod', ref: value, def, meta } : null;
+  }
+
+  return isPlainRecord(value) ? captureRecordSnapshot(value, seen, depth) : null;
+}
+
+function captureRecordSnapshot(
+  record: Record<string, unknown>,
+  seen: Map<object, number>,
+  depth: number,
+  allowedAccessors?: ReadonlySet<string>,
+): ZodSnapshotNode | null {
+  if (hasAccessor(record, allowedAccessors)) return null;
+  // `getOwnPropertyNames`: zod defines `shape` as a non-enumerable property.
+  const keys = Object.getOwnPropertyNames(record);
+  const values: ZodSnapshotNode[] = [];
+  for (const key of keys) {
+    const child = captureZodSnapshot(record[key], seen, depth + 1);
+    if (!child) return null;
+    values.push(child);
+  }
+  return { kind: 'object', keys, values };
+}
+
+function snapshotListsEqual(a: ZodSnapshotNode[], b: ZodSnapshotNode[]): boolean {
+  return (
+    a.length === b.length &&
+    a.every((left, i) => {
+      const right = b[i];
+      return right !== undefined && snapshotsEqual(left, right);
+    })
+  );
+}
+
+function snapshotsEqual(a: ZodSnapshotNode, b: ZodSnapshotNode): boolean {
+  switch (a.kind) {
+    case 'primitive':
+      return b.kind === 'primitive' && Object.is(a.value, b.value);
+    case 'function':
+      return b.kind === 'function' && a.ref === b.ref;
+    case 'regexp':
+      return b.kind === 'regexp' && a.source === b.source && a.flags === b.flags;
+    case 'date':
+      return b.kind === 'date' && Object.is(a.time, b.time);
+    case 'cycle':
+      return b.kind === 'cycle' && a.refId === b.refId;
+    case 'array':
+      return b.kind === 'array' && snapshotListsEqual(a.items, b.items);
+    case 'object':
+      return (
+        b.kind === 'object' &&
+        a.keys.length === b.keys.length &&
+        a.keys.every((key, i) => key === b.keys[i]) &&
+        snapshotListsEqual(a.values, b.values)
+      );
+    case 'zod':
+      return (
+        b.kind === 'zod' &&
+        a.ref === b.ref &&
+        snapshotsEqual(a.def, b.def) &&
+        snapshotsEqual(a.meta, b.meta)
+      );
+  }
+}
+
+interface CachedCapabilityBinding {
+  binding: BoundChatTool;
+  inputSnapshot: ZodSnapshotNode;
+}
+
+const capabilityBindingCache = new WeakMap<
+  CapabilityContract<any, any>,
+  Map<string, CachedCapabilityBinding>
+>();
+
+/**
+ * Only cache deeply frozen contracts (e.g. from `defineCapability`). Unfrozen
+ * test stubs may be mutated between calls and must always be compiled fresh.
+ */
+function isCacheableCapability(cap: CapabilityContract<any, any>): boolean {
+  if (!Object.isFrozen(cap)) return false;
+  const e = cap.effects;
+  if (!e || !Object.isFrozen(e)) return false;
+  if (!Object.isFrozen(e.data) || !Object.isFrozen(e.events) || !Object.isFrozen(e.external)) {
+    return false;
+  }
+  if (e.flows !== undefined && !Object.isFrozen(e.flows)) return false;
+  if (e.capabilities !== undefined && !Object.isFrozen(e.capabilities)) return false;
+  return true;
+}
+
+function compileCapabilityBinding(
+  cap: CapabilityContract<any, any>,
+  targetName: string,
+  toolName: string,
+  freezeEntry: boolean,
+  readOnlyQueries: boolean,
+): BoundChatTool {
+  const { schema } = zodToProviderJsonSchema(cap.input, { promptName: toolName });
+  const inputSchemaHash = capabilityInputSchemaHashV2(schema);
+  const mode: BoundToolMode = isConfirmCapability(cap, { readOnlyQueries }) ? 'confirm' : 'auto';
+  const targetVersion = cap.version ?? inputSchemaHash;
+  const tool: AITool = {
+    name: toolName,
+    description: cap.description ?? toolName,
+    parameters: schema,
+  };
+  const annotations = buildAnnotations(cap, mode);
+  const entry: BoundChatTool = {
+    tool: freezeEntry ? deepFreeze(tool) : tool,
+    kind: 'capability',
+    mode,
+    targetName,
+    targetVersion,
+    annotations: freezeEntry ? Object.freeze(annotations) : annotations,
+    inputSchemaHash,
+    toolBindingHash: computeBindingHash({
+      kind: 'capability',
+      targetName,
+      targetVersion,
+      mode,
+      inputSchemaHash,
+    }),
+    capability: cap,
+  };
+  return freezeEntry ? Object.freeze(entry) : entry;
+}
+
+function getOrCompileCapabilityBinding(
+  cap: CapabilityContract<any, any>,
+  targetName: string,
+  toolName: string,
+  readOnlyQueries: boolean,
+): BoundChatTool {
+  if (!isCacheableCapability(cap)) {
+    return compileCapabilityBinding(cap, targetName, toolName, false, readOnlyQueries);
+  }
+  let byTarget = capabilityBindingCache.get(cap);
+  if (!byTarget) {
+    byTarget = new Map();
+    capabilityBindingCache.set(cap, byTarget);
+  }
+  // `readOnlyQueries` decides a query's mode, so chats with and without it do not share a binding.
+  const cacheKey = `${targetName}\0${toolName}\0${readOnlyQueries}`;
+  const cached = byTarget.get(cacheKey);
+  const inputSnapshot = captureZodSnapshot(cap.input, new Map(), 0);
+  if (cached && inputSnapshot && snapshotsEqual(cached.inputSnapshot, inputSnapshot)) {
+    return cached.binding;
+  }
+
+  const entry = compileCapabilityBinding(
+    cap,
+    targetName,
+    toolName,
+    inputSnapshot !== null,
+    readOnlyQueries,
+  );
+  if (inputSnapshot) {
+    byTarget.set(cacheKey, { binding: entry, inputSnapshot });
+  } else {
+    byTarget.delete(cacheKey);
+  }
+  return entry;
 }
 
 /**
@@ -194,46 +426,21 @@ export function bindChatCapabilityTools(
       );
     }
     toolNames.add(toolName);
-    const { schema, inputSchemaHash } = getCompiledCapabilitySchema(cap.input, toolName);
-    const mode: BoundToolMode = isConfirmCapability(cap, {
-      readOnlyQueries: opts.readOnlyQueries,
-    })
-      ? 'confirm'
-      : 'auto';
-    const targetVersion = cap.version ?? inputSchemaHash;
-    const tool: AITool = {
-      name: toolName,
-      description: cap.description ?? toolName,
-      parameters: schema,
-    };
-    bound.push({
-      tool,
-      kind: 'capability',
-      mode,
-      targetName: name,
-      targetVersion,
-      annotations: buildAnnotations(cap, mode),
-      inputSchemaHash,
-      toolBindingHash: computeBindingHash({
-        kind: 'capability',
-        targetName: name,
-        targetVersion,
-        mode,
-        inputSchemaHash,
-      }),
-      capability: cap,
-    });
+    bound.push(getOrCompileCapabilityBinding(cap, name, toolName, opts.readOnlyQueries === true));
   }
   return bound;
 }
 
 /**
  * Resolve a single tool binding for confirm-time hash recompute (Stage 5 /confirm route).
+ * Pass `{ bypassCache: true }` to force fresh compilation without reading or writing
+ * the binding cache (used by confirmation schema-drift verification).
  */
 export async function resolveToolBinding(
   ctx: ExecutionContext,
   kind: BoundToolKind,
   targetName: string,
+  opts?: { bypassCache?: boolean },
 ): Promise<
   { ok: true; inputSchemaHash: string; toolBindingHash: string } | { ok: false; code: string }
 > {
@@ -248,19 +455,15 @@ export async function resolveToolBinding(
   if (!cap) {
     return { ok: false, code: 'chat.tool_unknown_capability' };
   }
-  const { inputSchemaHash } = getCompiledCapabilitySchema(cap.input, targetName);
-  const mode: BoundToolMode = isConfirmCapability(cap) ? 'confirm' : 'auto';
-  const targetVersion = cap.version ?? inputSchemaHash;
+  const canonical = isCanonicalConfiguredName(targetName);
+  const toolName = canonical ? cap.name : targetName;
+  const bound = opts?.bypassCache
+    ? compileCapabilityBinding(cap, targetName, toolName, false, false)
+    : getOrCompileCapabilityBinding(cap, targetName, toolName, false);
   return {
     ok: true,
-    inputSchemaHash,
-    toolBindingHash: computeBindingHash({
-      kind: 'capability',
-      targetName,
-      targetVersion,
-      mode,
-      inputSchemaHash,
-    }),
+    inputSchemaHash: bound.inputSchemaHash,
+    toolBindingHash: bound.toolBindingHash,
   };
 }
 

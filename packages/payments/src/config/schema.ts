@@ -404,6 +404,13 @@ export const paymentsConfigSchema = z
           .optional()
           .describe("Calculate tax on plans with the provider's tax engine."),
         prorate: z.boolean().optional().describe('Prorate plan and seat changes (default true).'),
+        entitlementCacheMs: z
+          .number()
+          .int()
+          .min(0)
+          .max(60_000)
+          .optional()
+          .describe('Reuse the plan features read in one context for this long (default 0, off).'),
       })
       .strict()
       .optional()

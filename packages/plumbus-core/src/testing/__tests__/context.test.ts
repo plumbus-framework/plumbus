@@ -1,4 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import { z } from 'zod';
+import { defineCapability } from '../../define/defineCapability.js';
+import { defineEntity } from '../../define/defineEntity.js';
+import { field } from '../../fields/index.js';
+import type { CapabilityContract } from '../../types/capability.js';
+import type { EntityDefinition } from '../../types/entity.js';
 import {
   createInMemoryRepository,
   createTestAuth,
@@ -11,6 +17,7 @@ import {
   mockFlows,
   mockLogger,
 } from '../context.js';
+import { runCapability } from '../run-capability.js';
 
 // ── createTestAuth ──
 
@@ -597,5 +604,521 @@ describe('mockAI and test doubles with images', () => {
     const big = { mediaType: 'image/png' as const, data: blankPng(800, 800) };
     const result = await ai.generateWithUsage({ prompt: 'p', input: {}, images: [big] });
     expect(result.usage.inputTokens).toBeLessThan(100);
+  });
+});
+
+describe('test harness WeakMap cache safety & cross-test isolation', () => {
+  it('detects mutated entities arrays (push, pop, replace) without returning stale metadata', async () => {
+    const entityA = defineEntity({
+      name: 'OrderA',
+      tenantScoped: true,
+      fields: { id: field.id(), total: field.decimal({ precision: 10, scale: 2 }) },
+    });
+    const entityB = defineEntity({
+      name: 'OrderB',
+      tenantScoped: false,
+      fields: { id: field.id(), label: field.string() },
+    });
+    const entityC = defineEntity({
+      name: 'OrderC',
+      tenantScoped: true,
+      fields: { id: field.id(), label: field.string() },
+    });
+
+    const entities: EntityDefinition[] = [entityA];
+    const ctx1 = createTestContext({
+      auth: { tenantId: 't-1' },
+      entities,
+      enforceTenantScope: true,
+      data: { OrderA: [{ id: '1', tenantId: 't-1', total: '12.50' }] },
+    });
+    expect(await ctx1.data.OrderA?.findMany()).toHaveLength(1);
+    await expect(ctx1.data.OrderB?.findMany()).rejects.toThrow(/"OrderB" is not in entities/);
+
+    // Mutate array in-place: push entityB
+    entities.push(entityB);
+    const ctx2 = createTestContext({
+      auth: { tenantId: 't-1' },
+      entities,
+      enforceTenantScope: true,
+      data: { OrderB: [{ id: '2', label: 'shared' }] },
+    });
+    expect(await ctx2.data.OrderB?.findMany()).toHaveLength(1);
+
+    // Mutate array in-place: replace index 0 with entityC
+    entities[0] = entityC;
+    const ctx3 = createTestContext({
+      auth: { tenantId: 't-1' },
+      entities,
+      enforceTenantScope: true,
+      data: { OrderC: [{ id: '3', tenantId: 't-1', label: 'c' }] },
+    });
+    expect(await ctx3.data.OrderC?.findMany()).toHaveLength(1);
+    await expect(ctx3.data.OrderA?.findMany()).rejects.toThrow(/"OrderA" is not in entities/);
+  });
+
+  it('detects in-place mutations on non-frozen entity definitions and field maps', async () => {
+    const mutableEntity: EntityDefinition = {
+      name: 'Ledger',
+      tenantScoped: false,
+      fields: { id: field.id(), amount: field.string() },
+    };
+    const entities = [mutableEntity];
+
+    const ctx1 = createTestContext({
+      auth: { tenantId: 't-1' },
+      entities,
+      enforceTenantScope: true,
+      data: { Ledger: [{ id: '1', amount: 'not-a-decimal' }] },
+    });
+    expect(await ctx1.data.Ledger?.findMany()).toHaveLength(1);
+
+    // Mutate tenantScoped and fields in-place on the non-frozen entity
+    mutableEntity.tenantScoped = true;
+    mutableEntity.fields.amount = field.decimal({ precision: 6, scale: 2 });
+
+    expect(() =>
+      createTestContext({
+        auth: { tenantId: 't-1' },
+        entities,
+        enforceTenantScope: true,
+        data: { Ledger: [{ id: '1', amount: '10.00' }] },
+      }),
+    ).toThrow(/without tenantId/);
+
+    const ctx2 = createTestContext({
+      auth: { tenantId: 't-1' },
+      entities,
+      enforceTenantScope: true,
+      data: { Ledger: [{ id: '1', tenantId: 't-1', amount: '10.5' }] },
+    });
+    const row = await ctx2.data.Ledger?.findById('1');
+    expect(row?.amount).toBe('10.50');
+  });
+
+  it('detects mutated capabilities arrays and non-frozen capability renames', async () => {
+    const makeCap = (name: string, result: string): CapabilityContract => ({
+      name,
+      kind: 'query',
+      domain: 'shop',
+      input: z.object({}),
+      output: z.object({ value: z.string() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      access: { roles: ['user'] },
+      handler: async () => ({ value: result }),
+    });
+
+    const caller = defineCapability({
+      name: 'caller',
+      kind: 'query',
+      domain: 'shop',
+      input: z.object({ target: z.string() }),
+      output: z.object({ value: z.string() }),
+      effects: {
+        data: [],
+        events: [],
+        external: [],
+        capabilities: ['shop.first', 'shop.second', 'shop.renamed'],
+        ai: false,
+      },
+      access: { roles: ['user'] },
+      handler: async (ctx, input) =>
+        (await ctx.capabilities.invoke(input.target as any, {})) as { value: string },
+    });
+
+    const first = makeCap('first', 'v1');
+    const caps: CapabilityContract[] = [first];
+
+    const res1 = await runCapability(caller, { target: 'shop.first' }, { capabilities: caps });
+    expect(res1).toEqual({ success: true, data: { value: 'v1' } });
+
+    // Push a second capability onto the same array reference
+    caps.push(makeCap('second', 'v2'));
+    const res2 = await runCapability(caller, { target: 'shop.second' }, { capabilities: caps });
+    expect(res2).toEqual({ success: true, data: { value: 'v2' } });
+
+    // Rename a non-frozen capability in-place
+    (first as { name: string }).name = 'renamed';
+    const res3 = await runCapability(caller, { target: 'shop.renamed' }, { capabilities: caps });
+    expect(res3).toEqual({ success: true, data: { value: 'v1' } });
+
+    // Duplicate registration must still throw every time (never cached on failure)
+    const dupCaps = [makeCap('dup', 'a'), makeCap('dup', 'b')];
+    expect(() => createTestContext({ capabilities: dupCaps })).toThrow(/already registered/);
+    expect(() => createTestContext({ capabilities: dupCaps })).toThrow(/already registered/);
+  });
+
+  it('maintains strict cross-test isolation when sharing frozen entities and capabilities', async () => {
+    const orderEntity = defineEntity({
+      name: 'Order',
+      tenantScoped: true,
+      fields: { id: field.id(), status: field.string() },
+    });
+    const entities = Object.freeze([orderEntity]) as unknown as EntityDefinition[];
+    const cap = defineCapability({
+      name: 'noop',
+      kind: 'query',
+      domain: 'orders',
+      input: z.object({}),
+      output: z.object({ ok: z.boolean() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      access: { roles: ['user'] },
+      handler: async () => ({ ok: true }),
+    });
+    const capabilities = Object.freeze([cap]) as unknown as CapabilityContract[];
+    const seed = { Order: [{ id: 'o-1', tenantId: 't-1', status: 'open' }] };
+
+    const ctx1 = createTestContext({
+      auth: { tenantId: 't-1' },
+      data: seed,
+      entities,
+      capabilities,
+      enforceTenantScope: true,
+    });
+    const ctx2 = createTestContext({
+      auth: { tenantId: 't-1' },
+      data: seed,
+      entities,
+      capabilities,
+      enforceTenantScope: true,
+    });
+
+    await ctx1.data.Order?.create({ id: 'o-2', status: 'paid' });
+    await ctx1.data.Order?.update('o-1', { status: 'cancelled' });
+    await ctx1.events.emit('order.updated', { id: 'o-1' });
+
+    const rows1 = await ctx1.data.Order?.findMany();
+    const rows2 = await ctx2.data.Order?.findMany();
+    expect(rows1).toHaveLength(2);
+    expect(rows2).toEqual([{ id: 'o-1', tenantId: 't-1', status: 'open' }]);
+  });
+
+  it('evaluates compound filterRows predicates, exactDecimals, dates, NULL exclusions, and count/findMany parity', async () => {
+    const repo = createInMemoryRepository(
+      [
+        {
+          id: '1',
+          tenantId: 't-1',
+          status: 'open',
+          category: 'alpha',
+          amount: '10.50',
+          title: 'Urgent Billing Issue',
+          createdAt: new Date('2026-06-15T00:00:00Z'),
+        },
+        {
+          id: '2',
+          tenantId: 't-1',
+          status: 'open',
+          category: 'beta',
+          amount: '2.25',
+          title: 'Regular billing question',
+          createdAt: '2026-06-20T00:00:00Z',
+        },
+        {
+          id: '3',
+          tenantId: 't-1',
+          status: 'open',
+          category: null,
+          amount: '100.00',
+          title: 'Billing missing category',
+          createdAt: new Date('2026-06-18T00:00:00Z'),
+        },
+        {
+          id: '4',
+          tenantId: 't-2',
+          status: 'open',
+          category: 'alpha',
+          amount: '15.00',
+          title: 'Other tenant billing',
+          createdAt: new Date('2026-06-15T00:00:00Z'),
+        },
+        {
+          id: '5',
+          tenantId: 't-1',
+          status: 'open',
+          category: 'alpha',
+          amount: '5.00',
+          title: 'Too early billing',
+          createdAt: new Date('2026-01-01T00:00:00Z'),
+        },
+      ],
+      {
+        entityName: 'Ticket',
+        tenantScope: { tenantId: 't-1' },
+        exactDecimals: new Map([['amount', { precision: 10, scale: 2 }]]),
+      },
+    );
+
+    const opts = {
+      dateFilters: {
+        createdAt: { gte: new Date('2026-06-01T00:00:00Z'), lte: '2026-06-30T00:00:00Z' },
+        amount: { gte: '2.00', lte: '20.00' },
+      },
+      in: { category: ['alpha', 'beta'] },
+      notEq: { category: 'gamma' },
+      search: { term: 'BILLING', columns: ['title'] },
+      orderBy: 'amount',
+      orderDir: 'asc' as const,
+    };
+
+    const rows = await repo.findMany({ status: 'open' }, opts);
+    const total = await repo.count({ status: 'open' }, opts);
+    expect(total).toBe(2);
+    expect(rows.map((r) => r.id)).toEqual(['2', '1']);
+
+    // `notIn` and `contains` join the same single pass, with SQL's NULL rules.
+    const narrowed = { ...opts, notIn: { category: ['beta'] } };
+    expect((await repo.findMany({ status: 'open' }, narrowed)).map((r) => r.id)).toEqual(['1']);
+    expect(await repo.count({ status: 'open' }, narrowed)).toBe(1);
+    expect(await repo.count({}, { notIn: { category: ['beta'] } })).toBe(2);
+    expect(await repo.count({}, { contains: { title: 'Too early billing' } })).toBe(1);
+    expect(await repo.exists?.({ status: 'open' }, { in: { category: [] } })).toBe(false);
+  });
+});
+
+describe('in-memory textSearch', () => {
+  const searchVectors = {
+    content: {
+      config: 'english' as const,
+      columns: [{ field: 'title', weight: 'A' as const }, 'body'],
+    },
+  };
+
+  const makeArticleRepo = () =>
+    createInMemoryRepository(
+      [
+        {
+          id: 'a1',
+          category: 'tech',
+          views: 10,
+          title: 'Postgres Full Text',
+          body: 'Learn search indexing and ranking.',
+        },
+        {
+          id: 'a2',
+          category: 'tech',
+          views: 25,
+          title: 'Intro to Databases',
+          body: 'Postgres supports full text search out of the box.',
+        },
+        {
+          id: 'a3',
+          category: 'news',
+          views: 5,
+          title: 'Quick Brown',
+          body: 'Fox jumps over the lazy dog while running fast.',
+        },
+        {
+          id: 'a4',
+          category: 'news',
+          views: 15,
+          title: 'Another Postgres Note',
+          body: 'No deprecation warnings here.',
+        },
+      ],
+      { searchVectors, entityName: 'Article' },
+    );
+
+  it('websearch: supports implicit AND, OR grouping, negation, quoted phrases, unterminated quote, and negation-only', async () => {
+    const repo = makeArticleRepo();
+
+    // Implicit AND
+    const both = await repo.findMany(
+      {},
+      { textSearch: { vector: 'content', query: 'postgres ranking' } },
+    );
+    expect(both.map((r) => r.id)).toEqual(['a1']);
+
+    // OR grouping
+    const either = await repo.findMany(
+      {},
+      { textSearch: { vector: 'content', query: 'ranking OR fox' } },
+    );
+    expect(either.map((r) => r.id).sort()).toEqual(['a1', 'a3']);
+
+    // Negation
+    const negated = await repo.findMany(
+      {},
+      { textSearch: { vector: 'content', query: 'postgres -ranking' } },
+    );
+    expect(negated.map((r) => r.id).sort()).toEqual(['a2', 'a4']);
+
+    // Quoted phrase spanning title -> body boundary ("quick brown fox")
+    const phrase = await repo.findMany(
+      {},
+      { textSearch: { vector: 'content', query: '"brown fox"' } },
+    );
+    expect(phrase.map((r) => r.id)).toEqual(['a3']);
+
+    // Unterminated quote runs to end of input
+    const unterminated = await repo.findMany(
+      {},
+      { textSearch: { vector: 'content', query: '"lazy dog' } },
+    );
+    expect(unterminated.map((r) => r.id)).toEqual(['a3']);
+
+    // Negation-only matches rows lacking the term
+    const onlyNeg = await repo.findMany(
+      {},
+      { textSearch: { vector: 'content', query: '-postgres' } },
+    );
+    expect(onlyNeg.map((r) => r.id)).toEqual(['a3']);
+  });
+
+  it('supports plain and phrase modes', async () => {
+    const repo = makeArticleRepo();
+
+    // plain treats "OR" as a literal required word, not operator
+    const plain = await repo.findMany(
+      {},
+      { textSearch: { vector: 'content', query: 'postgres search', mode: 'plain' } },
+    );
+    expect(plain.map((r) => r.id).sort()).toEqual(['a1', 'a2']);
+
+    // phrase requires consecutive words
+    const phraseHit = await repo.findMany(
+      {},
+      { textSearch: { vector: 'content', query: 'full text search', mode: 'phrase' } },
+    );
+    expect(phraseHit.map((r) => r.id)).toEqual(['a2']);
+
+    const phraseMiss = await repo.findMany(
+      {},
+      { textSearch: { vector: 'content', query: 'postgres ranking', mode: 'phrase' } },
+    );
+    expect(phraseMiss).toEqual([]);
+  });
+
+  it('ranks higher-weight matches first, tie-breaks by id ASC, and respects explicit orderBy', async () => {
+    const repo = makeArticleRepo();
+
+    // a1 & a4 have "postgres" in A-weighted title (1.0), a2 has it only in D-weighted body (0.1).
+    // Tie between a1 and a4 breaks by id ASC -> a1, a4, a2.
+    const ranked = await repo.findMany(
+      {},
+      { textSearch: { vector: 'content', query: 'postgres' } },
+    );
+    expect(ranked.map((r) => r.id)).toEqual(['a1', 'a4', 'a2']);
+
+    // Explicit orderBy overrides relevance ranking
+    const byViews = await repo.findMany(
+      {},
+      {
+        textSearch: { vector: 'content', query: 'postgres' },
+        orderBy: 'views',
+        orderDir: 'desc',
+      },
+    );
+    expect(byViews.map((r) => r.id)).toEqual(['a2', 'a4', 'a1']);
+  });
+
+  it('handles empty query (no-op), zero-token query (empty), and validation errors', async () => {
+    const repo = makeArticleRepo();
+
+    expect(
+      await repo.findMany({}, { textSearch: { vector: 'content', query: '   ' } }),
+    ).toHaveLength(4);
+    expect(
+      await repo.findMany({}, { textSearch: { vector: 'content', query: '!!! ---' } }),
+    ).toEqual([]);
+
+    await expect(
+      repo.findMany({}, { textSearch: { vector: 'missing', query: 'postgres' } }),
+    ).rejects.toMatchObject({ code: 'validation' });
+    await expect(
+      repo.findMany(
+        {},
+        { textSearch: { vector: 'content', query: 'postgres', mode: 'raw' as any } },
+      ),
+    ).rejects.toMatchObject({ code: 'validation' });
+    await expect(
+      repo.findMany({}, { textSearch: { vector: 'content', query: 'x'.repeat(1025) } }),
+    ).rejects.toMatchObject({ code: 'validation' });
+    await expect(
+      repo.findMany({}, { textSearch: { vector: 'content', query: 'bad\u0000byte' } }),
+    ).rejects.toMatchObject({ code: 'validation' });
+  });
+
+  it('honors textSearch in count, aggregate, and findManyFields', async () => {
+    const repo = makeArticleRepo();
+    const filter = { textSearch: { vector: 'content', query: 'postgres' } };
+
+    expect(await repo.count({}, filter)).toBe(3);
+    expect(await repo.aggregate({}, { ...filter, sum: 'views', count: true })).toEqual([
+      { sum_views: 50, count: 3 },
+    ]);
+    const projected = await repo.findManyFields?.({}, ['id', 'title'], filter);
+    expect(projected?.map((r) => r.id)).toEqual(['a1', 'a4', 'a2']);
+  });
+
+  it('uses simple tokenization without stemming (pinned: running does not match run)', async () => {
+    const repo = makeArticleRepo();
+    const hits = await repo.findMany({}, { textSearch: { vector: 'content', query: 'run' } });
+    expect(hits).toEqual([]);
+    const exact = await repo.findMany({}, { textSearch: { vector: 'content', query: 'running' } });
+    expect(exact.map((r) => r.id)).toEqual(['a3']);
+  });
+
+  it('wires entity searchVectors automatically through createTestContext({ entities })', async () => {
+    const Article = {
+      name: 'Article',
+      fields: {
+        id: { type: 'id' as const, options: {} },
+        title: { type: 'string' as const, options: {} },
+      },
+      searchVectors: { content: { config: 'simple' as const, columns: ['title'] } },
+    };
+    const ctx = createTestContext({
+      entities: [Article],
+      data: {
+        Article: [
+          { id: '1', title: 'Hello Plumbus' },
+          { id: '2', title: 'Goodbye World' },
+        ],
+      },
+    });
+    const rows = await ctx.data.Article?.findMany(
+      {},
+      { textSearch: { vector: 'content', query: 'plumbus' } },
+    );
+    expect(rows).toEqual([{ id: '1', title: 'Hello Plumbus' }]);
+    expect(
+      await ctx.data.Article?.count({}, { textSearch: { vector: 'content', query: 'plumbus' } }),
+    ).toBe(1);
+    expect(
+      await ctx.data.Article?.aggregate(
+        {},
+        { textSearch: { vector: 'content', query: 'plumbus' }, count: true },
+      ),
+    ).toEqual([{ count: 1 }]);
+  });
+
+  it('filters exists, findPage and set-based writes, which refuse a blank query', async () => {
+    const repo = createInMemoryRepository<{ id: string; title: string }>(
+      [
+        { id: 'a', title: 'Database one' },
+        { id: 'b', title: 'Gardening' },
+        { id: 'c', title: 'Database two' },
+      ],
+      { searchVectors: { content: { config: 'simple', columns: ['title'] } } },
+    );
+    const search = (query: string) => ({ textSearch: { vector: 'content', query } });
+
+    expect(await repo.exists?.({}, search('cooking'))).toBe(false);
+    const page = await repo.findPage?.({}, { limit: 1, ...search('database') });
+    expect(page?.rows.map((row) => row.id)).toEqual(['a']);
+    expect(page?.nextCursor).not.toBeNull();
+
+    await expect(repo.deleteMany?.({}, { limit: 9, ...search(' ') })).rejects.toThrow(
+      /must not be blank/,
+    );
+    await expect(
+      repo.updateMany?.({}, { title: 'x' }, { limit: 9, ...search('') }),
+    ).rejects.toThrow(/must not be blank/);
+    expect((await repo.deleteMany?.({}, { limit: 9, ...search('database') }))?.ids).toEqual([
+      'a',
+      'c',
+    ]);
+    expect(await repo.count()).toBe(1);
   });
 });

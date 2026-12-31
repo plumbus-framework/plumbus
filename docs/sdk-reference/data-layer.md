@@ -53,12 +53,16 @@ const allEntities = registry.getAllEntities();
 const allTables = registry.getAllTables();
 
 // Create data service for execution context
+// Returns a lazy Proxy over the registered entities: each repository is
+// instantiated on first access and memoized for the lifetime of the DataService.
 const dataService = registry.createDataService({
   db: drizzleInstance,
   auth: authContext,
   audit: auditService,
 });
 ```
+
+`createDataService` returns a lazy `Proxy` over the entities registered at call time, instantiating and memoizing each entity's `Repository` on first property access while preserving standard object semantics (`Object.keys`, `in`, spread, descriptors, `Object.preventExtensions`/`seal`/`freeze`, and prototype inheritance).
 
 ### `bypassTenantScope`
 
@@ -90,7 +94,7 @@ const userRepo = createRepository<User>({
 
 ### Field encryption
 
-String fields with `encrypted: true` are encrypted with AES-256-GCM before insert/update when `PLUMBUS_ENCRYPTION_KEY` is set. Reads decrypt values prefixed with `plumbus:enc:v1:`; legacy plaintext rows pass through unchanged. When the key is set, repositories also reject `findMany`/`aggregate` filters and aggregate functions (`sum`, `avg`, `min`, `max`, `countDistinct`, `groupBy`) on encrypted string columns — see [aggregate → encrypted fields](#aggregatequery-options).
+String fields with `encrypted: true` are encrypted with AES-256-GCM before insert/update when `PLUMBUS_ENCRYPTION_KEY` is set. Reads decrypt values prefixed with `plumbus:enc:v1:`; legacy plaintext rows pass through unchanged. On write mutations (`create`, `createMany`, `update`, `updateWhere`), when the returned `RETURNING` ciphertext matches the ciphertext just produced, the repository overlays the pre-encryption plaintext snapshot directly rather than running redundant AES-256-GCM decryption (columns untouched by the write or modified by the database are still decrypted normally). When the key is set, repositories also reject `findMany`/`aggregate` filters and aggregate functions (`sum`, `avg`, `min`, `max`, `countDistinct`, `groupBy`) on encrypted string columns — see [aggregate → encrypted fields](#aggregatequery-options).
 
 ```typescript
 import { getEncryptedFields, resolveEncryptionKey } from "@plumbus/core";
@@ -204,7 +208,7 @@ for (;;) {
 await ctx.data.Hold.updateMany({ batchId }, { releasedAt: now }, { limit: 1000 });
 ```
 
-`SetWriteOptions` = the filters (`dateFilters`, `search`, `in`, `notIn`, `notEq`, `contains`) plus:
+`SetWriteOptions` = the filters (`dateFilters`, `search`, `textSearch` (never blank), `in`, `notIn`, `notEq`, `contains`) plus:
 
 | Option | Meaning |
 |---|---|
@@ -212,7 +216,7 @@ await ctx.data.Hold.updateMany({ batchId }, { releasedAt: now }, { limit: 1000 }
 | `orderBy` / `orderDir` | Which rows a call takes when more than `limit` match (default `id` ascending). |
 | `audit` | `'per-row'` (default) or `'summary'` — below. |
 
-`updateMany` sets `updatedAt` as `update` does, encrypts `encrypted: true` fields, and refuses `id`, `tenantId`, fields the entity does not have and an empty change (`DataValidationError`).
+`updateMany` sets `updatedAt` as `update` does, encrypts `encrypted: true` fields, and refuses exact decimals that do not fit their column, `id`, `tenantId`, fields the entity does not have and an empty change (`DataValidationError`).
 
 **Audit.** A set-based write is never less visible than the loop it replaces unless the caller says so:
 
@@ -235,6 +239,10 @@ defineEntity({
 ```
 
 `using: 'gin'` takes exactly one json field and cannot be `unique`; the index is named `<table>_<column>_idx_gin` and uses the `jsonb_path_ops` operator class, which serves `@>` only (and is smaller than the default `jsonb_ops`). On a large existing table, build it `CONCURRENTLY` in a [non-transactional migration](#non-transactional-migrations-create-index-concurrently).
+
+### `createMany(records)` bulk execution
+
+For batches of 25 or more records on PostgreSQL, `createMany` automatically uses `INSERT INTO ... SELECT ... FROM jsonb_to_recordset($1::jsonb) ... RETURNING ...` executed through Drizzle's prepared query in positional array mode (preserving transaction support, Drizzle query-cache invalidation, and `postgres.js` column/row/value transforms), chunked by both row count (≤ 10,000 rows) and UTF-8 JSON payload size (strictly ≤ 4 MiB per statement, wrapped in a single transaction when split into multiple chunks). Table metadata is extracted lazily on first bulk call and cached per Drizzle table instance. Batches automatically fall back to Drizzle's multi-row `INSERT ... VALUES` whenever any record contains client-side `$defaultFn` / `$onUpdateFn` / generated columns, Drizzle implicit `keyAsName` columns (so `casing` transforms stay exact), property names exceeding PostgreSQL's 63-byte identifier limit, a column that only some of the records set (so a database default applies to the others, declared on the entity or not), NUL characters, `json` or unsupported column types, lone Unicode surrogates, custom `toJSON()` / `toISOString()` / `valueOf()` / `getTime()` / invalid `Date` or boxed primitives (including cross-realm) on `jsonb` or date/timestamp columns, single rows exceeding 4 MiB, or JS-type mismatches. All non-identity `RETURNING` columns run Drizzle's `mapFromDriverValue` decoder, and well-formed encrypted fields overlay their pre-encryption plaintext snapshots when returned ciphertexts match.
 
 ### `updateWhere(id, predicate, updates)`
 
@@ -327,6 +335,8 @@ interface QueryOptions {
   dateFilters?: Record<string, { gte?: Date; lte?: Date }>;
   /** OR-of-ILIKE across the given entity fields for a free-text term */
   search?: { columns: string[]; term: string };
+  /** Full-text search against one of the entity's `searchVectors`; see [Full-text search](../core-concepts/entities.md#full-text-search-core-090-beta36) */
+  textSearch?: { vector: string; query: string; mode?: 'websearch' | 'plain' | 'phrase' };
   /** field → allowed values (SQL IN). An empty array matches no row. */
   in?: Record<string, Array<string | number>>;
   /**
@@ -341,7 +351,7 @@ interface QueryOptions {
 }
 
 /** The WHERE filters alone, as `count`, `exists`, `aggregate`, `findPage` and the set-based writes take them. */
-type QueryFilters = Pick<QueryOptions, 'dateFilters' | 'search' | 'in' | 'notIn' | 'notEq' | 'contains'>;
+type QueryFilters = Pick<QueryOptions, 'dateFilters' | 'search' | 'textSearch' | 'in' | 'notIn' | 'notEq' | 'contains'>;
 ```
 
 **`in` lists of any length.** For `uuid`, `text`, `varchar`, integer, `numeric`, `real`/`double precision` and `boolean` columns an `in` list is sent as **one array parameter** (`col = ANY($1::uuid[])`) instead of one bind parameter per value. A list of 70,000 ids no longer fails on PostgreSQL's 65,535-parameter limit, every list length shares one statement text (one prepared statement), and the column's index serves it as before. Other column types (timestamps, json, host-named enums) keep one parameter per value.
@@ -421,7 +431,7 @@ the `orderBy` keys plus `id` (in the last key's direction). A deep page costs th
 first, and rows inserted meanwhile do not shift the pages (unlike `offset`).
 
 ```typescript
-interface PageOptions extends Pick<QueryOptions, 'dateFilters' | 'search' | 'in' | 'notEq'> {
+interface PageOptions extends QueryFilters {
   limit: number;                    // 1 .. read ceiling
   orderBy?: string | Array<{ column: string; dir?: 'asc' | 'desc' }>; // default: id asc
   orderDir?: 'asc' | 'desc';        // default 'asc'
@@ -455,7 +465,7 @@ type AggregateValue = string | number | boolean | Date | null;
 type AggregateRow = Record<string, AggregateValue>;
 
 interface AggregateOptions
-  extends Pick<QueryOptions, 'dateFilters' | 'search' | 'in' | 'notEq'> {
+  extends QueryFilters {
   groupBy?: string | string[];
   sum?: string | string[];
   avg?: string | string[];
@@ -633,7 +643,7 @@ indexes: [
   { columns: [], expressions: ['lower(display_name)'], name: 'customer_display_name_lower_idx' },
   // Partial: only the rows a sweep reads.
   { columns: ['state'], where: "state = 'pending'", name: 'invoice_pending_idx' },
-  // Substring search (ILIKE '%x%'): trigram GIN; create the extension with `plumbus migrate new`.
+  // Substring search (ILIKE '%x%'): trigram GIN; `migrate generate` adds the pg_trgm extension.
   { columns: ['displayName'], columnOptions: { displayName: { opclass: 'gin_trgm_ops' } }, using: 'gin', name: 'customer_display_name_trgm_idx' },
 ]
 ```
@@ -643,9 +653,26 @@ indexes: [
 - `expressions` and `where` are SQL fragments in database column names (snake_case), one expression each, no `;`. They are passed to the migration as written.
 - `plumbus migrate generate` emits them like any index (`CREATE INDEX IF NOT EXISTS …`). On a large table make the file concurrent (see non-transactional migrations).
 
+The form of core 0.8 works too, unchanged (core 0.9.0-beta.36+):
+
+```ts
+indexes: [
+  { columns: ['body'], method: 'gin', opclass: 'gin_trgm_ops' },
+  { columns: [{ column: 'title', opclass: 'text_pattern_ops' }, 'createdAt'] },
+  { columns: ['slug'], unique: true, where: { deletedAt: null, status: 'published' } },
+]
+```
+
+- `method` (`btree`, `gin`, `gist`, `hash`), `opclass` for every column or `{ column, opclass }` for one, and `where` as an object by field name: `null`, `{ isNotNull: true }` or a value the column must equal.
+- Such an index keeps the name and SQL core 0.8 gives it, so an application that moves up keeps its indexes. A method, `opclass` or `where` puts `_<hash8>` in the name; changing one of them replaces the index.
+- `gin` on a json field without an `opclass` means PostgreSQL's own `jsonb_ops` here, and `jsonb_path_ops` with `using`. Both serve `contains`.
+- One entry uses one form: `method`, `opclass` or an object `where` cannot be combined with `using`, `columnOptions`, `expressions` or an SQL `where`.
+
+**Trigram indexes** need the `pg_trgm` extension, in either form. `plumbus migrate generate` puts `CREATE EXTENSION IF NOT EXISTS "pg_trgm"` before the index, `plumbus migrate push` creates it first, and `plumbus doctor` reports it when it is missing (core 0.9.0-beta.36+). Where the migration role may not create extensions (some managed PostgreSQL), have a privileged role create it once; the statement then does nothing.
+
 ### Hand-written migrations: `plumbus migrate new` (core 0.9.0-beta.17+)
 
-For schema the entity model cannot express — an extension (`CREATE EXTENSION pg_trgm`), functions and triggers (a counter kept in the database), an index on a framework table (`core_plumbus.approval_request`), per-table storage settings (`ALTER TABLE … SET (autovacuum_vacuum_scale_factor = 0.02)`), the schema a stream's first file needs — write SQL into the stream itself:
+For schema the entity model cannot express — an extension (other than `pg_trgm` for trigram indexes, which is added for you), functions and triggers (a counter kept in the database), an index on a framework table (`core_plumbus.approval_request`), per-table storage settings (`ALTER TABLE … SET (autovacuum_vacuum_scale_factor = 0.02)`), the schema a stream's first file needs — write SQL into the stream itself:
 
 ```bash
 plumbus migrate new "enable trigram search"        # drizzle/<tag>_enable_trigram_search.sql
@@ -833,7 +860,7 @@ export interface DataServiceMap {
 | `field.decimal()` | `number` |
 | `field.decimal({ precision, scale })` | `string` |
 | `field.boolean()` | `boolean` |
-| `field.timestamp()` | `Date` |
+| `field.timestamp()` | `Date` (writes also accept an ISO string with a time zone, such as `2026-12-31T08:00:00Z`) |
 | `field.json()` | `unknown` |
 | `field.enum([...])` | Union of string literals |
 | `field.relation(...)` | `string` |

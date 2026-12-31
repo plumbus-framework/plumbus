@@ -193,33 +193,25 @@ describe('generateCapabilityPage', () => {
 // ── generateAuthProvider ──
 
 describe('generateAuthProvider', () => {
-  it('generates AuthProvider component', () => {
+  it('generates AuthProvider component delegating to unified @/lib/auth context', () => {
     const file = generateAuthProvider(makeConfig());
     expect(file.path).toBe('components/AuthProvider.tsx');
     expect(file.content).toContain('"use client"');
-    expect(file.content).toContain('createContext');
+    expect(file.content).toContain('from "@/lib/auth"');
+    expect(file.content).toContain('AuthProvider as LibAuthProvider');
     expect(file.content).toContain('export function AuthProvider');
     expect(file.content).toContain('export function useAuthContext');
+    expect(file.content).toContain('return useAuth();');
+    expect(file.content).not.toContain('createContext');
   });
 
-  it('uses loadSession by default (session transport)', () => {
-    const file = generateAuthProvider(makeConfig());
-    expect(file.content).toContain('loadSession');
-    expect(file.content).not.toContain('getStoredToken');
-  });
-
-  it('imports bearer helpers for the bearer transport', () => {
-    const file = generateAuthProvider(makeConfig({ authTransport: 'bearer' }));
-    expect(file.content).toContain('@/lib/auth');
-    expect(file.content).toContain('getStoredToken');
-    expect(file.content).toContain('isTokenExpired');
-    expect(file.content).toContain('refreshSession');
-  });
-
-  it('uses loadSession for session transport', () => {
-    const file = generateAuthProvider(makeConfig({ authTransport: 'session' }));
-    expect(file.content).toContain('loadSession');
-    expect(file.content).not.toContain('getStoredToken');
+  it('delegates the default, bearer and session transports to the @/lib/auth AuthProvider', () => {
+    for (const authTransport of [undefined, 'bearer', 'session'] as const) {
+      const { content } = generateAuthProvider(makeConfig({ authTransport }));
+      expect(content).toContain('<LibAuthProvider>{children}</LibAuthProvider>');
+      expect(content).toContain('@/lib/auth');
+      expect(content).not.toContain('createContext');
+    }
   });
 });
 

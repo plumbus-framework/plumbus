@@ -57,6 +57,18 @@ function pickUserScopedBehavioralKeys(state: Record<string, unknown>): Record<st
   return filtered;
 }
 
+function hasExpiredCooldown(state: Record<string, unknown> | undefined, now: number): boolean {
+  if (!state) return false;
+  for (const key of Object.keys(state)) {
+    if (!key.startsWith('cooldown:')) continue;
+    const entry = state[key] as { until?: number } | undefined;
+    if (entry?.until !== undefined && entry.until <= now) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export const behavioralPreGuard: Guard = async (turnCtx, state) => {
   const cooldowns = state.policy.behavioral?.cooldowns ?? [];
   if (cooldowns.length === 0) return { decision: 'allow' };
@@ -86,22 +98,34 @@ export const behavioralPreGuard: Guard = async (turnCtx, state) => {
   }
 
   const store = storeOf(state);
+  // Always read fresh session state right before enforcing cooldowns so a
+  // concurrent turn that activated a cooldown during preflight cannot be bypassed
+  // by an earlier session snapshot.
   const session = await store.loadSession(state.ctx, turnCtx.sessionId);
   if (!session) return { decision: 'allow' };
+  state.session = session;
 
   // Session-local state first, then overlay fresher `*:user:*` keys from other
   // sessions so a stale local copy cannot defeat scope:'user' cooldowns.
-  const bs = usesUserScope(cooldowns)
+  const userScoped = usesUserScope(cooldowns);
+  let mergedUserState: Record<string, unknown> | undefined;
+  if (userScoped) {
+    mergedUserState = pickUserScopedBehavioralKeys(
+      await store.loadMergedUserBehavioralState(
+        state.ctx,
+        turnCtx.userId,
+        undefined,
+        turnCtx.tenantId,
+      ),
+    );
+    state.cachedMergedUserBehavioralState = mergedUserState;
+  }
+  state.behavioralSnapshotLoaded = true;
+
+  const bs = mergedUserState
     ? {
         ...(session.behavioralState as Record<string, { until?: number }>),
-        ...pickUserScopedBehavioralKeys(
-          await store.loadMergedUserBehavioralState(
-            state.ctx,
-            turnCtx.userId,
-            undefined,
-            turnCtx.tenantId,
-          ),
-        ),
+        ...(mergedUserState as Record<string, { until?: number }>),
       }
     : (session.behavioralState as Record<string, { until?: number }>);
   const now = Date.now();
@@ -131,11 +155,44 @@ export const behavioralPostGuard: Guard = async (turnCtx, state) => {
 
   if (state.saveToDb === false) return { decision: 'allow' };
 
+  const output = state.modelOutput;
+  const refused = output?.inScope === false;
+  const anyTriggerFired = cooldowns.some(
+    (cd) =>
+      (cd.trigger === 'refusal' && refused) ||
+      (cd.trigger === 'guardFailure' && state.lastBudgetOrGuardSignal === 'guardFailure') ||
+      (cd.trigger === 'budget' && state.lastBudgetOrGuardSignal === 'budget'),
+  );
+  const userScoped = usesUserScope(cooldowns);
+  const fastPathNow = Date.now();
+
+  // Fast path on normal no-trigger turns: when pre-guard already inspected the
+  // session (and merged user state for user-scoped cooldowns) and no cooldown
+  // has expired, there is nothing to update so skip redundant DB reads.
+  // When a trigger fired OR an expired cooldown needs pruning, fall through to
+  // perform fresh reads before writing updated behavioral state.
+  const cachedSession =
+    state.session && state.session.id === turnCtx.sessionId ? state.session : undefined;
+  if (
+    !anyTriggerFired &&
+    state.behavioralSnapshotLoaded &&
+    cachedSession &&
+    (!userScoped || state.cachedMergedUserBehavioralState !== undefined)
+  ) {
+    const cachedLocal = cachedSession.behavioralState as Record<string, unknown> | undefined;
+    if (
+      !hasExpiredCooldown(cachedLocal, fastPathNow) &&
+      (!userScoped || !hasExpiredCooldown(state.cachedMergedUserBehavioralState, fastPathNow))
+    ) {
+      return { decision: 'allow' };
+    }
+  }
+
   const store = storeOf(state);
   const session = await store.loadSession(state.ctx, turnCtx.sessionId);
   if (!session) return { decision: 'allow' };
 
-  const mergedUserState = usesUserScope(cooldowns)
+  const mergedUserState = userScoped
     ? pickUserScopedBehavioralKeys(
         await store.loadMergedUserBehavioralState(
           state.ctx,
@@ -150,8 +207,9 @@ export const behavioralPostGuard: Guard = async (turnCtx, state) => {
     ...(session.behavioralState as Record<string, unknown>),
     ...mergedUserState,
   };
-  const output = state.modelOutput;
-  const refused = output?.inScope === false;
+
+  // Recompute `now` AFTER awaited reads so slow store reads cannot write an
+  // already-expired cooldown window.
   const now = Date.now();
 
   let dirty = false;
@@ -174,6 +232,9 @@ export const behavioralPostGuard: Guard = async (turnCtx, state) => {
 
   if (dirty) {
     await store.updateSessionBehavioralState(state.ctx, turnCtx.sessionId, bs);
+    if (state.session && state.session.id === turnCtx.sessionId) {
+      state.session = { ...state.session, behavioralState: bs };
+    }
   }
   return { decision: 'allow' };
 };

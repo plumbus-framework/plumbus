@@ -1,6 +1,14 @@
 # Changelog
 
 
+## 0.4.0-beta.3 — 2026-12-30 — reused connections
+
+Peer ranges unchanged. No migration. Update together with `@plumbus/voice` 0.7.0-beta.5.
+
+- **Fixed:** declares `usageIsCumulative`, so `@plumbus/voice` 0.7.0-beta.5 charges each turn only its own usage.
+- **WebSocket mode reuses up to two connections** for sentences with the same voice and tone (`idleTimeoutMs`, 90 seconds by default). `lookahead: true` prepares the next sentence while one is playing; it is off by default because an interrupted sentence may be billed.
+- **Fixed:** frames without an event name are read, and connecting (15 s) and waiting for a frame (30 s) have time limits.
+
 ## 0.4.0-beta.2 — 2026-12-14 — main 0.3.2 merge
 
 Peer ranges unchanged. No migration.

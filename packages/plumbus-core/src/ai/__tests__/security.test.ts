@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { EntityDefinition } from '../../types/entity.js';
 import type { FieldDescriptor } from '../../types/fields.js';
-import { checkPromptSecurity, type AISecurityConfig, buildAISecurityConfig } from '../security.js';
+import { type AISecurityConfig, buildAISecurityConfig, checkPromptSecurity } from '../security.js';
 
 function makeEntity(name: string, fields: Record<string, FieldDescriptor>): EntityDefinition {
   return { name, fields };
@@ -178,6 +178,45 @@ describe('AI Security Boundaries', () => {
     const result = checkPromptSecurity({ safeField: 'hello', helper: () => 'ok' }, { entities });
     expect(result.safe).toBe(true);
     expect(result.redactedInput).toBeUndefined();
+  });
+
+  it('copy-on-write redaction keeps caller input immutable and preserves untouched siblings (including non-cloneable values)', () => {
+    const untouchedSibling = { id: 'keep', helper: () => 'ok' };
+    const input = {
+      user: { ssn: '123-45-6789', name: 'Alice' },
+      untouched: untouchedSibling,
+      list: [{ name: 'clean' }, { ssn: '999-99-9999' }],
+    };
+
+    const result = checkPromptSecurity(input, { entities, mode: 'redact' });
+
+    expect(result.safe).toBe(false);
+    expect(result.blocked).toBe(false);
+    expect(result.redactedInput).toBeDefined();
+    // Caller input is completely unmutated
+    expect(input.user.ssn).toBe('123-45-6789');
+    expect(input.list[1]?.ssn).toBe('999-99-9999');
+    // Redacted output has masked values and keeps untouched subtrees intact
+    expect((result.redactedInput?.user as Record<string, unknown>).ssn).toBe('[REDACTED]');
+    expect((result.redactedInput?.user as Record<string, unknown>).name).toBe('Alice');
+    expect(result.redactedInput?.untouched).toBe(untouchedSibling);
+    expect(result.redactedInput?.list).toEqual([{ name: 'clean' }, { ssn: '[REDACTED]' }]);
+  });
+
+  it('respects block mode even when redactThreshold is lower than warnThreshold', () => {
+    const blocked = checkPromptSecurity(
+      { salary: 50000, ssn: '123-45-6789' },
+      { entities, mode: 'block', warnThreshold: 'highly_sensitive', redactThreshold: 'sensitive' },
+    );
+    expect(blocked.blocked).toBe(true);
+    expect(blocked.redactedInput).toBeUndefined();
+
+    const notBlocked = checkPromptSecurity(
+      { salary: 50000 },
+      { entities, mode: 'block', warnThreshold: 'highly_sensitive', redactThreshold: 'sensitive' },
+    );
+    expect(notBlocked.blocked).toBe(false);
+    expect(notBlocked.redactedInput?.salary).toBe('[REDACTED]');
   });
 
   it('buildAISecurityConfig returns undefined without overrides', () => {

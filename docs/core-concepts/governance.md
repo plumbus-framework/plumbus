@@ -124,6 +124,8 @@ const result = engine.evaluate(inventory);
 | **Capability dependency** | `ruleCircularCapabilityDependency`, `ruleDeepCapabilityChain`, `ruleJobCapabilityDependency`, `ruleMissingCapabilityDependency`, `ruleNonCanonicalCapabilityReference` |
 | **Worker** | `ruleEventHandlerMissingTrigger`, `ruleEventHandlerSideEffects`, `ruleEventHandlerPayloadCompatibility` |
 
+`ruleDeepCapabilityChain` uses a bounded simple-path search stopping at depth 3, accurately flagging depth-3 dependency chains in diamonds and DAGs (such as `r -> [b, a], a -> b`) without exponential traversal on cyclic graphs. `createGovernanceRuleEngine()` indexes overrides in a single pass (`Map` lookup, preserving first-match precedence) and computes severity summaries inline.
+
 ## Policy Reports
 
 Generate compliance reports showing pass/fail/override status:

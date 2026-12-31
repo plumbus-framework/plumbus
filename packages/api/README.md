@@ -54,7 +54,7 @@ Plumbus already has typed capability contracts. This package projects them into 
 
 ## Status
 
-Optional peer of `@plumbus/core` (version `0.4.0-beta.11`, core 0.9 beta family, npm dist-tag `plumbus-next`; npm `latest` is `0.3.x` in the core 0.8 stabilization family with peer `">=0.8.12 <0.9.0"`; declared peer `@plumbus/core` `>=0.9.0-beta.35 <0.10.0`). **Runtime floor:** 0.1.4 requires `@plumbus/core` **≥ 0.6.9** (imports `buildAuthenticationRequest` for session auth on partner routes). Implements manifest validation, route registration, OpenAPI/docs generation, compatibility diff, test intent, and idempotency. OAuth gateways and rate limiting are app-owned; the durable idempotency store ships in `@plumbus/core` and the app registers its table — see [Key gotchas](#key-gotchas).
+Optional peer of `@plumbus/core` (version `0.4.0-beta.12`, core 0.9 beta family, npm dist-tag `plumbus-next`; npm `latest` is `0.3.x` in the core 0.8 stabilization family with peer `">=0.8.12 <0.9.0"`; declared peer `@plumbus/core` `>=0.9.0-beta.35 <0.10.0`). **Runtime floor:** 0.1.4 requires `@plumbus/core` **≥ 0.6.9** (imports `buildAuthenticationRequest` for session auth on partner routes). Implements manifest validation, route registration, OpenAPI/docs generation, compatibility diff, test intent, and idempotency. OAuth gateways and rate limiting are app-owned; the durable idempotency store ships in `@plumbus/core` and the app registers its table — see [Key gotchas](#key-gotchas).
 
 ## Install
 

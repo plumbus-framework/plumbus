@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
+import { getTableName } from 'drizzle-orm';
 import { describe, expect, it, vi } from 'vitest';
+import { collectSchemas } from '../../data/index.js';
 import {
   IdempotencyAbortedError,
   IdempotencyInProgressError,
@@ -22,8 +24,6 @@ import {
   parseIdempotencyTtl,
   sweepExpiredIdempotencyKeys,
 } from '../index.js';
-import { getTableName } from 'drizzle-orm';
-import { collectSchemas } from '../../data/index.js';
 
 describe('hashIdempotencyPayload', () => {
   const hash = hashIdempotencyPayload;
@@ -761,6 +761,386 @@ describe('createInMemoryIdempotencyStore', () => {
     const replay = await store.claim('k', 'h', principal);
     expect(replay.status === 'replay' && replay.record.result).toEqual({ ok: true });
   });
+
+  it('handles 10k in-flight burst at maxEntries without evicting any in-flight claims', async () => {
+    const maxEntries = 10_000;
+    const extra = 500;
+    const store = createInMemoryIdempotencyStore({ maxEntries });
+
+    for (let i = 0; i < maxEntries + extra; i++) {
+      const claim = await store.claim(`burst-${i}`, 'h', principal);
+      expect(claim.status).toBe('new');
+    }
+
+    // Spot-check first, middle, and last in-flight entries: none were evicted.
+    for (const idx of [0, 1, 5_000, maxEntries - 1, maxEntries, maxEntries + extra - 1]) {
+      const dup = await store.claim(`burst-${idx}`, 'h', principal);
+      expect(dup.status).toBe('in-flight');
+    }
+
+    // Completing one while still above maxEntries resolves waiters, then evicts the completed record.
+    const waiter = await store.claim('burst-0', 'h', principal);
+    if (waiter.status !== 'in-flight') expect.unreachable('expected in-flight');
+    await store.complete('burst-0', { done: true });
+    expect((await waiter.wait).result).toEqual({ done: true });
+    expect((await store.claim('burst-0', 'h', principal)).status).toBe('new');
+  });
+
+  it('evicts completed records strictly in completion order and never evicts in-flight claims', async () => {
+    const store = createInMemoryIdempotencyStore({ maxEntries: 4 });
+
+    const c1 = await store.claim('k1', 'h', principal);
+    const c2 = await store.claim('k2', 'h', principal);
+    const c3 = await store.claim('k3', 'h', principal);
+    await store.claim('k-inflight', 'h', principal);
+    if (c1.status !== 'new' || c2.status !== 'new' || c3.status !== 'new') {
+      expect.unreachable('expected new claims');
+    }
+
+    // Complete out of claim order: k2 first, then k1, then k3.
+    await store.complete('k2', { n: 2 }, { leaseToken: c2.leaseToken });
+    await store.complete('k1', { n: 1 }, { leaseToken: c1.leaseToken });
+    await store.complete('k3', { n: 3 }, { leaseToken: c3.leaseToken });
+
+    // Adding k4 exceeds maxEntries=4, so oldest completed (k2) is evicted first.
+    const c4 = await store.claim('k4', 'h', principal);
+    expect(c4.status).toBe('new');
+    expect((await store.claim('k-inflight', 'h', principal)).status).toBe('in-flight');
+    expect((await store.claim('k1', 'h', principal)).status).toBe('replay');
+    expect((await store.claim('k3', 'h', principal)).status).toBe('replay');
+    expect((await store.claim('k2', 'h', principal)).status).toBe('new');
+    // Re-claiming k2 evicted the next oldest completed record (k1), while k3 & k-inflight remain.
+    expect((await store.claim('k3', 'h', principal)).status).toBe('replay');
+    expect((await store.claim('k-inflight', 'h', principal)).status).toBe('in-flight');
+    expect((await store.claim('k1', 'h', principal)).status).toBe('new');
+  });
+
+  it('prunes expired short-TTL entries inserted after long-TTL entries before evicting live records', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+      const store = createInMemoryIdempotencyStore({ maxEntries: 3 });
+
+      const c1 = await store.claim('long-1', 'h', principal);
+      const c2 = await store.claim('short-mid', 'h', principal);
+      const c3 = await store.claim('long-2', 'h', principal);
+      if (c1.status !== 'new' || c2.status !== 'new' || c3.status !== 'new') {
+        expect.unreachable('expected new claims');
+      }
+
+      await store.complete(
+        'long-1',
+        { id: 'long-1' },
+        { leaseToken: c1.leaseToken, ttlMs: 60_000 },
+      );
+      await store.complete(
+        'short-mid',
+        { id: 'short-mid' },
+        { leaseToken: c2.leaseToken, ttlMs: 100 },
+      );
+      await store.complete(
+        'long-2',
+        { id: 'long-2' },
+        { leaseToken: c3.leaseToken, ttlMs: 60_000 },
+      );
+
+      // Advance past short-mid's TTL while long-1 and long-2 are still live.
+      vi.advanceTimersByTime(200);
+
+      // Claiming + completing a 4th key should prune expired short-mid instead of evicting live long-1.
+      const c4 = await store.claim('new-1', 'h', principal);
+      if (c4.status !== 'new') expect.unreachable('expected new');
+      await store.complete('new-1', { id: 'new-1' }, { leaseToken: c4.leaseToken, ttlMs: 60_000 });
+
+      const r1 = await store.claim('long-1', 'h', principal);
+      const r2 = await store.claim('long-2', 'h', principal);
+      const r4 = await store.claim('new-1', 'h', principal);
+      expect(r1.status === 'replay' && r1.record.result).toEqual({ id: 'long-1' });
+      expect(r2.status === 'replay' && r2.record.result).toEqual({ id: 'long-2' });
+      expect(r4.status === 'replay' && r4.record.result).toEqual({ id: 'new-1' });
+
+      // Re-claiming short-mid directly starts a fresh claim.
+      const reClaim = await store.claim('short-mid', 'h', principal);
+      expect(reClaim.status).toBe('new');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('supports infinite defaultTtlMs mixed with finite TTLs and re-claim after expiry', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+      const store = createInMemoryIdempotencyStore({
+        maxEntries: 2,
+        defaultTtlMs: Number.POSITIVE_INFINITY,
+      });
+
+      const c1 = await store.claim('forever', 'h', principal);
+      const c2 = await store.claim('ephemeral', 'h', principal);
+      if (c1.status !== 'new' || c2.status !== 'new') expect.unreachable('expected new');
+      await store.complete('forever', { permanent: true }, { leaseToken: c1.leaseToken });
+      await store.complete('ephemeral', { temp: true }, { leaseToken: c2.leaseToken, ttlMs: 50 });
+
+      vi.advanceTimersByTime(100);
+      // Re-claim expired ephemeral key directly.
+      const c2Again = await store.claim('ephemeral', 'h', principal);
+      if (c2Again.status !== 'new') expect.unreachable('expected new after expiry');
+      await store.complete(
+        'ephemeral',
+        { temp: 2 },
+        { leaseToken: c2Again.leaseToken, ttlMs: 5_000 },
+      );
+
+      const replayForever = await store.claim('forever', 'h', principal);
+      const replayEphemeral = await store.claim('ephemeral', 'h', principal);
+      expect(replayForever.status === 'replay' && replayForever.record.result).toEqual({
+        permanent: true,
+      });
+      expect(replayEphemeral.status === 'replay' && replayEphemeral.record.result).toEqual({
+        temp: 2,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('prunes short-lived records alongside 9,999 permanent records without scanning or evicting permanent entries', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+      const permanentCount = 9_999;
+      const store = createInMemoryIdempotencyStore({
+        maxEntries: 10_000,
+        defaultTtlMs: Number.POSITIVE_INFINITY,
+      });
+
+      for (let i = 0; i < permanentCount; i++) {
+        const claim = await store.claim(`perm-${i}`, 'h', principal);
+        if (claim.status !== 'new') expect.unreachable(`expected new for perm-${i}`);
+        await store.complete(`perm-${i}`, { perm: i }, { leaseToken: claim.leaseToken });
+      }
+
+      // Run 100 successive short-lived records at maxEntries capacity. Each expired short-lived
+      // record must be reclaimed via the expiry min-heap without touching or evicting any of the
+      // 9,999 permanent records.
+      for (let round = 0; round < 100; round++) {
+        const key = `ephemeral-${round}`;
+        const claim = await store.claim(key, 'h', principal);
+        if (claim.status !== 'new') expect.unreachable(`expected new for ${key}`);
+        await store.complete(key, { round }, { leaseToken: claim.leaseToken, ttlMs: 50 });
+        vi.advanceTimersByTime(100);
+      }
+
+      // All 9,999 permanent records must still replay intact.
+      for (const idx of [0, 1, 1_000, 4_999, 9_997, 9_998]) {
+        const replay = await store.claim(`perm-${idx}`, 'h', principal);
+        expect(replay.status === 'replay' && replay.record.result).toEqual({ perm: idx });
+      }
+
+      // Previous short-lived records were expired and can be re-claimed as new (aborting each
+      // so we don't displace permanent entries).
+      for (const round of [0, 50, 99]) {
+        const reClaim = await store.claim(`ephemeral-${round}`, 'h', principal);
+        expect(reClaim.status).toBe('new');
+        if (reClaim.status === 'new') {
+          await store.abort(`ephemeral-${round}`, { leaseToken: reClaim.leaseToken });
+        }
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('prunes >64 completed records with staggered expirations while preserving all live keys', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+      const store = createInMemoryIdempotencyStore({ maxEntries: 500 });
+
+      const expiredKeys: string[] = [];
+      const liveKeys: Array<{ key: string; value: number }> = [];
+
+      // Interleave 90 short-lived records with staggered TTLs, 60 long-lived records, and 20 permanent records.
+      for (let i = 0; i < 170; i++) {
+        const key = `stagger-${i}`;
+        const claim = await store.claim(key, 'h', principal);
+        if (claim.status !== 'new') expect.unreachable(`expected new for ${key}`);
+
+        if (i % 17 === 0 || i % 17 === 9) {
+          await store.complete(
+            key,
+            { idx: i },
+            { leaseToken: claim.leaseToken, ttlMs: Number.POSITIVE_INFINITY },
+          );
+          liveKeys.push({ key, value: i });
+        } else if (i % 2 === 0) {
+          // Staggered short TTLs between 100ms and 900ms (out of insertion order).
+          const ttlMs = 100 + ((i * 7) % 9) * 100;
+          await store.complete(key, { idx: i }, { leaseToken: claim.leaseToken, ttlMs });
+          expiredKeys.push(key);
+        } else {
+          await store.complete(key, { idx: i }, { leaseToken: claim.leaseToken, ttlMs: 60_000 });
+          liveKeys.push({ key, value: i });
+        }
+      }
+
+      expect(expiredKeys.length).toBeGreaterThan(64);
+
+      // Advance past all short TTLs and complete one fresh key to trigger heap pruning.
+      vi.advanceTimersByTime(1_000);
+      const trigger = await store.claim('trigger', 'h', principal);
+      if (trigger.status !== 'new') expect.unreachable('expected new trigger');
+      await store.complete(
+        'trigger',
+        { ok: true },
+        { leaseToken: trigger.leaseToken, ttlMs: 60_000 },
+      );
+
+      // Every live & permanent key must still replay with its original result.
+      for (const { key, value } of liveKeys) {
+        const replay = await store.claim(key, 'h', principal);
+        expect(replay.status === 'replay' && replay.record.result).toEqual({ idx: value });
+      }
+      expect((await store.claim('trigger', 'h', principal)).status).toBe('replay');
+
+      // Every expired key (>64 of them) must be re-claimable as new.
+      for (const key of expiredKeys) {
+        const reClaim = await store.claim(key, 'h', principal);
+        expect(reClaim.status).toBe('new');
+        if (reClaim.status === 'new') {
+          await store.abort(key, { leaseToken: reClaim.leaseToken });
+        }
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('maintains exact FIFO completion-order eviction, heap consistency, and in-flight protection under sustained churn', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+      const maxEntries = 50;
+      const inFlightCount = 5;
+      const completedCapacity = maxEntries - inFlightCount;
+      const store = createInMemoryIdempotencyStore({ maxEntries });
+
+      // Keep 5 claims in-flight across the entire churn run.
+      for (let i = 0; i < inFlightCount; i++) {
+        const claim = await store.claim(`pinned-${i}`, 'h', principal);
+        expect(claim.status).toBe('new');
+      }
+
+      // Sustained churn: 2,000 completions with mixed staggered TTLs (some evicted by FIFO
+      // while still in the expiry heap, some permanent, some expiring mid-churn).
+      const totalRounds = 2_000;
+      for (let i = 0; i < totalRounds; i++) {
+        const key = `churn-${i}`;
+        const claim = await store.claim(key, 'h', principal);
+        if (claim.status !== 'new') expect.unreachable(`expected new for ${key}`);
+
+        const ttlMs =
+          i % 10 === 0
+            ? Number.POSITIVE_INFINITY
+            : i < totalRounds - completedCapacity && i % 7 === 0
+              ? 10 // expires early during churn
+              : 100_000 + ((i * 31) % 5_000); // long staggered TTL so FIFO evicts arbitrary heap nodes
+        await store.complete(key, { round: i }, { leaseToken: claim.leaseToken, ttlMs });
+
+        if (i % 25 === 0) {
+          vi.advanceTimersByTime(20);
+        }
+      }
+
+      // All 5 pinned in-flight claims must remain protected.
+      for (let i = 0; i < inFlightCount; i++) {
+        expect((await store.claim(`pinned-${i}`, 'h', principal)).status).toBe('in-flight');
+      }
+
+      // The newest `completedCapacity` (45) completed records must all replay with exact results.
+      const firstSurviving = totalRounds - completedCapacity;
+      for (let i = firstSurviving; i < totalRounds; i++) {
+        const replay = await store.claim(`churn-${i}`, 'h', principal);
+        expect(replay.status === 'replay' && replay.record.result).toEqual({ round: i });
+      }
+
+      // Older records (before `firstSurviving`) were evicted in strict completion order.
+      for (const oldIdx of [0, 1, 500, firstSurviving - 2, firstSurviving - 1]) {
+        const evicted = await store.claim(`churn-${oldIdx}`, 'h', principal);
+        expect(evicted.status).toBe('new');
+        if (evicted.status === 'new') {
+          await store.abort(`churn-${oldIdx}`, { leaseToken: evicted.leaseToken });
+        }
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('allows re-claim after abort (release) and ignores stale lease tokens or post-complete aborts', async () => {
+    const store = createInMemoryIdempotencyStore();
+    const first = await store.claim('k', 'h1', principal);
+    if (first.status !== 'new') expect.unreachable('expected new');
+    const waiter = await store.claim('k', 'h1', principal);
+    if (waiter.status !== 'in-flight') expect.unreachable('expected in-flight');
+
+    await store.abort('k', { leaseToken: first.leaseToken });
+    await expect(waiter.wait).rejects.toBeInstanceOf(IdempotencyAbortedError);
+
+    const second = await store.claim('k', 'h1', principal);
+    if (second.status !== 'new') expect.unreachable('expected new after abort');
+    expect(second.leaseToken).not.toBe(first.leaseToken);
+
+    // Stale token from aborted claim cannot complete or abort the new claim.
+    await store.complete('k', { stale: true }, { leaseToken: first.leaseToken });
+    await store.abort('k', { leaseToken: first.leaseToken });
+    expect((await store.claim('k', 'h1', principal)).status).toBe('in-flight');
+
+    await store.complete('k', { fresh: true }, { leaseToken: second.leaseToken });
+    // Repeated complete or abort after completion is a no-op.
+    await store.complete('k', { overwritten: true });
+    await store.abort('k');
+    const replay = await store.claim('k', 'h1', principal);
+    expect(replay.status === 'replay' && replay.record.result).toEqual({ fresh: true });
+  });
+
+  it('returns exact conflict and in-flight statuses for concurrent duplicate claims', async () => {
+    const store = createInMemoryIdempotencyStore();
+    const first = await store.claim('k', 'hash-a', principal);
+    if (first.status !== 'new') expect.unreachable('expected new');
+
+    expect(await store.claim('k', 'hash-a', { userId: 'u2', tenantId: 't1' })).toEqual({
+      status: 'conflict',
+      reason: 'principal',
+    });
+    expect(await store.claim('k', 'hash-a', { userId: 'u1', tenantId: 't2' })).toEqual({
+      status: 'conflict',
+      reason: 'principal',
+    });
+    expect(await store.claim('k', 'hash-b', principal)).toEqual({
+      status: 'conflict',
+      reason: 'payload',
+    });
+
+    const dup = await store.claim('k', 'hash-a', principal);
+    if (dup.status !== 'in-flight') expect.unreachable('expected in-flight');
+
+    await store.complete('k', { value: 42 }, { leaseToken: first.leaseToken });
+    expect((await dup.wait).result).toEqual({ value: 42 });
+
+    // Conflicts also apply once completed.
+    expect(await store.claim('k', 'hash-a', { userId: 'u2', tenantId: 't1' })).toEqual({
+      status: 'conflict',
+      reason: 'principal',
+    });
+    expect(await store.claim('k', 'hash-b', principal)).toEqual({
+      status: 'conflict',
+      reason: 'payload',
+    });
+    const replay = await store.claim('k', 'hash-a', principal);
+    expect(replay.status === 'replay' && replay.record.result).toEqual({ value: 42 });
+  });
 });
 
 describe('idempotencyEntity', () => {
@@ -802,5 +1182,314 @@ describe('idempotencyEntity', () => {
       getTableName(table),
     );
     expect(withEntity).toContain('plumbus_idempotency_key');
+  });
+});
+
+describe('streaming hashIdempotencyPayload parity & edge cases', () => {
+  it('matches SHA-256 of domain + NUL + canonicalIdempotencyJson across tricky payloads, large strings, >24 keys, surrogates, and re-entrant toJSON', () => {
+    class CustomDecimal {
+      constructor(readonly v: string) {}
+      toJSON() {
+        return { d: this.v };
+      }
+    }
+    class CustomPlain {
+      constructor(
+        readonly z: number,
+        readonly a: string,
+      ) {}
+    }
+    class Reentrant {
+      constructor(readonly id: string) {}
+      toJSON() {
+        return { nested: hashIdempotencyPayload({ id: this.id }) };
+      }
+    }
+
+    const manyUnsortedKeys: Record<string, number> = {};
+    for (let i = 40; i >= 0; i--) {
+      manyUnsortedKeys[`k_${String(i).padStart(2, '0')}`] = i;
+    }
+
+    const symA = Symbol('alpha');
+    const symEmpty = Symbol('');
+    const symAnon = Symbol();
+    const withSymbols: Record<string | symbol, unknown> = {
+      b: 1,
+      a: 2,
+      [symA]: 'x',
+      [symEmpty]: 'y',
+      [symAnon]: 3,
+    };
+
+    const sparse: unknown[] = [];
+    sparse.length = 4;
+    sparse[1] = undefined;
+    sparse[3] = 'tail';
+
+    const payloads: unknown[] = [
+      undefined,
+      null,
+      true,
+      false,
+      0,
+      -0,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      '',
+      'quotes " and \\ slashes \n\r\t\b\f\u0000\u001f',
+      'emojis 👨‍👩‍👧‍👦🚀✨ and CJK 日本語',
+      'lone surrogates \uD800 and \uDFFF',
+      'a'.repeat(80_000),
+      '🔥"\\\n\uD800'.repeat(8_000),
+      123456789012345678901234567890n,
+      () => 'fn',
+      Symbol('s'),
+      Symbol(''),
+      Symbol(),
+      new Date('2026-12-29T08:30:00.123Z'),
+      new Date(Number.NaN),
+      new Uint8Array([0, 1, 255]),
+      Buffer.from([1, 2, 3]),
+      new Int8Array([-128, 127]),
+      new Float64Array([1.5, -0, Number.NaN]),
+      new DataView(new Uint8Array([9, 1, 2, 9]).buffer, 1, 2),
+      new Uint8Array([4, 5]).buffer,
+      new URL('https://example.com/path?a=1#frag'),
+      /a+b\d/gim,
+      sparse,
+      manyUnsortedKeys,
+      Object.assign(Object.create(null) as Record<string, unknown>, { z: 1, a: 2 }),
+      withSymbols,
+      new Map<unknown, unknown>([
+        ['b', 2],
+        ['a', new Set([3, 1, 2n])],
+      ]),
+      new Set<unknown>([3, 1, 'x', null, undefined]),
+      new String('boxed'),
+      new Number(7),
+      new Boolean(true),
+      Object(5n),
+      new CustomDecimal('9.99'),
+      new CustomPlain(1, 'hi'),
+      new Reentrant('reentrant-1'),
+      Array.from({ length: 200 }, (_, i) => ({ z: i, a: `row-${i}`, ok: i % 2 === 0 })),
+    ];
+
+    for (const payload of payloads) {
+      const expected = createHash('sha256')
+        .update('plumbus.idempotency.payload.v2\0')
+        .update(canonicalIdempotencyJson(payload))
+        .digest('hex');
+      expect(hashIdempotencyPayload(payload)).toBe(expected);
+    }
+  });
+
+  it('matches canonical UTF-8 SHA-256 and fixed 0.8.12 golden vectors for non-ASCII Map, Set, and symbol keys', () => {
+    // Fixed golden hashes computed from sha256("plumbus.idempotency.payload.v2\0" + canonicalIdempotencyJson(v))
+    const goldenVectors: [string, unknown, string][] = [
+      [
+        'Set with accented é (U+00E9)',
+        new Set(['é']),
+        '09e08c1e95d766a5428e901c931daa38a369a490d283c387b9776bd6ec6c8969',
+      ],
+      [
+        'Set with accented ǩ (U+01E9 — low byte collides with é under & 0xff)',
+        new Set(['ǩ']),
+        '5f8f9656fdb8f2daf7ccb992f6f18acac17f6f156395f9847069481541d81170',
+      ],
+      [
+        'Set with U+0122 (low byte 0x22 matches ASCII quote)',
+        new Set(['\u0122']),
+        'ab5463f9137bad36f89d4aa83d9318b7be464f983bd183954f74a3d9d0d66530',
+      ],
+      [
+        'Set with literal double quote',
+        new Set(['"']),
+        '0cb53812a760dac2ec568ea88ade6febe88a0eaefb2a6b745bf28fb3555f6bf8',
+      ],
+      [
+        'Map with accented, CJK, and multi-codepoint emoji keys/values',
+        new Map([
+          ['café', '🚀'],
+          ['日本語', '👨‍👩‍👧‍👦'],
+        ]),
+        '2d9c7493b2fb1b1f5825324fc670371b9e0f9355a094e52f6d928f735b5727af',
+      ],
+      [
+        'Symbol-keyed property with accented & emoji description and value',
+        { [Symbol('clé-🔑')]: 'val-é-🎉' },
+        'a11c084d13cb797a53254918534b92b378962f9c8f553cd57b175887e34ea599',
+      ],
+    ];
+
+    for (const [label, value, expectedGolden] of goldenVectors) {
+      const expectedFromCanonical = createHash('sha256')
+        .update('plumbus.idempotency.payload.v2\0')
+        .update(canonicalIdempotencyJson(value), 'utf8')
+        .digest('hex');
+      expect(expectedFromCanonical, label).toBe(expectedGolden);
+      expect(hashIdempotencyPayload(value), label).toBe(expectedGolden);
+    }
+
+    // Distinctness checks for byte-truncation collision pairs
+    expect(hashIdempotencyPayload({ tags: new Set(['é']) })).not.toBe(
+      hashIdempotencyPayload({ tags: new Set(['ǩ']) }),
+    );
+    expect(hashIdempotencyPayload(new Map([['é', 1]]))).not.toBe(
+      hashIdempotencyPayload(new Map([['ǩ', 1]])),
+    );
+    expect(hashIdempotencyPayload({ [Symbol('é')]: 'é' })).not.toBe(
+      hashIdempotencyPayload({ [Symbol('ǩ')]: 'ǩ' }),
+    );
+    expect(hashIdempotencyPayload(new Set(['\u0122']))).not.toBe(
+      hashIdempotencyPayload(new Set(['"'])),
+    );
+
+    // Lone surrogates, astral pairs, and 64 KiB hash-buffer boundary crossings inside Map, Set, and symbol keys
+    const boundaryPrefix = 'x'.repeat(65_500);
+    const largeUnicode = 'éǩĢ🚀👨‍👩‍👧‍👦日本語𝄞\uD800\uDFFF'.repeat(3_500);
+    const complexUnicodePayloads: unknown[] = [
+      new Set(['é', 'ǩ', '\u0122', '🚀', '👨‍👩‍👧‍👦', '𝄞', '\uD800', '\uDFFF']),
+      new Map<unknown, unknown>([
+        ['k-\uD800', 'v-\uDFFF'],
+        ['emoji-🚀', 'astral-𝄞'],
+        [boundaryPrefix, 'éǩĢ🚀'],
+        ['large', largeUnicode],
+      ]),
+      {
+        pad: boundaryPrefix,
+        tags: new Set([`${'é'.repeat(20)}`, largeUnicode]),
+        [Symbol('sym-\uD800-🔑')]: largeUnicode,
+        [Symbol('sym-é- boundary')]: 'ǩ-🎉-\uDFFF',
+      },
+    ];
+    for (const payload of complexUnicodePayloads) {
+      const expected = createHash('sha256')
+        .update('plumbus.idempotency.payload.v2\0')
+        .update(canonicalIdempotencyJson(payload), 'utf8')
+        .digest('hex');
+      expect(hashIdempotencyPayload(payload)).toBe(expected);
+    }
+  });
+
+  it('reports exact nested paths for circular references inside Map, Set, and symbol keys', () => {
+    const map = new Map<unknown, unknown>();
+    map.set('k', map);
+    expect(() => hashIdempotencyPayload({ m: map })).toThrow(
+      expect.objectContaining({
+        name: 'IdempotencyPayloadError',
+        reason: 'circular',
+        metadata: expect.objectContaining({ path: '$["m"]["<map:0>"]' }),
+      }),
+    );
+
+    const set = new Set<unknown>();
+    set.add(set);
+    expect(() => hashIdempotencyPayload({ s: set })).toThrow(
+      expect.objectContaining({
+        name: 'IdempotencyPayloadError',
+        reason: 'circular',
+        metadata: expect.objectContaining({ path: '$["s"]["<set:0>"]' }),
+      }),
+    );
+
+    const sym = Symbol('loop');
+    const obj: Record<string | symbol, unknown> = {};
+    obj[sym] = obj;
+    expect(() => hashIdempotencyPayload({ o: obj })).toThrow(
+      expect.objectContaining({
+        name: 'IdempotencyPayloadError',
+        reason: 'circular',
+        metadata: expect.objectContaining({ path: '$["o"]["<symbol:loop>"]' }),
+      }),
+    );
+  });
+
+  it('encodeIdempotencyResult and decodeIdempotencyResult always return detached, mutation-isolated clones', () => {
+    const plain = { ok: true, items: [{ id: '1', count: 2 }] };
+    const encodedPlain = encodeIdempotencyResult(plain) as typeof plain;
+    expect(encodedPlain).toEqual(plain);
+    expect(encodedPlain).not.toBe(plain);
+    expect(encodedPlain.items).not.toBe(plain.items);
+    expect(encodedPlain.items[0]).not.toBe(plain.items[0]);
+
+    plain.ok = false;
+    const firstPlainItem = plain.items[0];
+    if (firstPlainItem) firstPlainItem.count = 999;
+    expect(encodedPlain).toEqual({ ok: true, items: [{ id: '1', count: 2 }] });
+
+    const decodedPlain = decodeIdempotencyResult(encodedPlain) as typeof plain;
+    expect(decodedPlain).toEqual(encodedPlain);
+    expect(decodedPlain).not.toBe(encodedPlain);
+    expect(decodedPlain.items).not.toBe(encodedPlain.items);
+    expect(decodedPlain.items[0]).not.toBe(encodedPlain.items[0]);
+
+    const firstEncodedItem = encodedPlain.items[0];
+    if (firstEncodedItem) firstEncodedItem.id = 'mutated';
+    expect(decodedPlain.items[0]?.id).toBe('1');
+
+    const mixed = {
+      plain: { a: 1 },
+      when: new Date('2026-01-01T00:00:00.000Z'),
+      $tag: 'literal',
+      arr: [1, undefined, Number.NaN],
+    };
+    const encoded = encodeIdempotencyResult(mixed) as Record<string, unknown>;
+    expect(encoded).not.toBe(mixed);
+    expect(encoded.plain).not.toBe(mixed.plain);
+    expect(encoded.$$tag).toBe('literal');
+    mixed.plain.a = 42;
+    expect((encoded.plain as { a: number }).a).toBe(1);
+    const decoded = decodeIdempotencyResult(JSON.parse(JSON.stringify(encoded))) as typeof mixed;
+    expect(decoded).toEqual({
+      plain: { a: 1 },
+      when: new Date('2026-01-01T00:00:00.000Z'),
+      $tag: 'literal',
+      arr: [1, undefined, Number.NaN],
+    });
+  });
+
+  it('preserves baseline non-enumerable toJSON semantics in encodeIdempotencyResult', () => {
+    // Plain object with non-enumerable toJSON: ignored (does not call toJSON and does not leak it to JSON.stringify).
+    const plainWithToJson: Record<string, unknown> = { a: 1 };
+    Object.defineProperty(plainWithToJson, 'toJSON', {
+      value: () => ({ hijacked: true }),
+      enumerable: false,
+    });
+    const encodedPlain = encodeIdempotencyResult(plainWithToJson);
+    expect(encodedPlain).toEqual({ a: 1 });
+    expect(JSON.stringify(encodedPlain)).toBe('{"a":1}');
+
+    // Null-prototype object with non-enumerable toJSON: ignored the same way.
+    const nullProto = Object.assign(Object.create(null) as Record<string, unknown>, { a: 2 });
+    Object.defineProperty(nullProto, 'toJSON', {
+      value: () => ({ hijacked: true }),
+      enumerable: false,
+    });
+    const encodedNullProto = encodeIdempotencyResult(nullProto);
+    expect(encodedNullProto).toEqual({ a: 2 });
+    expect(JSON.stringify(encodedNullProto)).toBe('{"a":2}');
+
+    // Class instance with prototype (non-enumerable) toJSON: invokes toJSON().
+    class Amount {
+      constructor(readonly cents: number) {}
+      toJSON() {
+        return { cents: this.cents, currency: 'USD' };
+      }
+    }
+    expect(encodeIdempotencyResult(new Amount(500))).toEqual({ cents: 500, currency: 'USD' });
+
+    // Class instance with own non-enumerable toJSON: invokes toJSON().
+    class CustomBox {
+      constructor(readonly raw: string) {
+        Object.defineProperty(this, 'toJSON', {
+          value: () => ({ boxed: this.raw }),
+          enumerable: false,
+        });
+      }
+    }
+    expect(encodeIdempotencyResult(new CustomBox('ok'))).toEqual({ boxed: 'ok' });
   });
 });

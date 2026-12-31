@@ -88,3 +88,19 @@ export {
 export type { DefaultReadCeiling } from './default-read-ceiling.js';
 export { setDefaultReadCeiling } from './default-read-ceiling.js';
 export { generateDrizzleSchema, generateSchemas } from './schema-generator.js';
+export {
+  buildIndexWhereSql,
+  collectExtensionsForStatements,
+  collectRequiredExtensions,
+  resolveEntityIndexName,
+} from './entity-index.js';
+export {
+  buildSearchVectorExpression,
+  buildSearchVectorIndexName,
+  evaluateInMemoryTextSearch,
+  getTsQueryFunction,
+  normalizeSearchVectorColumns,
+  type NormalizedSearchVectorColumn,
+  TEXT_SEARCH_MAX_QUERY_LENGTH,
+  tokenizeText,
+} from './search-vector.js';

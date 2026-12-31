@@ -1,6 +1,12 @@
 'use client';
 
-export function SourceCitation({ label, url }: { label: string; url?: string }) {
+export function SourceCitation({
+  label,
+  url,
+}: {
+  label: string;
+  url?: string;
+}) {
   if (url) {
     return (
       <a href={url} className="text-xs underline">

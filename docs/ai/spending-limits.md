@@ -8,6 +8,8 @@ Every billable call first **reserves** the most it can cost, in PostgreSQL, agai
 
 1. Add the tables: re-export the entities, then run `plumbus migrate generate` and `plumbus migrate apply`.
 
+> **Upgrading existing `aiSpendEntities` deployments:** `plumbus_ai_spend_reservation` includes composite indexes on `(status, created_at)` (for abandoned-reservation recovery), `(status, dispatched_at)` (for `listUnsettled` queries), and `(status, settled_at)` (for `sweepAISpendReservations`). Deployments upgrading from core 0.9.0-beta.35 should run `plumbus migrate generate` and `plumbus migrate apply` to create these indexes.
+
 ```typescript
 // app/entities/ai-spend.ts
 export { aiSpendEntities } from "@plumbus/core";

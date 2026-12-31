@@ -1,19 +1,83 @@
-import { ProviderJsonSchemaError, zodToProviderJsonSchema } from '../ai/zod-to-provider-schema.js';
+import { ProviderJsonSchemaError, sharedProviderJsonSchema } from '../ai/zod-to-provider-schema.js';
+import { hasAuthRole } from '../execution/index.js';
+import { createStructuredLogger } from '../observability/metrics.js';
 import { zodToJsonSchemaObject } from '../schema/json-schema.js';
+import {
+  areStaticZodSchemaGuardsValid,
+  canCacheZodSchemas,
+  cloneJsonValue,
+  isFrozenDataObject,
+  type StaticZodSchemaGuards,
+} from '../schema/static-schema-cache.js';
 import type {
   FlowDescription,
   FlowExecution,
   FlowService,
   FlowWakeResult,
 } from '../types/context.js';
-import { resolveAuthRoles } from '../execution/auth-roles.js';
-import { createStructuredLogger } from '../observability/metrics.js';
-import { AuthRole } from '../types/enums.js';
+import type { FlowDefinition } from '../types/flow.js';
+import { AuthRole } from '../types/index.js';
 import type { AuthContext } from '../types/security.js';
 import type { createFlowEngine } from './engine.js';
 import type { FlowRegistry } from './registry.js';
 
 let warnedUncheckedEngine = false;
+
+interface CachedFlowDescriptionEntry {
+  readonly description: FlowDescription;
+  readonly guards: StaticZodSchemaGuards;
+}
+
+/**
+ * Per-definition cache for `ctx.flows.describe()` results.
+ * Populated only for frozen plain data-only `FlowDefinition` objects whose input Zod
+ * schema is provably static (caching non-optional, non-coercing `.refine()` /
+ * `.superRefine()` with live guards while bypassing `.default()`, optional/coerced/piped
+ * refinements, `.catch()`, `.lazy()`, `.transform()`/`.preprocess()`, and accessor-backed
+ * shapes). Returns a fresh JSON clone on every call so callers can mutate the returned
+ * object without poisoning the cache and application-owned defaults are never frozen.
+ */
+const flowDescriptionCache = new WeakMap<FlowDefinition, CachedFlowDescriptionEntry>();
+
+function cloneFlowDescription(description: FlowDescription): FlowDescription {
+  return {
+    name: description.name,
+    domain: description.domain,
+    description: description.description,
+    inputSchema: cloneJsonValue(description.inputSchema),
+    parameters:
+      description.parameters !== undefined ? cloneJsonValue(description.parameters) : undefined,
+  };
+}
+
+function buildFlowDescription(flow: FlowDefinition): FlowDescription {
+  // zod-to-json-schema's jsonSchema7 target ended with `$schema`; kept for consumers that read it.
+  const inputSchema: Record<string, unknown> = {
+    ...zodToJsonSchemaObject(flow.input, 'draft-07'),
+    $schema: 'http://json-schema.org/draft-07/schema#',
+  };
+
+  // Provider tool parameters degrade to `undefined` when the flow input
+  // schema cannot be represented as a structured-output tool schema.
+  let parameters: Record<string, unknown> | undefined;
+  try {
+    parameters = cloneJsonValue(sharedProviderJsonSchema(flow.input).schema);
+  } catch (err) {
+    if (err instanceof ProviderJsonSchemaError) {
+      parameters = undefined;
+    } else {
+      throw err;
+    }
+  }
+
+  return {
+    name: flow.name,
+    domain: flow.domain,
+    description: flow.description,
+    inputSchema,
+    parameters,
+  };
+}
 
 /**
  * Creates a FlowService that wraps the flow engine for use on ctx.flows.
@@ -45,7 +109,7 @@ export function createFlowService(
   registry?: FlowRegistry,
 ): FlowService {
   const callerTenant = auth.tenantId ?? null;
-  const isSystem = resolveAuthRoles(auth).includes(AuthRole.System);
+  const isSystem = hasAuthRole(auth, AuthRole.System);
 
   function notFound(executionId: string): Error {
     // Same message the engine uses for an unknown id, so foreign ids are not confirmed.
@@ -154,32 +218,23 @@ export function createFlowService(
       const flow = registry.get(flowName);
       if (!flow) return undefined;
 
-      // zod-to-json-schema's jsonSchema7 target ended with `$schema`; kept for consumers that read it.
-      const inputSchema: Record<string, unknown> = {
-        ...zodToJsonSchemaObject(flow.input, 'draft-07'),
-        $schema: 'http://json-schema.org/draft-07/schema#',
-      };
-
-      // Provider tool parameters degrade to `undefined` when the flow input
-      // schema cannot be represented as a structured-output tool schema.
-      let parameters: Record<string, unknown> | undefined;
-      try {
-        parameters = zodToProviderJsonSchema(flow.input).schema;
-      } catch (err) {
-        if (err instanceof ProviderJsonSchemaError) {
-          parameters = undefined;
-        } else {
-          throw err;
+      if (isFrozenDataObject(flow)) {
+        const cached = flowDescriptionCache.get(flow);
+        if (cached && areStaticZodSchemaGuardsValid(cached.guards)) {
+          return cloneFlowDescription(cached.description);
+        }
+        if (cached) {
+          flowDescriptionCache.delete(flow);
+        }
+        const guards = canCacheZodSchemas([flow.input]);
+        if (guards !== null) {
+          const description = buildFlowDescription(flow);
+          flowDescriptionCache.set(flow, { description, guards });
+          return cloneFlowDescription(description);
         }
       }
 
-      return {
-        name: flow.name,
-        domain: flow.domain,
-        description: flow.description,
-        inputSchema,
-        parameters,
-      };
+      return buildFlowDescription(flow);
     },
   };
 }

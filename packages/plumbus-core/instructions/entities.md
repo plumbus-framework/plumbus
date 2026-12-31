@@ -141,7 +141,7 @@ for (;;) {
 await ctx.data.Hold.updateMany!({ batchId }, { state: 'released' }, { notEq: { state: 'released' }, limit: 1000 });
 ```
 
-- `limit` is required. Filters are those of `findMany` (`query`, `dateFilters`, `in`, `notIn`, `notEq`, `search`, `contains`); `orderBy` picks which rows a call takes.
+- `limit` is required. Filters are those of `findMany` (`query`, `dateFilters`, `in`, `notIn`, `notEq`, `search`, `textSearch`, `contains`); `orderBy` picks which rows a call takes.
 - Audit: by default one audit row per affected record, exactly what a loop of `delete(id)` / `update(id, …)` writes. Pass `audit: 'summary'` for one row per statement (count + masked filter, no ids) only where the per-record trail is not needed.
 - `updateMany` cannot set `id` or `tenantId`.
 - When you do not use the updated row, `update(id, values, { returning: false })` skips reading it back.
@@ -158,7 +158,7 @@ indexes: [
   { columns: [], expressions: ['lower(display_name)'], name: 'customer_display_name_lower_idx' },
   // Partial: only the rows a sweep reads.
   { columns: ['state'], where: "state = 'pending'", name: 'invoice_pending_idx' },
-  // Substring search (ILIKE '%x%'): trigram GIN; create the extension with `plumbus migrate new`.
+  // Substring search (ILIKE '%x%'): trigram GIN; `migrate generate` adds the pg_trgm extension.
   { columns: ['displayName'], columnOptions: { displayName: { opclass: 'gin_trgm_ops' } }, using: 'gin', name: 'customer_display_name_trgm_idx' },
 ]
 ```
@@ -167,6 +167,55 @@ indexes: [
 - `using`: `btree` (default), `gin`, `gist`, `hash`, `brin`. `gin` on one json field with no `opclass` keeps its meaning (`jsonb_path_ops`, for `contains`).
 - `expressions` and `where` are SQL fragments in database column names (snake_case), one expression each, no `;`. They are passed to the migration as written.
 - `plumbus migrate generate` emits them like any index (`CREATE INDEX IF NOT EXISTS …`). On a large table make the file concurrent (see non-transactional migrations).
+
+The form of core 0.8 works too, unchanged (core 0.9.0-beta.36+):
+
+```ts
+indexes: [
+  { columns: ['body'], method: 'gin', opclass: 'gin_trgm_ops' },
+  { columns: [{ column: 'title', opclass: 'text_pattern_ops' }, 'createdAt'] },
+  { columns: ['slug'], unique: true, where: { deletedAt: null, status: 'published' } },
+]
+```
+
+- `method` (`btree`, `gin`, `gist`, `hash`), `opclass` for every column or `{ column, opclass }` for one, and `where` as an object by field name: `null`, `{ isNotNull: true }` or a value the column must equal.
+- Such an index keeps the name and SQL core 0.8 gives it, so an application that moves up keeps its indexes. A method, `opclass` or `where` puts `_<hash8>` in the name; changing one of them replaces the index.
+- `gin` on a json field without an `opclass` means PostgreSQL's own `jsonb_ops` here, and `jsonb_path_ops` with `using`. Both serve `contains`.
+- One entry uses one form: `method`, `opclass` or an object `where` cannot be combined with `using`, `columnOptions`, `expressions` or an SQL `where`.
+
+**Trigram indexes** need the `pg_trgm` extension, in either form. `plumbus migrate generate` puts `CREATE EXTENSION IF NOT EXISTS "pg_trgm"` before the index, `plumbus migrate push` creates it first, and `plumbus doctor` reports it when it is missing (core 0.9.0-beta.36+). Where the migration role may not create extensions (some managed PostgreSQL), have a privileged role create it once; the statement then does nothing.
+
+### Full-text search (core 0.9.0-beta.36+)
+
+`searchVectors` declares which text fields are searched together, in which language, and which count more:
+
+```ts
+export const Article = defineEntity({
+  name: "Article",
+  tenantScoped: true,
+  fields: {
+    id: field.id(),
+    title: field.string({ required: true }),
+    body: field.string({ nullable: true }),
+  },
+  searchVectors: {
+    content: { config: "english", columns: [{ field: "title", weight: "A" }, "body"] },
+  },
+});
+
+const hits = await ctx.data.Article.findMany(
+  {},
+  { textSearch: { vector: "content", query: 'postgres "full text" -draft' }, limit: 20 },
+);
+```
+
+- **Storage:** each vector is a GIN expression index (`<table>_<vector>_fts_<hash>`). The table gets no column, so rows, audit records and generated types do not change. Create it with `plumbus migrate generate` and `plumbus migrate apply`; changing the definition makes a new index and drops the old one. `CREATE INDEX` blocks writes while it runs; on a large table make the migration concurrent.
+- **Query:** `mode` is `"websearch"` (default: words, `"phrases"`, `OR`, `-not`), `"plain"` or `"phrase"`. At most 1,024 characters.
+- **Order:** `findMany` and `findManyFields` return the best matches first when `orderBy` is left out. Ranking reads every match again, so give an `orderBy` where relevance does not matter.
+- **Everywhere filters work:** `count`, `exists`, `aggregate`, `findPage` (which keeps its own order), `deleteMany` and `updateMany`. Tenant scope and soft delete apply as always.
+- **A blank query** filters nothing in a read. `deleteMany` and `updateMany` refuse it, since it would match every row.
+- **Limits:** 1 to 8 `string` or `enum` fields, none of them `encrypted`. PostgreSQL keeps at most 1 MB of search data per row (use RAG for longer texts), and a query of only `-not` words cannot use the index.
+- **Tests:** `createTestContext({ entities: [Article] })` supports `textSearch` in memory: words, phrases, `OR`, `-not` and weights. Word forms and stop words ("run" finds "running") exist only in PostgreSQL.
 
 ### Inserting many rows
 

@@ -26,6 +26,12 @@
 
 import { z } from 'zod';
 import { zodToJsonSchemaObject } from '../schema/json-schema.js';
+import {
+  areStaticZodSchemaGuardsValid,
+  canCacheZodSchemas,
+  cloneJsonValue,
+  type StaticZodSchemaGuards,
+} from '../schema/static-schema-cache.js';
 import { mergeTwoSchemas, structuralSchema } from './openai-strict-schema.js';
 
 const allowedStringFormats = new Set([
@@ -486,6 +492,8 @@ function normalizeSchemaNode(value: unknown, path: string, state: NormalizationS
     ) {
       continue;
     }
+    // A default is a value, not a schema.
+    if (key === 'default') continue;
     if (isRecord(child) || Array.isArray(child)) {
       schema[key] = normalizeSchemaNode(child, `${path}.${key}`, state);
     }
@@ -494,9 +502,70 @@ function normalizeSchemaNode(value: unknown, path: string, state: NormalizationS
   return schema;
 }
 
+interface CachedProviderSchema {
+  readonly result: ProviderJsonSchemaResult;
+  readonly guards: StaticZodSchemaGuards;
+}
+
+/** One cache per mode: the same schema converts differently with `keepConstraints`. */
+const strippedSchemaCache = new WeakMap<z.ZodType, CachedProviderSchema>();
+const keptConstraintsSchemaCache = new WeakMap<z.ZodType, CachedProviderSchema>();
+
+function deepFreeze<T>(value: T): T {
+  if (typeof value !== 'object' || value === null || Object.isFrozen(value)) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      deepFreeze(value[i]);
+    }
+  } else {
+    for (const child of Object.values(value as Record<string, unknown>)) {
+      deepFreeze(child);
+    }
+  }
+  return Object.freeze(value);
+}
+
+/**
+ * Convert a Zod schema into provider-safe JSON Schema (Anthropic / OpenAI structured output),
+ * enforcing complexity limits. The result belongs to the caller, who may change it.
+ */
 export function zodToProviderJsonSchema(
-  zodSchema: z.ZodTypeAny,
+  zodSchema: z.ZodType,
   options: ProviderJsonSchemaOptions = {},
+): ProviderJsonSchemaResult {
+  const result = sharedProviderJsonSchema(zodSchema, options);
+  return Object.isFrozen(result) ? { ...result, schema: cloneJsonValue(result.schema) } : result;
+}
+
+/**
+ * @internal As `zodToProviderJsonSchema`, but a schema without anything the application computes
+ * is converted once while it stays the same, and answers with one shared, deeply frozen result.
+ * Nothing about a caller, tenant or prompt is part of it; errors are not kept.
+ */
+export function sharedProviderJsonSchema(
+  zodSchema: z.ZodType,
+  options: ProviderJsonSchemaOptions = {},
+): ProviderJsonSchemaResult {
+  const cache = options.keepConstraints === true ? keptConstraintsSchemaCache : strippedSchemaCache;
+  const cached = cache.get(zodSchema);
+  if (cached && areStaticZodSchemaGuardsValid(cached.guards)) return cached.result;
+
+  // Read before the conversion, so a change made during it is noticed at the next call.
+  const guards = canCacheZodSchemas([zodSchema]);
+  const result = convertToProviderJsonSchema(zodSchema, options);
+  if (guards === null) {
+    cache.delete(zodSchema);
+    return result;
+  }
+  cache.set(zodSchema, { result: deepFreeze(result), guards });
+  return result;
+}
+
+function convertToProviderJsonSchema(
+  zodSchema: z.ZodType,
+  options: ProviderJsonSchemaOptions,
 ): ProviderJsonSchemaResult {
   const raw = zodToJsonSchemaObject(zodSchema, 'draft-07');
 

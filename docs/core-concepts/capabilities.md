@@ -49,6 +49,8 @@ export const approveRefund = defineCapability({
 | `job` | POST (202) | Async, background queue | Long-running operations, reports. Can be exposed to AI agents via MCP tasks — see [tasks-and-jobs](../mcp/tasks-and-jobs.md). |
 | `eventHandler` | — (internal) | Triggered by events | Side effects, notifications |
 
+A query string holds only strings, so top-level fields that expect a number or a boolean are converted before validation. A field or object behind `z.preprocess`, `.transform()` or `.pipe()` gets the string first; it is converted only when the schema refuses the string, so such a step may run twice.
+
 ### Query
 
 ```typescript

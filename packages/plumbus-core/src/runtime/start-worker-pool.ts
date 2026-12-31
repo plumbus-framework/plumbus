@@ -14,8 +14,8 @@ import type { AuthContext } from '../types/security.js';
 import type { WorkerPool } from '../worker/bootstrap.js';
 import { createWorkerPool } from '../worker/bootstrap.js';
 import { buildStepDeps, buildWorkerAiService, type ServerExtensions } from './bootstrap.js';
-import { resolveAISpendLimiterExtension } from './spend-limiter-extension.js';
 import type { RuntimeQueues } from './queue-factory.js';
+import { resolveAISpendLimiterExtension } from './spend-limiter-extension.js';
 
 export interface StartWorkerPoolOptions {
   config: PlumbusConfig;
@@ -110,6 +110,7 @@ export async function startWorkerPool(options: StartWorkerPoolOptions): Promise<
     onAICostRecorded: extensions?.onAICostRecorded,
     decisions: extensions?.decisions,
     resolveAiOverrides: extensions?.resolveAiOverrides,
+    aiOverridesCacheTtlMs: extensions?.aiOverridesCacheTtlMs,
     enableStrictStructuredOutputs: extensions?.enableStrictStructuredOutputs,
     aiProviderConcurrency: extensions?.aiProviderConcurrency,
     resolveAIProviderHeaders: extensions?.resolveAIProviderHeaders,

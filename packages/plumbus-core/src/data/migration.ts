@@ -659,7 +659,22 @@ function statementFailureMessage(
   return (
     `Migration "${migration.tag}" failed at statement ${index + 1}/${migration.statements.length}:\n` +
     `  SQL: ${preview}\n` +
-    `  Error: ${error instanceof Error ? error.message : String(error)}`
+    `  Error: ${error instanceof Error ? error.message : String(error)}${extensionHint(stmt, error)}`
+  );
+}
+
+/** What to do when the role may not create an extension, or an index misses one. */
+function extensionHint(statement: string, error: unknown): string {
+  const code = sqlStateOf(error);
+  const cannotCreate =
+    /^\s*CREATE\s+EXTENSION\b/i.test(statement) &&
+    (code === '42501' || code === '0A000' || code === '42704');
+  const missing = /\b(?:gin|gist)_trgm_ops\b/i.test(statement) && code === '42704';
+  if (!cannotCreate && !missing) return '';
+  return (
+    '\n  Hint: On managed PostgreSQL (RDS, Cloud SQL, Supabase, Neon), a privileged role may ' +
+    'need to pre-install the extension (e.g. `CREATE EXTENSION IF NOT EXISTS "pg_trgm";`); ' +
+    'its schema must be on `search_path`.'
   );
 }
 

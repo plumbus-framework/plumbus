@@ -39,6 +39,14 @@ describe('Cost Tracker', () => {
       expect(records[0]?.cost).toBe(0.001);
     });
 
+    it('enforces limits changed on the budget object after creation', () => {
+      const budget = { maxTokensPerRequest: 100 };
+      const tracker = createCostTracker(budget);
+      expect(tracker.checkBudget({ estimatedTokens: 150 }).allowed).toBe(false);
+      budget.maxTokensPerRequest = 200;
+      expect(tracker.checkBudget({ estimatedTokens: 150 }).allowed).toBe(true);
+    });
+
     it('records voice/media operations with media usage metadata', () => {
       const tracker = createCostTracker();
       tracker.record({
@@ -312,6 +320,66 @@ describe('Cost Tracker', () => {
         expect(tracker.getDailyUsage().requestCount).toBe(0);
         expect(tracker.getDailyUsage('t1').requestCount).toBe(0);
         expect(tracker.getRecords()).toHaveLength(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('re-syncs across multiple day rollovers and rejects invalid record identity', () => {
+      vi.useFakeTimers();
+      try {
+        vi.setSystemTime(new Date(2026, 4, 1, 23, 59, 59, 900));
+        const tracker = createCostTracker({ dailyCostLimit: 2, maxRecords: 10 });
+        expect(() =>
+          tracker.record({
+            id: '',
+            model: 'gpt-4o',
+            provider: 'openai',
+            operation: 'generate',
+            usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+            cost: 0.5,
+            latencyMs: 5,
+          }),
+        ).toThrow('Invalid AI cost record identity');
+        expect(() =>
+          tracker.record({
+            timestamp: new Date('invalid'),
+            model: 'gpt-4o',
+            provider: 'openai',
+            operation: 'generate',
+            usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+            cost: 0.5,
+            latencyMs: 5,
+          }),
+        ).toThrow('Invalid AI cost record identity');
+
+        tracker.record({
+          model: 'gpt-4o',
+          provider: 'openai',
+          operation: 'generate',
+          usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+          cost: 1.5,
+          latencyMs: 5,
+        });
+        expect(tracker.checkBudget({ estimatedCostUsd: 0.6 }).allowed).toBe(false);
+
+        // Exact local midnight rollover
+        vi.setSystemTime(new Date(2026, 4, 2, 0, 0, 0, 0));
+        expect(tracker.checkBudget({ estimatedCostUsd: 0.6 }).allowed).toBe(true);
+        tracker.record({
+          model: 'gpt-4o',
+          provider: 'openai',
+          operation: 'generate',
+          usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+          cost: 0.4,
+          latencyMs: 5,
+        });
+        expect(tracker.getDailyUsage().totalCost).toBeCloseTo(0.4, 6);
+
+        // Second rollover two days later
+        vi.setSystemTime(new Date(2026, 4, 4, 12, 0, 0, 0));
+        expect(tracker.getDailyUsage().requestCount).toBe(0);
+        expect(tracker.getRecords()).toHaveLength(2);
       } finally {
         vi.useRealTimers();
       }

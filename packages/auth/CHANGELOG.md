@@ -1,6 +1,14 @@
 # Changelog
 
 
+## 0.4.0-beta.4 — 2026-12-30 — fewer queries per request
+
+Peer range unchanged. No migration.
+
+- **Decrypted sessions are remembered in memory** (up to 4,096 per runtime) when `createStorageProtection()` is used. The session itself, its expiry, the CSRF check and `resolveAuthorization` are still read and checked on every request. Rotating keys needs a new runtime.
+- **PostgreSQL stores:** creating a session takes fewer round trips and still enforces `maxSessionsPerUser` when the database's default isolation is not `READ COMMITTED`. The login-transaction limit is counted less often, and logins at the limit no longer wait for each other. Expired rows are removed first.
+- **Memory stores** scan for expired entries only when one can have expired, and keep their own copies of dates.
+
 ## 0.4.0-beta.3 — 2026-12-14 — main 0.3.2–0.3.3 merge and callback hot-path fixes
 
 Peer ranges unchanged. Optional migration `0002` if enabling `transactions.loginStartLimit`.

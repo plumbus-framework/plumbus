@@ -1,4 +1,10 @@
-import type { AuthContext, ConditionalUpdateResult, ExecutionContext } from '@plumbus/core';
+import type {
+  AuthContext,
+  ConditionalUpdateResult,
+  ExecutionContext,
+  QueryOptions,
+} from '@plumbus/core';
+import { runWithConcurrency } from '../internal/concurrency.js';
 import type { ChatPendingActionV2 } from '../session/pending-action-v2.js';
 import { sameChatTenant } from '../session/service.js';
 import type { ChatSourceRef } from '../types/context.js';
@@ -224,7 +230,10 @@ type TurnRepo = {
 type PendingRepo = {
   create(data: ChatPendingActionV2): Promise<ChatPendingActionV2>;
   findById(id: string): Promise<ChatPendingActionV2 | null>;
-  findMany(query?: Partial<ChatPendingActionV2>): Promise<ChatPendingActionV2[]>;
+  findMany(
+    query?: Partial<ChatPendingActionV2>,
+    options?: QueryOptions,
+  ): Promise<ChatPendingActionV2[]>;
   updateWhere(
     id: string,
     predicate: Partial<ChatPendingActionV2>,
@@ -374,8 +383,10 @@ export function createChatConversationStore(ctx: ExecutionContext): ChatConversa
         }
         const ordinals = await assignOrdinals(r.turns, lease.sessionId, turns.length);
         for (let i = 0; i < turns.length; i++) {
+          const t = turns[i];
+          if (!t) continue;
           await r.turns.create(
-            turnRow(lease.sessionId, ordinals[i] ?? 0, turns[i] as ChatTurnWrite, ctx),
+            turnRow(lease.sessionId, ordinals[i] ?? 0, t, ctx, bump.row?.tenantId),
           );
         }
         return { committedRevision, ordinals };
@@ -399,8 +410,12 @@ export function createChatConversationStore(ctx: ExecutionContext): ChatConversa
           });
         }
         const ordinals = await assignOrdinals(r.turns, lease.sessionId, 2);
-        await r.turns.create(turnRow(lease.sessionId, ordinals[0] ?? 0, userTurn, ctx));
-        await r.turns.create(turnRow(lease.sessionId, ordinals[1] ?? 1, assistantTurn, ctx));
+        await r.turns.create(
+          turnRow(lease.sessionId, ordinals[0] ?? 0, userTurn, ctx, bump.row?.tenantId),
+        );
+        await r.turns.create(
+          turnRow(lease.sessionId, ordinals[1] ?? 1, assistantTurn, ctx, bump.row?.tenantId),
+        );
         await r.pending.create(pending);
         return { committedRevision, ordinals, actionId: pending.id };
       });
@@ -495,7 +510,9 @@ export function createChatConversationStore(ctx: ExecutionContext): ChatConversa
             });
           }
           const [ordinal] = await assignOrdinals(r.turns, lease.sessionId, 1);
-          await r.turns.create(turnRow(lease.sessionId, ordinal ?? 0, resumeTurn, ctx));
+          await r.turns.create(
+            turnRow(lease.sessionId, ordinal ?? 0, resumeTurn, ctx, bump.row?.tenantId),
+          );
         }
         return { committedRevision };
       });
@@ -510,43 +527,57 @@ export function createChatConversationStore(ctx: ExecutionContext): ChatConversa
           return { pending: 'none' };
         }
       }
-      const [confirmingRows, pendingRows] = await Promise.all([
-        r.pending.findMany({ sessionId, status: 'confirming' }),
-        r.pending.findMany({ sessionId, status: 'pending' }),
-      ]);
-      const rows = [...confirmingRows, ...pendingRows];
+      const fetched = await r.pending.findMany(
+        { sessionId },
+        { in: { status: ['confirming', 'pending'] } },
+      );
+      const confirmingRows: ChatPendingActionV2[] = [];
+      const pendingRows: ChatPendingActionV2[] = [];
+      for (const row of fetched) {
+        if (row.status === 'confirming') confirmingRows.push(row);
+        else if (row.status === 'pending') pendingRows.push(row);
+      }
       const nowMs = new Date(now).getTime();
       const loadSessionLease = async () => {
         const sessionRow =
           cachedSession !== undefined ? cachedSession : await r.sessions.findById(sessionId);
         return sessionRow ?? { leaseToken: null, leaseExpiresAt: null };
       };
-      for (const row of rows) {
-        if (row.status === 'confirming') {
-          const sessionLease = await sessionLeaseForConfirmingRow(row, loadSessionLease, nowMs);
-          const reap = await shouldReapConfirming(row, nowMs, sessionLease, () =>
-            fenceExpiredSessionLease(r.sessions, sessionId, sessionLease),
+      for (const row of confirmingRows) {
+        const sessionLease = await sessionLeaseForConfirmingRow(row, loadSessionLease, nowMs);
+        const reap = await shouldReapConfirming(row, nowMs, sessionLease, () =>
+          fenceExpiredSessionLease(r.sessions, sessionId, sessionLease),
+        );
+        if (reap) {
+          await r.pending.updateWhere(row.id, confirmingReapPredicate(row), {
+            status: terminalStatusForStaleConfirming(),
+            completedAt: now,
+          });
+          continue;
+        }
+        return { pending: 'confirming', actionId: row.id, expiresAt: row.expiresAt };
+      }
+      const expiredPending: ChatPendingActionV2[] = [];
+      const livePending: ChatPendingActionV2[] = [];
+      for (const row of pendingRows) {
+        if (new Date(row.expiresAt).getTime() <= nowMs) {
+          expiredPending.push(row);
+        } else {
+          livePending.push(row);
+        }
+      }
+      if (expiredPending.length > 0) {
+        await runWithConcurrency(expiredPending, 16, async (row) => {
+          await r.pending.updateWhere(
+            row.id,
+            { status: 'pending' },
+            { status: 'expired', completedAt: now },
           );
-          if (reap) {
-            await r.pending.updateWhere(row.id, confirmingReapPredicate(row), {
-              status: terminalStatusForStaleConfirming(),
-              completedAt: now,
-            });
-            continue;
-          }
-          return { pending: 'confirming', actionId: row.id, expiresAt: row.expiresAt };
-        }
-        if (row.status === 'pending') {
-          if (new Date(row.expiresAt).getTime() <= nowMs) {
-            await r.pending.updateWhere(
-              row.id,
-              { status: 'pending' },
-              { status: 'expired', completedAt: now },
-            );
-            continue;
-          }
-          return { pending: 'pending', actionId: row.id, expiresAt: row.expiresAt };
-        }
+        });
+      }
+      const firstLive = livePending[0];
+      if (firstLive) {
+        return { pending: 'pending', actionId: firstLive.id, expiresAt: firstLive.expiresAt };
       }
       return { pending: 'none' };
     },
@@ -628,7 +659,9 @@ export function createChatConversationStore(ctx: ExecutionContext): ChatConversa
           });
         }
         const [ordinal] = await assignOrdinals(r.turns, lease.sessionId, 1);
-        await r.turns.create(turnRow(lease.sessionId, ordinal ?? 0, continuationTurn, ctx));
+        await r.turns.create(
+          turnRow(lease.sessionId, ordinal ?? 0, continuationTurn, ctx, bump.row?.tenantId),
+        );
         await r.pending.create(newPending);
         return { committedRevision, ordinals: [ordinal ?? 0], actionId: newPending.id };
       });
@@ -642,10 +675,13 @@ function turnRow(
   ordinal: number,
   w: ChatTurnWrite,
   ctx: ExecutionContext,
+  sessionTenantId?: string,
 ): Omit<ChatTurnRow, 'id'> & { id: string } {
+  const tenantId = sessionTenantId ?? (ctx.auth as { tenantId?: string }).tenantId;
   return {
     id: crypto.randomUUID(),
     sessionId,
+    ...(tenantId ? { tenantId } : {}),
     ordinal,
     role: w.role,
     content: w.content,

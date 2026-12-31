@@ -27,6 +27,7 @@ const entity = defineEntity({
     owner: field.string({ required: true, maskedInLogs: true }),
     secret: field.string({ encrypted: true }),
     seenAt: field.timestamp({ auditSilent: true }),
+    amount: field.decimal({ precision: 10, scale: 2 }),
     assetIds: field.json(),
     payload: field.json(),
   },
@@ -51,6 +52,7 @@ type Item = {
   owner: string;
   secret?: string | null;
   seenAt?: Date | null;
+  amount?: string | null;
   assetIds?: unknown;
   payload?: unknown;
   updatedAt?: Date;
@@ -262,6 +264,16 @@ describe('updateMany', () => {
       (await r.updateMany({ state: 'open' } as Partial<Item>, { state: 'closed' }, { limit: 4 }))
         .count,
     ).toBe(2);
+  });
+
+  it('refuses a decimal that does not fit without rounding, as update does', async () => {
+    await seed(2);
+    const r = repo();
+    await expect(r.updateMany(undefined, { amount: '1.239' }, { limit: 5 })).rejects.toThrow(
+      /without rounding/,
+    );
+    expect((await r.updateMany(undefined, { amount: '1.23' }, { limit: 5 })).count).toBe(2);
+    expect((await r.findMany()).map((row) => row.amount)).toEqual(['1.23', '1.23']);
   });
 
   it("audit: 'summary' writes one row; an auditSilent-only change writes none", async () => {

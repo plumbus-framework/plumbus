@@ -6,6 +6,25 @@ The 0.8 numbers now belong to the stable **stabilization family** published from
 
 Core 0.9.0-beta.0 contains everything in the 0.8.0-beta.N line plus every stable change merged from `main`: the core 0.8.0 stabilization (PLB-01 to PLB-10), core 0.8.1, auth 0.3.1 and the Vitest 5.0.4 toolchain. See [Included in v0.9.0-beta.0](#included-in-v090-beta0).
 
+## v0.9.0-beta.44 (2026-12-30): performance and fixes of stable 0.8.13
+
+Prepared for repository release `v0.9.0-beta.44` under npm dist-tag `plumbus-next`. Every package advances except `@plumbus/auth-cognito` and `@plumbus/ai-decision-typesafe`: `@plumbus/core` **0.9.0-beta.36**, `@plumbus/ui` **0.10.0-beta.13**, `@plumbus/mcp` **0.8.0-beta.10**, `@plumbus/voice` **0.7.0-beta.5**, `@plumbus/api` **0.4.0-beta.12**, `@plumbus/chat` **0.4.0-beta.11**, `@plumbus/payments` **0.4.0-beta.5** and the others as listed in their changelogs. Peer ranges unchanged.
+
+**Check before upgrading:**
+
+- **Voice:** update `@plumbus/voice` and its provider packages together. Recorded voice costs go down, because a turn no longer includes the usage of earlier turns.
+- **Events:** after a hard crash up to 100 events can be sent again instead of one. Consumers must already accept repeats.
+- **Generated UI:** regenerate the client. `dedupeQueries` no longer shares requests during server rendering, and GET requests send no `Content-Type`.
+- **Tokens:** `createOidcAdapter()` remembers a verified token for up to 60 seconds. Set `tokenCacheTtlSeconds: 0` if revoked keys must take effect at once.
+
+New: [full-text search](./core-concepts/entities.md#full-text-search-core-090-beta36) on entities, as in stable core 0.8.11.
+
+Index definitions written for core 0.8 (`method`, `opclass`, `{ column, opclass }`, object `where`) work unchanged and keep their names, so moving up rebuilds nothing. Trigram indexes get the `pg_trgm` extension from `plumbus migrate generate` and `plumbus migrate push`. Details: [entity indexes](./sdk-reference/data-layer.md#entity-indexes-beyond-plain-fields-core-090-beta17).
+
+Two entries with the same explicit index `name` on one entity are now refused by `defineEntity`.
+
+No migration is required. `plumbus migrate generate` adds indexes for flows, schedules, dead letters, chat, payments, MCP tasks and spending limits; on large tables create them with `CREATE INDEX CONCURRENTLY` first.
+
 ## v0.9.0-beta.43 (2026-12-28): safer retries, spending limits, lossless schedules, exact decimals
 
 Prepared for repository release `v0.9.0-beta.43` under npm dist-tag `plumbus-next`. Nine packages: `@plumbus/core` **0.9.0-beta.35**, `@plumbus/mcp` **0.8.0-beta.9**, `@plumbus/api` **0.4.0-beta.11**, `@plumbus/ai-bedrock` **0.4.0-beta.3**, `@plumbus/ai-decision` **0.4.0-beta.3**, `@plumbus/ai-decision-openai` and `-typesafe` **0.4.0-beta.2**, `@plumbus/ai-decision-laya` **0.4.0-beta.1**, and the new `@plumbus/storage` **0.4.0-beta.0**. mcp and api need this core.
@@ -119,7 +138,7 @@ Framework columns (`createdAt`, `updatedAt`, `id`, `tenantId`), `columnOptions` 
 { columns: ['displayName'], columnOptions: { displayName: { opclass: 'gin_trgm_ops' } }, using: 'gin', name: 'customer_display_name_trgm_idx' },
 ```
 
-Then `plumbus migrate generate`. Details: [data layer › entity indexes beyond plain fields](./sdk-reference/data-layer.md#entity-indexes-beyond-plain-fields-core-090-beta17).
+Entries written for core 0.8 (`method`, `opclass`, object `where`) work as they are. Then `plumbus migrate generate`. Details: [data layer › entity indexes beyond plain fields](./sdk-reference/data-layer.md#entity-indexes-beyond-plain-fields-core-090-beta17).
 
 ### Hand-written migrations
 

@@ -4,11 +4,16 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import type { AuthContext, CapabilityRegistry } from '@plumbus/core';
 import { createErrorService, errorToHttpResponse, isPlumbusError } from '@plumbus/core/errors';
-import { buildMcpManifest, resolveMcpToolCapability } from '@plumbus/core/mcp';
+import type { McpManifest } from '@plumbus/core/mcp';
 import { z } from '@plumbus/core/zod';
 import type { FastifyInstance, FastifyReply } from 'fastify';
+import { resolveMcpToolCapabilityCached } from '../registry-cache.js';
 import { validateMcpServerIdentity } from '../server-identity.js';
-import { anonymousAuthContext, buildManifestFor } from '../tool-visibility.js';
+import {
+  anonymousAuthContext,
+  buildManifestFor,
+  getCachedFullManifest,
+} from '../tool-visibility.js';
 import type { McpServerConfig, ResolvedMcpDependencies } from '../types.js';
 import {
   insufficientScopeChallenge,
@@ -315,6 +320,67 @@ export function resetMcpIdleTimeoutClampWarningForTests(): void {
   warnedIdleTimeoutClamp = false;
 }
 
+/** Minimal session fields needed by {@link selectEvictionVictim}. */
+export interface McpEvictionCandidate {
+  fairKey: string;
+  inFlight: number;
+  lastActiveAt: number;
+}
+
+/**
+ * @internal Select a victim session id at capacity in a single O(S) pass over `sessions`
+ * plus an O(P) scan over principals (no sorting, no rescanning `sessions`).
+ *
+ * Preserves the exact Map insertion / LRU order and fairness priority:
+ * 1. If the requester holds at least `maxSessionsPerPrincipal` sessions (including pending),
+ *    pick the requester's earliest evictable session (or `undefined`).
+ * 2. Otherwise pick the earliest evictable session of the heaviest other principal holding
+ *    strictly more than `mine + 1` sessions (breaking count ties by earliest appearance in
+ *    `counts`, matching a stable descending sort on `counts`).
+ * 3. Otherwise fall back to the earliest evictable session of any principal.
+ */
+export function selectEvictionVictim(
+  sessions: ReadonlyMap<string, McpEvictionCandidate>,
+  pending: ReadonlyMap<string, number>,
+  requesterFairKey: string,
+  maxSessionsPerPrincipal: number,
+  evictionMinIdleMs: number,
+  now: number,
+): string | undefined {
+  const counts = new Map<string, number>();
+  const firstEvictableByPrincipal = new Map<string, string>();
+  let firstEvictableAny: string | undefined;
+
+  for (const [id, session] of sessions) {
+    const k = session.fairKey;
+    counts.set(k, (counts.get(k) ?? 0) + 1);
+    if (session.inFlight === 0 && now - session.lastActiveAt >= evictionMinIdleMs) {
+      if (firstEvictableAny === undefined) firstEvictableAny = id;
+      if (!firstEvictableByPrincipal.has(k)) firstEvictableByPrincipal.set(k, id);
+    }
+  }
+  for (const [k, n] of pending) {
+    counts.set(k, (counts.get(k) ?? 0) + n);
+  }
+
+  const mine = counts.get(requesterFairKey) ?? 0;
+  if (mine >= maxSessionsPerPrincipal) {
+    return firstEvictableByPrincipal.get(requesterFairKey);
+  }
+
+  let bestId: string | undefined;
+  let bestCount = mine + 1;
+  for (const [k, count] of counts) {
+    if (k === requesterFairKey || count <= bestCount) continue;
+    const candidateId = firstEvictableByPrincipal.get(k);
+    if (candidateId !== undefined) {
+      bestCount = count;
+      bestId = candidateId;
+    }
+  }
+  return bestId ?? firstEvictableAny;
+}
+
 function isInitializeBody(body: unknown): boolean {
   return Array.isArray(body) ? body.some((m) => isInitializeRequest(m)) : isInitializeRequest(body);
 }
@@ -451,8 +517,13 @@ export async function registerMcpOnFastify(
 
   /** Track a request against its session so idle expiry and capacity eviction never cut an open stream. */
   const trackRequest = (session: McpHttpSession, reply: FastifyReply): void => {
-    session.inFlight++;
     session.lastActiveAt = Date.now();
+    // If the client already dropped the socket before tracking began, 'close' will not fire again.
+    if (reply.raw.closed || reply.raw.destroyed) {
+      armIdleTimer(session);
+      return;
+    }
+    session.inFlight++;
     if (session.idleTimer) clearTimeout(session.idleTimer);
     session.idleTimer = undefined;
     reply.raw.once('close', () => {
@@ -462,18 +533,19 @@ export async function registerMcpOnFastify(
     });
   };
 
-  /** Idle (nothing in flight) for at least the eviction minimum. */
-  const isEvictable = (session: McpHttpSession, now: number): boolean =>
-    session.inFlight === 0 && now - session.lastActiveAt >= evictionMinIdleMs;
-
   /** Who is asking for a slot at capacity. */
   interface Requester {
     principal: string;
     fairKey: string;
   }
 
-  /** Force-evict one chosen evictable session and release its tasks according to requester identity. */
-  const evictSession = (requester: Requester, id: string, candidate: McpHttpSession): boolean => {
+  /**
+   * Force-evict a chosen session. When the requester is the same user + tenant as the evicted
+   * session, its tasks stay hidden for `evictedTaskRetentionMs` (a sibling must not gain them by
+   * forcing the eviction). Any other requester never had access to them: they are released to
+   * the user + tenant check at once, as 0.7.3 did for every eviction.
+   */
+  const evictSession = (requester: Requester, id: string, candidate: McpHttpSession): void => {
     if (candidate.idleTimer) {
       clearTimeout(candidate.idleTimer);
       candidate.idleTimer = undefined;
@@ -492,53 +564,29 @@ export async function registerMcpOnFastify(
     }
     void candidate.transport.close().catch(() => {});
     void candidate.server.close().catch(() => {});
-    return true;
   };
 
   /**
-   * At global capacity, free one slot for `requester` in a single O(S) pass. A caller at or above
-   * its fair share (`maxSessionsPerPrincipal`) may only evict its own idle session. Any other
-   * caller evicts from the heaviest principal holding strictly more sessions than the caller will
-   * (LRU idle session); failing that, the least-recently-used idle session of anyone (0.7.3).
+   * At global capacity, free one slot for `requester` in a single O(S) pass over `sessions`
+   * plus O(P) victim selection. A caller at or above its fair share (`maxSessionsPerPrincipal`)
+   * may only evict its own idle session. Any other caller evicts from the heaviest principal
+   * holding strictly more sessions than the caller will (LRU idle session); failing that, the
+   * least-recently-used idle session of anyone (0.7.3).
    */
   const evictForCapacity = (requester: Requester): boolean => {
-    const { fairKey } = requester;
-    const now = Date.now();
-    const counts = new Map<string, number>();
-    const firstEvictableByFairKey = new Map<string, [string, McpHttpSession]>();
-    let firstEvictableAny: [string, McpHttpSession] | undefined;
-
-    for (const [id, s] of sessions) {
-      counts.set(s.fairKey, (counts.get(s.fairKey) ?? 0) + 1);
-      if (isEvictable(s, now)) {
-        if (!firstEvictableAny) firstEvictableAny = [id, s];
-        if (!firstEvictableByFairKey.has(s.fairKey)) {
-          firstEvictableByFairKey.set(s.fairKey, [id, s]);
-        }
-      }
-    }
-    for (const [k, n] of pending) counts.set(k, (counts.get(k) ?? 0) + n);
-
-    const mine = counts.get(fairKey) ?? 0;
-    if (mine >= maxSessionsPerPrincipal) {
-      const ownTarget = firstEvictableByFairKey.get(fairKey);
-      return ownTarget ? evictSession(requester, ownTarget[0], ownTarget[1]) : false;
-    }
-
-    let bestTarget: [string, McpHttpSession] | undefined;
-    let bestCount = mine + 1;
-    for (const [k, target] of firstEvictableByFairKey) {
-      if (k === fairKey) continue;
-      const n = counts.get(k) ?? 0;
-      if (n > bestCount) {
-        bestCount = n;
-        bestTarget = target;
-      }
-    }
-    if (bestTarget) return evictSession(requester, bestTarget[0], bestTarget[1]);
-    return firstEvictableAny
-      ? evictSession(requester, firstEvictableAny[0], firstEvictableAny[1])
-      : false;
+    const victimId = selectEvictionVictim(
+      sessions,
+      pending,
+      requester.fairKey,
+      maxSessionsPerPrincipal,
+      evictionMinIdleMs,
+      Date.now(),
+    );
+    if (victimId === undefined) return false;
+    const victim = sessions.get(victimId);
+    if (victim === undefined) return false;
+    evictSession(requester, victimId, victim);
+    return true;
   };
 
   /** Below `maxSessions` every session is admitted; at capacity one slot is freed, else 503. */
@@ -638,6 +686,11 @@ export async function registerMcpOnFastify(
         released = true;
         initialResolved?.release?.();
       };
+      // A client that left meanwhile emits no further 'close' to release the lease on.
+      if (reply.raw.closed || reply.raw.destroyed) {
+        releaseInitialOnce();
+        return;
+      }
       releaseWhenDone(reply, releaseInitialOnce);
       auth = initialResolved.dependencies.auth ?? auth;
     }
@@ -726,6 +779,12 @@ export async function registerMcpOnFastify(
       return sendJsonRpcError(reply, 400, -32000, 'Bad Request: No valid session ID provided');
     }
 
+    // If the client already disconnected during auth or scope checks, bail out before
+    // evicting any live idle session or reserving capacity.
+    if (reply.raw.closed || reply.raw.destroyed) {
+      return;
+    }
+
     const principal = principalKey(auth);
     const fairKey = fairnessKey(auth);
     const refused = admitSession({ principal, fairKey });
@@ -752,6 +811,11 @@ export async function registerMcpOnFastify(
     } catch (err) {
       releaseReservation();
       throw err;
+    }
+    if (reply.raw.closed || reply.raw.destroyed) {
+      releaseReservation();
+      void server.close().catch(() => {});
+      return;
     }
     const sessionAuth = auth;
     let record: McpHttpSession | undefined;
@@ -789,11 +853,15 @@ export async function registerMcpOnFastify(
         releaseMcpSessionTasks(id, { config, auth: sessionAuth });
       }
     };
-    await server.connect(transport);
-    releaseInitialOnce?.();
-    flushReplyHeadersToRaw(reply);
-    reply.hijack();
-    await transport.handleRequest(request.raw, reply.raw, request.body);
+    try {
+      await server.connect(transport);
+      releaseInitialOnce?.();
+      flushReplyHeadersToRaw(reply);
+      reply.hijack();
+      await transport.handleRequest(request.raw, reply.raw, request.body);
+    } finally {
+      releaseReservation();
+    }
   });
 
   if (oauth) {
@@ -840,7 +908,7 @@ export async function registerMcpOnFastify(
       return refuse();
     }
 
-    let manifest: ReturnType<typeof buildMcpManifest>;
+    let manifest: McpManifest;
     if (auth) {
       if (config.resolveDependencies) {
         let resolved: ResolvedMcpDependencies;
@@ -867,9 +935,7 @@ export async function registerMcpOnFastify(
         warnedAnonymousDiscovery = true;
         warnAnonymousDiscovery();
       }
-      manifest = buildMcpManifest(config.registry, {
-        outputSchemas: config.structuredOutput !== false,
-      });
+      manifest = getCachedFullManifest(config.registry, config.structuredOutput !== false);
     }
     await reply.send({ manifest, auth: authHints });
   });
@@ -1007,7 +1073,7 @@ function bodyBypassesTenantScope(registry: CapabilityRegistry, body: unknown): b
   }
   const name = (msg.params as { name?: unknown }).name;
   if (typeof name !== 'string' || name.length === 0) return false;
-  const cap = resolveMcpToolCapability(registry, name);
+  const cap = resolveMcpToolCapabilityCached(registry, name);
   return cap?.access?.tenantScoped === false;
 }
 

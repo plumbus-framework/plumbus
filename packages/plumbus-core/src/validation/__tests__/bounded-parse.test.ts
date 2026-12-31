@@ -114,6 +114,18 @@ describe('safeParseBounded', () => {
     );
   });
 
+  it('does not walk the bytes of a buffer, and still checks the values next to it', () => {
+    expect(
+      findCollectionBoundViolation(z.any(), { file: Buffer.alloc(8), rows: junk(3) }, 2),
+    ).toEqual({ path: ['rows'], maximum: 2, exact: false });
+    const started = performance.now();
+    expect(
+      findCollectionBoundViolation(z.any(), { file: Buffer.alloc(32 * 1024 * 1024) }, 2),
+    ).toBeUndefined();
+    // Walking them takes seconds.
+    expect(performance.now() - started).toBeLessThan(200);
+  });
+
   it('fast-paths scalar arrays and keeps caller-provided path array unmodified', () => {
     const schema = z.object({
       tags: z.array(z.string()).max(10_000),
@@ -131,5 +143,50 @@ describe('safeParseBounded', () => {
     );
     expect(violation).toEqual({ path: ['root', 'nested', 1, 'items'], maximum: 2, exact: false });
     expect(callerPath).toEqual(['root']);
+  });
+
+  it('follows a schema that refers to itself, and reads a schema only once', () => {
+    const Node = z.object({
+      name: z.string(),
+      get children() {
+        return z.array(Node).max(2);
+      },
+    });
+    const leaf = { name: 'leaf', children: [] };
+    expect(
+      findCollectionBoundViolation(Node, {
+        name: 'root',
+        children: [leaf, { name: 'branch', children: [leaf, leaf, leaf] }],
+      }),
+    ).toEqual({ path: ['children', 1, 'children'], maximum: 2, exact: false });
+
+    const list = z.object({ items: z.array(z.object({ tags: z.array(z.string()) })) });
+    const value = { items: Array.from({ length: 50 }, () => ({ tags: ['a'] })) };
+    findCollectionBoundViolation(list, value);
+    let reads = 0;
+    const def = list._zod.def;
+    Object.defineProperty(list._zod, 'def', {
+      configurable: true,
+      get() {
+        reads += 1;
+        return def;
+      },
+    });
+    expect(findCollectionBoundViolation(list, value)).toBeUndefined();
+    expect(reads).toBe(0);
+  });
+
+  it('reads the default limit only when an array has none of its own', () => {
+    const previous = process.env.PLUMBUS_INPUT_ARRAY_MAX_ITEMS;
+    process.env.PLUMBUS_INPUT_ARRAY_MAX_ITEMS = '2';
+    try {
+      expect(safeParseBounded(z.array(z.number()).max(5), junk(5)).success).toBe(true);
+      expect(safeParseBounded(z.array(z.number()), junk(3)).success).toBe(false);
+      process.env.PLUMBUS_INPUT_ARRAY_MAX_ITEMS = 'many';
+      expect(() => safeParseBounded(z.array(z.number()), junk(1))).toThrow(/positive integer/);
+    } finally {
+      if (previous === undefined) delete process.env.PLUMBUS_INPUT_ARRAY_MAX_ITEMS;
+      else process.env.PLUMBUS_INPUT_ARRAY_MAX_ITEMS = previous;
+    }
   });
 });

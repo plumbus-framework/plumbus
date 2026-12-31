@@ -1,6 +1,12 @@
 # Changelog
 
 
+## 0.4.0-beta.5 — 2026-12-30 — usage is charged once
+
+Peer ranges unchanged. No migration. Update together with `@plumbus/voice` 0.7.0-beta.5.
+
+- **Fixed:** declares `usageIsCumulative`, so `@plumbus/voice` 0.7.0-beta.5 charges each turn only its own usage.
+
 ## 0.4.0-beta.4 — 2026-12-14 — streaming multipart file uploads
 
 Peer ranges unchanged. No migration.

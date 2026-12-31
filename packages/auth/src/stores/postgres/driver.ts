@@ -22,6 +22,18 @@ export function resultBoolean(value: unknown): boolean {
   return value === true || value === 't' || value === 'true';
 }
 
+/**
+ * A `count(*)` column as returned by any driver (number, bigint or numeric text), or `null`
+ * when the driver exposes no readable value. Callers must treat `null` as "unknown" and
+ * never as `0`: an unknown row count must not be mistaken for an empty table.
+ */
+export function resultCount(value: unknown): number | null {
+  const isNumericText = typeof value === 'string' && /^\d+$/.test(value);
+  if (typeof value !== 'number' && typeof value !== 'bigint' && !isNumericText) return null;
+  const count = Number(value);
+  return Number.isSafeInteger(count) && count >= 0 ? count : null;
+}
+
 /** SQLSTATE of a database error, if the driver exposes one (`code`, or on `cause`). */
 export function sqlState(error: unknown): string | undefined {
   for (let current: unknown = error, depth = 0; current && depth < 4; depth++) {

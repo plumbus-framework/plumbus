@@ -291,6 +291,39 @@ describe('createTransactionRunner with begin: lazy', () => {
     expect(db.transaction).not.toHaveBeenCalled();
   });
 
+  it('keeps the id a caller gives an audit record, held or written at once', async () => {
+    const { db } = fakeDb();
+    const inserted: Array<{ id: string; action: string }> = [];
+    const auditDb = {
+      insert: () => ({
+        values: (rows: unknown) => ({
+          onConflictDoNothing: async () => {
+            for (const row of [rows].flat() as Array<{ id: string; action: string }>) {
+              inserted.push({ id: row.id, action: row.action });
+            }
+          },
+        }),
+      }),
+    };
+    const audit = createAuditService({
+      db: auditDb as never,
+      auth: { userId: 'u1', roles: [], scopes: [], provider: 'test' },
+    });
+    const { runner } = runnerFor(db, audit as never);
+    const id = (n: number) => `00000000-0000-4000-8000-00000000000${n}`;
+    await runner(
+      async (scope) => {
+        await scope.audit?.record('note.held', { outcome: 'success' }, { id: id(1) });
+        await scope.audit?.record('note.refused', { outcome: 'denied' }, { id: id(2) });
+      },
+      { begin: 'lazy' },
+    );
+    expect(inserted).toEqual([
+      { id: id(2), action: 'note.refused' },
+      { id: id(1), action: 'note.held' },
+    ]);
+  });
+
   it('a held success record that cannot be written after the call does not fail it: retried, then reported', async () => {
     const { db } = fakeDb();
     let failing = true;

@@ -54,9 +54,10 @@ vi.mock('../../runtime/load-extensions.js', () => ({
   loadServerExtensions: vi.fn(async () => ({})),
 }));
 
-import { createServer } from '../../server/bootstrap.js';
 import { loadServerExtensions } from '../../runtime/load-extensions.js';
+import { resolveRuntimeQueues } from '../../runtime/queue-factory.js';
 import { startWorkerPool } from '../../runtime/start-worker-pool.js';
+import { createServer } from '../../server/bootstrap.js';
 import { resolveStartPort, startProductionServer } from '../commands/start.js';
 import { discoverResources } from '../discover.js';
 
@@ -445,5 +446,17 @@ describe('CLI start command', () => {
       expect(createServer).not.toHaveBeenCalled();
       expect(startWorkerPool).not.toHaveBeenCalled();
     });
+  });
+
+  it('closes the database and opens no queues when loadServerExtensions rejects during parallel startup', async () => {
+    vi.mocked(loadServerExtensions).mockRejectedValueOnce(new Error('server hook failed'));
+    vi.mocked(resolveRuntimeQueues).mockClear();
+    const end = vi.fn(async () => {});
+
+    await expect(
+      startConfigured({ connection: { db: {} as never, sql: { end } as never } }),
+    ).rejects.toThrow('server hook failed');
+    expect(end).toHaveBeenCalledTimes(1);
+    expect(resolveRuntimeQueues).not.toHaveBeenCalled();
   });
 });

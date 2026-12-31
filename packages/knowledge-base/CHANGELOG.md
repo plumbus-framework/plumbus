@@ -1,6 +1,13 @@
 # Changelog
 
 
+## 0.4.0-beta.3 — 2026-12-30 — indexed scopes
+
+Peer ranges unchanged. No migration.
+
+- **Faster:** `staticBlocks` and `documentCollection` look blocks up by tenant, locale and audience; `translationCatalog` stops as soon as `maxTokens` is filled. A scope or key list changed in place is followed on the next request.
+- Custom rankers get copies, so a change they make cannot reach another request.
+
 ## 0.4.0-beta.2 — 2026-12-14 — main 0.3.1 merge
 
 Peer ranges unchanged. No migration.

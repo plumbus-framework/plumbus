@@ -1,6 +1,6 @@
-import { createErrorService } from '@plumbus/core';
-import { isApiExposed, type CapabilityContract } from '@plumbus/core';
+import { type CapabilityContract, createErrorService, isApiExposed } from '@plumbus/core';
 import { apiVersionFromManifest } from '../manifest/api-version.js';
+import { extractPathParamNames } from '../manifest/path-params.js';
 import { resolveExposure } from '../manifest/resolve.js';
 import { requiredApiScopes } from '../manifest/scopes.js';
 import type { ApiManifest, ApiManifestEntry, SecurityScheme } from '../manifest/types.js';
@@ -18,12 +18,14 @@ function methodToOpenApi(method: string): string {
   return method.toLowerCase();
 }
 
-function findManifestEntry(
-  manifest: ApiManifest,
-  cap: CapabilityContract,
-): ApiManifestEntry | undefined {
-  const key = `${cap.domain}.${cap.name}`;
-  return manifest.expose.find((e) => e.capability === key);
+function indexManifestEntries(manifest: ApiManifest): Map<string, ApiManifestEntry> {
+  const byCapability = new Map<string, ApiManifestEntry>();
+  for (const entry of manifest.expose) {
+    if (!byCapability.has(entry.capability)) {
+      byCapability.set(entry.capability, entry);
+    }
+  }
+  return byCapability;
 }
 
 function errorResponseRef(): Record<string, unknown> {
@@ -223,13 +225,14 @@ export function generateOpenApi(
   const paths: Record<string, Record<string, unknown>> = {};
   const apiVersion = apiVersionFromManifest(manifest);
   const registeredMethodPaths = new Set<string>();
+  const manifestEntries = indexManifestEntries(manifest);
 
   for (const cap of caps) {
     if (!isApiExposed(cap)) {
       continue;
     }
 
-    const entry = findManifestEntry(manifest, cap);
+    const entry = manifestEntries.get(`${cap.domain}.${cap.name}`);
     const resolved = resolveExposure(cap, entry);
     const routePath = resolved.path;
     const oaMethod = methodToOpenApi(resolved.method);
@@ -313,15 +316,22 @@ export function generateOpenApi(
     // query string or the `x-plumbus-input` header.
     const upload = uploadOf(cap);
     const fieldsInput = upload ? upload.fields : cap.input;
-    const pathParameters = buildPathParameters(fieldsInput, routePath);
+    // Converted once: the path, query and body views take their fields from the same conversion.
+    const pathParamNames = extractPathParamNames(routePath);
+    const convertedInput = zodToOpenApiSchema(fieldsInput);
+    const pathParameters = buildPathParameters(
+      fieldsInput,
+      routePath,
+      pathParamNames,
+      convertedInput,
+    );
     const queryParameters =
       resolved.method === 'GET'
-        ? buildGetQueryParameters(fieldsInput, routePath)
+        ? buildGetQueryParameters(fieldsInput, routePath, pathParamNames, convertedInput)
         : upload
-          ? buildGetQueryParameters(fieldsInput, routePath).map((parameter) => ({
-              ...(parameter as Record<string, unknown>),
-              required: false,
-            }))
+          ? buildGetQueryParameters(fieldsInput, routePath, pathParamNames, convertedInput).map(
+              (parameter) => ({ ...parameter, required: false }),
+            )
           : [];
     const allParameters: unknown[] = [...pathParameters, ...queryParameters];
     if (upload) {
@@ -354,7 +364,7 @@ export function generateOpenApi(
         required: true,
         content: {
           'application/json': {
-            schema: buildRequestBodySchema(cap.input, routePath),
+            schema: buildRequestBodySchema(cap.input, routePath, pathParamNames, convertedInput),
           },
         },
       };

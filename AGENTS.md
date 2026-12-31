@@ -291,7 +291,7 @@ Integration prerequisites for `pnpm test`: the stabilization fixtures start thei
 
 - **New package**: scaffold under `packages/<name>/` and follow [`.agents/skills/new-package-instructions/SKILL.md`](.agents/skills/new-package-instructions/SKILL.md) — every publishable package needs `instructions/`, README links, and `"instructions"` in `package.json` `files`
 - **New module**: create `src/<module>/index.ts` + `__tests__/` + re-export from `src/index.ts`
-- **New CLI command**: `src/cli/commands/<name>.ts` with `register<Name>Command()`, add export to `commands/index.ts`, register in `cli.ts`
+- **New CLI command**: `src/cli/commands/<name>.ts` with `register<Name>Command()`, add export to `commands/index.ts`, register its lazy metadata entry in `src/cli/lazy-commands.ts` (loaded by `cli.ts`), and add it to the eager-vs-lazy drift-guard test in `src/cli/__tests__/cli.test.ts`
 - **New define function**: `src/define/define<Primitive>.ts` + types in `src/types/` + validate with Zod + freeze output
 - **New translation catalog**: `src/cli/commands/translation.ts` scaffolds to `app/translations/<name>.translation.ts`
 - **New governance rule**: add to `src/governance/rules/`, register in `rules/index.ts` — advisory only

@@ -29,6 +29,8 @@ import {
   billingCustomers,
   charges,
   clients,
+  createRows,
+  deleteRows,
   disputes,
   entitlements,
   findOne,
@@ -36,6 +38,7 @@ import {
   isPendingProviderId,
   isUuid,
   links,
+  listAllEntitlements,
   merchantAccounts,
   paymentMethods,
   payouts,
@@ -47,7 +50,12 @@ import {
   writeIfUnchanged,
 } from './repos.js';
 import { chargeEventBase, emitChargeCreated, emitChargeStatus } from './charge-engine.js';
-import { notifyUsageBridgeCaches, type PaymentsRuntime, requiredCapabilities } from './runtime.js';
+import {
+  invalidateEntitlementCache,
+  notifyUsageBridgeCaches,
+  type PaymentsRuntime,
+  requiredCapabilities,
+} from './runtime.js';
 
 export interface ApplyResult {
   applied: number;
@@ -1199,25 +1207,31 @@ async function applyEntitlements(scope: ApplyScope, change: Change<'entitlements
   });
   if (!customer) return skip(scope);
   const repo = entitlements(scope.ctx);
-  const current = await repo.findMany(
-    { tenantId: tenant(scope), billingCustomerId: customer.id },
-    { limit: 1000 },
-  );
+  const current = await listAllEntitlements(repo, {
+    tenantId: tenant(scope),
+    billingCustomerId: customer.id,
+  });
   const wanted = new Set(change.features);
   const have = new Set(current.map((row) => row.feature));
   const added = [...wanted].filter((feature) => !have.has(feature)).sort();
   const removed = current.filter((row) => !wanted.has(row.feature));
-  for (const feature of added) {
-    await repo.create({
-      id: stableUuid(`plumbus-entitlement:${customer.id}:${feature}`),
-      tenantId: tenant(scope),
-      billingCustomerId: customer.id,
-      provider: scope.provider,
-      feature,
-      syncedAt: scope.observedAt,
-    });
+  const addedRows = added.map((feature) => ({
+    id: stableUuid(`plumbus-entitlement:${customer.id}:${feature}`),
+    tenantId: tenant(scope),
+    billingCustomerId: customer.id,
+    provider: scope.provider,
+    feature,
+    syncedAt: scope.observedAt,
+  }));
+  const removedIds = removed.map((row) => row.id);
+  // Run creates then deletes sequentially so a failing statement inside a
+  // Postgres transaction never races another query into "current transaction is aborted".
+  try {
+    await createRows(repo, addedRows);
+    await deleteRows(repo, removedIds);
+  } finally {
+    invalidateEntitlementCache(scope.runtime, scope.ctx);
   }
-  for (const row of removed) await repo.delete(row.id);
   scope.result.applied += 1;
   if (added.length > 0 || removed.length > 0) {
     await emit(scope, PaymentEventName.EntitlementsUpdated, {

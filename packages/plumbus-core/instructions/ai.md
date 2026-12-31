@@ -418,7 +418,7 @@ export const resolveAiOverrides: NonNullable<ServerConfig['resolveAiOverrides']>
 
 The framework calls this hook before each `generate()`, `generateWithUsage()`, and `streamGenerate()` call, on the HTTP server and the worker pool alike. Its answer replaces the previous one (an override it stops returning no longer applies) and sits above the env config field by field, as in the chain above; unset fields keep the env and prompt values. Key `promptOverrides` by the prompt's name (`interview.ask_next_question`) or its env-style key (`interview_ask_next_question`, lower case, dots → underscores); when both are present, the entry under the name wins.
 
-**Important**: The resolver should implement caching (e.g. 60-second TTL) to avoid querying the database on every AI call. API credentials (API keys) always come from environment variables — only model selection, temperature, and maxTokens should be stored in the database.
+**Caching**: Set `aiOverridesCacheTtlMs` on `ServerConfig` / runtime startup options (e.g. `60_000` for a 60-second TTL; default `0`: every generation runs the hook itself) so the framework caches resolved overrides without querying the database on every AI call. API credentials (API keys) always come from environment variables — only model selection, temperature, and maxTokens should be stored in the database.
 
 ## Security
 

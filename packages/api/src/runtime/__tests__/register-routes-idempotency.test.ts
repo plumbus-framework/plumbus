@@ -331,3 +331,178 @@ describe('registerApiRoutes — anonymous callers on public idempotent routes', 
     expect(sideEffects).toHaveLength(0);
   });
 });
+
+describe('registerApiRoutes — single-pass input validation', () => {
+  let app: FastifyInstance;
+
+  afterEach(async () => {
+    await app?.close();
+  });
+
+  it('gives the handler input transformed once on both idempotent and non-idempotent routes', async () => {
+    const cap = defineCapability({
+      name: 'chargeDollars',
+      kind: 'action',
+      domain: 'billing',
+      input: z.object({
+        amount: z.number().transform((n) => {
+          return n * 100;
+        }),
+      }),
+      output: z.object({ cents: z.number() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'optional', ttl: '1h' },
+      exposeAs: ['api'],
+      api: { operationId: 'chargeDollars', method: 'POST', path: '/charge-dollars' },
+      handler: async (_ctx, input) => ({ cents: input.amount }),
+    });
+
+    app = Fastify();
+    registerApiRoutes(app, routeConfig(), [cap], {
+      idempotencyStore: createInMemoryIdempotencyStore(),
+    });
+    await app.ready();
+
+    // Non-idempotent POST: transformed once (5 -> 500, not 50000).
+    const plain = await app.inject({
+      method: 'POST',
+      url: '/api/v1/charge-dollars',
+      headers: { authorization: 'Bearer ada' },
+      payload: { amount: 5 },
+    });
+    expect(plain.statusCode).toBe(200);
+    expect(plain.json().data).toEqual({ cents: 500 });
+
+    // Idempotent NEW: transformed once (7 -> 700, not 70000).
+    const first = await app.inject({
+      method: 'POST',
+      url: '/api/v1/charge-dollars',
+      headers: { authorization: 'Bearer ada', 'idempotency-key': 'tx-1' },
+      payload: { amount: 7 },
+    });
+    expect(first.statusCode).toBe(200);
+    expect(first.json().data).toEqual({ cents: 700 });
+
+    // Idempotent REPLAY: replays 700.
+    const replay = await app.inject({
+      method: 'POST',
+      url: '/api/v1/charge-dollars',
+      headers: { authorization: 'Bearer ada', 'idempotency-key': 'tx-1' },
+      payload: { amount: 7 },
+    });
+    expect(replay.statusCode).toBe(200);
+    expect(replay.json().data).toEqual({ cents: 700 });
+  });
+
+  it('runs transforms and generated defaults once per request', async () => {
+    let transforms = 0;
+    let sequence = 0;
+    const cap = defineCapability({
+      name: 'numbered',
+      kind: 'action',
+      domain: 'billing',
+      input: z.object({
+        amount: z.number().transform((n) => {
+          transforms += 1;
+          return n * 100;
+        }),
+        // Accepts only the first generated value: a second parse would be refused.
+        seq: z
+          .number()
+          .refine((n) => n === 1)
+          .default(() => ++sequence),
+      }),
+      output: z.object({ amount: z.number(), seq: z.number() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      access: { roles: ['admin'] },
+      idempotency: { mode: 'optional', ttl: '1h' },
+      exposeAs: ['api'],
+      api: { operationId: 'numbered', method: 'POST', path: '/numbered' },
+      handler: async (_ctx, input) => input,
+    });
+    app = Fastify();
+    registerApiRoutes(app, routeConfig(), [cap], {
+      idempotencyStore: createInMemoryIdempotencyStore(),
+    });
+    await app.ready();
+    for (const extra of [{}, { 'idempotency-key': 'n-1' }]) {
+      transforms = 0;
+      sequence = 0;
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/v1/numbered',
+        headers: { authorization: 'Bearer ada', ...extra },
+        payload: { amount: 5 },
+      });
+      expect(res.json().data).toEqual({ amount: 500, seq: 1 });
+      expect({ transforms, sequence }).toEqual({ transforms: 1, sequence: 1 });
+    }
+  });
+
+  it('refuses invalid input under a key without running the capability', async () => {
+    const sideEffects: string[] = [];
+    app = Fastify();
+    registerApiRoutes(app, routeConfig(), [chargeCapability('required', sideEffects)], {
+      idempotencyStore: createInMemoryIdempotencyStore(),
+    });
+    await app.ready();
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/charges',
+      headers: { authorization: 'Bearer ada', 'idempotency-key': 'bad-payload-key' },
+      payload: { amount: 'not-a-number' },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.code).toBe('validation_failed');
+    expect(res.json().error.details).toHaveLength(1);
+    expect(sideEffects).toEqual([]);
+  });
+
+  it('parses once on a key required by the manifest alone, replay authorization included', async () => {
+    let transforms = 0;
+    const authorized: unknown[] = [];
+    const cap = defineCapability({
+      name: 'routeKeyed',
+      kind: 'action',
+      domain: 'billing',
+      input: z.object({
+        amount: z.number().transform((n) => {
+          transforms += 1;
+          return n * 100;
+        }),
+      }),
+      output: z.object({ amount: z.number() }),
+      effects: { data: [], events: [], external: [], ai: false },
+      access: { roles: ['admin'] },
+      authorize: async (_ctx, input) => {
+        authorized.push(input);
+      },
+      exposeAs: ['api'],
+      api: {
+        operationId: 'routeKeyed',
+        method: 'POST',
+        path: '/route-keyed',
+        idempotency: { required: true, header: 'Idempotency-Key' },
+      },
+      handler: async (_ctx, input) => input,
+    });
+    app = Fastify();
+    registerApiRoutes(app, routeConfig(), [cap], {
+      idempotencyStore: createInMemoryIdempotencyStore(),
+    });
+    await app.ready();
+    for (let call = 0; call < 2; call += 1) {
+      transforms = 0;
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/v1/route-keyed',
+        headers: { authorization: 'Bearer ada', 'idempotency-key': 'r-1' },
+        payload: { amount: 5 },
+      });
+      expect(res.json().data).toEqual({ amount: 500 });
+      expect(transforms).toBe(1);
+    }
+    expect(authorized).toEqual([{ amount: 500 }, { amount: 500 }]);
+  });
+});

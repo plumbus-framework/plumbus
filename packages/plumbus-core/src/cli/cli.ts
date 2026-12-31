@@ -3,39 +3,8 @@
 
 import { createRequire } from 'node:module';
 import { Command } from 'commander';
-import {
-  registerAgentCommand,
-  registerApiCommand,
-  registerBrowserExtensionCommand,
-  registerCapabilityCommand,
-  registerCertifyCommand,
-  registerCompileFlowsCommand,
-  registerCreateCommand,
-  registerDbCommand,
-  registerDevCommand,
-  registerDoctorCommand,
-  registerE2ECommand,
-  registerEntityCommand,
-  registerEventCommand,
-  registerFlowCommand,
-  registerGenerateCommand,
-  registerInitCommand,
-  registerMcpCommand,
-  registerPaymentsCommand,
-  registerVoiceCommand,
-  registerMigrateCommand,
-  registerPromptCommand,
-  registerRagCommand,
-  registerRunCommand,
-  registerSeedCommand,
-  registerStartCommand,
-  registerTestCommand,
-  registerTranslationCommand,
-  registerUiCommand,
-  registerUpgradeCommand,
-  registerVerifyCommand,
-  registerWorkerCommand,
-} from './commands/index.js';
+import { preloadBeforeAppFiles } from '../runtime/ts-loader.js';
+import { registerLazyCommands } from './lazy-commands.js';
 import { assertInsidePlumbusProject, commandRequiresProject } from './utils.js';
 
 function getVersion(): string {
@@ -49,6 +18,7 @@ function getVersion(): string {
 }
 
 export function createCli(): Command {
+  preloadBeforeAppFiles(() => import('../index.js'));
   const program = new Command();
 
   program
@@ -68,37 +38,7 @@ export function createCli(): Command {
     }
   });
 
-  registerCreateCommand(program);
-  registerInitCommand(program);
-  registerCapabilityCommand(program);
-  registerFlowCommand(program);
-  registerCompileFlowsCommand(program);
-  registerEntityCommand(program);
-  registerEventCommand(program);
-  registerPromptCommand(program);
-  registerGenerateCommand(program);
-  registerMcpCommand(program);
-  registerPaymentsCommand(program);
-  registerVoiceCommand(program);
-  registerApiCommand(program);
-  registerMigrateCommand(program);
-  registerDbCommand(program);
-  registerVerifyCommand(program);
-  registerCertifyCommand(program);
-  registerAgentCommand(program);
-  registerRagCommand(program);
-  registerRunCommand(program);
-  registerSeedCommand(program);
-  registerUiCommand(program);
-  registerBrowserExtensionCommand(program);
-  registerUpgradeCommand(program);
-  registerDoctorCommand(program);
-  registerDevCommand(program);
-  registerStartCommand(program);
-  registerWorkerCommand(program);
-  registerTestCommand(program);
-  registerTranslationCommand(program);
-  registerE2ECommand(program);
+  registerLazyCommands(program);
 
   return program;
 }

@@ -49,6 +49,23 @@ import type {
 import type { AuthContext } from './security.js';
 import type { TranslationService } from './translation.js';
 
+// ── Full-Text Search Query Options ──
+export const TextSearchMode = {
+  websearch: 'websearch',
+  plain: 'plain',
+  phrase: 'phrase',
+} as const;
+export type TextSearchMode = (typeof TextSearchMode)[keyof typeof TextSearchMode];
+
+export interface TextSearchOptions {
+  /** Key of `entity.searchVectors`. */
+  vector: string;
+  /** Free-text search query. Empty or only spaces: a read is neither filtered nor ranked; `deleteMany` and `updateMany` refuse it, since it would match every row. */
+  query: string;
+  /** PostgreSQL query parser mode. Default: `'websearch'`. */
+  mode?: TextSearchMode;
+}
+
 // ── Query Options (pagination, sorting, date ranges) ──
 export interface QueryOptions {
   /**
@@ -75,6 +92,11 @@ export interface QueryOptions {
   dateFilters?: Record<string, { gte?: Date; lte?: Date }>;
   /** OR-of-ILIKE across the given entity fields for a free-text term. */
   search?: { columns: string[]; term: string };
+  /**
+   * Full-text search against a declared `entity.searchVectors` entry. Without `orderBy`,
+   * `findMany` and `findManyFields` return the best matches first; every other call only filters.
+   */
+  textSearch?: TextSearchOptions;
   /**
    * field → allowed values (SQL IN). An empty list allows no value, so the read matches no
    * rows (core 0.9.0-beta.12 and earlier ignored an empty list, so the read matched every row).
@@ -107,7 +129,7 @@ export interface QueryOptions {
 /** The WHERE filters of a call, without order, limit or paging keys. */
 export type QueryFilters = Pick<
   QueryOptions,
-  'dateFilters' | 'search' | 'in' | 'notIn' | 'notEq' | 'contains'
+  'dateFilters' | 'search' | 'textSearch' | 'in' | 'notIn' | 'notEq' | 'contains'
 >;
 
 // ── Set-based writes (deleteMany / updateMany) ──

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0-beta.3 — 2026-12-30 — paced catalog sync
+
+Peer ranges unchanged. No migration.
+
+- **Catalog sync and price lookups** send at most 5 requests at a time and 20 per second, and retry Stripe's rate-limit answers. Features of one product change in order, revoked before granted. Meter aggregations are checked before anything is written to products or meters.
+
 ## 0.4.0-beta.2 — 2026-12-14 — subscription checkout binding
 
 Peer ranges unchanged. No migration.

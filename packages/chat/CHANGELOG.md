@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.0-beta.11 — 2026-12-30 — budget totals in the database
+
+Peer ranges unchanged. No migration is required.
+
+- **Budgets are summed in the database** instead of loading every turn, and all scopes are checked at the same time. A total that is missing or malformed refuses the turn. Totals stay per tenant.
+- **`turn.started` is sent after the budget check has answered.** The order of events is the same.
+- **`ChatSessionStore.appendTurnPair`** (optional): stores a user and an assistant turn with one count. Stores without it work as before.
+- **Fixed:** a tool schema changed in place is noticed; the cached one was used before.
+- **Fixed:** confirming actions on PostgreSQL, with `@plumbus/core` 0.9.0-beta.36. Before, every step failed with `value.toISOString is not a function`.
+- Previews of truncated tool results can differ in length.
+- **Indexes (optional migration):** `chat_turn (tenant_id, recorded_at)`, `chat_turn (tenant_id, user_id, recorded_at)` and `chat_session (tenant_id, user_id, last_turn_at)`. On large tables create them `CONCURRENTLY` first.
+
 ## 0.4.0-beta.10 — 2026-12-14 — security fixes
 
 Peer ranges unchanged. No migration. Custom store contracts change only additively.

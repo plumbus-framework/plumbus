@@ -445,6 +445,10 @@ Default `false`. `true` calculates tax on plans with the provider's tax engine (
 
 Default `true`: plan and seat changes are prorated (credit for the unused part, a charge for the rest). `false`: changes take effect on the next invoice.
 
+### `billing.entitlementCacheMs`
+
+Default `0`: `hasFeature()`, `features()` and `getEntitlements` read the database on every call. Set it to reuse the features read in one context for that many milliseconds (at most 60,000), when one request checks many features. A change made by the same process is seen at once; one made by another process is seen after at most this time.
+
 ---
 
 ## Redirect URLs

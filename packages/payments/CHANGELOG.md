@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.0-beta.5 — 2026-12-30 — fewer queries, opt-in caches
+
+Peer ranges unchanged. No migration is required.
+
+- **Fixed:** a customer with more than 100 entitlements has all of them; the list was cut before.
+- **Fixed:** `customerCacheTtlMs: Infinity` and `customerCacheMaxEntries: Infinity` ("no bound") turned the cache off.
+- **Added (off by default):** `billing.entitlementCacheMs` and `aiUsageBridge({ missingCustomerCacheTtlMs })`.
+- **Faster:** `getPlanSubscription`, webhook tenant lookup, entitlement and saved-card updates.
+- **Indexes (optional migration):** new ones on charges, subscriptions, invoices, disputes, payouts, transfers and billing customers; two that they cover are dropped. On large tables create them `CONCURRENTLY` first.
+
 ## 0.4.0-beta.4 — 2026-12-14 — security fixes
 
 Peer ranges unchanged. No migration. The provider `subscription` change gains an optional `checkoutId`.

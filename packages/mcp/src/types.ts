@@ -175,9 +175,11 @@ export interface McpServerConfig {
    * Store the stateful-HTTP session binding of each task on its row (`McpTask.sessionBinding`,
    * a SHA-256 of the session id) instead of in process memory, so a task created in one
    * session stays hidden from other sessions on **every replica** and across restarts.
-   * Default `false`: the binding lives in process memory and the default `mcpTaskEntity`
-   * needs no migration. Opt-in requires registering `mcpTaskEntityWithSessionBinding`
-   * instead of `mcpTaskEntity` and applying the migration that adds the nullable column.
+   * Default `false`: the binding lives in process memory; existing deployments keep working
+   * without migrating (generate and apply a migration to add the `['userId', 'status']`
+   * composite index on `mcpTaskEntity`). Opt-in requires registering
+   * `mcpTaskEntityWithSessionBinding` instead of `mcpTaskEntity` and applying the migration
+   * that adds the nullable `sessionBinding` column and composite indexes.
    */
   durableTaskSessionBinding?: boolean;
   /**

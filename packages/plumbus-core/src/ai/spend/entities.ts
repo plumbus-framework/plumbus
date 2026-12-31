@@ -44,7 +44,11 @@ export const aiSpendReservationEntity = defineEntity({
     dispatchedAt: field.timestamp(),
     settledAt: field.timestamp(),
   },
-  indexes: [['status', 'createdAt']],
+  indexes: [
+    ['status', 'createdAt'],
+    ['status', 'dispatchedAt'],
+    ['status', 'settledAt'],
+  ],
 });
 
 /**

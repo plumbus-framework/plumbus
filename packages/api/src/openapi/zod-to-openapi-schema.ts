@@ -1,5 +1,5 @@
-import type { z } from 'zod';
 import { zodToJsonSchemaObject } from '@plumbus/core';
+import type { z } from '@plumbus/core/zod';
 
 /**
  * Convert a Zod schema to OpenAPI-compatible JSON Schema.

@@ -2,7 +2,8 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import { isDeepStrictEqual } from 'node:util';
-import { and, eq, inArray, isNull, lte, or, sql } from 'drizzle-orm';
+import { and, eq, inArray, is, isNull, lte, or, type SQL, sql } from 'drizzle-orm';
+import { PgDatabase } from 'drizzle-orm/pg-core';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import { z } from 'zod';
 import type { ApprovalService } from '../approvals/types.js';
@@ -33,15 +34,15 @@ import {
   SpineDeliveryState,
 } from '../durable/types.js';
 import {
+  DataInternalError,
+  DataValidationError,
   FlowCancelledError,
   FlowDefinitionUnavailableError,
   FlowDefinitionUnavailableReason,
   FlowStepAbandonedError,
-  DataValidationError,
   LeaseLostError,
   PlumbusError,
 } from '../errors/index.js';
-import { createStructuredLogger } from '../observability/metrics.js';
 import type { EventQueue } from '../events/queue.js';
 import {
   type ErrorExecutionDetails,
@@ -50,6 +51,7 @@ import {
   getOriginalError,
   validatedTraceparent,
 } from '../observability/index.js';
+import { createStructuredLogger } from '../observability/metrics.js';
 import { acquireDataPlane } from '../tenancy/data-plane-resolver.js';
 import type { DataPlaneLease, DataPlaneResolver } from '../tenancy/types.js';
 import type { AuditService } from '../types/audit.js';
@@ -439,7 +441,7 @@ interface FlowExecutionUpdate {
   input?: unknown;
   state?: unknown;
   currentStep?: string | null;
-  stepHistory?: StepHistoryEntry[];
+  stepHistory?: StepHistoryEntry[] | SQL;
   retryCount?: number;
   lastError?: string | null;
   waitingForEvent?: string | null;
@@ -451,12 +453,22 @@ interface FlowExecutionUpdate {
   leaseExpiresAt?: Date | null;
 }
 
+interface CachedClaimedRow {
+  /** The claim the row was read or written under; another claim never uses it. */
+  token: string;
+  row: FlowExecutionRow;
+  /** When its schedule tick was due, once a step looked it up. */
+  tick?: { scheduledFor?: Date };
+}
+
 /**
  * Generate a deterministic-ish worker id for the current process.
  */
 export function generateWorkerId(): string {
   return `${hostname()}:${process.pid}:${randomUUID().slice(0, 8)}`;
 }
+
+type DefinitionPin = NonNullable<PendingFlowExecution['pin']>;
 
 /** Where a claim's dispatch hint and its execution's plane are. */
 interface HeldPlace {
@@ -516,15 +528,23 @@ export function createFlowEngine(config: FlowEngineConfig) {
 
   /**
    * The update that stores `history`, of which the first `stored` entries are on the row
-   * already: nothing when the step added none, else the history capped at
-   * `stepHistoryLimit`. (PostgreSQL writes a new value for a changed jsonb column either way;
-   * the cap is what bounds it.)
+   * already: nothing when the step added none, the new entries alone (jsonb `||`) when all are
+   * kept, else the history capped at `stepHistoryLimit`. (PostgreSQL writes a new value for a
+   * changed jsonb column either way; the cap is what bounds it.)
    */
   function historyWrite(
     history: StepHistoryEntry[],
     stored: number | undefined,
+    useSqlJsonb: boolean,
   ): Pick<FlowExecutionUpdate, 'stepHistory'> {
     if (stored !== undefined && history.length === stored) return {};
+    const keepsAll = stepHistoryLimit === 0 || history.length <= stepHistoryLimit;
+    if (useSqlJsonb && stored !== undefined && keepsAll) {
+      const added = JSON.stringify(history.slice(stored));
+      return {
+        stepHistory: sql`COALESCE(${flowExecutionsTable.stepHistory}, '[]'::jsonb) || ${added}::jsonb`,
+      };
+    }
     return { stepHistory: capStepHistory(history, stepHistoryLimit) };
   }
 
@@ -555,10 +575,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
     string,
     { stepId: string; notBefore: string; token: string | undefined }
   >();
-  const executionPins = new Map<
-    string,
-    { flowDefinitionId: string; definitionVersion: string; definitionDigest?: string }
-  >();
+  const executionPins = new Map<string, DefinitionPin>();
   /** Last `currentStep` written by `guardedUpdate` for an execution (avoids a SELECT in `syncSpineAfterRun`). */
   const lastWrittenStep = new Map<string, { step: string | null; token: string }>();
   const MAX_EXECUTION_CACHE_ENTRIES = 10_000;
@@ -696,14 +713,22 @@ export function createFlowEngine(config: FlowEngineConfig) {
   /** The claim a step (and its heartbeat) runs under; every guarded write is fenced by it. */
   const claimScope = new AsyncLocalStorage<{ id: string; token: string }>();
 
-  function restorePinFromRow(row: FlowExecutionRow): void {
-    if (executionPins.has(row.id)) return;
-    if (!row.definitionVersion) return;
-    setBounded(executionPins, row.id, {
+  /** The compiled definition an execution's row pins it to. */
+  function pinFromRow(
+    row: Pick<FlowExecutionRow, 'domain' | 'flowName' | 'definitionVersion' | 'definitionDigest'>,
+  ): DefinitionPin | undefined {
+    if (!row.definitionVersion) return undefined;
+    return {
       flowDefinitionId: flowDefinitionId({ domain: row.domain, name: row.flowName }),
       definitionVersion: row.definitionVersion,
       definitionDigest: row.definitionDigest ?? undefined,
-    });
+    };
+  }
+
+  function restorePinFromRow(row: FlowExecutionRow): void {
+    if (executionPins.has(row.id)) return;
+    const pin = pinFromRow(row);
+    if (pin) setBounded(executionPins, row.id, pin);
   }
 
   function resolveCompiledForStart(flow: FlowDefinition) {
@@ -718,13 +743,16 @@ export function createFlowEngine(config: FlowEngineConfig) {
     return compiled;
   }
 
-  function resolveExecutionFlow(executionId: string, flowName: string): FlowDefinition {
+  function resolveExecutionFlow(
+    executionId: string,
+    flowName: string,
+    pin: DefinitionPin | undefined = executionPins.get(executionId),
+  ): FlowDefinition {
     const authoring = registry.get(flowName);
     if (!authoring) {
       throw new Error(`Flow "${flowName}" is not registered`);
     }
     if (!compiledRegistry) return authoring;
-    const pin = executionPins.get(executionId);
     if (!pin) {
       throw new PlumbusError(
         ErrorCode.NotFound,
@@ -888,6 +916,13 @@ export function createFlowEngine(config: FlowEngineConfig) {
   /** Lease token of the step running in THIS engine instance, keyed by executionId. */
   const activeStepTokens = new Map<string, string>();
   /**
+   * Leases taken in the database whose claim audit is still being written: shutdown releases
+   * them like any claim, and a `runNext` without a token does not find them yet.
+   */
+  const pendingClaims = new Map<string, string>();
+  /** The row of an execution this engine claimed, as its claim or last committed step left it. */
+  const claimedRows = new Map<string, CachedClaimedRow>();
+  /**
    * Shutdown fencing (see {@link abandonActiveSteps}). While `claimsSuspended` is set the
    * engine claims nothing and commits nothing. `abandonedTokens` keeps the lease tokens of
    * steps abandoned at shutdown, so a step that finishes late can never commit, even after
@@ -906,8 +941,19 @@ export function createFlowEngine(config: FlowEngineConfig) {
     return claimsSuspended || (token !== undefined && abandonedTokens.has(token));
   }
 
+  /** Forgets a claim still being audited and the row cached for it (every claim without a token). */
+  function dropCachedClaim(executionId: string, leaseToken?: string): void {
+    if (!leaseToken || pendingClaims.get(executionId) === leaseToken) {
+      pendingClaims.delete(executionId);
+    }
+    if (!leaseToken || claimedRows.get(executionId)?.token === leaseToken) {
+      claimedRows.delete(executionId);
+    }
+  }
+
   /** Removes only the local claim token entry (keeps spine hints/retries for syncSpineAfterRun). */
   function dropLocalClaim(executionId: string, leaseToken?: string): void {
+    dropCachedClaim(executionId, leaseToken);
     if (!leaseToken || claims.get(executionId) === leaseToken) {
       claims.delete(executionId);
     }
@@ -970,16 +1016,31 @@ export function createFlowEngine(config: FlowEngineConfig) {
    * {@link releaseUnstartedClaim}). Returns the released execution IDs.
    */
   async function releaseUnstartedClaims(): Promise<string[]> {
-    const pending = [...claims].filter(([id, token]) => activeStepTokens.get(id) !== token);
+    const entries = new Map<string, string>();
+    for (const [id, token] of claims) {
+      if (activeStepTokens.get(id) !== token) entries.set(id, token);
+    }
+    for (const [id, token] of pendingClaims) {
+      if (activeStepTokens.get(id) !== token) entries.set(id, token);
+    }
     const results = await Promise.all(
-      pending.map(async ([id, token]) => ((await releaseUnstartedClaim(id, token)) ? id : null)),
+      [...entries].map(async ([id, token]) =>
+        (await releaseUnstartedClaim(id, token)) ? id : null,
+      ),
     );
     return results.filter((id): id is string => id !== null);
   }
 
+  /**
+   * Counts the shutdowns ({@link pauseClaims}, {@link abandonActiveSteps}) this engine saw, so a
+   * claim in flight across one is handed back even when claims were resumed meanwhile.
+   */
+  let claimGeneration = 0;
+
   /** Worker shutdown begins: claim nothing more and start no new step (running ones go on). */
   function pauseClaims(): void {
     claimsPaused = true;
+    claimGeneration += 1;
   }
 
   /**
@@ -994,11 +1055,18 @@ export function createFlowEngine(config: FlowEngineConfig) {
   function abandonActiveSteps(): string[] {
     claimsSuspended = true;
     claimsPaused = true;
+    claimGeneration += 1;
+    claimedRows.clear();
     const abandoned = new Set<string>();
     for (const [executionId, token] of claims) {
       abandonedTokens.add(token);
       abandoned.add(executionId);
     }
+    for (const [executionId, token] of pendingClaims) {
+      abandonedTokens.add(token);
+      abandoned.add(executionId);
+    }
+    pendingClaims.clear();
     for (const [executionId, token] of activeStepTokens) {
       abandonedTokens.add(token);
       abandoned.add(executionId);
@@ -1246,6 +1314,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
     filter?: FlowClaimFilter,
   ): Promise<FlowExecutionRow[]> {
     if (!spineDispatch || claimsSuspended || claimsPaused) return [];
+    const gen = claimGeneration;
     const hints = await claimSpineDispatch(spineDispatch.db, {
       workerId,
       leaseDurationMs,
@@ -1373,7 +1442,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
         lease?.release();
       }
     }
-    if (claimsSuspended || claimsPaused) {
+    if (claimsSuspended || claimsPaused || gen !== claimGeneration) {
       await Promise.all(
         rows.map((row) => releaseUnstartedClaim(row.id, row.leaseToken ?? undefined)),
       );
@@ -1492,6 +1561,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
     filter?: FlowClaimFilter,
   ): Promise<FlowExecutionRow[]> {
     if (claimsSuspended || claimsPaused) return [];
+    const gen = claimGeneration;
     const limit = batchSize ?? claimBatchSize;
     if (limit <= 0) return [];
     const leaseDurationInterval = `${leaseDurationMs} milliseconds`;
@@ -1525,7 +1595,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
       FlowExecutionRow & { __prevStatus?: unknown; __prevOwner?: unknown }
     >;
     const rows = rawRows as FlowExecutionRow[];
-    if (claimsSuspended || claimsPaused) {
+    if (claimsSuspended || claimsPaused || gen !== claimGeneration) {
       // Shutdown began while the claim was in flight: do not run these rows. Nothing ran
       // under their leases, so hand them back for another worker to claim at once.
       await Promise.all(
@@ -1542,42 +1612,80 @@ export function createFlowEngine(config: FlowEngineConfig) {
         delete row.__prevStatus;
         delete row.__prevOwner;
       }
-      if (row.leaseToken) claims.set(row.id, row.leaseToken);
-      if (audit) {
-        if (prevStatus === FlowStatus.Running) {
-          auditEntries.push({
-            eventType: 'flow.lease.expired',
-            metadata: {
-              executionId: row.id,
-              flowName: row.flowName,
-              workerId,
-              previousOwner: prevOwner,
-              step: row.currentStep,
-            },
-          });
-        }
+      if (prevStatus === FlowStatus.Running) {
         auditEntries.push({
-          eventType: 'flow.lease.claimed',
+          eventType: 'flow.lease.expired',
           metadata: {
             executionId: row.id,
             flowName: row.flowName,
             workerId,
+            previousOwner: prevOwner,
             step: row.currentStep,
           },
         });
       }
+      auditEntries.push({
+        eventType: 'flow.lease.claimed',
+        metadata: {
+          executionId: row.id,
+          flowName: row.flowName,
+          workerId,
+          step: row.currentStep,
+        },
+      });
     }
-    if (audit && auditEntries.length > 0) {
+    return admitClaims(rows, gen, async () => {
+      if (!audit || auditEntries.length === 0) return;
       if (audit.recordMany) {
         await audit.recordMany(auditEntries);
-      } else {
-        for (const entry of auditEntries) {
-          await audit.record(entry.eventType, entry.metadata);
-        }
+        return;
       }
-    }
+      for (const entry of auditEntries) {
+        await audit.record(entry.eventType, entry.metadata);
+      }
+    });
+  }
 
-    return rows;
+  /**
+   * Take over rows just claimed on the engine's own database, once their claim is audited.
+   * Until then they are `pendingClaims`; those a shutdown or a cancel released meanwhile are
+   * left out, and a failed audit leaves the leases to expire. `gen` is the shutdown count from
+   * before the claim.
+   */
+  async function admitClaims(
+    rows: FlowExecutionRow[],
+    gen: number,
+    writeAudit: () => Promise<void>,
+  ): Promise<FlowExecutionRow[]> {
+    for (const row of rows) {
+      if (row.leaseToken) pendingClaims.set(row.id, row.leaseToken);
+    }
+    const isPending = (row: FlowExecutionRow) =>
+      row.leaseToken !== null && pendingClaims.get(row.id) === row.leaseToken;
+    try {
+      await writeAudit();
+    } catch (error) {
+      for (const row of rows) dropCachedClaim(row.id, row.leaseToken ?? undefined);
+      throw error;
+    }
+    if (claimsSuspended || claimsPaused || gen !== claimGeneration) {
+      await Promise.all(
+        rows
+          .filter(isPending)
+          .map((row) => releaseUnstartedClaim(row.id, row.leaseToken ?? undefined)),
+      );
+      return [];
+    }
+    return rows.filter((row) => {
+      const token = row.leaseToken;
+      if (!token) return true;
+      if (!isPending(row)) return false;
+      pendingClaims.delete(row.id);
+      claims.set(row.id, token);
+      const cacheable = toCacheableFlowExecutionRow(row);
+      if (cacheable) setBounded(claimedRows, row.id, { token, row: cacheable });
+      return true;
+    });
   }
 
   /**
@@ -1589,6 +1697,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
   async function claimExecution(executionId: string): Promise<FlowExecutionRow | undefined> {
     if (claimsSuspended || claimsPaused) return undefined;
     if (skippedExecutionIds().includes(executionId)) return undefined;
+    const gen = claimGeneration;
     const leaseDurationInterval = `${leaseDurationMs} milliseconds`;
 
     const result = await db.execute<Record<string, unknown>>(sql`
@@ -1609,21 +1718,21 @@ export function createFlowEngine(config: FlowEngineConfig) {
 
     const rows = result as unknown as FlowExecutionRow[];
     const row = rows[0];
-    if (claimsSuspended || claimsPaused) {
+    if (claimsSuspended || claimsPaused || gen !== claimGeneration) {
       if (row) await releaseUnstartedClaim(row.id, row.leaseToken ?? undefined);
       return undefined;
     }
-    if (row?.leaseToken) claims.set(row.id, row.leaseToken);
-    if (row && audit) {
-      await audit.record('flow.lease.claimed', {
+    if (!row) return undefined;
+    const [admitted] = await admitClaims([row], gen, async () => {
+      await audit?.record('flow.lease.claimed', {
         executionId: row.id,
         flowName: row.flowName,
         workerId,
         step: row.currentStep,
         source: 'claimExecution',
       });
-    }
-    return row;
+    });
+    return admitted;
   }
 
   /**
@@ -1797,6 +1906,48 @@ export function createFlowEngine(config: FlowEngineConfig) {
     return rows[0]?.scheduledFor;
   }
 
+  /** The row cached for this claim, used once: only the step's own commit caches it again. */
+  function takeCachedRow(
+    executionId: string,
+    token: string | undefined,
+  ): CachedClaimedRow | undefined {
+    const cached = claimedRows.get(executionId);
+    if (!cached || cached.token !== token) return undefined;
+    claimedRows.delete(executionId);
+    return cached;
+  }
+
+  /**
+   * A cached row with who holds the execution now, read from its plane without the input, state
+   * and history (which only the holder of the claim writes). The ownership check before a step
+   * thus always sees the database: a cancel, a takeover or an expired lease stops the step.
+   * `undefined` when the row is gone or at another step: load it whole.
+   */
+  async function refreshClaimColumns(
+    store: PostgresJsDatabase,
+    row: FlowExecutionRow,
+  ): Promise<FlowExecutionRow | undefined> {
+    const [current] = await store
+      .select({
+        status: flowExecutionsTable.status,
+        currentStep: flowExecutionsTable.currentStep,
+        leaseOwner: flowExecutionsTable.leaseOwner,
+        leaseToken: flowExecutionsTable.leaseToken,
+        leaseExpiresAt: flowExecutionsTable.leaseExpiresAt,
+      })
+      .from(flowExecutionsTable)
+      .where(eq(flowExecutionsTable.id, row.id))
+      .limit(1);
+    if (!current || (current.currentStep ?? null) !== row.currentStep) return undefined;
+    return {
+      ...row,
+      status: current.status,
+      leaseOwner: current.leaseOwner,
+      leaseToken: current.leaseToken,
+      leaseExpiresAt: current.leaseExpiresAt,
+    };
+  }
+
   async function runClaimedStep(
     executionId: string,
     ctx: ExecutionContext,
@@ -1809,7 +1960,11 @@ export function createFlowEngine(config: FlowEngineConfig) {
       forgetClaim(executionId, token);
       throw new FlowStepAbandonedError(executionId, { workerId });
     }
-    const row = await loadRow(storeFor(executionId), executionId);
+    const store = storeFor(executionId);
+    const cached = takeCachedRow(executionId, token);
+    const row =
+      (cached && (await refreshClaimColumns(store, cached.row))) ??
+      (await loadRow(store, executionId));
     if (!row) {
       forgetClaim(executionId, token);
       throw new Error(`Flow execution "${executionId}" not found`);
@@ -1908,19 +2063,9 @@ export function createFlowEngine(config: FlowEngineConfig) {
       if (charged) {
         row.state = charged.state;
         if (charged.exhausted) {
-          const history = Array.isArray(row.stepHistory)
-            ? ([...row.stepHistory] as StepHistoryEntry[])
-            : [];
-          // The ledger cannot recover within this execution: no retries.
-          return handleStepFailure(
-            executionId,
-            row,
-            flow,
-            history,
-            storedHistory,
-            BUDGET_EXHAUSTED,
-            true,
-          );
+          // The ledger cannot recover within this execution: no retries. No step ran, so there
+          // is no history to add.
+          return handleStepFailure(executionId, row, flow, {}, BUDGET_EXHAUSTED, true);
         }
         await guardedUpdate(executionId, { state: charged.state });
       }
@@ -1972,9 +2117,11 @@ export function createFlowEngine(config: FlowEngineConfig) {
       }
     };
 
-    const scheduledFor = row.scheduleTickId
-      ? await tickTime(executionId, row.scheduleTickId)
-      : undefined;
+    const tick = cached?.tick ?? {
+      scheduledFor: row.scheduleTickId
+        ? await tickTime(executionId, row.scheduleTickId)
+        : undefined,
+    };
 
     // Per-step AbortController: aborted when the lease is lost (either
     // because another worker claimed the execution OR because cancel() flipped
@@ -2060,7 +2207,10 @@ export function createFlowEngine(config: FlowEngineConfig) {
           enforce: flow.fenceWrites === true,
         },
       },
-      ...(scheduledFor !== undefined ? { schedule: { scheduledFor } } : {}),
+      // A copy: the step may change the date, and later steps read the cached one.
+      ...(tick.scheduledFor !== undefined
+        ? { schedule: { scheduledFor: new Date(tick.scheduledFor) } }
+        : {}),
       auth: flowAuth,
       data: flowData,
       events: flowEvents,
@@ -2260,8 +2410,16 @@ export function createFlowEngine(config: FlowEngineConfig) {
 
     try {
       // Heartbeat remains active through parallel branches and commits.
+      const useSqlJsonb = supportsSqlJsonbOps(store);
+      const stateBefore = jsonSnapshot(row.state);
       const startedAt = new Date();
-      const result = await executeStep(step, flowCtx, row.input, row.state, stepDeps);
+      const result = await executeStep(
+        step,
+        flowCtx,
+        cloneStepInput(row.input),
+        row.state,
+        stepDeps,
+      );
       const completedAt = new Date();
       stepCodeDone = !result.parallelBranches;
 
@@ -2282,16 +2440,6 @@ export function createFlowEngine(config: FlowEngineConfig) {
       const historyEntry = buildHistoryEntry(currentStepName, result, startedAt, completedAt);
       const history = Array.isArray(row.stepHistory) ? (row.stepHistory as StepHistoryEntry[]) : [];
       history.push(historyEntry);
-      const stateKeys = allowedStateKeys(flow.state);
-      const { state: nextState, changed: stateChanged } = mergeExecutionStateTracked(
-        row.state,
-        result.data,
-        stateKeys,
-      );
-      // Only the columns the step changed: `state` is left out when the step did not change
-      // it (PostgreSQL then keeps its stored value as it is), the history when it added none.
-      const stateWrite = stateChanged ? { state: nextState } : {};
-
       if (audit) {
         await audit.record(`flow.step.${result.status}.${currentStepName}`, {
           executionId,
@@ -2302,14 +2450,15 @@ export function createFlowEngine(config: FlowEngineConfig) {
         });
       }
 
-      // Handle result
+      // Handle failure BEFORE serializing/updating state so a failing step that
+      // left unserializable values (e.g. BigInt) in ctx.state still enters retry
+      // handling cleanly instead of throwing during state serialization.
       if (result.status === StepStatus.Failed) {
         return handleStepFailure(
           executionId,
           row,
           flow,
-          history,
-          storedHistory,
+          historyWrite(history, storedHistory, useSqlJsonb),
           result.error,
           result.permanent,
           getOriginalError(result),
@@ -2317,12 +2466,35 @@ export function createFlowEngine(config: FlowEngineConfig) {
         );
       }
 
+      const stateKeys = allowedStateKeys(flow.state);
+      const nextState = mergeExecutionState(row.state, result.data, stateKeys);
+      const stateWrite = buildStateWrite(row.state, nextState, stateBefore, useSqlJsonb);
+
+      /** After a commit that keeps the claim: what the next step would read from the row. */
+      const cacheNextRow = (nextCurrentStep: string, written: StateWrite): void => {
+        if (token === undefined || claims.get(executionId) !== token) return;
+        setBounded(claimedRows, executionId, {
+          token,
+          tick,
+          row: {
+            ...row,
+            status: FlowStatus.Running,
+            state: written.stored(),
+            stepHistory: capStepHistory(history, stepHistoryLimit),
+            currentStep: nextCurrentStep,
+            retryCount: 0,
+            waitingForEvent: null,
+            wakeAt: null,
+          },
+        });
+      };
+
       // Wait step — pause the flow
       if (result.waitEvent) {
         await guardedUpdate(executionId, {
           status: FlowStatus.Waiting,
-          ...stateWrite,
-          ...historyWrite(history, storedHistory),
+          ...stateWrite.update,
+          ...historyWrite(history, storedHistory, useSqlJsonb),
           currentStep: currentStepName, // stay on current step until resumed
           waitingForEvent: result.waitEvent,
           waitKind: 'event',
@@ -2346,8 +2518,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
             executionId,
             row,
             flow,
-            history,
-            storedHistory,
+            historyWrite(history, storedHistory, useSqlJsonb),
             err instanceof Error ? err.message : String(err),
             false,
             err,
@@ -2357,8 +2528,8 @@ export function createFlowEngine(config: FlowEngineConfig) {
         const wakeAt = new Date((await databaseTime(storeFor(executionId))).getTime() + delayMs);
         await guardedUpdate(executionId, {
           status: FlowStatus.Waiting,
-          ...stateWrite,
-          ...historyWrite(history, storedHistory),
+          ...stateWrite.update,
+          ...historyWrite(history, storedHistory, useSqlJsonb),
           // `null` (not undefined) when the delay is the last step: the update must clear
           // the current step, or the delay would run again on every wake.
           currentStep: nextStep ?? null,
@@ -2391,7 +2562,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
       if (result.parallelBranches) {
         let parallelState = nextState;
         const branchSteps = result.parallelBranches
-          .map((branchName) => flow.steps.find((s) => s.name === branchName))
+          .map((branchName) => getStepByName(flow.steps, branchName))
           .filter((s): s is FlowStep => s != null);
 
         // The cancel may have been noticed while the audit above was written: start no branch.
@@ -2407,7 +2578,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
             const branchResult = await executeStep(
               branchStep,
               flowCtx,
-              row.input,
+              cloneStepInput(row.input),
               row.state,
               stepDeps,
             );
@@ -2431,11 +2602,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
           if (settled.status === 'fulfilled') {
             const { branchStep, branchResult, branchStart, branchEnd } = settled.value;
             history.push(buildHistoryEntry(branchStep.name, branchResult, branchStart, branchEnd));
-            parallelState = mergeExecutionState(
-              parallelState,
-              branchResult.data,
-              allowedStateKeys(flow.state),
-            );
+            parallelState = mergeExecutionState(parallelState, branchResult.data, stateKeys);
           }
         }
 
@@ -2461,8 +2628,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
             executionId,
             row,
             flow,
-            history,
-            storedHistory,
+            historyWrite(history, storedHistory, useSqlJsonb),
             'One or more parallel branches failed',
             false,
             originalError,
@@ -2472,32 +2638,35 @@ export function createFlowEngine(config: FlowEngineConfig) {
           );
         }
 
+        const parallelWrite = buildStateWrite(row.state, parallelState, stateBefore, useSqlJsonb);
         const nextStep = getNextStepName(flow.steps, currentStepName);
         if (!nextStep) {
           await completeFlow(executionId, row.flowName, {
-            ...(isDeepStrictEqual(parallelState, row.state) ? {} : { state: parallelState }),
-            ...historyWrite(history, storedHistory),
+            ...parallelWrite.update,
+            ...historyWrite(history, storedHistory, useSqlJsonb),
             retryCount: 0,
           });
           return { id: executionId, flowName: row.flowName, status: FlowStatus.Completed };
         }
         await guardedUpdate(executionId, {
-          ...(isDeepStrictEqual(parallelState, row.state) ? {} : { state: parallelState }),
-          ...historyWrite(history, storedHistory),
+          ...parallelWrite.update,
+          ...historyWrite(history, storedHistory, useSqlJsonb),
           currentStep: nextStep,
           retryCount: 0,
         });
+        cacheNextRow(nextStep, parallelWrite);
         return { id: executionId, flowName: row.flowName, status: FlowStatus.Running };
       }
 
       // Conditional step — jump to the chosen branch
       if (result.nextStep) {
         await guardedUpdate(executionId, {
-          ...stateWrite,
-          ...historyWrite(history, storedHistory),
+          ...stateWrite.update,
+          ...historyWrite(history, storedHistory, useSqlJsonb),
           currentStep: result.nextStep,
           retryCount: 0,
         });
+        cacheNextRow(result.nextStep, stateWrite);
         return { id: executionId, flowName: row.flowName, status: FlowStatus.Running };
       }
 
@@ -2505,18 +2674,19 @@ export function createFlowEngine(config: FlowEngineConfig) {
       const nextStep = getNextStepName(flow.steps, currentStepName);
       if (!nextStep) {
         await completeFlow(executionId, row.flowName, {
-          ...stateWrite,
-          ...historyWrite(history, storedHistory),
+          ...stateWrite.update,
+          ...historyWrite(history, storedHistory, useSqlJsonb),
         });
         return { id: executionId, flowName: row.flowName, status: FlowStatus.Completed };
       }
 
       await guardedUpdate(executionId, {
-        ...stateWrite,
-        ...historyWrite(history, storedHistory),
+        ...stateWrite.update,
+        ...historyWrite(history, storedHistory, useSqlJsonb),
         currentStep: nextStep,
         retryCount: 0,
       });
+      cacheNextRow(nextStep, stateWrite);
       return { id: executionId, flowName: row.flowName, status: FlowStatus.Running };
     } finally {
       heartbeatStopped = true;
@@ -2575,7 +2745,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
     // Advance past an event wait; a delay or retry wait already points at the step to run.
     // Set to created so claimNext picks it up.
     const nextStep = row.waitingForEvent
-      ? getNextStepName(flow.steps, row.currentStep ?? '')
+      ? (getNextStepName(flow.steps, row.currentStep ?? '') ?? null) // none left: it completes
       : row.currentStep;
 
     const resumed = await store
@@ -2642,7 +2812,18 @@ export function createFlowEngine(config: FlowEngineConfig) {
       );
     }
     const baseQuery = db
-      .select({ id: flowExecutionsTable.id, leaseToken: flowExecutionsTable.leaseToken })
+      .select({
+        id: flowExecutionsTable.id,
+        flowName: flowExecutionsTable.flowName,
+        currentStep: flowExecutionsTable.currentStep,
+        leaseToken: flowExecutionsTable.leaseToken,
+        waitKind: flowExecutionsTable.waitKind,
+        retryCount: flowExecutionsTable.retryCount,
+        correlationId: flowExecutionsTable.correlationId,
+        domain: flowExecutionsTable.domain,
+        definitionVersion: flowExecutionsTable.definitionVersion,
+        definitionDigest: flowExecutionsTable.definitionDigest,
+      })
       .from(flowExecutionsTable)
       .where(
         and(
@@ -2655,16 +2836,206 @@ export function createFlowEngine(config: FlowEngineConfig) {
       options?.limit !== undefined
         ? await baseQuery.limit(Math.max(1, Math.floor(options.limit)))
         : await baseQuery;
-    const resumed: string[] = [];
+    if (waiting.length === 0) return [];
+
+    interface WaitingBatchItem {
+      id: string;
+      leaseToken: string | null;
+      correlationId: string | null;
+    }
+    interface WaitingGroup {
+      nextStep: string | undefined;
+      retryCount: number;
+      isNullToken: boolean;
+      rows: WaitingBatchItem[];
+    }
+
+    const groups = new Map<string, WaitingGroup>();
+    /** The first execution whose definition this engine lacks: reported once the others resumed. */
+    let unresolved: { error: unknown } | undefined;
     for (const row of waiting) {
+      let flow: FlowDefinition;
       try {
-        await resumeOn(db, row.id, signal, row.leaseToken, scope);
-        resumed.push(row.id);
+        flow = resolveExecutionFlow(row.id, row.flowName, pinFromRow(row));
       } catch (error) {
-        if (!(error instanceof LeaseLostError)) throw error;
+        unresolved ??= { error };
+        continue;
+      }
+      const nextStep = getNextStepName(flow.steps, row.currentStep ?? '');
+      const nextRetryCount = row.waitKind === 'retry' ? row.retryCount : 0;
+      const isNullToken = row.leaseToken == null;
+      const key = `${nextStep ?? '\0NONE'}\0${nextRetryCount}\0${isNullToken ? 'null' : 'tok'}`;
+      let group = groups.get(key);
+      if (!group) {
+        group = { nextStep, retryCount: nextRetryCount, isNullToken, rows: [] };
+        groups.set(key, group);
+      }
+      group.rows.push({
+        id: row.id,
+        leaseToken: row.leaseToken,
+        correlationId: row.correlationId,
+      });
+    }
+
+    const RESUME_BATCH_SIZE = 500;
+    const WAKE_CONCURRENCY = 64;
+    const resumedIds: string[] = [];
+    let batchWhereSupportsReturning = true;
+
+    async function wakeChunk(
+      chunkResumed: Array<{ id: string; correlationId: string | null }>,
+    ): Promise<void> {
+      for (const item of chunkResumed) {
+        resumedIds.push(item.id);
+      }
+      if (!onFlowStepEnqueue || chunkResumed.length === 0) return;
+      for (let j = 0; j < chunkResumed.length; j += WAKE_CONCURRENCY) {
+        const wakeBatch = chunkResumed.slice(j, j + WAKE_CONCURRENCY);
+        await Promise.all(
+          wakeBatch.map((item) => maybeEnqueueFlowStep(item.id, item.correlationId)),
+        );
       }
     }
-    return resumed;
+
+    for (const group of groups.values()) {
+      for (let i = 0; i < group.rows.length; i += RESUME_BATCH_SIZE) {
+        const chunk = group.rows.slice(i, i + RESUME_BATCH_SIZE);
+        const chunkResumed: Array<{ id: string; correlationId: string | null }> = [];
+        const now = new Date();
+        const setPayload: FlowExecutionUpdate & { updatedAt: Date } = {
+          status: FlowStatus.Created,
+          currentStep: group.nextStep ?? null, // `undefined` would leave it on the wait step
+          retryCount: group.retryCount,
+          ...(signal !== undefined ? { state: signal } : {}),
+          waitingForEvent: null,
+          wakeAt: null,
+          leaseOwner: null,
+          leaseToken: null,
+          leaseExpiresAt: null,
+          waitKind: null,
+          updatedAt: now,
+        };
+
+        const runSingleUpdate = async (
+          item: WaitingBatchItem,
+          builder = db.update(flowExecutionsTable).set(setPayload),
+        ) => {
+          const singleQuery = builder.where(
+            and(
+              eq(flowExecutionsTable.id, item.id),
+              item.leaseToken
+                ? eq(flowExecutionsTable.leaseToken, item.leaseToken)
+                : isNull(flowExecutionsTable.leaseToken),
+              eq(flowExecutionsTable.status, FlowStatus.Waiting),
+              eq(flowExecutionsTable.waitingForEvent, eventType),
+              scope ? tenantPredicate(scope.tenantId) : undefined,
+            ),
+          );
+          if (typeof (singleQuery as { returning?: unknown }).returning === 'function') {
+            const updated = await singleQuery.returning({
+              id: flowExecutionsTable.id,
+              correlationId: flowExecutionsTable.correlationId,
+            });
+            for (const row of updated) {
+              chunkResumed.push({ id: row.id, correlationId: row.correlationId });
+            }
+          } else {
+            const result = await singleQuery;
+            if (getRowsAffected(result) > 0) {
+              chunkResumed.push({ id: item.id, correlationId: item.correlationId });
+            }
+          }
+        };
+
+        const setBuilder = db.update(flowExecutionsTable).set(setPayload);
+        const setSupportsReturning =
+          batchWhereSupportsReturning &&
+          typeof (setBuilder as { returning?: unknown }).returning === 'function';
+
+        try {
+          if (chunk.length === 1 && chunk[0]) {
+            await runSingleUpdate(chunk[0], setBuilder);
+          } else if (setSupportsReturning) {
+            const identityPredicate = group.isNullToken
+              ? and(
+                  inArray(
+                    flowExecutionsTable.id,
+                    chunk.map((item) => item.id),
+                  ),
+                  isNull(flowExecutionsTable.leaseToken),
+                )
+              : sql`(${flowExecutionsTable.id}, ${flowExecutionsTable.leaseToken}) IN (${sql.join(
+                  chunk.map((item) => sql`(${item.id}, ${item.leaseToken})`),
+                  sql`, `,
+                )})`;
+
+            const whereResult = setBuilder.where(
+              and(
+                identityPredicate,
+                eq(flowExecutionsTable.status, FlowStatus.Waiting),
+                eq(flowExecutionsTable.waitingForEvent, eventType),
+                scope ? tenantPredicate(scope.tenantId) : undefined,
+              ),
+            );
+
+            if (typeof (whereResult as { returning?: unknown })?.returning === 'function') {
+              const updated = await whereResult.returning({
+                id: flowExecutionsTable.id,
+                correlationId: flowExecutionsTable.correlationId,
+              });
+              for (const row of updated) {
+                chunkResumed.push({ id: row.id, correlationId: row.correlationId });
+              }
+            } else {
+              batchWhereSupportsReturning = false;
+              const isLazyQuery =
+                typeof (whereResult as { then?: unknown })?.then === 'function' &&
+                !(whereResult instanceof Promise);
+              if (isLazyQuery) {
+                // Lazy builder did not execute yet: run per-row guarded updates so
+                // partial updates are tracked accurately without dropping any row.
+                for (const item of chunk) {
+                  await runSingleUpdate(item);
+                }
+              } else {
+                // Eager builder already executed the batch update: if every candidate was
+                // updated we know the exact set; for a partial update without `.returning()`
+                // no subsequent SELECT can distinguish our rows from concurrent same-ms
+                // resumes or claims, so fail closed and let the DB poll loop recover them.
+                const result = await whereResult;
+                const affected = getRowsAffected(result);
+                if (affected >= chunk.length) {
+                  for (const item of chunk) {
+                    chunkResumed.push({ id: item.id, correlationId: item.correlationId });
+                  }
+                } else if (affected > 0) {
+                  throw new DataInternalError(
+                    'Could not determine which waiting flows were resumed',
+                    { eventType, candidates: chunk.length, affected },
+                  );
+                }
+              }
+            }
+          } else {
+            // Adapter lacks .returning(): fall back to individual guarded updates so concurrently
+            // cancelled/superseded executions are never falsely reported or awakened.
+            for (let j = 0; j < chunk.length; j++) {
+              const item = chunk[j];
+              if (!item) continue;
+              await runSingleUpdate(item, j === 0 ? setBuilder : undefined);
+            }
+          }
+        } finally {
+          // Per-row updates commit one by one: wake the rows already committed even
+          // when a later row in the chunk fails, then let the error propagate.
+          await wakeChunk(chunkResumed);
+        }
+      }
+    }
+
+    if (unresolved) throw unresolved.error;
+
+    return resumedIds;
   }
 
   /**
@@ -2991,7 +3362,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
       );
     if (getRowsAffected(cancelled) === 0)
       throw new FlowCancelledError(executionId, { reason: 'already_terminal' });
-    claims.delete(executionId);
+    dropLocalClaim(executionId);
 
     // Synchronously abort the step's AbortController if it is running in THIS
     // engine instance. In another process the step's own check notices within
@@ -3188,8 +3559,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
     executionId: string,
     row: FlowExecutionRow,
     flow: FlowDefinition,
-    history: StepHistoryEntry[],
-    storedHistory: number | undefined,
+    history: Pick<FlowExecutionUpdate, 'stepHistory'>,
     error?: string,
     permanent = false,
     originalError?: unknown,
@@ -3209,7 +3579,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
         (await databaseTime(storeFor(executionId))).getTime() + retryDelay(resolved, retryCount),
       );
       await guardedUpdate(executionId, {
-        ...historyWrite(history, storedHistory),
+        ...history,
         retryCount,
         lastError: error ?? null,
         status: FlowStatus.Waiting,
@@ -3239,7 +3609,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
 
     // Persist the final failed attempt and terminal disposition in one atomic UPDATE.
     await failFlow(executionId, row.flowName, error, row, originalError, details, {
-      ...historyWrite(history, storedHistory),
+      ...history,
       retryCount,
     });
     return { id: executionId, flowName: row.flowName, status: FlowStatus.Failed };
@@ -3464,6 +3834,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
 
   /** Drops this engine's local claim state for an execution it no longer owns. */
   function forgetClaim(executionId: string, leaseToken?: string): void {
+    dropCachedClaim(executionId, leaseToken);
     if (leaseToken && claims.get(executionId) !== leaseToken) return;
     claims.delete(executionId);
     claimedHints.delete(executionId);
@@ -3878,28 +4249,18 @@ function allowedStateKeys(stateSchema: unknown): ReadonlySet<string> | undefined
   return keys ?? undefined;
 }
 
+/**
+ * `currentState` with `stepData` merged onto it, or `currentState` itself when that changes
+ * nothing. Compares only the keys present in `stepData` instead of deep-comparing all unchanged
+ * keys in `currentState` (avoids O(K^2) diffing across K-step flows). When `allowedKeys` is
+ * provided from the flow's `state` schema, undeclared keys from `stepData` are omitted.
+ */
 function mergeExecutionState(
   currentState: unknown,
   stepData: unknown,
   allowedKeys?: ReadonlySet<string>,
 ): unknown {
-  return mergeExecutionStateTracked(currentState, stepData, allowedKeys).state;
-}
-
-/**
- * Merges `stepData` onto `currentState` while tracking whether anything actually changed,
- * comparing only the keys present in `stepData` instead of deep-comparing all unchanged keys
- * in `currentState` (avoids O(K^2) diffing across K-step flows). When `allowedKeys` is
- * provided from the flow's `state` schema, undeclared keys from `stepData` are omitted.
- */
-function mergeExecutionStateTracked(
-  currentState: unknown,
-  stepData: unknown,
-  allowedKeys?: ReadonlySet<string>,
-): { state: unknown; changed: boolean } {
-  if (stepData === undefined) {
-    return { state: currentState, changed: false };
-  }
+  if (stepData === undefined) return currentState;
 
   if (stepData && typeof stepData === 'object' && !Array.isArray(stepData)) {
     const patch = stepData as Record<string, unknown>;
@@ -3914,8 +4275,7 @@ function mergeExecutionStateTracked(
           next[key] = patch[key];
         }
       }
-      if (!next) return { state: currentState, changed: false };
-      return { state: next, changed: true };
+      return next ?? currentState;
     }
 
     if (allowedKeys) {
@@ -3927,12 +4287,11 @@ function mergeExecutionStateTracked(
         filtered[key] = patch[key];
         hasAny = true;
       }
-      if (!hasAny) return { state: currentState, changed: false };
-      return { state: filtered, changed: true };
+      return hasAny ? filtered : currentState;
     }
   }
 
-  return { state: stepData, changed: !isDeepStrictEqual(stepData, currentState) };
+  return isDeepStrictEqual(stepData, currentState) ? currentState : stepData;
 }
 
 /**
@@ -3959,6 +4318,152 @@ export function capStepHistory(history: StepHistoryEntry[], limit: number): Step
     kept.add(index);
   }
   return history.filter((_entry, index) => index >= tailStart || kept.has(index));
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Detect a Drizzle PostgreSQL database instance (as opposed to lightweight unit-test
+ * mock DBs that inspect plain JS arrays/objects passed into `.set(...)`).
+ */
+function supportsSqlJsonbOps(db: unknown): boolean {
+  if (!db || typeof db !== 'object') return false;
+  if (is(db, PgDatabase)) return true;
+  const candidate = db as { dialect?: unknown; session?: unknown };
+  return candidate.dialect !== undefined && candidate.session !== undefined;
+}
+
+/** `value` as JSON text; `null` when it has none (`undefined`) or cannot be written (a BigInt). */
+function jsonSnapshot(value: unknown): string | null {
+  try {
+    return JSON.stringify(value) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function fromJson(snapshot: string | null): unknown {
+  return snapshot === null ? null : JSON.parse(snapshot);
+}
+
+interface StateWrite {
+  /** The `state` part of the step's update; empty when the step changed nothing. */
+  update: Pick<FlowExecutionUpdate, 'state'>;
+  /** The state as the row then stores it, which is what the next step reads. */
+  stored: () => unknown;
+}
+
+/**
+ * How a step's state is stored: not at all when it is unchanged, the changed keys alone (jsonb
+ * `||`) when both states are objects, else in full. `before` is the JSON of `current` from before
+ * the step ran: a step that changed `ctx.state` in place gets the full write, since neither its
+ * output nor the changed keys show what it did.
+ */
+function buildStateWrite(
+  current: unknown,
+  next: unknown,
+  before: string | null,
+  useSqlJsonb: boolean,
+): StateWrite {
+  const mutated = jsonSnapshot(current) !== before;
+  if (!mutated && next === current) return { update: {}, stored: () => fromJson(before) };
+  if (!mutated && useSqlJsonb && isPlainObject(current) && isPlainObject(next)) {
+    const changed = Object.entries(next).filter(
+      ([key, value]) => !Object.hasOwn(current, key) || current[key] !== value,
+    );
+    const patchJson = JSON.stringify(Object.fromEntries(changed));
+    const patch = JSON.parse(patchJson) as Record<string, unknown>;
+    // A key without a JSON value (`undefined`) is removed by a full write, which `||` cannot do.
+    if (Object.keys(patch).length === changed.length) {
+      return {
+        update: {
+          state: sql`(CASE WHEN jsonb_typeof(${flowExecutionsTable.state}) = 'object' THEN ${flowExecutionsTable.state} ELSE '{}'::jsonb END) || ${patchJson}::jsonb`,
+        },
+        stored: () => ({ ...(fromJson(before) as Record<string, unknown>), ...patch }),
+      };
+    }
+  }
+  return { update: { state: next }, stored: () => fromJson(jsonSnapshot(next)) };
+}
+
+/**
+ * Give each step its own copy of trigger input so nested mutations to `input`
+ * inside one step never leak into later cached steps (matching per-step DB reads).
+ */
+function cloneStepInput(value: unknown): unknown {
+  return value === null || typeof value !== 'object' ? value : structuredClone(value);
+}
+
+function toNullableDate(value: unknown): Date | null {
+  if (value == null) return null;
+  if (value instanceof Date) return value;
+  if (typeof value === 'string' || typeof value === 'number') {
+    const parsed = new Date(value);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  }
+  return null;
+}
+
+/**
+ * The row a raw `claimNext` / `claimExecution` statement returned (snake_case columns beside a few
+ * camelCase aliases) as a `FlowExecutionRow` to run the first step from. `null` when a column is
+ * missing or not as the driver decodes it, so the engine loads the row instead.
+ * Its JSON values are copies: the claimed row goes to the caller, who may change it.
+ */
+function toCacheableFlowExecutionRow(raw: unknown): FlowExecutionRow | null {
+  if (!isPlainObject(raw)) return null;
+  const read = (camel: string, snake: string): unknown => (camel in raw ? raw[camel] : raw[snake]);
+  const text = (value: unknown): string | null => (typeof value === 'string' ? value : null);
+  const { id, status, actor, input, state } = raw;
+  const flowName = read('flowName', 'flow_name');
+  const stepHistory = read('stepHistory', 'step_history');
+  const authSnapshotJson = read('authSnapshotJson', 'auth_snapshot_json');
+  const retryCount = read('retryCount', 'retry_count');
+  if (
+    typeof id !== 'string' ||
+    typeof flowName !== 'string' ||
+    typeof status !== 'string' ||
+    typeof actor !== 'string' ||
+    input === undefined ||
+    authSnapshotJson === undefined ||
+    !Array.isArray(stepHistory)
+  ) {
+    return null;
+  }
+  return {
+    id,
+    flowName,
+    domain: text(raw.domain) ?? '',
+    status,
+    input: cloneStepInput(input),
+    state: cloneStepInput(state ?? null),
+    currentStep: text(read('currentStep', 'current_step')),
+    stepHistory: structuredClone(stepHistory),
+    retryCount: typeof retryCount === 'number' ? retryCount : 0,
+    lastError: text(read('lastError', 'last_error')),
+    waitingForEvent: text(read('waitingForEvent', 'waiting_for_event')),
+    wakeAt: toNullableDate(read('wakeAt', 'wake_at')),
+    actor,
+    tenantId: text(read('tenantId', 'tenant_id')),
+    authSnapshotJson: cloneStepInput(authSnapshotJson),
+    correlationId: text(read('correlationId', 'correlation_id')),
+    traceparent: text(raw.traceparent),
+    triggerEventId: text(read('triggerEventId', 'trigger_event_id')),
+    scheduleTickId: text(read('scheduleTickId', 'schedule_tick_id')),
+    createdAt: toNullableDate(read('createdAt', 'created_at')) ?? new Date(),
+    updatedAt: toNullableDate(read('updatedAt', 'updated_at')) ?? new Date(),
+    completedAt: toNullableDate(read('completedAt', 'completed_at')),
+    leaseOwner: text(read('leaseOwner', 'lease_owner')),
+    leaseToken: text(read('leaseToken', 'lease_token')),
+    waitKind: text(read('waitKind', 'wait_kind')),
+    leaseExpiresAt: toNullableDate(read('leaseExpiresAt', 'lease_expires_at')),
+    definitionVersion: text(read('definitionVersion', 'definition_version')),
+    definitionDigest: text(read('definitionDigest', 'definition_digest')),
+  };
 }
 
 /**

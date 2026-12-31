@@ -20,6 +20,7 @@ class OpenAITTSProvider implements TTSProvider {
   readonly #baseURL: string | undefined;
   readonly #clientFactory: ReturnType<typeof resolveOpenAIClientFactory>;
   #characters = 0;
+  readonly usageIsCumulative = true;
   #client: OpenAIAudioClientLike | undefined;
 
   constructor(

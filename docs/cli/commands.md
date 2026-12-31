@@ -360,8 +360,8 @@ Re-dispatch an outbox event to the queue.
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `--from <date>` | `string` | — | Bulk replay: re-dispatch up to 100 dispatched events from ISO date |
-| `--consumer <id>` | `string` | — | Clear idempotency for this consumer before replay (single event or bulk `--from`) |
+| `--from <date>` | `string` | — | Bulk replay: re-dispatch up to 100 dispatched events from ISO date (batches queue publishes via `publishMany` when `--consumer` is omitted) |
+| `--consumer <id>` | `string` | — | Clear idempotency for this consumer before replay (single event or bulk `--from`; in bulk mode, clears idempotency and publishes sequentially per event so a mid-replay publish failure preserves idempotency for unattempted rows) |
 
 ---
 
@@ -460,6 +460,8 @@ plumbus doctor [options]
 |--------|------|---------|-------------|
 | `--json` | `boolean` | `false` | Output in JSON format |
 
+`plumbus doctor` loads app configuration and discovers app resources once per invocation, sharing the resolved config and discovered resources across all diagnostic checks.
+
 Checks performed:
 - Node.js version (22.12+ on 22.x, 24.x, or 26+)
 - `@plumbus/core` installed
@@ -468,6 +470,7 @@ Checks performed:
 - `package.json` exists and valid
 - `app.config.ts` exists
 - PostgreSQL reachable
+- `postgresql-extensions` (only when entities declare trigram indexes: warns when an extension they need, such as `pg_trgm`, is not installed)
 - Redis reachable
 - App directory structure
 - Generated agent wiring freshness (warns when generated Copilot, Cursor, `AGENTS.md`, or `CLAUDE.md` files predate the current template version)
@@ -603,9 +606,11 @@ plumbus ui generate [options]
 | `--include-jsdoc` | `boolean` | `false` | Emit JSDoc comments in generated modules |
 | `--split-locale-bundles` | `boolean` | `false` | Emit per-locale message bundles under `i18n/locales/` (default: single `i18n/messages.ts`) |
 | `--server-locale-cookie` | `boolean` | `false` | Resolve locale from the `plumbus-ui-locale` cookie in `i18n/request.ts` (dynamic rendering; not compatible with `output: 'export'`) |
+| `--lazy-locales` | `boolean` | `false` | Bundle only the default locale with the client and load another when it is shown (implies `--split-locale-bundles`). A layout that passes a non-default `initialLocale` must also pass `initialMessages` |
 | `--server-messages` | `boolean` | `false` | Keep message catalogs out of the browser bundle: the root layout passes the active locale's catalog as `initialMessages`; other locales load when the reader switches (implies `--split-locale-bundles`). Core 0.8.5+ with `@plumbus/ui` 0.9.1+; core 0.9.0-beta.13+ with `@plumbus/ui` 0.10.0-beta.5+ on the beta line |
 | `--split-client` | `boolean` | `false` | One module per endpoint (`lib/client/*.ts`) and per hook (`hooks/generated/*.ts`) behind the same `lib/client.ts` / `hooks/hooks.ts` imports; the folders are marked side-effect free, so a page bundles only what it calls. Core 0.8.5+ with `@plumbus/ui` 0.9.1+; core 0.9.0-beta.13+ with `@plumbus/ui` 0.10.0-beta.5+ on the beta line |
-| `--dedupe-queries` | `boolean` | `false` | Concurrent identical `kind: 'query'` calls (both GET and POST-with-body) share one request; each caller gets its own copy. Sharing is partitioned by the caller's credentials (the bearer `Authorization` header, or the session's CSRF token from `loadSession()`), and a change of credentials drops every running request from the share, so a call made after an account switch never receives a response sent as the previous account. Calls with an `AbortSignal` share via ref-counted cancellation (aborting one caller rejects only that caller; the underlying fetch aborts only when every caller aborts), and only mutations (`action` / `job`, uploads included, or flow starts) clear in-flight shared queries, when they are sent and again once their answer was read, refused or lost, so later reads go to the server. Core 0.8.5+ with `@plumbus/ui` 0.9.1+; core 0.9.0-beta.13+ with `@plumbus/ui` 0.10.0-beta.5+ on the beta line (`AbortSignal` sharing from `0.10.0-beta.10+`, POST `kind: 'query'` sharing from `0.10.0-beta.11+`) |
+| `--dedupe-queries` | `boolean` | `false` | Concurrent identical `kind: 'query'` calls (both GET and POST-with-body) share one request in the browser (never during server rendering); each caller gets its own copy. Sharing is partitioned by the caller's credentials (the bearer `Authorization` header, or the session's CSRF token from `loadSession()`), and a change of credentials drops every running request from the share, so a call made after an account switch never receives a response sent as the previous account. Calls with an `AbortSignal` share via ref-counted cancellation (aborting one caller rejects only that caller; the underlying fetch aborts only when every caller aborts), and only mutations (`action` / `job`, uploads included, or flow starts) clear in-flight shared queries, when they are sent and again once their answer was read, refused or lost, so later reads go to the server. Core 0.8.5+ with `@plumbus/ui` 0.9.1+; core 0.9.0-beta.13+ with `@plumbus/ui` 0.10.0-beta.5+ on the beta line (`AbortSignal` sharing from `0.10.0-beta.10+`, POST `kind: 'query'` sharing from `0.10.0-beta.11+`) |
+| `--query-cache-ttl <ms>` | `number` | `0` | Opt-in browser-only cache (ms, non-negative integer) for successful `kind: 'query'` answers, GET and POST alike (at most 256 entries, least recently used dropped first; copied when stored and read; kept per credentials like `--dedupe-queries`). Cleared by every mutation, flow start and change of credentials and by `clearQueryCache()`; an answer requested before or during a change is never kept. Not used during server rendering |
 | `--skip-locale-parity` | `boolean` | `false` | Skip translation coverage check before generating i18n (warns and continues; not recommended for CI) |
 | `--json` | `boolean` | `false` | Output in JSON format |
 
@@ -932,6 +937,10 @@ For `migrate apply`, the preflight detects when a pending migration would `CREAT
 If you see a drift error, you have two options:
 1. **Run `plumbus migrate reconcile`** if the live database already matches the current Plumbus schema and you only need to adopt the existing migration history.
 2. **Fix or drop the conflicting tables** and then re-run `plumbus migrate apply` or `plumbus migrate push`.
+
+**PostgreSQL extensions (`pg_trgm`):**
+
+When an entity declares a trigram index (`gin_trgm_ops` or `gist_trgm_ops`), `plumbus migrate generate` prepends `CREATE EXTENSION IF NOT EXISTS "pg_trgm";` (with a statement breakpoint) to migrations creating that index, and `plumbus migrate push` creates the extension before such an index (core 0.9.0-beta.36+). On managed PostgreSQL instances where the migration role lacks privileges to create extensions, pre-install `pg_trgm` with a privileged role and ensure its schema is on `search_path`.
 
 **Concurrent runs:**
 

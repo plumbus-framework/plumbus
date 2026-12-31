@@ -201,20 +201,18 @@ sequenceDiagram
   alt access denied
     R-->>C: 403 forbidden
   end
-  R->>R: merge path params + body/query, Zod parse
-  alt validation failed
-    R-->>C: 400 validation_failed
-  end
+  R->>R: merge path params + body/query
   alt test intent requested
+    R->>R: Zod parse (400 validation_failed on error)
     R->>R: validate-only or safe-reply fixture
     R-->>C: 200 test envelope (no handler)
   else idempotency key sent (or required)
-    R->>E: executeIdempotent: claim / replay / wait
-    R->>E: executeCapability (first claim only)
-    R-->>C: 200 success envelope or error
+    R->>E: executeIdempotent: Zod parse → claim / replay / wait
+    R->>E: executeCapability (first claim only; invalid input records failure audit)
+    R-->>C: 200 success envelope or mapped error (400 validation_failed on invalid input)
   else normal path
-    R->>E: executeCapability
-    R-->>C: 200 { ok, data } or mapped error
+    R->>E: executeCapability (Zod parse → handler → audit)
+    R-->>C: 200 { ok, data } or mapped error (400 validation_failed on invalid input)
   end
 ```
 
@@ -224,7 +222,7 @@ Key points:
 - **Scopes before access** — OAuth-style scope checks run before `evaluateAccess` (roles, tenant).
 - **Test intent short-circuits** — when `X-Plumbus-Intent: test` is present and the endpoint supports it, the handler never runs.
 - **Idempotency wraps execution** — keyed requests run through core `executeIdempotent` (shared with MCP and `ctx.capabilities.invoke`); a key demands an identifiable principal: on a route that requires a key, anonymous callers get `401` before the store is consulted; where the key is optional, an anonymous caller's key is ignored and the call runs normally. A `required: false` route ignores keys entirely unless the capability declares an `idempotency` policy. See [Idempotency](../core-concepts/idempotency.md).
-- **Same handler** — live requests always reach `executeCapability` with a fresh `ExecutionContext`.
+- **Same handler and validation pipeline** — live partner API routes delegate input validation to `executeCapability` / `executeIdempotent` with a fresh `ExecutionContext`, so transforming schemas run once and malformed live requests follow the standard core execution pipeline (including recording a `failure` audit row, matching MCP and in-process calls).
 
 Full details: [exposure-model](./exposure-model.md) (auth, idempotency), [test-intent](./test-intent.md), [structure-policy](./structure-policy.md) (tenant routing).
 

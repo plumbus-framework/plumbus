@@ -28,8 +28,8 @@ import {
 import { createDeferredFlowService } from './deferred-flow-service.js';
 import {
   CapabilityOutputValidationError,
-  resolveTransactionRunOptions,
   isTransactional,
+  resolveTransactionRunOptions,
   shouldUseTransactionalOutbox,
 } from './transactional-outbox.js';
 
@@ -44,6 +44,35 @@ export interface ExecutionFailure {
 }
 
 export type CapabilityResult<T = unknown> = ExecutionResult<T> | ExecutionFailure;
+
+/** Validated input handed from runIdempotent to executeCapability, with optional boundary verification. */
+type InputValidation =
+  | { status: 'valid'; capability: unknown; input: unknown; verify?: () => void }
+  | { status: 'invalid'; capability: unknown; issues: z.core.$ZodIssue[] };
+
+const inputValidations = new WeakMap<ExecuteCapabilityOptions, InputValidation>();
+
+/**
+ * @internal Pass a detached value, validation failure or boundary check from runIdempotent.
+ * Only the intended capability can consume it, once. Access is always checked first.
+ */
+export function attachInputValidation<T extends ExecuteCapabilityOptions>(
+  options: T,
+  entry: InputValidation,
+): T {
+  inputValidations.set(options, entry);
+  return options;
+}
+
+function consumeInputValidation(
+  options: ExecuteCapabilityOptions | undefined,
+  capability: unknown,
+): InputValidation | undefined {
+  if (options === undefined) return undefined;
+  const entry = inputValidations.get(options);
+  inputValidations.delete(options);
+  return entry?.capability === capability ? entry : undefined;
+}
 
 /** Options for one `executeCapability` call. */
 export interface ExecuteCapabilityOptions {
@@ -371,27 +400,33 @@ async function runCapabilityBody<TInput extends z.ZodTypeAny, TOutput extends z.
   if (!access.success) return access;
 
   // Parse only after static access has been granted. Input-aware hooks receive parsed input.
-  const inputResult = safeParseBounded(capability.input, rawInput);
-  if (!inputResult.success) {
+  // runIdempotent already validated before claiming the key. When the parsed value
+  // cannot be detached, checked.verify re-checks its payload hash right before the handler runs.
+  let checked = consumeInputValidation(options, capability);
+  if (checked === undefined) {
+    const result = safeParseBounded(capability.input, rawInput);
+    checked = result.success
+      ? { status: 'valid', capability, input: result.data }
+      : { status: 'invalid', capability, issues: result.error.issues };
+  }
+  if (checked.status === 'invalid') {
     const error = ctx.errors.validation('Invalid input', {
       capability: canonicalName,
-      issues: inputResult.error.issues,
+      issues: checked.issues,
       // The first failing field, as the wire exposes it (SAFE_ERROR_METADATA_KEYS carries
       // 'field' and 'reason'): the caller marks the input and moves on instead of receiving a
       // bare 'Invalid input' it cannot map anywhere. Custom messages ride
       // along in `reason` when a check set one.
-      field: zodIssueField(
-        inputResult.error.issues as unknown as readonly { path: PropertyKey[] }[],
-      ),
+      field: zodIssueField(checked.issues as unknown as readonly { path: PropertyKey[] }[]),
       reason: zodIssueReason(
-        inputResult.error.issues as unknown as readonly { params?: { reason?: string } }[],
+        checked.issues as unknown as readonly { params?: { reason?: string } }[],
       ),
     });
     await recordAudit(ctx, capability, canonicalName, 'failure', { error });
     return { success: false, error };
   }
 
-  const input = inputResult.data as z.infer<TInput>;
+  const input = checked.input as z.infer<TInput>;
 
   // 2. Run input-aware authorization hook when present (static access was already checked above)
   if (capability.authorize) {
@@ -440,6 +475,11 @@ async function runCapabilityBody<TInput extends z.ZodTypeAny, TOutput extends z.
 
   const anyCap = capability as unknown as CapabilityContract<z.ZodTypeAny, z.ZodTypeAny>;
 
+  const inputAtHandler = (): unknown => {
+    checked.verify?.();
+    return checked.input;
+  };
+
   const useTransactional = shouldUseTransactionalOutbox(anyCap, ctx);
   const existingScope = ctx.__runtime?.transactionScope;
   const withTransaction = ctx.__runtime?.withTransaction;
@@ -475,7 +515,7 @@ async function runCapabilityBody<TInput extends z.ZodTypeAny, TOutput extends z.
       validatedOutput = (await runHandlerWithOutputValidation(
         anyCap,
         handlerCtx,
-        input,
+        inputAtHandler(),
       )) as z.infer<TOutput>;
       if (options?.beforeCommit) {
         // The caller may write later, so a required record opens its transaction.
@@ -494,7 +534,7 @@ async function runCapabilityBody<TInput extends z.ZodTypeAny, TOutput extends z.
             if (options?.requireTransaction) refuseWithoutTransaction();
           }
           const handlerCtx = buildHandlerContext(ctx, anyCap, invocationRuntime, scope);
-          const output = await runHandlerWithOutputValidation(anyCap, handlerCtx, input);
+          const output = await runHandlerWithOutputValidation(anyCap, handlerCtx, inputAtHandler());
           throwIfAbandoned();
           if (scope.rollbackOnly) throw scope.rollbackOnly.reason;
           // The success row commits with the work it records, on the transaction's connection:
@@ -525,7 +565,7 @@ async function runCapabilityBody<TInput extends z.ZodTypeAny, TOutput extends z.
       validatedOutput = (await runHandlerWithOutputValidation(
         anyCap,
         handlerCtx,
-        input,
+        inputAtHandler(),
       )) as z.infer<TOutput>;
     }
   } catch (err) {

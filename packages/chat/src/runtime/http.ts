@@ -866,7 +866,9 @@ async function handleConfirm(
   const pendingRow: ChatPendingActionV2 = peek.pending;
   const kind = pendingRow.capabilityName.startsWith('flow__') ? 'flow' : 'capability';
 
-  const binding = await resolveToolBinding(ctx, kind, pendingRow.capabilityName);
+  const binding = await resolveToolBinding(ctx, kind, pendingRow.capabilityName, {
+    bypassCache: true,
+  });
   if (!binding.ok) {
     reply
       .status(409)

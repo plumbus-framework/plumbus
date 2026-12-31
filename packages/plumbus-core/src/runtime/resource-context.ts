@@ -3,16 +3,19 @@
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import { PromptRegistry } from '../ai/prompt-registry.js';
 import type { RouteGeneratorConfig } from '../api/route-generator.js';
+import type { AuthAdapter } from '../auth/index.js';
+import type { DiscoveredResources } from '../cli/discover.js';
 import { closeDatabaseConnection, resolveDatabaseConnection } from '../data/connection.js';
-import type { EntityDefinition } from '../types/entity.js';
-import { collectMaskedFieldsFromEntities } from '../data/mask-fields.js';
 import { resolveEncryptionKey } from '../data/field-encryption.js';
+import { collectMaskedFieldsFromEntities } from '../data/mask-fields.js';
 import { readCeilingPolicyFromConfig } from '../data/read-ceiling.js';
 import { EntityRegistry } from '../data/registry.js';
+import type { EventQueue } from '../events/queue.js';
 import { EventRegistry } from '../events/registry.js';
-import { CapabilityRegistry } from '../execution/capability-registry.js';
 import { buildCapabilityRuntimeDeps } from '../execution/capability-invocation.js';
+import { CapabilityRegistry } from '../execution/capability-registry.js';
 import { wireContextDependencies } from '../execution/context-deps.js';
+import type { ContextDependencies } from '../execution/context-factory.js';
 import {
   createInvocationEmitScope,
   resolveInvocationCausationId,
@@ -20,21 +23,17 @@ import {
 import { createFlowEngine } from '../flows/engine.js';
 import { createFlowService } from '../flows/flow-service.js';
 import { FlowRegistry } from '../flows/registry.js';
-import { createTranslationService, TranslationRegistry } from '../translations/index.js';
+import type { IdempotencyStore } from '../idempotency/index.js';
 import { createStructuredLogger } from '../observability/metrics.js';
-import type { PlumbusConfig } from '../types/config.js';
-import type { AuthContext } from '../types/security.js';
-import type { ContextDependencies } from '../execution/context-factory.js';
 import { buildWorkerAiService } from '../runtime/bootstrap.js';
 import { resolveRuntimeQueues } from '../runtime/queue-factory.js';
-import type { EventQueue } from '../events/queue.js';
-
-import type { DiscoveredResources } from '../cli/discover.js';
+import { createTranslationService, TranslationRegistry } from '../translations/index.js';
+import type { PlumbusConfig } from '../types/config.js';
+import type { EntityDefinition } from '../types/entity.js';
+import type { AuthContext } from '../types/security.js';
 import type { ServerExtensions } from './bootstrap.js';
 import { resolveIdempotencyStoreExtension } from './idempotency-store-extension.js';
 import { resolveAISpendLimiterExtension } from './spend-limiter-extension.js';
-import type { IdempotencyStore } from '../idempotency/index.js';
-import type { AuthAdapter } from '../auth/index.js';
 export interface ResourceContext {
   config: PlumbusConfig;
   db: PostgresJsDatabase;
@@ -93,6 +92,9 @@ export async function buildResourceContext(options: {
       ...resources.entities,
       ...(options.securityEntities ?? []),
     ]);
+    const maskKeySet: ReadonlySet<string> | undefined =
+      maskKeys.length > 0 ? new Set(maskKeys) : undefined;
+    const capRuntime = buildCapabilityRuntimeDeps(capabilities);
     const encryptionKey = resolveEncryptionKey();
 
     const aiService = buildWorkerAiService({
@@ -104,6 +106,7 @@ export async function buildResourceContext(options: {
       decisions: extensions.decisions,
       onAICostRecorded: extensions.onAICostRecorded,
       resolveAiOverrides: extensions.resolveAiOverrides,
+      aiOverridesCacheTtlMs: extensions.aiOverridesCacheTtlMs,
       enableStrictStructuredOutputs: extensions.enableStrictStructuredOutputs,
       spendLimiter: resolveAISpendLimiterExtension(extensions.aiSpendLimiter, db),
     });
@@ -140,7 +143,7 @@ export async function buildResourceContext(options: {
           component,
           tenantId: auth.tenantId,
           actorId: auth.userId,
-          maskKeys,
+          maskKeys: maskKeySet,
         });
         return wireContextDependencies(
           {
@@ -163,7 +166,7 @@ export async function buildResourceContext(options: {
             translations: createTranslationService(translationRegistry, locale),
             invocationEmitScope,
             ...(idempotencyStore ? { idempotencyStore } : {}),
-            ...buildCapabilityRuntimeDeps(capabilities),
+            ...capRuntime,
           },
         );
       },

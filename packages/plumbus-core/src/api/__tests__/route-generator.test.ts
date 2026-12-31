@@ -1588,6 +1588,169 @@ describe('GET query param coercion', () => {
     // NaN stays as string "notanumber", Zod rejects it
     expect(reply.status).toHaveBeenCalledWith(400);
   });
+
+  it('coerces default/nullable/refined query fields and rejects invalid booleans', async () => {
+    const app = makeMockApp();
+    const config = makeMockConfig();
+    const handlerSpy = vi.fn().mockResolvedValue({ ok: true });
+    const cap = makeCapability({
+      kind: 'query',
+      name: 'filteredSearch',
+      input: z
+        .object({
+          page: z.number().int().default(1),
+          count: z.number().nullable().optional(),
+          includeArchived: z.boolean().default(false),
+        })
+        .refine((v) => v.page >= 1),
+      output: z.object({ ok: z.boolean() }),
+      handler: handlerSpy,
+    });
+
+    registerCapabilityRoute(app as any, cap, config);
+    const registeredHandler = app.get.mock.calls[0]?.at(-1);
+
+    const okReply = makeMockReply();
+    await registeredHandler(
+      makeMockRequest({ page: '3', count: '10', includeArchived: 'true' }),
+      okReply,
+    );
+    expect(okReply.status).toHaveBeenCalledWith(200);
+    expect(handlerSpy).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ page: 3, count: 10, includeArchived: true }),
+    );
+
+    const badBoolReply = makeMockReply();
+    await registeredHandler(makeMockRequest({ includeArchived: 'maybe' }), badBoolReply);
+    expect(badBoolReply.status).toHaveBeenCalledWith(400);
+  });
+
+  it.each([
+    {
+      name: 'fields behind z.preprocess',
+      input: z.object({
+        page: z.preprocess((v) => v, z.number()),
+        archived: z.preprocess((v) => v, z.boolean()).optional(),
+      }),
+      query: { page: '3', archived: 'false' },
+      expected: { page: 3, archived: false },
+    },
+    {
+      name: 'an object behind z.preprocess',
+      input: z.preprocess((v) => v, z.object({ page: z.number(), archived: z.boolean() })),
+      query: { page: '3', archived: 'true' },
+      expected: { page: 3, archived: true },
+    },
+    {
+      name: 'a number that is transformed',
+      input: z.object({ page: z.number().transform((n) => n * 2) }),
+      query: { page: '3' },
+      expected: { page: 6 },
+    },
+    {
+      name: 'a step that converts the string itself, next to a plain number',
+      input: z.preprocess(
+        (v) => ({ ...(v as object), on: (v as { on: unknown }).on === 'true' }),
+        z.object({ on: z.boolean(), page: z.number() }),
+      ),
+      query: { on: 'true', page: '3' },
+      expected: { on: true, page: 3 },
+    },
+    {
+      name: 'a field that converts the string itself',
+      input: z.object({ on: z.preprocess((v) => v === 'true', z.boolean()) }),
+      query: { on: 'true' },
+      expected: { on: true },
+    },
+  ])('converts query strings only where the schema refuses them: $name', async (entry) => {
+    const app = makeMockApp();
+    const handlerSpy = vi.fn().mockResolvedValue({ ok: true });
+    const cap = makeCapability({
+      kind: 'query',
+      name: 'piped',
+      input: entry.input,
+      output: z.object({ ok: z.boolean() }),
+      handler: handlerSpy,
+    });
+    registerCapabilityRoute(app as any, cap, makeMockConfig());
+    const reply = makeMockReply();
+    await app.get.mock.calls[0]?.at(-1)(makeMockRequest(entry.query), reply);
+    expect(reply.status).toHaveBeenCalledWith(200);
+    expect(handlerSpy).toHaveBeenCalledWith(expect.anything(), entry.expected);
+  });
+
+  it('copies null-prototype request.query into a plain object on no-coercion GET routes', async () => {
+    const app = makeMockApp();
+    const config = makeMockConfig();
+    const handlerSpy = vi.fn().mockResolvedValue({ ok: true });
+    const cap = makeCapability({
+      kind: 'query',
+      name: 'plainQueryPreprocess',
+      input: z.preprocess(
+        (value) => {
+          if (!(value instanceof Object)) return null;
+          const record = value as Record<string, unknown>;
+          record.id = `${String(record.id)}-normalized`;
+          record.injected = 'yes';
+          return record;
+        },
+        z.object({
+          id: z.string(),
+          injected: z.string(),
+        }),
+      ),
+      output: z.object({ ok: z.boolean() }),
+      handler: handlerSpy,
+    });
+
+    registerCapabilityRoute(app as any, cap, config);
+    const registeredHandler = app.get.mock.calls[0]?.at(-1);
+
+    const nullProtoQuery = Object.assign(Object.create(null), { id: 'abc' }) as Record<
+      string,
+      string
+    >;
+    const reply = makeMockReply();
+    await registeredHandler(makeMockRequest(nullProtoQuery), reply);
+
+    expect(reply.status).toHaveBeenCalledWith(200);
+    expect(handlerSpy).toHaveBeenCalledWith(expect.anything(), {
+      id: 'abc-normalized',
+      injected: 'yes',
+    });
+    expect(Object.getPrototypeOf(nullProtoQuery)).toBeNull();
+    expect(nullProtoQuery.id).toBe('abc');
+    expect('injected' in nullProtoQuery).toBe(false);
+  });
+
+  it('coerces a null-prototype request.query without changing it', async () => {
+    const app = makeMockApp();
+    const config = makeMockConfig();
+    const handlerSpy = vi.fn().mockResolvedValue({ ok: true });
+    const cap = makeCapability({
+      kind: 'query',
+      name: 'coercedQueryCopy',
+      input: z.object({ id: z.string(), limit: z.number().optional() }),
+      output: z.object({ ok: z.boolean() }),
+      handler: handlerSpy,
+    });
+
+    registerCapabilityRoute(app as any, cap, config);
+    const registeredHandler = app.get.mock.calls[0]?.at(-1);
+
+    const coercedQuery = Object.assign(Object.create(null), { id: 'a', limit: '10' }) as Record<
+      string,
+      string
+    >;
+    const coercedReply = makeMockReply();
+    await registeredHandler(makeMockRequest(coercedQuery), coercedReply);
+
+    expect(coercedReply.status).toHaveBeenCalledWith(200);
+    expect(handlerSpy).toHaveBeenLastCalledWith(expect.anything(), { id: 'a', limit: 10 });
+    expect(Object.getPrototypeOf(coercedQuery)).toBeNull();
+    expect(coercedQuery.limit).toBe('10');
+  });
 });
 
 describe('onCapabilityError', () => {
@@ -1696,6 +1859,47 @@ describe('resolveRequestLocale', () => {
     );
     expect(locale).toBe('he');
   });
+
+  it('preserves tie-breaking, invalid q handling, custom cookieName, and >8 locales', () => {
+    // Equal q-values preserve left-to-right header order
+    expect(
+      resolveRequestLocale(
+        { 'accept-language': 'he;q=0.9, en;q=0.9' },
+        { defaultLocale: 'en', supportedLocales: ['en', 'he'] },
+      ),
+    ).toBe('he');
+
+    // Invalid q parses as 0, losing to a valid lower positive q
+    expect(
+      resolveRequestLocale(
+        { 'accept-language': 'en;q=bad, he;q=0.2' },
+        { defaultLocale: 'en', supportedLocales: ['en', 'he'] },
+      ),
+    ).toBe('he');
+
+    // Custom cookie name + unsupported cookie falls back to Accept-Language
+    expect(
+      resolveRequestLocale(
+        { cookie: 'my-locale=es', 'accept-language': 'en' },
+        { defaultLocale: 'en', supportedLocales: ['en', 'es'], cookieName: 'my-locale' },
+      ),
+    ).toBe('es');
+    expect(
+      resolveRequestLocale(
+        { cookie: 'my-locale=zz', 'accept-language': 'es-MX;q=0.7' },
+        { defaultLocale: 'en', supportedLocales: ['en', 'es'], cookieName: 'my-locale' },
+      ),
+    ).toBe('es');
+
+    // >8 supported locales exercises compiled Set + prefixMap path
+    const manyLocales = ['en', 'he', 'es', 'fr', 'de', 'it', 'pt', 'ja', 'ko', 'zh-hans'];
+    expect(
+      resolveRequestLocale(
+        { 'accept-language': 'zh-TW;q=0.9, fr;q=0.5' },
+        { defaultLocale: 'en', supportedLocales: manyLocales },
+      ),
+    ).toBe('zh-hans');
+  });
 });
 
 describe('registerCapabilityRoute locale wiring', () => {
@@ -1724,6 +1928,153 @@ describe('registerCapabilityRoute locale wiring', () => {
       expect.objectContaining({ tenantId: 'tenant-1' }),
       expect.objectContaining({ locale: 'he' }),
     );
+  });
+
+  it('observes in-place mutations to supportedLocales on regular capability routes', async () => {
+    const app = makeMockApp();
+    const supportedLocales = ['en', 'he'];
+    const config = {
+      ...makeMockConfig(),
+      defaultLocale: 'en',
+      supportedLocales,
+    };
+    const cap = makeCapability({ kind: 'query' });
+
+    registerCapabilityRoute(app as any, cap, config);
+
+    const registeredHandler = app.get.mock.calls[0]?.at(-1);
+    const callWithAcceptLang = async (acceptLang: string) => {
+      config.createDependencies.mockClear();
+      await registeredHandler(
+        {
+          ...makeMockRequest({ id: '1' }),
+          headers: {
+            authorization: 'Bearer test-token',
+            'accept-language': acceptLang,
+          },
+        },
+        makeMockReply(),
+      );
+      return config.createDependencies.mock.calls[0]?.[1]?.locale;
+    };
+
+    // Initially 'fr' is unsupported → falls back to 'en'
+    expect(await callWithAcceptLang('fr-CA, en;q=0.5')).toBe('en');
+
+    // Add 'fr' in place → immediately recognized
+    supportedLocales.push('fr');
+    expect(await callWithAcceptLang('fr-CA, en;q=0.5')).toBe('fr');
+
+    // Replace 'he' with 'de' in place (same length!) → immediately updated
+    supportedLocales[1] = 'de';
+    expect(await callWithAcceptLang('he')).toBe('en');
+    expect(await callWithAcceptLang('de-AT')).toBe('de');
+
+    // Remove 'fr' in place → falls back to 'en' again
+    supportedLocales.pop();
+    expect(await callWithAcceptLang('fr-CA')).toBe('en');
+  });
+
+  it('re-evaluates frozen supportedLocales arrays backed by an indexed getter', async () => {
+    const app = makeMockApp();
+    let secondLocale = 'fr';
+    const supportedLocales: string[] = ['en'];
+    Object.defineProperty(supportedLocales, 1, {
+      enumerable: true,
+      configurable: false,
+      get: () => secondLocale,
+    });
+    Object.freeze(supportedLocales);
+    expect(Object.isFrozen(supportedLocales)).toBe(true);
+
+    const config = {
+      ...makeMockConfig(),
+      defaultLocale: 'en',
+      supportedLocales,
+    };
+    const cap = makeCapability({ kind: 'query' });
+
+    registerCapabilityRoute(app as any, cap, config);
+
+    const registeredHandler = app.get.mock.calls[0]?.at(-1);
+    const callWithAcceptLang = async (acceptLang: string) => {
+      config.createDependencies.mockClear();
+      await registeredHandler(
+        {
+          ...makeMockRequest({ id: '1' }),
+          headers: {
+            authorization: 'Bearer test-token',
+            'accept-language': acceptLang,
+          },
+        },
+        makeMockReply(),
+      );
+      return config.createDependencies.mock.calls[0]?.[1]?.locale;
+    };
+
+    // Initial getter returns ['en', 'fr']
+    expect(await callWithAcceptLang('fr-CA, en;q=0.5')).toBe('fr');
+    expect(await callWithAcceptLang('de-AT')).toBe('en');
+
+    // Getter switches to ['en', 'de']
+    secondLocale = 'de';
+    expect(await callWithAcceptLang('fr-CA')).toBe('en');
+    expect(await callWithAcceptLang('de-AT, en;q=0.5')).toBe('de');
+  });
+
+  it('observes in-place mutations to supportedLocales on streaming routes', async () => {
+    const app = makeMockApp();
+    const supportedLocales = ['en'];
+    const config = {
+      ...makeMockConfig(),
+      defaultLocale: 'en',
+      supportedLocales,
+    };
+    const cap = makeCapability({
+      kind: 'action',
+      name: 'streamLocaleTest',
+      input: z.object({ prompt: z.string() }),
+      output: z.object({ text: z.string() }),
+    });
+    const streamHandler = vi.fn(async function* () {
+      yield { type: 'token' as const, content: 'ok' };
+    });
+
+    registerStreamingRoute(app as any, cap, config as any, streamHandler);
+    const handler = app.post.mock.calls[0]?.[1];
+
+    const callStreamWithCookie = async (cookieLocale: string) => {
+      config.createDependencies.mockClear();
+      const reply = {
+        raw: {
+          writeHead: vi.fn(),
+          write: vi.fn(() => true),
+          end: vi.fn(),
+        },
+      };
+      await handler(
+        {
+          headers: {
+            authorization: 'Bearer test-token',
+            cookie: `plumbus-ui-locale=${cookieLocale}`,
+          },
+          body: { prompt: 'hi' },
+          ip: '127.0.0.1',
+        },
+        reply,
+      );
+      return config.createDependencies.mock.calls[0]?.[1]?.locale;
+    };
+
+    expect(await callStreamWithCookie('es')).toBe('en');
+
+    // Mutate supportedLocales in place to add 'es'
+    supportedLocales.push('es');
+    expect(await callStreamWithCookie('es')).toBe('es');
+
+    // Mutate supportedLocales in place to remove 'es'
+    supportedLocales.pop();
+    expect(await callStreamWithCookie('es')).toBe('en');
   });
 });
 

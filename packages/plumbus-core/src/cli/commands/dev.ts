@@ -2,23 +2,22 @@
 // Development server command: starts API server + workers
 // with auto-reload awareness and dev-friendly defaults.
 
-import { installKeepAliveProcessHandlers } from '../../runtime/process-errors.js';
 import type { Command } from 'commander';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
-import {
-  closeDatabaseConnection,
-  resolveDatabaseConnection,
-  type DatabaseConnection,
-} from '../../data/connection.js';
 import { PromptRegistry } from '../../ai/prompt-registry.js';
 import { loadAppConfig, loadConfig, validateConfig } from '../../config/index.js';
+import {
+  closeDatabaseConnection,
+  type DatabaseConnection,
+  resolveDatabaseConnection,
+} from '../../data/connection.js';
 import { EntityRegistry } from '../../data/registry.js';
 import { ConsumerRegistry } from '../../events/consumer-registry.js';
 import { EventRegistry } from '../../events/registry.js';
 import { CapabilityRegistry } from '../../execution/capability-registry.js';
 import { FlowRegistry } from '../../flows/registry.js';
-import type { PlumbusServer } from '../../server/bootstrap.js';
-import { createServer } from '../../server/bootstrap.js';
+import { createPlumbusMetrics } from '../../observability/metrics.js';
+import { bootLogger, runAppBoot } from '../../runtime/app-boot.js';
 import {
   discoverRuntimeResources,
   needsJobQueuePublish,
@@ -28,11 +27,12 @@ import {
   resolveRuntimeRole,
   shouldStartWorkerPool,
 } from '../../runtime/bootstrap.js';
-import { bootLogger, runAppBoot } from '../../runtime/app-boot.js';
 import { loadServerExtensions } from '../../runtime/load-extensions.js';
+import { installKeepAliveProcessHandlers } from '../../runtime/process-errors.js';
 import { resolveRuntimeQueues } from '../../runtime/queue-factory.js';
 import { startWorkerPool } from '../../runtime/start-worker-pool.js';
-import { createPlumbusMetrics } from '../../observability/metrics.js';
+import type { PlumbusServer } from '../../server/bootstrap.js';
+import { createServer } from '../../server/bootstrap.js';
 import type { WorkerPool } from '../../worker/bootstrap.js';
 import { info, error as logError, warn } from '../utils.js';
 
@@ -176,21 +176,29 @@ export async function startDevServer(
     promptRegistry.register(prompt);
   }
 
-  // Connect to database (caller can override via options.db or options.connection)
-  let dbConnection: DatabaseConnection;
-  try {
-    dbConnection = await resolveDatabaseConnection(config.database, options);
-    if (dbConnection.sql) {
-      info('Database connected');
-    }
-  } catch (err) {
+  // The database connects while app/server.ts loads. Queues wait for `onBoot`, which may still
+  // prepare what they need.
+  const [dbResult, extensionsResult] = await Promise.allSettled([
+    resolveDatabaseConnection(config.database, options),
+    loadServerExtensions(undefined, resources.decisions),
+  ]);
+  if (dbResult.status === 'rejected') {
+    const err = dbResult.reason;
     throw new Error(
       `Database connection failed: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
+  const dbConnection = dbResult.value;
+  if (dbConnection.sql) {
+    info('Database connected');
+  }
   const db = dbConnection.db;
 
-  const extensions = await loadServerExtensions(undefined, resources.decisions);
+  if (extensionsResult.status === 'rejected') {
+    await closeDatabaseConnection(dbConnection).catch(() => {});
+    throw extensionsResult.reason;
+  }
+  const extensions = extensionsResult.value;
   // The app's process setup, before the server or the worker pool. `plumbus dev` always serves.
   await runAppBoot(extensions.onBoot, {
     command: 'dev',
@@ -224,6 +232,7 @@ export async function startDevServer(
     port,
     onRoutesRegistered: extensions.onRoutesRegistered,
     resolveAiOverrides: extensions.resolveAiOverrides,
+    aiOverridesCacheTtlMs: extensions.aiOverridesCacheTtlMs,
     onCapabilityError: extensions.onCapabilityError,
     onProcessError: extensions.onProcessError,
     onAICostRecorded: extensions.onAICostRecorded,

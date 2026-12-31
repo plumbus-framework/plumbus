@@ -2,8 +2,8 @@
 // Provides metric counters, histograms, structured logger factory,
 // and tracing context propagation for the Plumbus runtime.
 
-import type { LoggerService } from '../types/context.js';
 import { maskSensitiveValues } from '../data/mask-fields.js';
+import type { LoggerService } from '../types/context.js';
 
 // ── Metrics ──
 
@@ -35,13 +35,50 @@ export interface MetricsRegistry {
   serialize(): string;
 }
 
-/** Key for label lookup in maps */
+function escapeLabelValue(value: string): string {
+  if (!value.includes('\\') && !value.includes('"') && !value.includes('\n')) {
+    return value;
+  }
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
+}
+
+/** Key for label lookup in maps (Prometheus-escaped so arbitrary values never collide) */
 function labelKey(labels?: MetricLabels): string {
   if (!labels) return '';
-  return Object.entries(labels)
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([k, v]) => `${k}="${v}"`)
-    .join(',');
+  const keys = Object.keys(labels);
+  const len = keys.length;
+  if (len === 0) return '';
+  if (len === 1) {
+    const k = keys[0] as string;
+    return `${k}="${escapeLabelValue(String(labels[k]))}"`;
+  }
+  if (len === 2) {
+    const a = keys[0] as string;
+    const b = keys[1] as string;
+    return a < b
+      ? `${a}="${escapeLabelValue(String(labels[a]))}",${b}="${escapeLabelValue(String(labels[b]))}"`
+      : `${b}="${escapeLabelValue(String(labels[b]))}",${a}="${escapeLabelValue(String(labels[a]))}"`;
+  }
+  if (len <= 16) {
+    for (let i = 1; i < len; i++) {
+      const cur = keys[i] as string;
+      let j = i - 1;
+      while (j >= 0 && (keys[j] as string) > cur) {
+        keys[j + 1] = keys[j] as string;
+        j--;
+      }
+      keys[j + 1] = cur;
+    }
+  } else {
+    keys.sort();
+  }
+  const first = keys[0] as string;
+  let out = `${first}="${escapeLabelValue(String(labels[first]))}"`;
+  for (let i = 1; i < len; i++) {
+    const k = keys[i] as string;
+    out += `,${k}="${escapeLabelValue(String(labels[k]))}"`;
+  }
+  return out;
 }
 
 export interface MetricsRegistryOptions {
@@ -74,8 +111,13 @@ export function createMetricsRegistry(options?: MetricsRegistryOptions): Metrics
       return {
         inc(labels?: MetricLabels, value = 1) {
           const key = labelKey(labels);
-          if (!entry.values.has(key) && entry.values.size >= maxSeriesPerMetric) return;
-          entry.values.set(key, (entry.values.get(key) ?? 0) + value);
+          const existing = entry.values.get(key);
+          if (existing === undefined) {
+            if (entry.values.size >= maxSeriesPerMetric) return;
+            entry.values.set(key, value);
+          } else {
+            entry.values.set(key, existing + value);
+          }
         },
         get(labels?: MetricLabels) {
           return entry.values.get(labelKey(labels)) ?? 0;
@@ -117,7 +159,7 @@ export function createMetricsRegistry(options?: MetricsRegistryOptions): Metrics
       return {
         set(value: number, labels?: MetricLabels) {
           const key = labelKey(labels);
-          if (!entry.values.has(key) && entry.values.size >= maxSeriesPerMetric) return;
+          if (entry.values.size >= maxSeriesPerMetric && !entry.values.has(key)) return;
           entry.values.set(key, value);
         },
         get(labels?: MetricLabels) {
@@ -285,6 +327,17 @@ export interface StructuredLoggerConfig {
   maskKeys?: string[];
 }
 
+function resolveMaskKeySet(
+  maskKeys: readonly string[] | ReadonlySet<string> | undefined,
+): ReadonlySet<string> | undefined {
+  if (!maskKeys) return undefined;
+  if (!Array.isArray(maskKeys)) {
+    const set = maskKeys as ReadonlySet<string>;
+    return set.size > 0 ? set : undefined;
+  }
+  return maskKeys.length > 0 ? new Set(maskKeys) : undefined;
+}
+
 function maskLogMetadata(
   metadata: Record<string, unknown> | undefined,
   maskKeySet: ReadonlySet<string> | undefined,
@@ -294,9 +347,12 @@ function maskLogMetadata(
 }
 
 /** Wrap a logger so metadata keys in `maskKeys` are redacted before emit. */
-export function withLogMasking(logger: LoggerService, maskKeys?: string[]): LoggerService {
-  if (!maskKeys?.length) return logger;
-  const maskKeySet = new Set(maskKeys);
+export function withLogMasking(
+  logger: LoggerService,
+  maskKeys?: readonly string[] | ReadonlySet<string>,
+): LoggerService {
+  const maskKeySet = resolveMaskKeySet(maskKeys);
+  if (!maskKeySet) return logger;
   return {
     debug: (message, metadata) => logger.debug(message, maskLogMetadata(metadata, maskKeySet)),
     info: (message, metadata) => logger.info(message, maskLogMetadata(metadata, maskKeySet)),
@@ -308,7 +364,11 @@ export function withLogMasking(logger: LoggerService, maskKeys?: string[]): Logg
 const LOG_LEVEL_ORDER = { debug: 0, info: 1, warn: 2, error: 3 };
 
 /** Create a structured JSON logger conforming to LoggerService */
-export function createStructuredLogger(config?: StructuredLoggerConfig): LoggerService {
+export function createStructuredLogger(
+  config?: Omit<StructuredLoggerConfig, 'maskKeys'> & {
+    maskKeys?: readonly string[] | ReadonlySet<string>;
+  },
+): LoggerService {
   const baseFields = {
     component: config?.component,
     correlationId: config?.correlationId,
@@ -316,7 +376,7 @@ export function createStructuredLogger(config?: StructuredLoggerConfig): LoggerS
     actorId: config?.actorId,
   };
   const minLevel = LOG_LEVEL_ORDER[config?.minLevel ?? 'info'];
-  const maskKeySet = config?.maskKeys?.length ? new Set(config.maskKeys) : undefined;
+  const maskKeySet = resolveMaskKeySet(config?.maskKeys);
 
   function emit(
     level: StructuredLogEntry['level'],

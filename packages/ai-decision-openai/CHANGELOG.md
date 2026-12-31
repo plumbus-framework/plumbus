@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0-beta.3 — 2026-12-30 — costs survive broken answers
+
+Peer ranges unchanged. No migration.
+
+- Model, usage and cost are kept when the answer's envelope itself is malformed. Validation schemas are built once.
+
 ## 0.4.0-beta.2 — 2026-12-28 — retries reported
 
 Peer ranges unchanged. No migration.

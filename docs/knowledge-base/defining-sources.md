@@ -71,7 +71,7 @@ On success the definition is **deep-frozen** (`Object.freeze` recursively).
 | **Static** (`staticBlocks`) | At factory time (blocks listed upfront) | At factory time |
 | **Dynamic** (`documentCollection`, `ragCorpus`, `capabilityBacked`) | At `getBlock` / `search` time | Lazy (per call or memoized) |
 
-Static providers filter blocks with `filterBlocksByScope` then rank. Dynamic providers apply scope when resolving (RAG via `filter`, docs via frontmatter).
+Static and document-collection providers index blocks in a 3-dimension scope index (`tenantId`, `locale`, `audience`, with wildcard slots). A scope changed in place is followed on the next lookup. Under the default `scopeSpecificityRanker`, matching blocks are ranked and packed directly into `maxTokens`. When a custom `ranker` is provided, providers pass request-local shallow copies of matching `ScoredBlock` objects and the request `scope` (including cloned `scope.custom`) so in-place mutations inside a ranker cannot contaminate other requests or tenants. Other dynamic providers apply scope when resolving (RAG via `filter`, capabilities via `buildInput`).
 
 ## Rankers and packing
 

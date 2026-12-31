@@ -1,5 +1,14 @@
 # @plumbus/mcp changelog
 
+## 0.8.0-beta.10 — 2026-12-30 — registry snapshot, cleaner disconnects
+
+Peer range unchanged. No migration is required.
+
+- **Fixed:** a client that disconnects during `initialize`, or while `resolveDependencies` runs, releases its reservation and its dependencies. It can no longer push out a live idle session.
+- **Fixed:** a tool whose schema has a computed default (`.default(() => …)`) is described per request. Before, `tools/list` could show the value computed for another caller.
+- **Faster:** tool lookup and `tools/list` use a snapshot of the registry, which a newly registered capability renews; session eviction and task bindings no longer scan everything.
+- **Indexes (optional migration):** `McpTask` gets `(userId, status)` and, with session binding, `(userId, sessionBinding)`.
+
 ## 0.8.0-beta.9 — 2026-12-28 — structured results, transactional idempotency
 
 Peer range: `@plumbus/core` `>=0.9.0-beta.35`. No migration. **Behaviour change:** structured results are on by default.

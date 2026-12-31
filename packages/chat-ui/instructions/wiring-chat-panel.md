@@ -90,7 +90,7 @@ The hook detects content type and folds events into state via `applyChatEvent`. 
 ## Don'ts
 
 - **Don't pass random strings for `audience` / `locale`.** They're validated by `audience-guard` and `locale-guard` on the server. The chat's `policy.audience.roles` and `policy.scope.locales` are the source of truth.
-- **Don't change `sessionId` mid-conversation.** A new sessionId is a new conversation — the server treats it as the first turn. Use `useState(() => crypto.randomUUID())` so the ID is stable across re-renders.
+- **Don't change `sessionId` unintentionally mid-conversation.** Switching `sessionId` to a different session resets all local session state (`committedMessages`, `streamingMessage`, `notices`, `pendingConfirmation`, `lastConfirmResult`, `status: 'idle'`), aborts any active turn stream, and starts fresh so data never leaks across sessions. Use `useState(() => crypto.randomUUID())` for a stable ID per conversation (if you create sessions lazily via `send(text, { sessionId: newId })` and then update the `sessionId` prop to `newId`, the active request and state are preserved).
 - **Don't import sub-components individually if you can use `<ChatPanel />`.** The panel wires them together correctly. Reach for `<ChatMessages />` / `<ChatInput />` / `<ConfirmationDialog />` only when building a custom layout — see custom-ui.md.
 
 ## See also

@@ -12,6 +12,7 @@ import { safeParseBounded } from '../validation/bounded-parse.js';
 
 import { eq } from 'drizzle-orm';
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
+import { z } from 'zod';
 import { hostApprovalRuntimeExtras } from '../approvals/host-runtime.js';
 import type { ApprovalService, AuthorizationProvider } from '../approvals/types.js';
 import { resolveEncryptionKey } from '../data/field-encryption.js';
@@ -316,37 +317,41 @@ export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOpt
         continue;
       }
 
+      const jobPayloadSchema = z.object({
+        // The ids `persistJobIntent` accepts.
+        jobExecutionId: z.string().guid(),
+        capability: z.object({
+          domain: z.string().min(1),
+          name: z.string().min(1),
+        }),
+        input: z.unknown().optional(),
+      });
+
       opts.consumers.register({
         id: consumerId,
         eventTypes: [eventType],
+        jobCapability: { domain: cap.domain, name: cap.name },
         handler: async (envelope, delivery) => {
           const signal = delivery?.signal;
-          const payload = envelope.payload as JobQueuePayload;
-          const started = Date.now();
-
-          const record = await jobs.getById(payload.jobExecutionId);
-          if (!record) {
-            throw new Error(`Job execution "${payload.jobExecutionId}" not found`);
-          }
-          if (
-            record.capabilityDomain !== cap.domain ||
-            record.capabilityName !== cap.name ||
-            payload.capability.domain !== cap.domain ||
-            payload.capability.name !== cap.name
-          ) {
-            await jobs.markFailed(payload.jobExecutionId, {
-              code: 'capability_mismatch',
-              message: 'Job capability mismatch at dequeue',
+          const parsedPayload = jobPayloadSchema.safeParse(envelope.payload);
+          if (!parsedPayload.success) {
+            throw new DataValidationError('Invalid job queue payload at dequeue', {
+              skipJobDeadLetter: true,
             });
-            throw new Error('Job capability mismatch at dequeue');
           }
-
+          const payload = parsedPayload.data as JobQueuePayload;
+          if (payload.capability.domain !== cap.domain || payload.capability.name !== cap.name) {
+            throw new DataValidationError('Job capability mismatch at dequeue', {
+              skipJobDeadLetter: true,
+            });
+          }
+          const started = Date.now();
           // The message names the tenant it was published for; the job record names the tenant
           // that dispatched it. A message that points at another tenant's job (forged or
-          // misrouted) never runs it under that job's stored identity. The record is left as it
-          // is — it is not this message's to fail — and the delivery fails permanently
-          // (`forbidden`). The log line carries no tenant ids, actor or input.
-          if ((record.tenantId ?? null) !== (envelope.tenantId ?? null)) {
+          // misrouted) never runs it under that job's stored identity. The claim leaves the
+          // record as it is — it is not this message's to fail — and the delivery fails
+          // permanently (`forbidden`). The log line carries no tenant ids, actor or input.
+          const refuseOtherTenantsJob = (): never => {
             opts.logger?.warn('Job delivery refused: message tenant does not match the job', {
               jobExecutionId: payload.jobExecutionId,
               capability: cap.name,
@@ -354,34 +359,30 @@ export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOpt
             });
             throw new DataForbiddenError('Job tenant mismatch at dequeue', {
               reason: 'job-tenant-mismatch',
+              skipJobDeadLetter: true,
             });
-          }
-
-          const auth = record.authSnapshotJson;
-          if (!auth) {
-            await jobs.markFailed(payload.jobExecutionId, {
-              code: 'missing_auth_snapshot',
-              message: 'Job auth snapshot missing at dequeue',
-            });
-            throw new Error('Job auth snapshot missing at dequeue');
-          }
-
-          const authz = evaluateAccess(cap.access, auth);
-          if (!authz.allowed) {
-            await jobs.markFailed(payload.jobExecutionId, {
-              code: 'forbidden',
-              message: authz.reason ?? 'Job access denied at dequeue',
-            });
-            throw new Error(authz.reason ?? 'Job access denied');
-          }
+          };
 
           const staleAfterMs = (opts.config.queue?.visibilityTimeoutSec ?? 30) * 1000;
           throwIfAbandoned(signal);
-          const { result: claimResult, claimedAt } = await jobs.claimForExecution(
-            payload.jobExecutionId,
-            staleAfterMs,
-          );
+          const {
+            result: claimResult,
+            claimedAt,
+            record: claimedRecord,
+            mismatch,
+            tenantMismatch,
+          } = await jobs.claimForExecution(payload.jobExecutionId, staleAfterMs, {
+            domain: cap.domain,
+            name: cap.name,
+            tenantId: envelope.tenantId ?? null,
+          });
           const fence = { claimedAt };
+          if (mismatch) {
+            throw new DataValidationError('Job capability mismatch at dequeue', {
+              skipJobDeadLetter: true,
+            });
+          }
+          if (tenantMismatch) refuseOtherTenantsJob();
           if (claimResult === JobClaimResult.Claimed && signal?.aborted && claimedAt) {
             // Shutdown between claim and execution: nothing ran, so hand the job back for
             // the next delivery instead of leaving it "running" until it goes stale.
@@ -399,6 +400,55 @@ export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOpt
               `Job "${payload.jobExecutionId}" claim failed — will retry`,
               { deliveryDeferred: true },
             );
+          }
+
+          const record = claimedRecord ?? (await jobs.getById(payload.jobExecutionId));
+          if (!record) {
+            throw new Error(`Job execution "${payload.jobExecutionId}" not found`);
+          }
+          if (
+            record.capabilityDomain !== cap.domain ||
+            record.capabilityName !== cap.name ||
+            payload.capability.domain !== cap.domain ||
+            payload.capability.name !== cap.name
+          ) {
+            if (claimedAt) {
+              await jobs.releaseClaim(payload.jobExecutionId, claimedAt);
+            }
+            throw new DataValidationError('Job capability mismatch at dequeue', {
+              skipJobDeadLetter: true,
+            });
+          }
+          if ((record.tenantId ?? null) !== (envelope.tenantId ?? null)) {
+            // The claim is fenced on the tenant; this covers a store that ignored the fence.
+            if (claimedAt) await jobs.releaseClaim(payload.jobExecutionId, claimedAt);
+            refuseOtherTenantsJob();
+          }
+
+          const auth = record.authSnapshotJson;
+          if (!auth) {
+            await jobs.markFailed(
+              payload.jobExecutionId,
+              {
+                code: 'missing_auth_snapshot',
+                message: 'Job auth snapshot missing at dequeue',
+              },
+              fence,
+            );
+            throw new DataForbiddenError('Job auth snapshot missing at dequeue');
+          }
+
+          const authz = evaluateAccess(cap.access, auth);
+          if (!authz.allowed) {
+            await jobs.markFailed(
+              payload.jobExecutionId,
+              {
+                code: 'forbidden',
+                message: authz.reason ?? 'Job access denied at dequeue',
+              },
+              fence,
+            );
+            throw new DataForbiddenError(authz.reason ?? 'Job access denied');
           }
 
           const ctx = buildConsumerContext(
@@ -419,7 +469,7 @@ export function registerCapabilityConsumers(opts: RegisterCapabilityConsumersOpt
               { code: 'validation', message: 'Invalid job input at dequeue' },
               fence,
             );
-            throw new Error('Invalid job input');
+            throw new DataValidationError('Invalid job input');
           }
 
           const result = await executeCapability(cap, ctx, parsed.data);

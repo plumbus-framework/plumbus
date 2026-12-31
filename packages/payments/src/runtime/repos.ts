@@ -26,6 +26,8 @@ export interface TypedRepo<T> {
   findById(id: string): Promise<T | null>;
   findMany(query?: Partial<T>, options?: QueryOptions): Promise<T[]>;
   create(data: Partial<T>): Promise<T>;
+  /** Bulk-create records in a single DB round-trip (framework repositories always provide it). */
+  createMany?(records: Partial<T>[]): Promise<T[]>;
   update(id: string, updates: Partial<T>): Promise<T>;
   /** Compare-and-set update (framework repositories always provide it). */
   updateWhere?(
@@ -34,6 +36,77 @@ export interface TypedRepo<T> {
     updates: Partial<T>,
   ): Promise<{ matched: boolean; row: T | null }>;
   delete(id: string): Promise<void>;
+}
+
+/** Max concurrent single-row repository writes when a bulk method is unavailable. */
+export const BATCH_CONCURRENCY = 8;
+
+/**
+ * Run `fn` across `items` with bounded concurrency. Stops launching new work on
+ * the first failure, waits for all already-in-flight operations to settle so no
+ * unhandled rejections leak, and re-throws the first error.
+ */
+export async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  let firstError: unknown;
+  let hasError = false;
+
+  const workers = Array.from({ length: limit }, async () => {
+    while (!hasError) {
+      const index = nextIndex;
+      nextIndex += 1;
+      if (index >= items.length) return;
+      try {
+        results[index] = await fn(items[index] as T, index);
+      } catch (err) {
+        if (!hasError) {
+          hasError = true;
+          firstError = err;
+        }
+        return;
+      }
+    }
+  });
+
+  await Promise.all(workers);
+  if (hasError) throw firstError;
+  return results;
+}
+
+/**
+ * Insert multiple rows using `createMany` when available, falling back to
+ * bounded concurrent `create` calls for minimal custom repositories.
+ */
+export async function createRows<T>(target: TypedRepo<T>, records: Partial<T>[]): Promise<T[]> {
+  if (records.length === 0) return [];
+  if (records.length === 1) {
+    const [first] = records;
+    return first ? [await target.create(first)] : [];
+  }
+  if (typeof target.createMany === 'function') {
+    return target.createMany(records);
+  }
+  return mapWithConcurrency(records, BATCH_CONCURRENCY, (record) => target.create(record));
+}
+
+/**
+ * Delete multiple rows with bounded concurrency.
+ */
+export async function deleteRows<T>(target: TypedRepo<T>, ids: readonly string[]): Promise<void> {
+  if (ids.length === 0) return;
+  if (ids.length === 1) {
+    const [first] = ids;
+    if (first !== undefined) await target.delete(first);
+    return;
+  }
+  await mapWithConcurrency(ids, BATCH_CONCURRENCY, (id) => target.delete(id));
 }
 
 function repo<T>(ctx: ExecutionContext, name: string): TypedRepo<T> {
@@ -121,4 +194,38 @@ export function stableUuid(name: string): string {
 export async function findOne<T>(target: TypedRepo<T>, query: Partial<T>): Promise<T | null> {
   const rows = await target.findMany(query, { limit: 1 });
   return rows[0] ?? null;
+}
+
+/** Page size of entitlement reads, well under any host's read ceiling (`data.readCeiling`). */
+export const ENTITLEMENT_PAGE_SIZE = 100;
+
+/**
+ * Read every entitlement row for a billing customer in pages, ordered by the
+ * `(billingCustomerId, feature)` index.
+ */
+export async function listAllEntitlements(
+  repo: TypedRepo<PaymentEntitlementRow>,
+  query: { tenantId?: string | undefined; billingCustomerId: string },
+): Promise<PaymentEntitlementRow[]> {
+  const all: PaymentEntitlementRow[] = [];
+  const seenIds = new Set<string>();
+  for (let offset = 0; ; ) {
+    const page = await repo.findMany(query, {
+      orderBy: 'feature',
+      orderDir: 'asc',
+      limit: ENTITLEMENT_PAGE_SIZE,
+      offset,
+    });
+    let added = 0;
+    for (const row of page) {
+      if (!seenIds.has(row.id)) {
+        seenIds.add(row.id);
+        all.push(row);
+        added += 1;
+      }
+    }
+    if (page.length < ENTITLEMENT_PAGE_SIZE || added === 0) break;
+    offset += page.length;
+  }
+  return all;
 }

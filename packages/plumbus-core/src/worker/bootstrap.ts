@@ -40,6 +40,7 @@ import {
   type CompiledFlowRegistry,
   resolveCompiledFlowRegistry,
 } from '../flows/compiled-registry.js';
+import { sweepFailedFlowsSince } from '../flows/dead-letter.js';
 import type { FlowDefinitionUnavailableInfo, FlowEngineConfig } from '../flows/engine.js';
 import { createFlowEngine, generateWorkerId } from '../flows/engine.js';
 import { createFlowDelayedPromoter, scheduleDelayedFlowWake } from '../flows/flow-delayed.js';
@@ -52,7 +53,6 @@ import {
   recoverFlowStartIntents,
   resolveFrameworkRetentionOptions,
 } from '../flows/index.js';
-import { sweepFailedFlowsSince } from '../flows/dead-letter.js';
 import type { FlowRegistry } from '../flows/registry.js';
 import type { SchedulerConfig } from '../flows/scheduler.js';
 import { createFlowScheduler } from '../flows/scheduler.js';
@@ -330,6 +330,12 @@ export interface WorkerPoolConfig {
   scheduleMaxCatchUp?: number;
   /** Flow execution poll interval ms. Default: `config.workers.flowPollIntervalMs`, else 1000. */
   flowPollIntervalMs?: number;
+  /**
+   * How often the runner sweeps the pool's failed executions into the dead-letter table, in
+   * milliseconds; `0` on every flow poll. A sweep that moves a full batch (100) is followed by
+   * another on the next poll, whatever the interval. Default: ten flow polls, at most a minute.
+   */
+  deadLetterSweepIntervalMs?: number;
   /** Whether to start the outbox dispatcher (default: true) */
   enableDispatcher?: boolean;
   /**
@@ -830,6 +836,8 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
     logger,
     pollIntervalMs: outboxPollIntervalMs,
     idlePlaneBackoffMaxMs: outboxIdleBackoffMaxMs,
+    // Back to back only when the queue holds what consumers have not taken yet.
+    drainWhileFull: poolConfig.queuesDurable === true,
     pumpEventOutbox:
       poolConfig.pumpEventOutbox ?? poolConfig.config.workers?.eventOutboxPump !== 'none',
     metrics,
@@ -1119,11 +1127,18 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
    * which reads every failed execution once; later passes read only those updated since.
    */
   const failedSweepSince = new Map<string, Date>();
-  const poolDeadLetterSweepIntervalMs = Math.min(60_000, Math.max(flowPollIntervalMs * 10, 100));
+  const configuredSweepIntervalMs = poolConfig.deadLetterSweepIntervalMs;
+  const poolDeadLetterSweepIntervalMs =
+    configuredSweepIntervalMs !== undefined && Number.isFinite(configuredSweepIntervalMs)
+      ? Math.max(0, configuredSweepIntervalMs)
+      : Math.min(60_000, Math.max(flowPollIntervalMs * 10, 100));
   let lastPoolSweepAt = -Infinity;
 
-  /** One database's failed-flow sweep, through its watermark. Throws what the sweep throws. */
-  async function sweepFailedOn(planeDb: PostgresJsDatabase, source: string): Promise<void> {
+  /**
+   * One database's failed-flow sweep, through its watermark. Resolves true when it moved a full
+   * batch, so more may be waiting. Throws what the sweep throws.
+   */
+  async function sweepFailedOn(planeDb: PostgresJsDatabase, source: string): Promise<boolean> {
     const startedAt = Date.now();
     const limit = 100;
     const { found, moved } = await sweepFailedFlowsSince(planeDb, {
@@ -1138,12 +1153,14 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
       }
       failedSweepSince.set(source, new Date(startedAt - FAILED_SWEEP_MARGIN_MS));
     }
+    return moved >= limit;
   }
 
   /**
    * Snapshot failed pool executions that have no dead letter yet. Runs immediately on the first
    * cycle and at most once per `poolDeadLetterSweepIntervalMs` thereafter (10× poll interval,
-   * capped at 60s) so healthy poll ticks avoid blocking on an anti-join before claiming work.
+   * capped at 60s, unless `deadLetterSweepIntervalMs` is set) so healthy poll ticks avoid
+   * blocking on an anti-join before claiming work. A backlog drains one batch per tick.
    * Never throws.
    */
   async function sweepPoolDeadLetters(): Promise<void> {
@@ -1151,8 +1168,10 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
     if (now - lastPoolSweepAt < poolDeadLetterSweepIntervalMs) return;
     lastPoolSweepAt = now;
     try {
-      await sweepFailedOn(db, 'pool');
+      if (await sweepFailedOn(db, 'pool')) lastPoolSweepAt = -Infinity;
     } catch (err) {
+      // Nothing was swept: try again on the next tick rather than an interval later.
+      lastPoolSweepAt = -Infinity;
       warnSweepFailed(err, 'pool');
     }
   }
@@ -1803,10 +1822,51 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
   let depthRefreshTimer: ReturnType<typeof setInterval> | null = null;
   let running = false;
   let jobPublishTimer: ReturnType<typeof setInterval> | undefined;
+  let jobDrainImmediate: ReturnType<typeof setImmediate> | undefined;
+  let jobDrainTimer: ReturnType<typeof setTimeout> | undefined;
+  let jobRecoveryAbort: AbortController | undefined;
   let publishingJobs: Promise<unknown> | undefined;
-  function recoverJobs() {
-    if (publishingJobs) return;
-    publishingJobs = publishPendingJobs(db, jobsQueue, undefined, 50, logger)
+  const JOB_RECOVERY_BATCH_LIMIT = 50;
+  const MAX_CONSECUTIVE_JOB_DRAINS = 10;
+  function clearJobDrainHandles(): void {
+    if (jobDrainImmediate !== undefined) {
+      clearImmediate(jobDrainImmediate);
+      jobDrainImmediate = undefined;
+    }
+    if (jobDrainTimer !== undefined) {
+      clearTimeout(jobDrainTimer);
+      jobDrainTimer = undefined;
+    }
+  }
+  function recoverJobs(consecutiveDrains = 0) {
+    if (publishingJobs || stopping) return;
+    publishingJobs = publishPendingJobs(
+      db,
+      jobsQueue,
+      undefined,
+      JOB_RECOVERY_BATCH_LIMIT,
+      logger,
+      {
+        signal: jobRecoveryAbort?.signal,
+      },
+    )
+      .then((published) => {
+        if (poolConfig.queuesDurable !== true || published < JOB_RECOVERY_BATCH_LIMIT || stopping) {
+          return;
+        }
+        if (jobDrainImmediate !== undefined || jobDrainTimer !== undefined) return;
+        if (consecutiveDrains + 1 >= MAX_CONSECUTIVE_JOB_DRAINS) {
+          jobDrainTimer = setTimeout(() => {
+            jobDrainTimer = undefined;
+            recoverJobs(0);
+          }, 0);
+        } else {
+          jobDrainImmediate = setImmediate(() => {
+            jobDrainImmediate = undefined;
+            recoverJobs(consecutiveDrains + 1);
+          });
+        }
+      })
       .catch(() => logger.error('Pending job publication recovery failed'))
       .finally(() => {
         publishingJobs = undefined;
@@ -1867,10 +1927,12 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
 
       running = true;
       stopping = false;
+      lastPoolSweepAt = -Infinity;
+      jobRecoveryAbort = new AbortController();
       flowEngine.resumeClaims?.();
       if (poolConfig.capabilities?.getAll().some((capability) => capability.kind === 'job')) {
-        jobPublishTimer = setInterval(recoverJobs, 1000);
-        recoverJobs();
+        jobPublishTimer = setInterval(() => recoverJobs(0), 1000);
+        recoverJobs(0);
       }
 
       if (enableFlowRunner) {
@@ -1950,8 +2012,23 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
       running = false;
       stopping = true;
       logger.info('Shutting down worker pool...');
+      /** What is left of the shutdown budget: until the deadline, else the configured timeout. */
+      const remainingStopMs = (): number =>
+        options?.deadlineAt !== undefined
+          ? Math.max(0, options.deadlineAt - Date.now())
+          : (poolConfig.flowStopTimeoutMs ?? poolConfig.config.queue?.shutdownTimeoutMs ?? 10_000);
       clearInterval(jobPublishTimer);
-      await publishingJobs;
+      clearJobDrainHandles();
+      jobRecoveryAbort?.abort();
+      if (publishingJobs) {
+        const stopTimeoutMs = remainingStopMs();
+        if (!(await settlesWithin([publishingJobs], stopTimeoutMs))) {
+          logger.warn(
+            'Pending job publication recovery did not finish before the shutdown timeout; leases will expire for other workers',
+            { stopTimeoutMs },
+          );
+        }
+      }
 
       // Stop in reverse order: new work first, then in-flight
       if (scheduler) {
@@ -1984,10 +2061,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
         options?.deadlineAt !== undefined ||
         poolConfig.flowStopTimeoutMs !== undefined ||
         poolConfig.config.queue?.shutdownTimeoutMs !== undefined;
-      const stopTimeoutMs =
-        options?.deadlineAt !== undefined
-          ? Math.max(0, options.deadlineAt - Date.now())
-          : (poolConfig.flowStopTimeoutMs ?? poolConfig.config.queue?.shutdownTimeoutMs ?? 10_000);
+      const stopTimeoutMs = remainingStopMs();
 
       // Claim nothing more and start no new flow step. Executions claimed but not started
       // (the rest of a claimed batch, the next step of a drain) are handed back now, so
@@ -2004,10 +2078,14 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
         (worker, index, all): worker is NonNullable<typeof worker> =>
           worker !== null && all.indexOf(worker) === index,
       );
+      // The poll running at shutdown still marks or releases the rows it claimed. Closing the
+      // queue or database under it would leave the whole batch claimed until `claimTimeoutMs`.
+      let outboxPollSettled: Promise<boolean> = Promise.resolve(true);
       const stopDeliveryIntake = (): void => {
         // Events written from now on stay in the outbox for the next dispatcher.
         if (dispatcher) {
           dispatcher.stop();
+          outboxPollSettled = settlesWithin(dispatcher.inFlight(), stopTimeoutMs);
           logger.info('Outbox dispatcher stopped');
         }
         for (const worker of deliveryWorkers) worker.stop();
@@ -2116,6 +2194,13 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
             await Promise.allSettled(pendingDeliveries());
           }
         }
+      }
+
+      if (!(await outboxPollSettled)) {
+        logger.warn(
+          'Outbox poll did not finish before the shutdown timeout; its claimed events are retried after the claim timeout',
+          { stopTimeoutMs },
+        );
       }
 
       if (flowDelayedPromoter) {

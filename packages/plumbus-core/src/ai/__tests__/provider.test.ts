@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { allKnownModels } from '../model-pricing.js';
 import {
   type AIProviderAdapter,
   createAnthropicAdapter,
@@ -8,7 +9,6 @@ import {
   type ListModelsFilter,
   ProviderAPIError,
 } from '../provider.js';
-import { allKnownModels } from '../model-pricing.js';
 import { AIIncompleteOutputError, AIInvalidRequestError, AIRefusalError } from '../refusal.js';
 
 // The built-in OpenAI and Anthropic adapters always implement `listModels`;
@@ -2715,6 +2715,117 @@ describe('AI Provider Adapters', () => {
         expect(unrefSpy).not.toHaveBeenCalled();
       } finally {
         setTimeoutSpy.mockRestore();
+        vi.unstubAllGlobals();
+      }
+    });
+  });
+
+  describe('SSE streaming edge & bad-condition handling', () => {
+    it('reassembles a 4MB fragmented SSE line split into 1400-byte chunks without loss', async () => {
+      const payloadText = 'x'.repeat(4 * 1024 * 1024);
+      const fullBytes = new TextEncoder().encode(
+        `data: ${JSON.stringify({ choices: [{ delta: { content: payloadText }, finish_reason: null }] })}\n\ndata: [DONE]\n\n`,
+      );
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (let offset = 0; offset < fullBytes.length; offset += 1400) {
+            controller.enqueue(
+              fullBytes.subarray(offset, Math.min(offset + 1400, fullBytes.length)),
+            );
+          }
+          controller.close();
+        },
+      });
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(body, { status: 200 })));
+
+      try {
+        const adapter = createOpenAIAdapter({ apiKey: 'sk-test' });
+        let received = '';
+        let sawDone = false;
+        for await (const evt of adapter.stream({ prompt: 'big' })) {
+          if (evt.type === 'content_delta' && evt.delta) received += evt.delta;
+          if (evt.type === 'done') sawDone = true;
+        }
+        expect(received.length).toBe(payloadText.length);
+        expect(received).toBe(payloadText);
+        expect(sawDone).toBe(true);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('decodes multi-byte UTF-8 emojis and CJK split byte-by-byte across chunk boundaries', async () => {
+      const message = 'Hello 🚀😀🎉 日本語テスト café';
+      const fullBytes = new TextEncoder().encode(
+        `event: content_block_delta\ndata: ${JSON.stringify({ delta: { type: 'text_delta', text: message } })}\n\n`,
+      );
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          // Push 1 byte per chunk to force every multi-byte UTF-8 sequence to split across chunks
+          for (let i = 0; i < fullBytes.length; i++) {
+            controller.enqueue(fullBytes.subarray(i, i + 1));
+          }
+          controller.close();
+        },
+      });
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(body, { status: 200 })));
+
+      try {
+        const adapter = createAnthropicAdapter({ apiKey: 'ant-test' });
+        let received = '';
+        for await (const evt of adapter.stream({ prompt: 'utf8' })) {
+          if (evt.type === 'content_delta' && evt.delta) received += evt.delta;
+        }
+        expect(received).toBe(message);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('handles dropped EOF mid-line and aborted streams mid-line cleanly without hanging', async () => {
+      // Case 1: EOF mid-line after one valid event
+      const truncatedBytes = new TextEncoder().encode(
+        `data: ${JSON.stringify({ choices: [{ delta: { content: 'first' } }] })}\n\ndata: {"choices":[{"delta":{"content":"partial`,
+      );
+      const eofBody = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(truncatedBytes);
+          controller.close();
+        },
+      });
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(eofBody, { status: 200 })));
+
+      try {
+        const adapter = createOpenAIAdapter({ apiKey: 'sk-test' });
+        const deltas: string[] = [];
+        for await (const evt of adapter.stream({ prompt: 'eof' })) {
+          if (evt.type === 'content_delta' && evt.delta) deltas.push(evt.delta);
+        }
+        expect(deltas).toEqual(['first']);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+
+      // Case 2: Stream errors mid-line (simulating dropped/aborted connection)
+      const errBody = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          controller.enqueue(
+            new TextEncoder().encode('data: {"choices":[{"delta":{"content":"incomp'),
+          );
+          controller.error(new Error('connection reset mid-line'));
+        },
+      });
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(errBody, { status: 200 })));
+
+      try {
+        const adapter = createOpenAIAdapter({ apiKey: 'sk-test' });
+        const consume = async () => {
+          for await (const _evt of adapter.stream({ prompt: 'abort' })) {
+            // noop
+          }
+        };
+        await expect(consume()).rejects.toThrow('connection reset mid-line');
+      } finally {
         vi.unstubAllGlobals();
       }
     });

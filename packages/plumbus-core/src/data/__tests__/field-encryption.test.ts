@@ -1,18 +1,18 @@
 import { randomBytes } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
+import { EncryptionConfigError, EncryptionPayloadError } from '../../errors/data-errors.js';
 import { field } from '../../fields/index.js';
 import type { EntityDefinition } from '../../types/entity.js';
 import {
   decryptBytes,
   decryptFieldValue,
+  ENCRYPTION_PREFIX,
   encryptBytes,
   encryptFieldValue,
-  ENCRYPTION_PREFIX,
   getEncryptedFields,
   isEncryptedValue,
   resolveEncryptionKey,
 } from '../field-encryption.js';
-import { EncryptionConfigError, EncryptionPayloadError } from '../../errors/data-errors.js';
 
 function testKey(): Buffer {
   return randomBytes(32);
@@ -88,5 +88,20 @@ describe('field encryption', () => {
   it('throws EncryptionPayloadError when packed bytes are truncated', () => {
     const key = testKey();
     expect(() => decryptBytes(Buffer.alloc(8), key)).toThrow(EncryptionPayloadError);
+  });
+
+  it('round-trips UTF-8 emojis, quotes, and large strings with standard iv+tag+ct layout', () => {
+    const key = testKey();
+    const samples = [
+      'hello "world" \'single\' \\ backslash \n newline 🚀🔥🎉',
+      'a'.repeat(16_384),
+      '日本語テスト — café',
+    ];
+    for (const plaintext of samples) {
+      const ciphertext = encryptFieldValue(plaintext, key);
+      const raw = Buffer.from(ciphertext.slice(ENCRYPTION_PREFIX.length), 'base64url');
+      expect(raw.length).toBe(12 + 16 + Buffer.byteLength(plaintext, 'utf8'));
+      expect(decryptFieldValue(ciphertext, key)).toBe(plaintext);
+    }
   });
 });

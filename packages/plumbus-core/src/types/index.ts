@@ -104,16 +104,25 @@ export type {
   TimeService,
   UpdateOptions,
   UpdateResult,
+  TextSearchOptions,
 } from './context.js';
+export { TextSearchMode } from './context.js';
 // ── Entity ──
 export type {
   EntityDefinition,
   EntityIndexColumn,
   EntityIndexDefinition,
   EntityRetention,
+  IndexColumnSpec,
+  IndexWherePredicate,
+  IndexWhereValue,
+  SearchVectorColumn,
+  SearchVectorDefinition,
 } from './entity.js';
+export { IndexMethod, IndexOpClass, SearchConfig, SearchWeight } from './entity.js';
 // ── Enums & Constants ──
 export {
+  AuthRole,
   BackoffStrategy,
   CapabilityKind,
   ErrorCode,

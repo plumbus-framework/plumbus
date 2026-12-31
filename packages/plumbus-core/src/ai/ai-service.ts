@@ -1,5 +1,3 @@
-import { withDecisionSpendLimits, withSpendLimits } from './spend/guard.js';
-import type { AISpendLimiter } from './spend/types.js';
 import type {
   DecisionQuestions,
   DecisionResult,
@@ -7,6 +5,8 @@ import type {
   DecisionRuntimeModule,
 } from '@plumbus/ai-decision/types';
 import { validatedTraceparent } from '../observability/index.js';
+import { withDecisionSpendLimits, withSpendLimits } from './spend/guard.js';
+import type { AISpendLimiter } from './spend/types.js';
 // ── AI Service Implementation ──
 // Full ctx.ai implementation: generate, extract, classify, retrieve
 // Integrates: provider adapter, prompt registry, validation, cost tracking, security, RAG, explainability
@@ -28,7 +28,7 @@ import type {
 } from '../types/context.js';
 import type { AIReasoningConfig, PromptDefinition, ReasoningEffort } from '../types/prompt.js';
 import type { AICostRecord, AICostRecordInput, CostTracker } from './cost-tracker.js';
-import type { AIExplainabilityTracker } from './explainability.js';
+import { type AIExplainabilityTracker, snapshotInput } from './explainability.js';
 import { fillPromptTemplate } from './fill-prompt-template.js';
 import {
   type AIImageInput,
@@ -455,9 +455,50 @@ function resolveReasoningOverride(
   return inherited;
 }
 
-// Module-level WeakMap so `AIService.withContext()` and sibling service instances
-// reuse converted Zod→JSON provider schemas without leaking unreachable schemas.
-const sharedResponseSchemaCache = new WeakMap<z.ZodTypeAny, Record<string, unknown>>();
+let cachedDecisionRuntime: DecisionRuntimeModule | undefined;
+let cachedDecisionRuntimePromise: Promise<DecisionRuntimeModule> | undefined;
+let decisionRuntimeGeneration = 0;
+
+function defaultLoadDecisionRuntime(): Promise<DecisionRuntimeModule> {
+  // Runtime loading keeps the shared package's core error/Zod imports out of initialization.
+  const packageName = '@plumbus/ai-decision';
+  return import(packageName) as Promise<DecisionRuntimeModule>;
+}
+
+/**
+ * @internal Memoizes dynamic loading of `@plumbus/ai-decision`, clearing the
+ * cached promise on rejection so transient load errors can retry cleanly.
+ */
+export function loadDecisionRuntime(
+  loader: () => Promise<DecisionRuntimeModule> = defaultLoadDecisionRuntime,
+): Promise<DecisionRuntimeModule> {
+  if (cachedDecisionRuntime) return Promise.resolve(cachedDecisionRuntime);
+  if (!cachedDecisionRuntimePromise) {
+    const generation = decisionRuntimeGeneration;
+    cachedDecisionRuntimePromise = loader().then(
+      (mod) => {
+        if (generation === decisionRuntimeGeneration) {
+          cachedDecisionRuntime = mod;
+        }
+        return mod;
+      },
+      (err) => {
+        if (generation === decisionRuntimeGeneration) {
+          cachedDecisionRuntimePromise = undefined;
+        }
+        throw err;
+      },
+    );
+  }
+  return cachedDecisionRuntimePromise;
+}
+
+/** @internal Clears cached `@plumbus/ai-decision` runtime (for tests). */
+export function resetDecisionRuntimeCache(): void {
+  decisionRuntimeGeneration += 1;
+  cachedDecisionRuntime = undefined;
+  cachedDecisionRuntimePromise = undefined;
+}
 
 const classifyOptionsSchema = z.object({
   provider: z.string().trim().min(1).optional(),
@@ -469,14 +510,13 @@ const classifyDecisionInputSchema = z.object({
   text: z.string(),
 });
 const classifyOutputSchema = z.array(z.string());
-let cachedClassifyResponseSchema: Record<string, unknown> | undefined;
-function getClassifyResponseSchema(): Record<string, unknown> {
-  if (!cachedClassifyResponseSchema) {
-    cachedClassifyResponseSchema = zodToProviderJsonSchema(classifyOutputSchema, {
-      promptName: 'classify',
-    }).schema;
-  }
-  return cachedClassifyResponseSchema;
+
+/**
+ * The provider JSON Schema for one request. The conversion of a static schema is shared by every
+ * service, tenant and call; the adapter gets its own copy, which it may change.
+ */
+function providerSchemaForRequest(schema: z.ZodType, promptName: string): Record<string, unknown> {
+  return zodToProviderJsonSchema(schema, { promptName }).schema;
 }
 
 const AI_SERVICE_FEATURES = Object.freeze({
@@ -560,7 +600,6 @@ export function createAIService(config: AIServiceConfig): AIService {
           return registry;
         })()
       : configuredPromptRegistry;
-  const responseSchemaCache = sharedResponseSchemaCache;
   // Keyed by the per-call wrapper `resolveProvider` returns, so each logical call has its own.
   const providerCallSpend = new WeakMap<AIProviderAdapter, ProviderCallSpend>();
   const concurrencyState = config._providerConcurrencyState ?? {
@@ -865,7 +904,7 @@ export function createAIService(config: AIServiceConfig): AIService {
               reported.streamed = true;
               if (event.type === 'done') reported.finished = true;
             }
-            yield { ...event, cost };
+            yield cost === event.cost ? event : { ...event, cost };
           }
           if (!metered) {
             metered = true;
@@ -949,12 +988,7 @@ export function createAIService(config: AIServiceConfig): AIService {
       return undefined;
     }
 
-    const cached = responseSchemaCache.get(promptDef.output);
-    if (cached) return cached;
-
-    const converted = zodToProviderJsonSchema(promptDef.output, { promptName });
-    responseSchemaCache.set(promptDef.output, converted.schema);
-    return converted.schema;
+    return providerSchemaForRequest(promptDef.output, promptName);
   }
 
   function getTypedAIErrorStatus(err: unknown): 'refused' | 'incomplete' | 'failed' {
@@ -1270,6 +1304,7 @@ export function createAIService(config: AIServiceConfig): AIService {
     const responseSchema = getStrictResponseSchema(params.prompt, promptDef);
 
     const basePrompt = buildBasePrompt(promptInfo, inputForAI);
+    const explainabilityInput = explainability ? snapshotInput(inputForAI) : undefined;
     const useMultiTurn = Boolean(params.messages && params.messages.length > 0);
     const placeDescriptionInUser = useMultiTurn && promptDef?.descriptionPlacement === 'user';
     const mergedSystem =
@@ -1475,7 +1510,7 @@ export function createAIService(config: AIServiceConfig): AIService {
         promptName: hasPromptDef ? params.prompt : undefined,
         model: promptInfo.model ?? config.defaultModel,
         provider: activeProvider.name,
-        input: inputForAI,
+        input: explainabilityInput ?? inputForAI,
         output: result,
         usage: totalUsage,
         validation: {
@@ -1572,18 +1607,16 @@ export function createAIService(config: AIServiceConfig): AIService {
     project: (result: DecisionResult<Q>) => unknown = (result) => result.answers,
   ): Promise<DecisionResult<Q>> {
     const costContext = params.costContext ? { ...params.costContext } : undefined;
-    // Runtime loading keeps the shared package's core error/Zod imports out of initialization.
-    const packageName = '@plumbus/ai-decision';
-    const runtime = (await import(packageName)) as DecisionRuntimeModule;
+    const runtime = cachedDecisionRuntime ?? (await loadDecisionRuntime());
     let securedInput: Record<string, unknown> = {};
     let warnings: string[] | undefined;
     let decisionName: string | undefined;
     const result = await runtime.runDecision<Q>(params, guardedDecisions(operation, costContext), {
       secure(input) {
         const checked = applyPromptSecurity(input);
-        securedInput = checked.inputForAI;
+        securedInput = explainability ? snapshotInput(checked.inputForAI) : checked.inputForAI;
         warnings = checked.securityResult?.warnings.map((warning) => warning.message);
-        return securedInput;
+        return checked.inputForAI;
       },
       checkBudget,
       async record(record) {
@@ -1734,6 +1767,10 @@ export function createAIService(config: AIServiceConfig): AIService {
       const responseSchema = getStrictResponseSchema(params.prompt, promptDef);
 
       const basePrompt = buildBasePrompt(promptInfo, inputForAI);
+      const streamExplainabilityInput =
+        explainability && streamTextMode && streamSecurityWarnings?.length
+          ? snapshotInput(inputForAI)
+          : undefined;
 
       // The text-mode brevity hint is the right default for Q&A-style prompts
       // (it stops the model from accidentally wrapping a one-line answer in
@@ -2007,7 +2044,7 @@ export function createAIService(config: AIServiceConfig): AIService {
             promptName: hasPromptDef ? params.prompt : undefined,
             model: resolvedModel,
             provider: activeProvider.name,
-            input: inputForAI,
+            input: streamExplainabilityInput ?? inputForAI,
             output: singleTextField
               ? { [singleTextField]: fullText.trim() }
               : { text: fullText.trim() },
@@ -2209,22 +2246,14 @@ export function createAIService(config: AIServiceConfig): AIService {
       const systemPrompt = callerInstructions
         ? `${baseInstruction}\n\n${callerInstructions}`
         : baseInstruction;
-      let extractResponseSchema: Record<string, unknown> | undefined;
-      if (config.enableStrictStructuredOutputs) {
-        extractResponseSchema = responseSchemaCache.get(params.schema);
-        if (!extractResponseSchema) {
-          extractResponseSchema = zodToProviderJsonSchema(params.schema, {
-            promptName: 'extract',
-          }).schema;
-          responseSchemaCache.set(params.schema, extractResponseSchema);
-        }
-      }
       const request: ProviderRequest = {
         system: systemPrompt,
         prompt: textForAI,
         model: config.defaultModel,
         responseFormat: 'json',
-        responseSchema: extractResponseSchema,
+        responseSchema: config.enableStrictStructuredOutputs
+          ? providerSchemaForRequest(params.schema, 'extract')
+          : undefined,
         signal: params.signal,
       };
       // Unset keeps the adapter's requestTimeout; each validation retry gets its own.
@@ -2364,6 +2393,9 @@ export function createAIService(config: AIServiceConfig): AIService {
       const start = performance.now();
       const { inputForAI, securityResult } = applyPromptSecurity({ text: params.text });
       const textForAI = String(inputForAI.text);
+      const classifyExplainabilityInput = explainability
+        ? snapshotInput({ labels: params.labels, ...inputForAI })
+        : undefined;
 
       // Text classification retains its existing path, with optional per-call routing.
       const activeProvider = resolveProvider(provider, 'classify', params.costContext);
@@ -2380,7 +2412,7 @@ export function createAIService(config: AIServiceConfig): AIService {
         model: requestedModel,
         responseFormat: 'json',
         responseSchema: config.enableStrictStructuredOutputs
-          ? getClassifyResponseSchema()
+          ? providerSchemaForRequest(classifyOutputSchema, 'classify')
           : undefined,
         signal: params.signal,
       };
@@ -2453,7 +2485,7 @@ export function createAIService(config: AIServiceConfig): AIService {
           operation: 'classify',
           model: requestedModel,
           provider: activeProvider.name,
-          input: { labels: params.labels, ...inputForAI },
+          input: classifyExplainabilityInput ?? { labels: params.labels, ...inputForAI },
           securityWarnings: securityResult?.warnings.map((warning) => warning.message),
           output: result,
           usage: validated.usage,
@@ -2481,6 +2513,7 @@ export function createAIService(config: AIServiceConfig): AIService {
       }
 
       const start = performance.now();
+      const query = params.query;
 
       checkBudget();
       if (params.timeoutMs !== undefined) assertRequestTimeout(params.timeoutMs);
@@ -2497,7 +2530,7 @@ export function createAIService(config: AIServiceConfig): AIService {
                 withSpendLimits(provider, spendLimiter, spendContext('embed', undefined)),
             }
           : {}),
-        query: params.query,
+        query,
         tenantId: config.budget?.tenantId,
         corpus: params.corpus,
         filter: params.filter,
@@ -2512,7 +2545,7 @@ export function createAIService(config: AIServiceConfig): AIService {
       if (explainability) {
         explainability.record({
           operation: 'retrieve',
-          input: { query: params.query },
+          input: { query },
           output: results,
           retrievalSources: results,
           actor: config.budget?.actor,

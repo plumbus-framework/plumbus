@@ -705,7 +705,14 @@ describe('createPricingStore', () => {
   });
 });
 
-it.each([-1, NaN, Infinity])('rejects nonfinite and negative base or optional rates: %s', (bad) => {
+it.each([
+  -1,
+  NaN,
+  Infinity,
+  -Infinity,
+  '1.0' as unknown as number,
+  null as unknown as number,
+])('rejects nonfinite, negative, or non-numeric base or optional rates: %s', (bad) => {
   for (const field of [
     'inputPerMTok',
     'outputPerMTok',
@@ -721,4 +728,54 @@ it.each([-1, NaN, Infinity])('rejects nonfinite and negative base or optional ra
       }),
     ).toThrow('Invalid rate');
   }
+});
+
+it('rejects null or array model entries in parsePricingFile', () => {
+  expect(() => parsePricingFile({ version: 1, models: { bad: null } })).toThrow('Invalid rate');
+  expect(() => parsePricingFile({ version: 1, models: { bad: [] } })).toThrow('Invalid rate');
+});
+
+it('reads accessor-backed pricing file rate fields once via Zod parsed.data', () => {
+  let reads = 0;
+  const accessorRate = {
+    get inputPerMTok() {
+      reads += 1;
+      return reads === 1 ? 1.5 : -999;
+    },
+    outputPerMTok: 3,
+    kind: 'text',
+  };
+  const rates = parsePricingFile({ version: 1, models: { 'acme.model': accessorRate } });
+  expect(reads).toBe(1);
+  expect(rates.get('acme.model')).toEqual({
+    inputPerMTok: 1.5,
+    outputPerMTok: 3,
+    kind: 'text',
+  });
+});
+
+it.each([
+  null,
+  'rerank',
+  'unknown',
+  'chat',
+  'video',
+])('tolerates null or unrecognized kind values in parsePricingFile and normalizes to undefined: %s', (kind) => {
+  const rates = parsePricingFile({
+    version: 1,
+    models: {
+      'acme.model': { inputPerMTok: 1.2, outputPerMTok: 3.4, kind },
+      'acme.valid': { inputPerMTok: 0.5, outputPerMTok: 1.5, kind: 'embedding' },
+    },
+  });
+  expect(rates.get('acme.model')).toEqual({
+    inputPerMTok: 1.2,
+    outputPerMTok: 3.4,
+    kind: undefined,
+  });
+  expect(rates.get('acme.valid')).toEqual({
+    inputPerMTok: 0.5,
+    outputPerMTok: 1.5,
+    kind: 'embedding',
+  });
 });

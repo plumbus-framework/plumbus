@@ -134,11 +134,8 @@ Generates `components/AuthProvider.tsx`.
 
 The generated provider:
 
-- creates an auth context;
-- reads the stored token on mount;
-- checks token expiry;
-- calls `refreshSession()` from `@/lib/auth`;
-- exposes `useAuthContext()`.
+- delegates to the unified `AuthProvider` from `@/lib/auth` (so `useAuth()`, `useCurrentUser()`, `useTenant()`, `RouteGuard`, and `useAuthContext()` share one auth context and session fetch);
+- exposes `useAuthContext()` backed by `useAuth()` from `@/lib/auth`.
 
 This file expects a generated or app-provided `@/lib/auth` module.
 

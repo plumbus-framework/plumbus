@@ -6,6 +6,12 @@
 // transaction on the transaction's connection), auditRecords (Drizzle table)
 
 export { auditRecords } from './schema.js';
+export type {
+  AuditServiceConfig,
+  AuditSuccessHold,
+  AuditWriteFailure,
+  TransactionAuditBinding,
+} from './service.js';
 export {
   AUDIT_RETRY_DELAYS_MS,
   bindAuditServiceToTransaction,
@@ -17,15 +23,10 @@ export {
   registerDerivedAuditService,
   withAuditWriter,
 } from './service.js';
-export type {
-  AuditServiceConfig,
-  AuditSuccessHold,
-  AuditWriteFailure,
-  TransactionAuditBinding,
-} from './service.js';
+export type { BatchedAuditWriter, BatchedAuditWriterOptions } from './writer.js';
 export {
   AUDIT_WRITE_BATCH_SIZE,
   createBatchedAuditWriter,
   createDatabaseAuditWriter,
+  databaseErrorCode,
 } from './writer.js';
-export type { BatchedAuditWriter, BatchedAuditWriterOptions } from './writer.js';

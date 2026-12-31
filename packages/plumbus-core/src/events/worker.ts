@@ -1,21 +1,21 @@
 import { randomUUID } from 'node:crypto';
+import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import {
+  isDeferredDelivery,
+  isPermanentFailure,
+  type RetryPolicy,
   resolveRetryPolicy,
   retryDelay,
-  isPermanentFailure,
-  isDeferredDelivery,
-  type RetryPolicy,
 } from '../config/index.js';
 import { DataValidationError, DeliveryAbandonedError } from '../errors/index.js';
-import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
+import { createJobService } from '../jobs/service.js';
+import type { JobQueuePayload } from '../jobs/types.js';
 import type { PlumbusMetrics } from '../observability/metrics.js';
 import { acquireDataPlane } from '../tenancy/data-plane-resolver.js';
 import type { DataPlaneLease, DataPlaneResolver } from '../tenancy/types.js';
 import type { AuditService } from '../types/audit.js';
 import type { LoggerService } from '../types/context.js';
 import type { EventEnvelope } from '../types/event.js';
-import { createJobService } from '../jobs/service.js';
-import type { JobQueuePayload } from '../jobs/types.js';
 import type { ConsumerRegistry } from './consumer-registry.js';
 import { createIdempotencyService, type IdempotencyService } from './idempotency.js';
 import { deadLetterTable } from './outbox.js';
@@ -25,6 +25,8 @@ import {
   evaluateEventSubscriptionDelivery,
   resolveConsumerDeliveryPolicy,
 } from './subscription.js';
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export interface EventDeadLetterInfo {
   deadLetterId: string;
@@ -62,6 +64,11 @@ export interface WorkerConfig extends EventDeliveryOptions {
   retryBackoffBaseMs?: number;
   /** Max backoff delay in ms (default: 5000) */
   retryBackoffMaxMs?: number;
+  /**
+   * Max consumers matched to the same event that may run concurrently (default: 1).
+   * Keep at 1 unless the DB pool is sized for `queue.concurrency × consumerConcurrency × 2`.
+   */
+  consumerConcurrency?: number;
 }
 
 /**
@@ -90,6 +97,13 @@ export function createEventWorker(config: WorkerConfig) {
 
   if (config.retry?.maxAttempts !== undefined && config.defaultMaxRetries !== undefined)
     throw new DataValidationError('Use retry.maxAttempts or defaultMaxRetries, not both');
+  if (
+    config.consumerConcurrency !== undefined &&
+    (!Number.isInteger(config.consumerConcurrency) || config.consumerConcurrency < 1)
+  ) {
+    throw new DataValidationError('EventWorker consumerConcurrency must be a positive integer');
+  }
+  const consumerConcurrency = config.consumerConcurrency ?? 1;
   const defaults = resolveRetryPolicy(config.retry, {
     maxAttempts: defaultMaxRetries,
     backoff: 'exponential',
@@ -148,7 +162,7 @@ export function createEventWorker(config: WorkerConfig) {
       id: deadLetterId,
       eventId: envelope.id,
       eventType: envelope.eventType,
-      payload: envelope.payload as any,
+      payload: (envelope.payload ?? {}) as any,
       consumerId,
       lastError,
       retryCount: String(attempts),
@@ -205,6 +219,8 @@ export function createEventWorker(config: WorkerConfig) {
 
   /** Deliveries being handled now, each with the controller that abandons it. */
   const activeDeliveries = new Set<{ controller: AbortController; eventId: string }>();
+  /** Per-(eventId, consumerId) tail promises serializing concurrent duplicate deliveries. */
+  const inFlightByKey = new Map<string, Promise<void>>();
   /** Settles when each delivery's own work (including an abandoned handler) returns. */
   const handling = new Set<Promise<void>>();
 
@@ -306,121 +322,208 @@ export function createEventWorker(config: WorkerConfig) {
     }
 
     const plane = await planeFor();
-    for (const consumer of matched) {
-      // A consumer skipped by subscription policy is not unrouted: no dead letter.
-      const policyAllowed = await resolveConsumerDeliveryPolicy(consumer, envelope);
-      const subscription = evaluateEventSubscriptionDelivery({
-        active: consumer.active,
-        policyAllowed,
+    async function deliverToConsumer(consumer: (typeof matched)[number]): Promise<void> {
+      const dedupeKey = `${envelope.id}\0${consumer.id}`;
+      const previous = inFlightByKey.get(dedupeKey);
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
       });
-      if (!subscription.deliver) {
-        await recordPipelineAudit(audit, logger, 'event.consumer.skipped', {
-          eventId: envelope.id,
-          eventType: envelope.eventType,
-          consumerId: consumer.id,
-          capabilityVersion: consumer.capabilityVersion,
-          tenantId: envelope.tenantId,
-          reason: subscription.reason,
-        });
-        continue;
-      }
+      const tail = previous
+        ? previous.then(
+            () => gate,
+            () => gate,
+          )
+        : gate;
+      inFlightByKey.set(dedupeKey, tail);
 
-      const policy = resolveRetryPolicy(consumer.retry, {
-        ...defaults,
-        maxAttempts: consumer.maxRetries ?? defaults.maxAttempts,
-      });
-      const maxRetries = policy.maxAttempts;
-
-      // Idempotency guard
-      const alreadyProcessed = await plane.idempotency.isProcessed(envelope.id, consumer.id);
-      assertLive();
-      if (alreadyProcessed) continue;
-
-      let lastError: string | undefined;
-      let attempt = 0;
-      let succeeded = false;
-      let permanent = false;
-
-      while (attempt < maxRetries && !succeeded) {
-        attempt++;
-        // No outcome yet: audit outcomes are `success | failure | denied`
-        await recordPipelineAudit(audit, logger, 'event.consumer.attempt', {
-          eventId: envelope.id,
-          eventType: envelope.eventType,
-          consumerId: consumer.id,
-          attempt,
-          tenantId: envelope.tenantId,
-        });
-        assertLive();
-        try {
-          await consumer.handler(envelope, { signal });
+      try {
+        if (previous) {
+          await previous.catch(() => undefined);
           assertLive();
-          succeeded = true;
-        } catch (err) {
-          // Abandoned at shutdown: not a failure — no retry, no dead letter, no ack.
-          if (signal.aborted) throw signal.reason;
-          if (isDeferredDelivery(err)) throw err;
-          lastError = err instanceof Error ? err.message : String(err);
-          permanent = isPermanentFailure(err);
-          if (permanent) break;
-          if (attempt < maxRetries) {
-            await sleep(retryDelay(policy, attempt));
-            if (stopController.signal.aborted) {
-              // Worker shutting down during backoff: throw so queue retains delivery for redelivery.
-              throw err;
-            }
-          }
         }
-      }
 
-      assertLive();
-      if (succeeded) {
-        await plane.idempotency.markProcessed(envelope.id, consumer.id);
-        metrics?.eventDelivered.inc({ consumer: consumer.id });
-        metrics?.eventDeliveryDuration.observe(Date.now() - deliveryStarted, {
-          consumer: consumer.id,
-          outcome: 'delivered',
+        // A consumer skipped by subscription policy is not unrouted: no dead letter.
+        const policyAllowed = await resolveConsumerDeliveryPolicy(consumer, envelope);
+        const subscription = evaluateEventSubscriptionDelivery({
+          active: consumer.active,
+          policyAllowed,
         });
-        await recordPipelineAudit(audit, logger, 'event.consumer.delivered', {
-          eventId: envelope.id,
-          eventType: envelope.eventType,
-          consumerId: consumer.id,
-          tenantId: envelope.tenantId,
-          outcome: 'success',
-        });
-      } else {
-        await deadLetter(
-          plane.db,
-          envelope,
-          consumer.id,
-          attempt,
-          permanent ? 'permanent' : 'exhausted',
-          lastError ?? 'Unknown error',
-        );
-        metrics?.eventDeliveryDuration.observe(Date.now() - deliveryStarted, {
-          consumer: consumer.id,
-          outcome: 'failed',
-        });
+        if (!subscription.deliver) {
+          await recordPipelineAudit(audit, logger, 'event.consumer.skipped', {
+            eventId: envelope.id,
+            eventType: envelope.eventType,
+            consumerId: consumer.id,
+            capabilityVersion: consumer.capabilityVersion,
+            tenantId: envelope.tenantId,
+            reason: subscription.reason,
+          });
+          return;
+        }
 
-        if (consumer.id.startsWith('job:')) {
-          const payload = envelope.payload as JobQueuePayload;
-          if (payload.jobExecutionId) {
-            const error = {
-              code: 'delivery_exhausted',
-              message: lastError ?? 'Job delivery exhausted retries',
-            };
-            // The envelope's plane first; a tenant job written on the pool (the job consumer
-            // reads the pool) is marked there instead.
-            const marked = await createJobService(plane.db).markDeadLettered(
-              payload.jobExecutionId,
-              error,
+        const policy = resolveRetryPolicy(consumer.retry, {
+          ...defaults,
+          maxAttempts: consumer.maxRetries ?? defaults.maxAttempts,
+        });
+        const maxRetries = policy.maxAttempts;
+
+        // Idempotency guard
+        const alreadyProcessed = await plane.idempotency.isProcessed(envelope.id, consumer.id);
+        assertLive();
+        if (alreadyProcessed) return;
+
+        let lastError: string | undefined;
+        let attempt = 0;
+        let succeeded = false;
+        let permanent = false;
+        let skipJobDeadLetter = false;
+
+        while (attempt < maxRetries && !succeeded) {
+          attempt++;
+          // No outcome yet: audit outcomes are `success | failure | denied`
+          await recordPipelineAudit(audit, logger, 'event.consumer.attempt', {
+            eventId: envelope.id,
+            eventType: envelope.eventType,
+            consumerId: consumer.id,
+            attempt,
+            tenantId: envelope.tenantId,
+          });
+          assertLive();
+          try {
+            await consumer.handler(envelope, { signal });
+            assertLive();
+            succeeded = true;
+          } catch (err) {
+            // Abandoned at shutdown: not a failure — no retry, no dead letter, no ack.
+            if (signal.aborted) throw signal.reason;
+            if (isDeferredDelivery(err)) throw err;
+            lastError = err instanceof Error ? err.message : String(err);
+            skipJobDeadLetter = Boolean(
+              (err as { metadata?: { skipJobDeadLetter?: boolean } })?.metadata?.skipJobDeadLetter,
             );
-            if (!marked && plane.db !== db) {
-              await createJobService(db).markDeadLettered(payload.jobExecutionId, error);
+            permanent = isPermanentFailure(err);
+            if (permanent) break;
+            if (attempt < maxRetries) {
+              await sleep(retryDelay(policy, attempt));
+              if (stopController.signal.aborted) {
+                // Worker shutting down during backoff: throw so queue retains delivery for redelivery.
+                throw err;
+              }
             }
           }
         }
+
+        assertLive();
+        if (succeeded) {
+          await plane.idempotency.markProcessed(envelope.id, consumer.id);
+          metrics?.eventDelivered.inc({ consumer: consumer.id });
+          metrics?.eventDeliveryDuration.observe(Date.now() - deliveryStarted, {
+            consumer: consumer.id,
+            outcome: 'delivered',
+          });
+          await recordPipelineAudit(audit, logger, 'event.consumer.delivered', {
+            eventId: envelope.id,
+            eventType: envelope.eventType,
+            consumerId: consumer.id,
+            tenantId: envelope.tenantId,
+            outcome: 'success',
+          });
+        } else {
+          await deadLetter(
+            plane.db,
+            envelope,
+            consumer.id,
+            attempt,
+            permanent ? 'permanent' : 'exhausted',
+            lastError ?? 'Unknown error',
+          );
+          metrics?.eventDeliveryDuration.observe(Date.now() - deliveryStarted, {
+            consumer: consumer.id,
+            outcome: 'failed',
+          });
+
+          if (consumer.id.startsWith('job:') && !skipJobDeadLetter) {
+            const payload = envelope.payload as Partial<JobQueuePayload> | null | undefined;
+            if (
+              typeof payload?.jobExecutionId === 'string' &&
+              UUID_PATTERN.test(payload.jobExecutionId)
+            ) {
+              const jobIdParts = consumer.id.split(':');
+              const expectedCapability =
+                consumer.jobCapability ??
+                (jobIdParts.length === 3 && jobIdParts[1] && jobIdParts[2]
+                  ? { domain: jobIdParts[1], name: jobIdParts[2] }
+                  : undefined);
+              // Never issue an unfenced markDeadLettered update if the owning capability cannot
+              // be determined (e.g., ambiguous colon-containing consumer ID without jobCapability).
+              if (expectedCapability) {
+                const error = {
+                  code: 'delivery_exhausted',
+                  message: lastError ?? 'Job delivery exhausted retries',
+                };
+                // The envelope's plane first; a tenant job written on the pool (the job consumer
+                // reads the pool) is marked there instead.
+                const marked = await createJobService(plane.db).markDeadLettered(
+                  payload.jobExecutionId,
+                  error,
+                  expectedCapability,
+                );
+                if (!marked && plane.db !== db) {
+                  await createJobService(db).markDeadLettered(
+                    payload.jobExecutionId,
+                    error,
+                    expectedCapability,
+                  );
+                }
+              }
+            }
+          }
+        }
+      } finally {
+        release();
+        if (inFlightByKey.get(dedupeKey) === tail) {
+          inFlightByKey.delete(dedupeKey);
+        }
       }
+    }
+
+    // Deliver matched consumers sequentially by default so concurrency=1 never
+    // fans out multiple transactional handlers onto the same DB connection pool
+    // simultaneously (each transactional handler holds one pool connection while
+    // outer audit/emit writes borrow a second). Callers may opt into bounded
+    // fan-out via `consumerConcurrency > 1`.
+    const rejections: unknown[] = [];
+    if (consumerConcurrency === 1 || matched.length === 1) {
+      for (const consumer of matched) await deliverToConsumer(consumer);
+    } else {
+      let nextIdx = 0;
+      const workerCount = Math.min(consumerConcurrency, matched.length);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (nextIdx < matched.length) {
+            const consumer = matched[nextIdx++];
+            if (!consumer) break;
+            try {
+              await deliverToConsumer(consumer);
+            } catch (err) {
+              rejections.push(err);
+            }
+          }
+        }),
+      );
+      const abandoned = rejections.find((reason) => signal.aborted && reason === signal.reason);
+      if (abandoned !== undefined) throw abandoned;
+    }
+    if (rejections.length === 1) {
+      throw rejections[0];
+    }
+    if (rejections.length > 1) {
+      const deferred = rejections.find((reason) => isDeferredDelivery(reason));
+      if (deferred !== undefined) throw deferred;
+      throw new AggregateError(
+        rejections,
+        `Event delivery failed for ${rejections.length} consumers`,
+      );
     }
   }
 

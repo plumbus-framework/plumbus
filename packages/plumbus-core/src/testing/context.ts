@@ -1,54 +1,29 @@
 import type { DecisionResult } from '@plumbus/ai-decision/types';
 import { type AIImageInput, describeImage } from '../ai/image-input.js';
 import {
+  decodeKeysetCursor,
+  defaultReadCeilingPolicy,
+  encodeKeysetCursor,
+  evaluateInMemoryTextSearch,
+  planReadBound,
+  type ReadCeilingPolicy,
+  resolveKeysetKeys,
+  resolveSelectedFields,
+  TEXT_SEARCH_MAX_QUERY_LENGTH,
+} from '../data/index.js';
+import {
   DataForbiddenError,
   DataInternalError,
   DataValidationError,
   PlumbusError,
 } from '../errors/index.js';
-import {
-  decodeKeysetCursor,
-  defaultReadCeilingPolicy,
-  encodeKeysetCursor,
-  planReadBound,
-  type ReadCeilingPolicy,
-  resolveKeysetKeys,
-  resolveSelectedFields,
-} from '../data/index.js';
+
 // ── Test Context Builder ──
 // Factory for building test-friendly ExecutionContexts with mock services.
 
-import type { ContextDependencies, ProgressService } from '../types/context.js';
 import { buildCapabilityRuntimeDeps } from '../execution/capability-invocation.js';
 import { CapabilityRegistry } from '../execution/capability-registry.js';
 import { createExecutionContext } from '../execution/context-factory.js';
-import type { CapabilityContract } from '../types/capability.js';
-import type { IdempotencyStore } from '../idempotency/index.js';
-import type { AuditService } from '../types/audit.js';
-import type {
-  AggregateRow,
-  AggregateValue,
-  AIDocument,
-  AIService,
-  AIToolEnabledGenerateResult,
-  DataService,
-  EventService,
-  ExecutionContext,
-  FlowDescription,
-  FlowExecution,
-  FlowService,
-  FlowWakeResult,
-  LoggerService,
-  Page,
-  PageOptions,
-  QueryOptions,
-  Repository,
-  SetWriteOptions,
-  TimeService,
-  UpdateOptions,
-} from '../types/context.js';
-import type { EntityDefinition } from '../types/entity.js';
-import type { FieldDescriptor } from '../types/fields.js';
 import {
   averageDecimals,
   compareDecimals,
@@ -58,8 +33,38 @@ import {
   requireDecimal,
   sumDecimals,
 } from '../fields/exact-decimal.js';
+import type { IdempotencyStore } from '../idempotency/index.js';
+import type { AuditService } from '../types/audit.js';
+import type { CapabilityContract } from '../types/capability.js';
+import {
+  type AggregateRow,
+  type AggregateValue,
+  type AIDocument,
+  type AIService,
+  type AIToolEnabledGenerateResult,
+  type ContextDependencies,
+  type DataService,
+  type EventService,
+  type ExecutionContext,
+  type FlowDescription,
+  type FlowExecution,
+  type FlowService,
+  type FlowWakeResult,
+  type LoggerService,
+  type Page,
+  type PageOptions,
+  type ProgressService,
+  type QueryOptions,
+  type Repository,
+  type SetWriteOptions,
+  TextSearchMode,
+  type TimeService,
+  type UpdateOptions,
+} from '../types/context.js';
+import type { EntityDefinition, SearchVectorDefinition } from '../types/entity.js';
+import type { FieldDescriptor } from '../types/fields.js';
 import type { AuthContext } from '../types/security.js';
-import { buildEntityFieldMap, validateRecord } from './field-validation.js';
+import { validateRecord } from './field-validation.js';
 
 // ── Test Auth Builder ──
 
@@ -347,6 +352,8 @@ export function mockLogger(): MockLoggerService {
 
 // ── In-Memory Repository ──
 
+const TEXT_SEARCH_MODES = new Set<string>(Object.values(TextSearchMode));
+
 /** Options of {@link createInMemoryRepository}. */
 export interface InMemoryRepositoryOptions {
   /** Entity name used in read-ceiling reports and errors (default `InMemory`). */
@@ -364,6 +371,8 @@ export interface InMemoryRepositoryOptions {
    * and stored as PostgreSQL would, and compared, sorted, summed and averaged exactly.
    */
   exactDecimals?: ReadonlyMap<string, DecimalSize>;
+  /** Search vectors for `textSearch`, as the entity declares them (`entity.searchVectors`). */
+  searchVectors?: Record<string, SearchVectorDefinition>;
 }
 
 /**
@@ -458,41 +467,88 @@ export function createInMemoryRepository<
     }
   }
 
-  function filterRows(query?: Partial<T>, options?: QueryOptions): T[] {
-    let results = [...store.values()].filter(isVisible);
-    if (query) {
-      results = results.filter((item) =>
-        Object.entries(query).every(
-          ([key, value]) => (item as any)[key] === toComparable(key, value),
-        ),
+  /**
+   * The vector, query and mode of a `textSearch`, checked as the database repository checks them.
+   * `undefined` for a blank query, which filters nothing.
+   */
+  function resolveTextSearch(options: QueryOptions | undefined) {
+    const ts = options?.textSearch;
+    if (!ts) return undefined;
+    const refuse = (message: string, details?: Record<string, unknown>) =>
+      new DataValidationError(message, { entity: entityName, field: 'textSearch', ...details });
+    const vectors = repositoryOptions.searchVectors;
+    const def = vectors && Object.hasOwn(vectors, ts.vector) ? vectors[ts.vector] : undefined;
+    if (!def) {
+      throw refuse(`Unknown search vector "${ts.vector}" on entity "${entityName}"`, {
+        vector: ts.vector,
+      });
+    }
+    const mode = ts.mode ?? TextSearchMode.websearch;
+    if (!TEXT_SEARCH_MODES.has(mode)) {
+      throw refuse(`Invalid textSearch mode "${String(mode)}"`, { mode });
+    }
+    if (typeof ts.query !== 'string') throw refuse('textSearch.query must be a string');
+    if (ts.query.includes('\u0000')) throw refuse('textSearch.query must not contain NUL bytes');
+    if (ts.query.length > TEXT_SEARCH_MAX_QUERY_LENGTH) {
+      throw refuse(
+        `textSearch.query exceeds maximum length of ${TEXT_SEARCH_MAX_QUERY_LENGTH} characters`,
+        { length: ts.query.length, maxLength: TEXT_SEARCH_MAX_QUERY_LENGTH },
       );
     }
+    return ts.query.trim().length === 0 ? undefined : { def, query: ts.query, mode };
+  }
+
+  function filterRows(query?: Partial<T>, options?: QueryOptions, skipSort = false): T[] {
+    const hasTenantScope = tenantScope !== undefined;
+    const scopeTenantId = tenantScope?.tenantId;
+
+    let queryEntries: Array<readonly [string, unknown]> | null = null;
+    if (query) {
+      const rawEntries = Object.entries(query);
+      if (rawEntries.length > 0) {
+        queryEntries = rawEntries.map(([key, value]) => [key, toComparable(key, value)] as const);
+      }
+    }
+
+    let decimalRanges: Array<{
+      field: string;
+      gte: string | null;
+      lte: string | null;
+    }> | null = null;
+    let dateRanges: Array<{
+      field: string;
+      gteMs: number | null;
+      lteMs: number | null;
+    }> | null = null;
     if (options?.dateFilters) {
       for (const [field, range] of Object.entries(options.dateFilters)) {
         if (exactDecimals?.has(field)) {
-          const inRange = (value: unknown) =>
-            isText(value) &&
-            (range.gte == null || compareDecimals(value, String(range.gte)) >= 0) &&
-            (range.lte == null || compareDecimals(value, String(range.lte)) <= 0);
-          results = results.filter((item) => inRange((item as any)[field]));
+          if (decimalRanges === null) decimalRanges = [];
+          decimalRanges.push({
+            field,
+            gte: range.gte == null ? null : String(range.gte),
+            lte: range.lte == null ? null : String(range.lte),
+          });
           continue;
         }
-        if (range.gte) {
-          const gte = range.gte instanceof Date ? range.gte : new Date(range.gte as any);
-          results = results.filter((item) => {
-            const v = (item as any)[field];
-            return v && new Date(v) >= gte;
-          });
-        }
-        if (range.lte) {
-          const lte = range.lte instanceof Date ? range.lte : new Date(range.lte as any);
-          results = results.filter((item) => {
-            const v = (item as any)[field];
-            return v && new Date(v) <= lte;
-          });
+        const gteMs = range.gte
+          ? range.gte instanceof Date
+            ? range.gte.getTime()
+            : new Date(range.gte as any).getTime()
+          : null;
+        const lteMs = range.lte
+          ? range.lte instanceof Date
+            ? range.lte.getTime()
+            : new Date(range.lte as any).getTime()
+          : null;
+        if (gteMs !== null || lteMs !== null) {
+          if (dateRanges === null) dateRanges = [];
+          dateRanges.push({ field, gteMs, lteMs });
         }
       }
     }
+
+    let inFilters: Array<{ field: string; allowed: Set<string> }> | null = null;
     if (options?.in) {
       for (const [field, vals] of Object.entries(options.in)) {
         // An empty allow-list allows nothing (the Drizzle repository compiles it to FALSE).
@@ -501,13 +557,17 @@ export function createInMemoryRepository<
         // column compared against a string param from an HTTP query): match by string
         // form, and exclude NULL/absent fields (`col IN (...)` is NULL — not TRUE — for
         // a NULL column, so those rows are dropped).
-        const allowed = new Set(vals.map((v) => String(toComparable(field, v))));
-        results = results.filter((item) => {
-          const v = (item as any)[field];
-          return v != null && allowed.has(String(v));
-        });
+        const allowed = new Set<string>();
+        for (let i = 0; i < vals.length; i++) {
+          allowed.add(String(toComparable(field, vals[i])));
+        }
+        if (inFilters === null) inFilters = [];
+        inFilters.push({ field, allowed });
       }
     }
+
+    /** Per field, the string forms a row must not have. */
+    let notInFilters: Array<{ field: string; excluded: Set<string> }> | null = null;
     if (options?.notIn) {
       for (const [field, vals] of Object.entries(options.notIn)) {
         // An empty exclusion list excludes nothing. Otherwise mirror SQL `<> ALL(...)`: values
@@ -515,53 +575,174 @@ export function createInMemoryRepository<
         // so those rows are EXCLUDED (as with `notEq`).
         if (!vals.length) continue;
         const excluded = new Set(vals.map((v) => String(toComparable(field, v))));
-        results = results.filter((item) => {
-          const v = (item as any)[field];
-          return v != null && !excluded.has(String(v));
-        });
+        if (notInFilters === null) notInFilters = [];
+        notInFilters.push({ field, excluded });
       }
     }
+
+    let notEqFilters: Array<{ field: string; value: unknown }> | null = null;
     if (options?.notEq) {
-      for (const [field, val] of Object.entries(options.notEq)) {
+      const entries = Object.entries(options.notEq);
+      if (entries.length > 0) {
         // Mirror SQL `<>`: under three-valued logic a NULL/absent column makes the
         // predicate NULL (not TRUE), so those rows are EXCLUDED — same as ne().
-        results = results.filter((item) => {
-          const v = (item as any)[field];
-          return v != null && v !== toComparable(field, val);
-        });
+        notEqFilters = entries.map(([field, val]) => ({ field, value: toComparable(field, val) }));
       }
     }
-    if (options?.contains) {
-      for (const [field, value] of Object.entries(options.contains)) {
-        // Mirror jsonb `@>`: the column holds the value (nested objects by key, arrays by member).
-        results = results.filter((item) => jsonContains((item as any)[field], value));
+
+    // Mirror jsonb `@>`: the column holds the value (nested objects by key, arrays by member).
+    const containsFilters = options?.contains ? Object.entries(options.contains) : null;
+
+    const searchTerm = options?.search?.term ? options.search.term.toLowerCase() : null;
+    const searchCols = searchTerm !== null ? (options?.search?.columns ?? null) : null;
+
+    let results: T[] = [];
+    for (const item of store.values()) {
+      if (hasTenantScope && item.tenantId !== scopeTenantId) continue;
+
+      if (queryEntries !== null) {
+        let matched = true;
+        for (let i = 0; i < queryEntries.length; i++) {
+          const pair = queryEntries[i] as readonly [string, unknown];
+          if ((item as any)[pair[0]] !== pair[1]) {
+            matched = false;
+            break;
+          }
+        }
+        if (!matched) continue;
       }
+
+      if (decimalRanges !== null) {
+        let matched = true;
+        for (let i = 0; i < decimalRanges.length; i++) {
+          const r = decimalRanges[i] as { field: string; gte: string | null; lte: string | null };
+          const v = (item as any)[r.field];
+          if (
+            !isText(v) ||
+            (r.gte !== null && compareDecimals(v, r.gte) < 0) ||
+            (r.lte !== null && compareDecimals(v, r.lte) > 0)
+          ) {
+            matched = false;
+            break;
+          }
+        }
+        if (!matched) continue;
+      }
+
+      if (dateRanges !== null) {
+        let matched = true;
+        for (let i = 0; i < dateRanges.length; i++) {
+          const r = dateRanges[i] as { field: string; gteMs: number | null; lteMs: number | null };
+          const v = (item as any)[r.field];
+          if (!v) {
+            matched = false;
+            break;
+          }
+          const ms = v instanceof Date ? v.getTime() : new Date(v).getTime();
+          if (r.gteMs !== null && !(ms >= r.gteMs)) {
+            matched = false;
+            break;
+          }
+          if (r.lteMs !== null && !(ms <= r.lteMs)) {
+            matched = false;
+            break;
+          }
+        }
+        if (!matched) continue;
+      }
+
+      if (inFilters !== null) {
+        let matched = true;
+        for (let i = 0; i < inFilters.length; i++) {
+          const f = inFilters[i] as { field: string; allowed: Set<string> };
+          const v = (item as any)[f.field];
+          if (v == null || !f.allowed.has(String(v))) {
+            matched = false;
+            break;
+          }
+        }
+        if (!matched) continue;
+      }
+
+      if (notInFilters !== null) {
+        let matched = true;
+        for (let i = 0; i < notInFilters.length; i++) {
+          const f = notInFilters[i] as { field: string; excluded: Set<string> };
+          const v = (item as any)[f.field];
+          if (v == null || f.excluded.has(String(v))) {
+            matched = false;
+            break;
+          }
+        }
+        if (!matched) continue;
+      }
+
+      if (notEqFilters !== null) {
+        let matched = true;
+        for (let i = 0; i < notEqFilters.length; i++) {
+          const f = notEqFilters[i] as { field: string; value: unknown };
+          const v = (item as any)[f.field];
+          if (v == null || v === f.value) {
+            matched = false;
+            break;
+          }
+        }
+        if (!matched) continue;
+      }
+
+      if (
+        containsFilters !== null &&
+        !containsFilters.every(([field, value]) => jsonContains((item as any)[field], value))
+      ) {
+        continue;
+      }
+
+      if (searchTerm !== null && searchCols !== null) {
+        let matched = false;
+        for (let i = 0; i < searchCols.length; i++) {
+          const raw = (item as any)[searchCols[i] as string];
+          if (raw != null && String(raw).toLowerCase().includes(searchTerm)) {
+            matched = true;
+            break;
+          }
+        }
+        if (!matched) continue;
+      }
+
+      results.push(item);
     }
-    if (options?.search?.term) {
-      const term = options.search.term.toLowerCase();
-      const cols = options.search.columns;
-      results = results.filter((item) =>
-        cols.some((col) =>
-          String((item as any)[col] ?? '')
-            .toLowerCase()
-            .includes(term),
-        ),
+
+    const textSearch = resolveTextSearch(options);
+    if (textSearch) {
+      const scored = evaluateInMemoryTextSearch(
+        results,
+        textSearch.def,
+        textSearch.query,
+        textSearch.mode,
       );
+      if (!skipSort && !options?.orderBy) {
+        // Best match first, then by id, as the database repository orders them.
+        const idOf = (hit: { row: T }) => String((hit.row as { id?: unknown }).id ?? '');
+        scored.sort((a, b) => b.score - a.score || (idOf(a) < idOf(b) ? -1 : 1));
+      }
+      results = scored.map((hit) => hit.row);
     }
-    if (options?.orderBy) {
-      const specs =
+
+    if (!skipSort && options?.orderBy && results.length > 1) {
+      const rawSpecs =
         typeof options.orderBy === 'string'
           ? [{ column: options.orderBy, dir: options.orderDir }]
           : options.orderBy;
+      const specs = rawSpecs.map((spec) => ({
+        column: spec.column,
+        // Mirror SQL applyOrder: a spec that omits `dir` falls back to the
+        // top-level orderDir (then defaults to desc), not straight to desc.
+        dir: (spec.dir ?? options.orderDir) === 'asc' ? 1 : -1,
+      }));
       results.sort((a, b) => {
         for (const spec of specs) {
-          // Mirror SQL applyOrder: a spec that omits `dir` falls back to the
-          // top-level orderDir (then defaults to desc), not straight to desc.
-          const dir = (spec.dir ?? options.orderDir) === 'asc' ? 1 : -1;
-          const av = (a as any)[spec.column];
-          const bv = (b as any)[spec.column];
-          const order = compareIn(spec.column, av, bv);
-          if (order !== 0) return order * dir;
+          const order = compareIn(spec.column, (a as any)[spec.column], (b as any)[spec.column]);
+          if (order !== 0) return order * spec.dir;
         }
         return 0;
       });
@@ -603,9 +784,17 @@ export function createInMemoryRepository<
         },
       );
     }
+    if (options.textSearch && !resolveTextSearch(options)) {
+      throw new DataValidationError(`${operation}: textSearch.query must not be blank`, {
+        entity: entityName,
+        operation,
+        field: 'textSearch',
+      });
+    }
     const rows = filterRows(query, {
       dateFilters: options.dateFilters,
       search: options.search,
+      textSearch: options.textSearch,
       in: options.in,
       notIn: options.notIn,
       notEq: options.notEq,
@@ -647,6 +836,7 @@ export function createInMemoryRepository<
     let rows = filterRows(query, {
       dateFilters: options.dateFilters,
       search: options.search,
+      textSearch: options.textSearch,
       in: options.in,
       notIn: options.notIn,
       notEq: options.notEq,
@@ -768,11 +958,11 @@ export function createInMemoryRepository<
     },
     async count(query, options) {
       assertTenant('count');
-      return filterRows(query, options).length;
+      return filterRows(query, options, true).length;
     },
     async exists(query, options) {
       assertTenant('exists');
-      return filterRows(query, options).length > 0;
+      return filterRows(query, options, true).length > 0;
     },
     async findPage(query, options) {
       assertTenant('findPage');
@@ -786,6 +976,7 @@ export function createInMemoryRepository<
       const rows = filterRows(query, {
         dateFilters: options?.dateFilters,
         search: options?.search,
+        textSearch: options?.textSearch,
         in: options?.in,
         notIn: options?.notIn,
         notEq: options?.notEq,
@@ -1019,6 +1210,164 @@ function withFieldValidation<T extends Record<string, unknown>>(
   };
 }
 
+// ── WeakMap Caches for Derived Test Harness Metadata ──
+// Caches read-only derived maps/registries keyed by array identity, with snapshot
+// validation so mutated arrays or non-frozen definitions never return stale data.
+
+interface CachedEntityMeta {
+  immutable: boolean;
+  elementsFrozen: boolean;
+  snapshot: EntityDefinition[];
+  names: string[];
+  tenantScopedFlags: boolean[];
+  fieldsRefs: Record<string, FieldDescriptor>[];
+  tenantScoped: ReadonlySet<string>;
+  fieldMap: ReadonlyMap<string, Record<string, FieldDescriptor>>;
+  exactDecimalsMap: Map<string, ReadonlyMap<string, DecimalSize>>;
+}
+
+const entityMetaCache = new WeakMap<EntityDefinition[], CachedEntityMeta>();
+
+function isCachedEntityMetaValid(defs: EntityDefinition[], cached: CachedEntityMeta): boolean {
+  if (cached.immutable) return true;
+  const snap = cached.snapshot;
+  if (defs.length !== snap.length) return false;
+  if (cached.elementsFrozen) {
+    for (let i = 0; i < snap.length; i++) {
+      if (defs[i] !== snap[i]) return false;
+    }
+    return true;
+  }
+  for (let i = 0; i < snap.length; i++) {
+    const e = defs[i];
+    if (
+      !e ||
+      e !== snap[i] ||
+      e.name !== cached.names[i] ||
+      (e.tenantScoped === true) !== cached.tenantScopedFlags[i] ||
+      e.fields !== cached.fieldsRefs[i]
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function getCachedEntityMeta(defs: EntityDefinition[]): CachedEntityMeta {
+  const existing = entityMetaCache.get(defs);
+  if (existing && isCachedEntityMetaValid(defs, existing)) {
+    return existing;
+  }
+  const len = defs.length;
+  const snapshot = new Array<EntityDefinition>(len);
+  const names = new Array<string>(len);
+  const tenantScopedFlags = new Array<boolean>(len);
+  const fieldsRefs = new Array<Record<string, FieldDescriptor>>(len);
+  const tenantScoped = new Set<string>();
+  const fieldMap = new Map<string, Record<string, FieldDescriptor>>();
+  let elementsFrozen = true;
+
+  for (let i = 0; i < len; i++) {
+    const e = defs[i] as EntityDefinition;
+    snapshot[i] = e;
+    names[i] = e.name;
+    const isScoped = e.tenantScoped === true;
+    tenantScopedFlags[i] = isScoped;
+    fieldsRefs[i] = e.fields;
+    if (elementsFrozen && (!Object.isFrozen(e) || !Object.isFrozen(e.fields))) {
+      elementsFrozen = false;
+    }
+    if (isScoped) tenantScoped.add(e.name);
+    fieldMap.set(e.name, e.fields);
+  }
+
+  const cached: CachedEntityMeta = {
+    immutable: elementsFrozen && Object.isFrozen(defs),
+    elementsFrozen,
+    snapshot,
+    names,
+    tenantScopedFlags,
+    fieldsRefs,
+    tenantScoped,
+    fieldMap,
+    exactDecimalsMap: new Map(),
+  };
+  entityMetaCache.set(defs, cached);
+  return cached;
+}
+
+interface CachedCapabilityRegistry {
+  immutable: boolean;
+  elementsFrozen: boolean;
+  snapshot: CapabilityContract[];
+  domains: string[];
+  names: string[];
+  registry: CapabilityRegistry;
+  runtimeDeps: ReturnType<typeof buildCapabilityRuntimeDeps>;
+}
+
+const capabilityRegistryCache = new WeakMap<CapabilityContract[], CachedCapabilityRegistry>();
+
+function isCachedCapabilityRegistryValid(
+  caps: CapabilityContract[],
+  cached: CachedCapabilityRegistry,
+): boolean {
+  if (cached.immutable) return true;
+  const snap = cached.snapshot;
+  if (caps.length !== snap.length) return false;
+  if (cached.elementsFrozen) {
+    for (let i = 0; i < snap.length; i++) {
+      if (caps[i] !== snap[i]) return false;
+    }
+    return true;
+  }
+  for (let i = 0; i < snap.length; i++) {
+    const c = caps[i];
+    if (!c || c !== snap[i] || c.domain !== cached.domains[i] || c.name !== cached.names[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** @internal Shared WeakMap-backed CapabilityRegistry cache for test harness helpers. */
+export function getCachedCapabilityRegistry(capabilities: CapabilityContract[]): {
+  registry: CapabilityRegistry;
+  runtimeDeps: ReturnType<typeof buildCapabilityRuntimeDeps>;
+} {
+  const existing = capabilityRegistryCache.get(capabilities);
+  if (existing && isCachedCapabilityRegistryValid(capabilities, existing)) {
+    return existing;
+  }
+  const registry = new CapabilityRegistry();
+  registry.registerAll(capabilities);
+  const len = capabilities.length;
+  const snapshot = new Array<CapabilityContract>(len);
+  const domains = new Array<string>(len);
+  const names = new Array<string>(len);
+  let elementsFrozen = true;
+  for (let i = 0; i < len; i++) {
+    const c = capabilities[i] as CapabilityContract;
+    snapshot[i] = c;
+    domains[i] = c.domain;
+    names[i] = c.name;
+    if (elementsFrozen && !Object.isFrozen(c)) {
+      elementsFrozen = false;
+    }
+  }
+  const cached: CachedCapabilityRegistry = {
+    immutable: elementsFrozen && Object.isFrozen(capabilities),
+    elementsFrozen,
+    snapshot,
+    domains,
+    names,
+    registry,
+    runtimeDeps: buildCapabilityRuntimeDeps(registry),
+  };
+  capabilityRegistryCache.set(capabilities, cached);
+  return cached;
+}
+
 // ── Test Data Service ──
 
 /** Options of {@link createTestData}. */
@@ -1036,10 +1385,8 @@ export function createTestData(
   options?: CreateTestDataOptions,
 ): DataService {
   const tenantScope = options?.tenantScope;
-  const tenantScoped = new Set(
-    tenantScope ? entityDefs?.filter((e) => e.tenantScoped === true).map((e) => e.name) : [],
-  );
-  const fieldMap = entityDefs ? buildEntityFieldMap(entityDefs) : null;
+  const entityMeta = entityDefs ? getCachedEntityMeta(entityDefs) : null;
+  const fieldMap = entityMeta?.fieldMap ?? null;
   const dataService: DataService = {};
 
   /** With the tenant rule on, data of an unknown entity cannot be judged: refuse it. */
@@ -1060,15 +1407,27 @@ export function createTestData(
             : undefined,
       });
     }
+    const fields = fieldMap?.get(name);
+    let exactDecimals: ReadonlyMap<string, DecimalSize> | undefined;
+    if (fields) {
+      if (entityMeta && Object.isFrozen(fields)) {
+        exactDecimals = entityMeta.exactDecimalsMap.get(name);
+        if (!exactDecimals) {
+          exactDecimals = exactDecimalFields(fields);
+          entityMeta.exactDecimalsMap.set(name, exactDecimals);
+        }
+      } else {
+        exactDecimals = exactDecimalFields(fields);
+      }
+    }
+    const searchVectors = entityDefs?.filter((e) => e.name === name).pop()?.searchVectors;
     const repo = createInMemoryRepository(records, {
       entityName: name,
+      ...(searchVectors ? { searchVectors } : {}),
       readCeiling: options?.readCeiling,
-      ...(tenantScope && tenantScoped.has(name) ? { tenantScope } : {}),
-      ...(fieldMap?.has(name)
-        ? { exactDecimals: exactDecimalFields(fieldMap.get(name) ?? {}) }
-        : {}),
+      ...(tenantScope && entityMeta?.tenantScoped.has(name) ? { tenantScope } : {}),
+      ...(exactDecimals ? { exactDecimals } : {}),
     });
-    const fields = fieldMap?.get(name);
     return fields ? withFieldValidation(repo, name, fields) : repo;
   }
 
@@ -1149,11 +1508,7 @@ export function createTestContext(options?: TestContextOptions): ExecutionContex
 
   const capRuntime =
     options?.capabilities && options.capabilities.length > 0
-      ? (() => {
-          const registry = new CapabilityRegistry();
-          registry.registerAll(options.capabilities);
-          return buildCapabilityRuntimeDeps(registry);
-        })()
+      ? getCachedCapabilityRegistry(options.capabilities).runtimeDeps
       : {};
 
   const auth = createTestAuth(options?.auth);

@@ -2,8 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { FlowStepAbandonedError } from '../../errors/index.js';
 import { createInMemoryQueue } from '../../events/queue.js';
 import { flowStepEventType } from '../flow-queue.js';
-import { createFlowStepConsumer } from '../step-consumer.js';
 import { FlowStatus } from '../state-machine.js';
+import { createFlowStepConsumer } from '../step-consumer.js';
 
 describe('createFlowStepConsumer', () => {
   it('calls claimExecution before runNext', async () => {
@@ -46,6 +46,97 @@ describe('createFlowStepConsumer', () => {
 
     expect(claimExecution).toHaveBeenCalledWith(executionId);
     expect(runNext).toHaveBeenCalled();
+  });
+
+  it('hands the execution back before the re-enqueued wake when maxStepsPerCycle is reached', async () => {
+    const executionId = 'exec-max-steps';
+    const releaseClaim = vi.fn();
+    const onReenqueue = vi.fn(async () => {});
+    const engine = {
+      claimExecution: vi.fn().mockResolvedValue({
+        id: executionId,
+        flowName: 'f',
+        status: 'running',
+        leaseToken: 'tok-cap',
+      }),
+      runNext: vi
+        .fn()
+        .mockResolvedValue({ id: executionId, flowName: 'f', status: FlowStatus.Running }),
+      markFailedFromRunner: vi.fn(),
+      releaseClaim,
+    } as never;
+
+    let handler: ((envelope: { eventType: string }) => Promise<void>) | undefined;
+    const queue = {
+      publish: vi.fn(),
+      subscribe: vi.fn((h: typeof handler) => {
+        handler = h;
+        return () => {};
+      }),
+      close: vi.fn(),
+    } as never;
+
+    const consumer = createFlowStepConsumer({
+      flowsQueue: queue,
+      engine,
+      onReenqueue,
+      maxStepsPerCycle: 2,
+      buildContext: () => ({}) as never,
+    });
+    consumer.start();
+    await handler?.({ eventType: flowStepEventType(executionId) });
+
+    expect(onReenqueue).toHaveBeenCalledWith(executionId);
+    expect(releaseClaim).toHaveBeenCalledWith(executionId, 'tok-cap');
+    // The wake can only claim an execution whose lease was given up first.
+    expect(releaseClaim.mock.invocationCallOrder[0]).toBeLessThan(
+      onReenqueue.mock.invocationCallOrder[0] ?? 0,
+    );
+  });
+
+  it('fails the claimed execution when buildContext() throws after claimExecution succeeds', async () => {
+    const executionId = 'exec-ctx-throw';
+    const releaseClaim = vi.fn();
+    const markFailedFromRunner = vi.fn();
+    const engine = {
+      claimExecution: vi.fn().mockResolvedValue({
+        id: executionId,
+        flowName: 'f',
+        status: 'running',
+        leaseToken: 'tok-ctx-err',
+      }),
+      runNext: vi.fn(),
+      markFailedFromRunner,
+      releaseClaim,
+    } as never;
+
+    let handler: ((envelope: { eventType: string }) => Promise<void>) | undefined;
+    const queue = {
+      publish: vi.fn(),
+      subscribe: vi.fn((h: typeof handler) => {
+        handler = h;
+        return () => {};
+      }),
+      close: vi.fn(),
+    } as never;
+
+    const consumer = createFlowStepConsumer({
+      flowsQueue: queue,
+      engine,
+      buildContext: () => {
+        throw new Error('context build failed');
+      },
+    });
+    consumer.start();
+    await handler?.({ eventType: flowStepEventType(executionId) });
+
+    expect(markFailedFromRunner).toHaveBeenCalledWith(
+      executionId,
+      expect.any(Error),
+      'tok-ctx-err',
+    );
+    // Not handed back as runnable: `markFailedFromRunner` finalized it and forgot the claim.
+    expect(releaseClaim).not.toHaveBeenCalled();
   });
 
   it('does not runNext when claimExecution returns undefined', async () => {

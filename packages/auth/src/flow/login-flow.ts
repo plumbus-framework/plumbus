@@ -247,6 +247,7 @@ export function createLoginFlow(deps: LoginFlowDeps) {
         providerParams: { ...paramResult.params },
         ...(applicationContext ? { applicationContext } : {}),
         bindingRaw: binding.bindingRaw,
+        ...(binding.setCookie ? { isNewBinding: true } : {}),
         ...(input.clientBucket ? { clientBucket: input.clientBucket } : {}),
         now: nowFn(),
       });

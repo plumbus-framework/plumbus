@@ -1,15 +1,18 @@
-import { assertPathSegment, resolveGeneratedPath } from '../scaffold-validation.js';
+import { assertPathSegment } from '../scaffold-validation.js';
+import { type GeneratedFile, writeGeneratedFiles } from '../scaffold-write.js';
+
 // ── plumbus generate ──
 // Auto-generate derived artifacts from contracts
 
-import type { Command } from 'commander';
-import * as JSONC from 'jsonc-parser';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import type { Command } from 'commander';
+import * as JSONC from 'jsonc-parser';
 import { z } from 'zod';
+import { capabilityHttpMethod } from '../../api/exposure.js';
 import { getCanonicalCapabilityName } from '../../execution/canonical-name.js';
 import { CapabilityRegistry } from '../../execution/capability-registry.js';
-import { capabilityHttpMethod } from '../../api/exposure.js';
+import { jobEventType } from '../../jobs/types.js';
 import { buildMcpManifest, isMcpExposed, renderSkillFile } from '../../mcp/index.js';
 import type { CapabilityContract } from '../../types/capability.js';
 import type { EntityDefinition } from '../../types/entity.js';
@@ -18,8 +21,6 @@ import type { EventDefinition } from '../../types/event.js';
 import type { FieldDescriptor } from '../../types/fields.js';
 import type { FlowDefinition } from '../../types/flow.js';
 import { discoverResources } from '../discover.js';
-import { jobEventType } from '../../jobs/types.js';
-import { buildGenerateOpenApiDocument } from './generate-openapi-from-zod.js';
 import {
   detectMonorepoLayout,
   exists,
@@ -32,15 +33,16 @@ import {
   warn,
   writeFile,
 } from '../utils.js';
+import { buildGenerateOpenApiDocument } from './generate-openapi-from-zod.js';
 
+export type { OpenApi31ConvertibleDocument } from './generate-openapi-from-zod.js';
 export {
   buildGenerateOpenApiDocument,
-  JSON_SCHEMA_2020_12_DIALECT,
   generateOpenApiPath,
+  JSON_SCHEMA_2020_12_DIALECT,
   toJsonSchema2020,
   toOpenApi31Document,
 } from './generate-openapi-from-zod.js';
-export type { OpenApi31ConvertibleDocument } from './generate-openapi-from-zod.js';
 
 export interface GenerateOptions {
   json?: boolean;
@@ -557,6 +559,7 @@ export function generateAll(
   wipeLeftoverGeneratedClients(outputDir);
 
   const generated: string[] = [];
+  const outputFiles: GeneratedFile[] = [];
 
   // Capability types (input/output interfaces + CapabilityName union)
   const capabilityTypeLines = [
@@ -566,12 +569,13 @@ export function generateAll(
     '',
     generateCapabilityNameType(capabilities),
   ];
-  writeFile(path.join(outputDir, 'capability-types.ts'), capabilityTypeLines.join('\n\n'));
+  const capabilityTypesContent = capabilityTypeLines.join('\n\n');
+  outputFiles.push({ path: 'capability-types.ts', content: capabilityTypesContent });
   generated.push('capability-types.ts');
 
   // OpenAPI spec (3.1.0, JSON Schema 2020-12 nullables — same conversion as @plumbus/api)
   const openApi = buildGenerateOpenApiDocument(capabilities);
-  writeFile(path.join(outputDir, 'openapi.json'), JSON.stringify(openApi, null, 2));
+  outputFiles.push({ path: 'openapi.json', content: JSON.stringify(openApi, null, 2) });
   generated.push('openapi.json');
 
   // Manifest
@@ -580,63 +584,65 @@ export function generateAll(
     generatedAt: new Date().toISOString(),
     capabilities: capabilities.map(generateManifestEntry),
   };
-  writeFile(path.join(outputDir, 'manifest.json'), JSON.stringify(manifest, null, 2));
+  outputFiles.push({ path: 'manifest.json', content: JSON.stringify(manifest, null, 2) });
   generated.push('manifest.json');
 
-  writeFile(
-    path.join(outputDir, 'capability-graph.md'),
-    generateCapabilityGraphMarkdown(capabilities),
-  );
+  outputFiles.push({
+    path: 'capability-graph.md',
+    content: generateCapabilityGraphMarkdown(capabilities),
+  });
   generated.push('capability-graph.md');
 
   const consumerManifest = {
     generatedAt: new Date().toISOString(),
     consumers: generateConsumerManifest(capabilities),
   };
-  writeFile(
-    path.join(outputDir, 'consumers-manifest.json'),
-    JSON.stringify(consumerManifest, null, 2),
-  );
+  outputFiles.push({
+    path: 'consumers-manifest.json',
+    content: JSON.stringify(consumerManifest, null, 2),
+  });
   generated.push('consumers-manifest.json');
 
   // MCP manifest + skill files
   const mcpRegistry = new CapabilityRegistry();
+  const mcpCapabilities: CapabilityContract[] = [];
   for (const cap of capabilities) {
     if (isMcpExposed(cap)) {
       mcpRegistry.register(cap);
+      mcpCapabilities.push(cap);
     }
   }
   const mcpManifest = buildMcpManifest(mcpRegistry);
-  writeFile(path.join(outputDir, 'mcp-manifest.json'), JSON.stringify(mcpManifest, null, 2));
+  outputFiles.push({ path: 'mcp-manifest.json', content: JSON.stringify(mcpManifest, null, 2) });
   generated.push('mcp-manifest.json');
 
-  for (const cap of capabilities.filter(isMcpExposed)) {
+  for (const cap of mcpCapabilities) {
     assertPathSegment(cap.domain);
     assertPathSegment(cap.name);
-    const skillDir = path.join(outputDir, 'skills', cap.domain);
-    const skillPath = resolveGeneratedPath(
-      outputDir,
-      path.relative(outputDir, path.join(skillDir, `${toKebabCase(cap.name)}.md`)),
-    );
-    writeFile(skillPath, renderSkillFile(cap));
-    generated.push(path.join('skills', cap.domain, `${toKebabCase(cap.name)}.md`));
+    const skillRelPath = path.join('skills', cap.domain, `${toKebabCase(cap.name)}.md`);
+    outputFiles.push({ path: skillRelPath, content: renderSkillFile(cap) });
+    generated.push(skillRelPath);
   }
 
   // Entity types
   const entityTypesContent = generateEntityTypeFile(entities);
-  writeFile(path.join(outputDir, 'entity-types.ts'), entityTypesContent);
+  outputFiles.push({ path: 'entity-types.ts', content: entityTypesContent });
   generated.push('entity-types.ts');
 
   // PlumbusRegistry augmentation (.d.ts)
   const declarationContent = generatePlumbusDeclaration(capabilities, events, flows, entities);
-  writeFile(path.join(outputDir, 'plumbus.d.ts'), declarationContent);
+  outputFiles.push({ path: 'plumbus.d.ts', content: declarationContent });
   generated.push('plumbus.d.ts');
+
+  writeGeneratedFiles(outputDir, outputFiles);
 
   // In monorepo mode, also write shared types to libs/shared/types/
   if (sharedTypesDir) {
-    writeFile(path.join(sharedTypesDir, 'entity-types.ts'), entityTypesContent);
-    writeFile(path.join(sharedTypesDir, 'capability-types.ts'), capabilityTypeLines.join('\n\n'));
-    writeFile(path.join(sharedTypesDir, 'plumbus.d.ts'), declarationContent);
+    writeGeneratedFiles(sharedTypesDir, [
+      { path: 'entity-types.ts', content: entityTypesContent },
+      { path: 'capability-types.ts', content: capabilityTypesContent },
+      { path: 'plumbus.d.ts', content: declarationContent },
+    ]);
   }
 
   return generated;

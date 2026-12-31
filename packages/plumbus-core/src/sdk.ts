@@ -351,6 +351,7 @@ export type {
 export {
   applyMigrations,
   collectMaskedFieldsFromEntities,
+  collectRequiredExtensions,
   collectSchemas,
   createReadCeilingPolicy,
   createRepository,
