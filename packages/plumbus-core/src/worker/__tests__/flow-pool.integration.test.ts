@@ -77,43 +77,17 @@ describe('flow runner and the PostgreSQL pool', () => {
       const seed = createFlowEngine({ db: pg.db, registry: flows, stepDeps: {} as never });
       for (let i = 0; i < total; i++) await seed.start('notes', {}, auth);
 
-      const capabilities = new CapabilityRegistry();
-      capabilities.register(writeNote);
-      const entities = new EntityRegistry();
-      entities.register(note);
-      const config = loadConfig({
-        env: {},
-        ...(flowConcurrency !== undefined ? { workers: { flowConcurrency } } : {}),
-      });
-      const workerConnection = pg.connect({ max: 10 });
-      const pool = await startWorkerPool({
-        config,
-        db: workerConnection.db,
-        queues: await resolveRuntimeQueues(config, { preferInMemory: true }),
-        capabilities,
-        entities,
-        events: new EventRegistry(),
+      await runWorker({
+        capabilities: [writeNote],
         flows,
-        consumers: new ConsumerRegistry(),
-        promptRegistry: new PromptRegistry(),
-        logger: { info() {}, debug() {}, warn() {}, error() {} },
-      });
-      try {
-        await vi.waitFor(
-          async () => {
-            const [row] = await pg.sql<{ done: number }[]>`
+        flowConcurrency,
+        done: async () => {
+          const [row] = await pg.sql<{ done: number }[]>`
             SELECT count(*)::int AS done FROM flow_executions WHERE status = 'completed'`;
-            expect(row?.done).toBe(total);
-          },
-          { timeout: 12_000, interval: 50 },
-        );
-        const [notes] = await pg.sql<{ n: number }[]>`SELECT count(*)::int AS n FROM note`;
-        expect(notes?.n).toBe(total);
-      } finally {
-        // Ends a deadlocked pool too, so a regression fails instead of hanging the suite.
-        await workerConnection.sql.end({ timeout: 0 });
-        await pool.stop();
-      }
+          expect(row?.done).toBe(total);
+        },
+      });
+      await expectNotes(total);
     },
     30_000,
   );
@@ -150,13 +124,17 @@ describe('flow runner and the PostgreSQL pool', () => {
       promptRegistry: new PromptRegistry(),
       logger: { info() {}, debug() {}, warn() {}, error() {} },
     });
+    let finished = false;
     try {
       await options.onStarted?.(queues);
       await vi.waitFor(options.done, { timeout: 12_000, interval: 50 });
+      finished = true;
     } finally {
-      // Ends a deadlocked pool too, so a regression fails instead of hanging the suite.
-      await workerConnection.sql.end({ timeout: 0 });
+      // Ends a deadlocked pool, so a regression fails instead of hanging the suite. Only then:
+      // it breaks connections that are still opening, which fails the run.
+      if (!finished) await workerConnection.sql.end({ timeout: 0 });
       await pool.stop();
+      await workerConnection.sql.end();
     }
   }
 
