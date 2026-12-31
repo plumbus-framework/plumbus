@@ -28,6 +28,7 @@ import { buildCapabilityRuntimeDeps } from '../execution/capability-invocation.j
 import type { CapabilityRegistry } from '../execution/capability-registry.js';
 import { wireContextDependencies } from '../execution/context-deps.js';
 import { createExecutionContext } from '../execution/context-factory.js';
+import { createTransactionLimit } from '../execution/transaction-limit.js';
 import type { FlowEngineConfig } from '../flows/engine.js';
 import { createFlowEngine, generateWorkerId } from '../flows/engine.js';
 import { createFlowDelayedPromoter, scheduleDelayedFlowWake } from '../flows/flow-delayed.js';
@@ -319,6 +320,14 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
   // Unset: no cap across cycles and queue wakes, and one execution at a time within a cycle.
   const flowConcurrency = configuredFlowConcurrency ?? Number.POSITIVE_INFINITY;
 
+  // An in-memory queue starts every handler at once, however many there are. Event handlers, jobs
+  // and flow steps share this limit; work that opens no transaction does not wait for it.
+  const poolMax = databasePoolMax(db);
+  const transactionLimit =
+    poolConfig.queuesDurable || poolMax === undefined
+      ? undefined
+      : createTransactionLimit(halfPool(poolMax));
+
   // Idempotency service for event worker
   const idempotency = createIdempotencyService(db);
 
@@ -426,6 +435,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
       metrics,
       onMcpJobComplete: poolConfig.onMcpJobComplete,
       onCapabilityError: poolConfig.onCapabilityError,
+      transactionLimit,
     });
   }
 
@@ -714,6 +724,7 @@ export function createWorkerPool(poolConfig: WorkerPoolConfig): WorkerPool {
             entities: poolConfig.entities,
             events: eventRegistry,
             encryptionKey: resolveEncryptionKey(),
+            transactionLimit,
           },
           {
             jobs,
@@ -1149,6 +1160,11 @@ function databasePoolMax(db: unknown): number | undefined {
   return typeof max === 'number' && Number.isFinite(max) && max > 0 ? max : undefined;
 }
 
+/** Half the pool: a transactional handler or step can need a second connection to finish. */
+function halfPool(poolMax: number): number {
+  return Math.max(1, Math.floor(poolMax / 2));
+}
+
 /**
  * The opt-in flow concurrency, or `undefined` when it is not configured.
  *
@@ -1165,7 +1181,7 @@ function resolveFlowConcurrency(
   const requested = Math.max(1, Math.floor(configured));
   const poolMax = databasePoolMax(db);
   if (poolMax === undefined) return requested;
-  const safe = Math.max(1, Math.floor(poolMax / 2));
+  const safe = halfPool(poolMax);
   if (requested <= safe) return requested;
   logger.warn(
     'flowConcurrency is more than half the PostgreSQL pool; using the lower value so ' +

@@ -6,6 +6,7 @@ import type { EventRegistry } from '../events/registry.js';
 import type { AuditService, AuditWriter } from '../types/audit.js';
 import type { ContextDependencies } from '../types/context.js';
 import type { AuthContext } from '../types/security.js';
+import type { TransactionLimit } from './transaction-limit.js';
 import { createTransactionRunner } from './transactional-outbox.js';
 
 export interface WireContextDependenciesOptions {
@@ -20,6 +21,8 @@ export interface WireContextDependenciesOptions {
   correlationId?: string;
   getCausationId?: () => string | undefined;
   encryptionKey?: Buffer;
+  /** Limits the transactions `withTransaction` keeps open at once (default: no limit). */
+  transactionLimit?: TransactionLimit;
 }
 
 /**
@@ -62,6 +65,7 @@ export function wireContextDependencies(
     correlationId: options.correlationId,
     bypassTenantScope: options.bypassTenantScope,
     encryptionKey: options.encryptionKey,
+    transactionLimit: options.transactionLimit,
   });
 
   return {

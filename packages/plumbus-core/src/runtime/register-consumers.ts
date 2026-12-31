@@ -26,6 +26,7 @@ import { buildCapabilityRuntimeDeps } from '../execution/capability-invocation.j
 import type { CapabilityRegistry } from '../execution/capability-registry.js';
 import { wireContextDependencies } from '../execution/context-deps.js';
 import { createExecutionContext } from '../execution/context-factory.js';
+import type { TransactionLimit } from '../execution/transaction-limit.js';
 import type { createFlowEngine } from '../flows/engine.js';
 import { createFlowService } from '../flows/flow-service.js';
 import type { FlowRegistry } from '../flows/registry.js';
@@ -60,6 +61,8 @@ export interface RegisterCapabilityConsumersOptions {
     error?: unknown,
     tenantId?: string | null,
   ) => Promise<void>;
+  /** Limits the transactions event handlers and jobs keep open at once (default: no limit). */
+  transactionLimit?: TransactionLimit;
   /** Called when an event handler or job capability returns a non-success result (fire-and-forget). */
   onCapabilityError?: (info: CapabilityErrorInfo) => void | Promise<void>;
 }
@@ -180,6 +183,7 @@ function buildConsumerContext(
       correlationId: eventMeta?.correlationId,
       getCausationId: () => eventMeta?.causationId,
       encryptionKey,
+      transactionLimit: opts.transactionLimit,
     },
     {
       flows,
