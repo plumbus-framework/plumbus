@@ -136,6 +136,18 @@ For `action` and `eventHandler` capabilities, handler execution, output validati
 
 Opt out globally with `execution.transactionalOutbox: false` (or `PLUMBUS_TRANSACTIONAL_OUTBOX=false`), or per capability with `transactional: false`. See [Upgrading for contract alignment](../upgrading-contract-alignment.md#1-transactional-outbox-default-on-a1).
 
+### Open transactions and the connection pool
+
+A capability transaction holds one PostgreSQL connection while its audit rows are written on another, so that they survive a rollback. If every connection were held by such a transaction, none could finish. All capability transactions that use the same connection pool therefore share a limit of one fewer than the pool has connections: 9 with the default 10. The others wait for a free slot, in order. The limit covers HTTP and MCP requests, chat, and a worker in the same process.
+
+- Queries, capabilities with AI or external effects, and `transactional: false` open no capability transaction and are not limited.
+- To run more transactions at once, set `database.poolEnforce: true` and raise `database.poolSize`.
+- Transactions your code opens on the database itself are not counted. Keep them short, and do not wait inside one for something that needs another connection.
+- A pool of 1 cannot run a transaction that also writes audit rows; use at least 2.
+- The limit needs the pool size, which it reads from a postgres.js or node-postgres client. With another driver there is no limit.
+
+Without Redis, a worker also keeps its own transactions to half the pool; see [Workers and queues](./workers-and-queues.md).
+
 ### Nested capability invocation
 
 When a capability handler calls `ctx.capabilities.invoke`, the framework runs the callee through the same pipeline (access, validation, audit) with inherited auth and correlation metadata. Targets must be listed in the caller's `effects.capabilities`. Undeclared calls, cycles, missing targets, and synchronous job invokes return `dependencyViolation`. Handler-visible `ctx.__runtime` does not expose internal invokers — only `ctx.capabilities.invoke` is supported in application code. (`stripHandlerRuntime` makes one framework-internal exception, keyed on the canonical name `chat.chatConfirmAction`, so that confirming a pending chat action can re-enter the capability pipeline; application capabilities cannot request it.) Prefer flows for multi-step orchestration; use invoke when a callee's result is needed in the same execution path.

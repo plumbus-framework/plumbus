@@ -21,7 +21,7 @@ export interface WireContextDependenciesOptions {
   correlationId?: string;
   getCausationId?: () => string | undefined;
   encryptionKey?: Buffer;
-  /** Limits the transactions `withTransaction` keeps open at once (default: no limit). */
+  /** A tighter limit than the one all transactions on this connection pool share. */
   transactionLimit?: TransactionLimit;
 }
 

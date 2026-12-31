@@ -4,7 +4,8 @@
 
 ### Fixed
 
-- **A burst of slow event handlers without Redis no longer freezes the worker.** The in-memory queue starts every handler at once. With as many open transactions as the PostgreSQL pool has connections (10 by default), none could write its audit rows, and the app stopped using the database until a restart. Event handlers, jobs and flow steps now keep at most half the pool in open capability transactions, and the others wait their turn. Work without a transaction, such as AI calls, still runs all at once. Nothing changes with Redis.
+- **A burst of simultaneous write requests no longer freezes the app.** An action holds one PostgreSQL connection for its transaction while its audit rows are written on another. When as many actions arrived at once as the pool has connections (10 by default), none could finish, and the app stopped using the database until a restart, with or without Redis. All capability transactions on one connection pool now share a limit that leaves one connection free (9 at once by default), and the others wait their turn. This covers HTTP and MCP requests, chat, and a worker in the same process. Loads that worked before run at the same speed.
+- **A burst of slow event handlers without Redis no longer freezes the worker.** The in-memory queue starts every handler at once. With as many open transactions as the PostgreSQL pool has connections (10 by default), none could write its audit rows, and the app stopped using the database until a restart. Event handlers, jobs and flow steps now keep at most half the pool in open capability transactions, and the others wait their turn. Work without a transaction, such as AI calls, still runs all at once.
 
 ## 0.8.13 — 2026-12-30
 

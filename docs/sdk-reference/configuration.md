@@ -109,6 +109,8 @@ DATABASE_POOL_CONNECT_TIMEOUT_SEC=15
 
 **Connection pooling (0.8.9+):** Like `ssl`, `poolSize` was previously parsed by `loadConfig()` (`20` in production, `5` otherwise) without being passed to postgres.js (which defaults to `max: 10`). To avoid silently changing connection counts for existing deployments (including those that already set `DATABASE_POOL_SIZE`), `poolSize` is forwarded as `max` only when you opt in with `DATABASE_POOL_ENFORCE=true` (or `database.poolEnforce: true`). Optional `poolIdleTimeoutSec` (`DATABASE_POOL_IDLE_TIMEOUT_SEC`) and `poolConnectTimeoutSec` (`DATABASE_POOL_CONNECT_TIMEOUT_SEC`) are forwarded under the same opt-in.
 
+The pool size also decides how many capability transactions run at once: one fewer than the pool has connections, so 9 by default. See [Open transactions and the connection pool](../architecture/execution-lifecycle.md#open-transactions-and-the-connection-pool).
+
 ## Runtime Role
 
 Control which subsystems start in the current process:

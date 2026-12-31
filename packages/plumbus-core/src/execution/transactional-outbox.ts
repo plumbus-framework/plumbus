@@ -6,7 +6,7 @@ import type { AuditService } from '../types/audit.js';
 import type { CapabilityContract } from '../types/capability.js';
 import type { ExecutionContext, TransactionScope, WithTransactionFn } from '../types/context.js';
 import { CapabilityKind } from '../types/enums.js';
-import type { TransactionLimit } from './transaction-limit.js';
+import { databaseTransactionLimit, type TransactionLimit } from './transaction-limit.js';
 
 export interface TransactionRunnerConfig {
   db: PostgresJsDatabase;
@@ -18,7 +18,7 @@ export interface TransactionRunnerConfig {
   correlationId?: string;
   bypassTenantScope?: boolean;
   encryptionKey?: Buffer;
-  /** Waits for a free slot before the transaction opens (default: no limit). */
+  /** A tighter limit than the one all transactions on this connection pool share. */
   transactionLimit?: TransactionLimit;
 }
 
@@ -39,6 +39,8 @@ export function createTransactionRunner(config: TransactionRunnerConfig): WithTr
     encryptionKey,
     transactionLimit,
   } = config;
+
+  const poolLimit = databaseTransactionLimit(db);
 
   function createScope(tx: PostgresJsDatabase): TransactionScope {
     const auth = getAuth();
@@ -76,7 +78,8 @@ export function createTransactionRunner(config: TransactionRunnerConfig): WithTr
           scope.pendingIdempotency = pendingIdempotency;
           return fn(scope);
         });
-      result = await (transactionLimit ? transactionLimit(transaction) : transaction());
+      const open = poolLimit ? () => poolLimit(transaction) : transaction;
+      result = await (transactionLimit ? transactionLimit(open) : open());
     } catch (err) {
       // Release work that only made sense if the transaction committed (idempotency claims).
       for (const callback of rollback) {
