@@ -1,5 +1,11 @@
 # @plumbus/core changelog
 
+## Unreleased
+
+### Fixed
+
+- **A burst of slow event handlers without Redis no longer freezes the worker.** The in-memory queue starts every handler at once. With as many open transactions as the PostgreSQL pool has connections (10 by default), none could write its audit rows, and the app stopped using the database until a restart. Event handlers, jobs and flow steps now keep at most half the pool in open capability transactions, and the others wait their turn. Work without a transaction, such as AI calls, still runs all at once. Nothing changes with Redis.
+
 ## 0.8.13 — 2026-12-30
 
 Performance work across the runtime, CLI and workers, plus fixes. A patch release: new options are off by default, and no migration is required (the new indexes are optional).
