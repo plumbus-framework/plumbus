@@ -158,6 +158,8 @@ Pauses until a specific event is received:
 }
 ```
 
+When a wait or delay is the last step, the flow completes once it is over.
+
 Workers subscribe to every event named by a wait step, even when no flow starts on that event. A single subscription handles both triggers and waits for the same event type.
 
 The event resumes only executions in the **same tenant** as the event (the

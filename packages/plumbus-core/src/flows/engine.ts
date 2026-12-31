@@ -1217,7 +1217,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
           status: FlowStatus.Waiting,
           ...stateUpdate,
           stepHistory: stepHistoryUpdate,
-          currentStep: nextStep ?? null,
+          currentStep: nextStep ?? null, // `undefined` would leave it on the delay step
           retryCount: 0,
           waitingForEvent: null,
           waitKind: 'delay',
@@ -1418,7 +1418,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
 
     // Advance past the wait/delay step — set to created so claimNext picks it up
     const nextStep = row.waitingForEvent
-      ? getFlowStepIndex(flow).nextStepByName.get(row.currentStep ?? '')
+      ? (getFlowStepIndex(flow).nextStepByName.get(row.currentStep ?? '') ?? null) // none left: it completes
       : row.currentStep;
 
     const resumed = await db
@@ -1572,7 +1572,7 @@ export function createFlowEngine(config: FlowEngineConfig) {
         const now = new Date();
         const setPayload: FlowExecutionUpdate & { updatedAt: Date } = {
           status: FlowStatus.Created,
-          currentStep: group.nextStep ?? null,
+          currentStep: group.nextStep ?? null, // `undefined` would leave it on the wait step
           retryCount: group.retryCount,
           ...(signal !== undefined ? { state: signal } : {}),
           waitingForEvent: null,
@@ -2242,7 +2242,8 @@ function toNullableDate(value: unknown): Date | null {
  * Normalize a row returned from raw `claimNext` / `claimExecution` SQL (which may use
  * PostgreSQL snake_case column names alongside camelCase aliases) into a `FlowExecutionRow`
  * safe to cache across steps. Returns `null` for partial stub rows (e.g. minimal mocks)
- * so the engine falls back to `db.select()`.
+ * so the engine falls back to `db.select()`. Its JSON values are copies: the claimed row goes to the
+ * caller, who may change it.
  */
 function toCacheableFlowExecutionRow(raw: unknown): FlowExecutionRow | null {
   if (!isPlainObject(raw)) return null;
@@ -2289,17 +2290,17 @@ function toCacheableFlowExecutionRow(raw: unknown): FlowExecutionRow | null {
     flowName,
     domain: typeof raw.domain === 'string' ? raw.domain : '',
     status,
-    input: raw.input,
-    state: raw.state,
+    input: cloneStepInput(raw.input),
+    state: cloneStepInput(raw.state),
     currentStep: typeof rawCurrentStep === 'string' ? rawCurrentStep : null,
-    stepHistory: Array.isArray(rawHistory) ? [...rawHistory] : [],
+    stepHistory: Array.isArray(rawHistory) ? (cloneStepInput(rawHistory) as typeof rawHistory) : [],
     retryCount: typeof rawRetryCount === 'number' ? rawRetryCount : 0,
     lastError: typeof rawLastError === 'string' ? rawLastError : null,
     waitingForEvent: typeof rawWaitingForEvent === 'string' ? rawWaitingForEvent : null,
     wakeAt: toNullableDate(rawWakeAt),
     actor,
     tenantId: typeof rawTenantId === 'string' ? rawTenantId : null,
-    authSnapshotJson: rawAuthSnapshot,
+    authSnapshotJson: cloneStepInput(rawAuthSnapshot),
     correlationId: typeof rawCorrelationId === 'string' ? rawCorrelationId : null,
     triggerEventId: typeof rawTriggerEventId === 'string' ? rawTriggerEventId : null,
     replayOf: typeof rawReplayOf === 'string' ? rawReplayOf : null,
