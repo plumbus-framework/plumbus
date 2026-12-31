@@ -6,6 +6,7 @@
 
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import { DataInternalError, DataPoolAcquireTimeoutError } from '../errors/index.js';
+import type { TransactionLimit } from './transaction-limit.js';
 
 /** Singleton sentinel rejected into the transaction callback when it must roll back. */
 const ROLLBACK_SIGNAL = Object.freeze({ rollback: true });
@@ -25,10 +26,13 @@ export interface DeferredTransaction {
  * @param acquireTimeoutMs Longest wait for a pool connection to run BEGIN. Past it `open()`
  *   rejects with `DataPoolAcquireTimeoutError`; when the connection arrives later the
  *   transaction is rolled back at once and the connection returned. `0`/absent: no limit.
+ * @param limit Waits for a free slot before BEGIN and holds it until the transaction ends. The
+ *   wait counts towards `acquireTimeoutMs`.
  */
 export function createDeferredTransaction(
   db: PostgresJsDatabase,
   acquireTimeoutMs?: number,
+  limit?: TransactionLimit,
 ): DeferredTransaction {
   let opening: Promise<PostgresJsDatabase> | undefined;
   let handle: PostgresJsDatabase | undefined;
@@ -36,6 +40,12 @@ export function createDeferredTransaction(
   let finish: { resolve: () => void; reject: (reason: unknown) => void } | undefined;
   /** BEGIN has not run yet and nobody wants it any more (timed out, or rolled back). */
   let abandoned = false;
+
+  function assertWanted(): void {
+    if (abandoned) {
+      throw new DataInternalError('transaction given up before its connection was free');
+    }
+  }
 
   function open(): Promise<PostgresJsDatabase> {
     if (opening) return opening;
@@ -59,15 +69,18 @@ export function createDeferredTransaction(
       });
       // Rejected on rollback; awaited inside the callback when the transaction opened.
       done.catch(() => undefined);
-      settled = db.transaction(async (tx) => {
-        if (timer) clearTimeout(timer);
-        if (abandoned) {
-          throw new DataInternalError('transaction given up before its connection was free');
-        }
-        handle = tx;
-        resolveOpen(tx);
-        await done;
-      });
+      const transaction = async (): Promise<void> => {
+        // Given up while waiting for a slot: do not take a connection for it.
+        assertWanted();
+        await db.transaction(async (tx) => {
+          if (timer) clearTimeout(timer);
+          assertWanted();
+          handle = tx;
+          resolveOpen(tx);
+          await done;
+        });
+      };
+      settled = limit ? limit(transaction) : transaction();
       settled.catch((error: unknown) => {
         if (timer) clearTimeout(timer);
         // Rejects an open still pending (BEGIN failed, or the abandoned callback); a no-op
