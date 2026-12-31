@@ -597,4 +597,6 @@ redis-server --version
 
 The standalone voice/ledger declaration build uses strict TypeScript, matching the repository. This preserves discriminated-union narrowing when public SDK barrels pull in additional modules.
 
+The three compiled voice tests that launch Node allow 25 seconds each. The child process has a 20-second limit, leaving five seconds for the fixture build and assertions. The build-only tests keep Vitest's default timeout.
+
 The Turbo dry-run integration test allows 20 seconds around its independently bounded 15-second child process. Dependency-graph scans under concurrent test load can exceed Vitest's default five-second limit; its assertions and package/worker concurrency limits remain unchanged.
