@@ -162,10 +162,10 @@ export interface Repository<
   findById(id: string): Promise<T | null>;
   create(data: TCreate): Promise<T>;
   /**
-   * Bulk-create N records in a single database round-trip plus one summary
-   * audit row per batch. Empty arrays short-circuit to `[]` without touching
-   * the database. Use for hot paths that would otherwise call `create()` in a
-   * loop (typically > ~10 records).
+   * Bulk-create records with one summary audit entry per nonempty batch.
+   * PostgreSQL batches that need multiple statements require `db.transaction`
+   * so a failed chunk rolls back the earlier writes. Empty input returns `[]`
+   * without touching the database.
    */
   createMany(records: TCreate[]): Promise<T[]>;
   update(id: string, updates: TUpdate): Promise<T>;

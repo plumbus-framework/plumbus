@@ -34,7 +34,7 @@ Plumbus already has typed capability contracts. This package projects them into 
 |---|---|
 | **`exposeAs: ['api']` + `api` metadata** | Opt-in projection per capability — `operationId`, `method`, `path`, `stability`, `auth.scopes`. |
 | **`api.yaml` manifest** | Named API products (`basePath`, version, route overrides, test-intent config). Inline metadata is the default when no manifest exists. |
-| **`registerApiRoutes()`** | Mount partner routes on Fastify. Full pipeline: Zod validation → scope check → access policy → handler → audit → envelope. |
+| **`registerApiRoutes()`** | Mount partner routes on Fastify. Check scopes and access, validate the merged input once, then pass the result to core for live execution and audit. |
 | **OpenAPI 3.0.3** | `generateOpenApi` / `plumbus api generate openapi` from Zod schemas + manifest. Canonical partner spec (distinct from the thin `plumbus generate` convention spec). |
 | **Markdown docs** | `generateApiDocs` / `plumbus api generate docs` — per-operation reference pages. |
 | **Compatibility diff** | `diffOpenApi` / `plumbus api diff --against` — breaking vs non-breaking change report for CI. |

@@ -528,6 +528,22 @@ describe('AI provider dispatch and validation accounting', () => {
 });
 
 describe('AI stream termination', () => {
+  it('accepts a custom adapter completion without a finish reason and accounts for late usage', async () => {
+    const { ai, costTracker } = setup({
+      async *stream() {
+        yield { type: 'content_delta', delta: 'hello' };
+        yield { type: 'done' };
+        yield { type: 'usage', usage, cost: 0.3 };
+      },
+    });
+    const events = await collect(ai.streamGenerate({ ...request, prompt: 'raw' }));
+    expect(events).toMatchObject([
+      { type: 'delta', text: 'hello' },
+      { type: 'done', data: { content: 'hello' }, usage, cost: 0.3 },
+    ]);
+    expect(costTracker.getRecords()).toMatchObject([{ status: 'success', usage, cost: 0.3 }]);
+  });
+
   it.each([
     'raw',
     'text',

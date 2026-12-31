@@ -16,6 +16,11 @@ The [core changelog](../packages/plumbus-core/CHANGELOG.md) maps the implementat
 
 Rollback requires stopping new processes first. Retain additive columns, tick records, and replay history. Reconcile definitions deliberately before resuming a previously compatible deployment; do not run mixed old/new workers or drop durable records to make a rollback start. The old scheduler cannot honor new tick guarantees.
 
+## Custom adapters and database clients
+
+- **Streaming AI adapters.** Check that `AIProviderAdapter.stream()` yields `{ type: 'done' }` on confirmed success. Older adapters that simply returned after the last text chunk now cause `streamGenerate()` to throw `AIIncompleteOutputError` after delivering partial text. Test both a complete response and a dropped connection. Emitting `done` in a `finally` block would hide truncation. See [streaming completions](./ai/ai-integration.md#streamgenerate-streaming-completions).
+- **Bulk inserts.** PostgreSQL `createMany` now requires `db.transaction(callback)` when an insert spans multiple statements. Standard Drizzle clients already support this. If you wrap the client, forward the transaction and pass its transaction-scoped client to the callback. Update test doubles to provide that callback interface too. Without it, the repository rejects the batch before writing the first chunk. See [bulk execution](./sdk-reference/data-layer.md#createmanyrecords-bulk-execution).
+
 ## Configuration
 
 `loadConfig()` merges typed nested programmatic overrides over environment defaults. Unknown keys, invalid queue timings, and conflicting retry aliases are rejected. `loadAppConfig()` additionally loads `config/app.config.ts`, `.js`, or `.mjs` (named `config` or default export). CLI startup uses this loader, including worker and operational commands. Precedence is defaults, file, explicitly present environment values, then programmatic overrides. CLI-forced development/production mode wins over the file.
@@ -36,7 +41,9 @@ Validation/access/dependency errors or errors explicitly marked `metadata.retrya
 
 ## Flows and jobs
 
-Before upgrading existing job producers, check schema transforms and defaults for calls to the clock, random number generators or other stateful code. Dispatch verifies that a worker can reproduce the validated value from the stored JSON. A mismatch rejects the job before it is queued. Generate stable values once in the producer and submit them as fields, including on retries. See [job dispatch](./architecture/workers-and-queues.md#kind-job).
+**Before switching workers**, pause producers of jobs with input transforms and drain affected jobs with the old workers. Older producers stored the transformed output. A new worker parses the stored value once per attempt, where an old worker could apply the schema twice. For a transform that doubles a number, an old row containing `14` now delivers `28` to the handler instead of `56`. Check pending jobs and scheduled retries against the new schema before resuming. Reconcile prior effects before replaying work.
+
+**For new jobs**, dispatch rejects input if parsing the stored JSON cannot reproduce the validated value. A transform that generates a fresh ID on every parse can fail this check. Generate the ID once in the producer and reuse it on retries. A default for a missing field can also work when its value is stored and subsequent parses keep it. See [job dispatch](./architecture/workers-and-queues.md#kind-job).
 
 Every claim has a unique token. State transitions require current ownership, active status, and a valid lease. Cancellation clears ownership; stale runners stop without finalizing another worker's execution. Cancellation is cooperative through `ctx.signal` and cannot undo external effects already performed.
 
